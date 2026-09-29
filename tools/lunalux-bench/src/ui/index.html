@@ -1432,6 +1432,7 @@
         something ends it, and <strong>Stop</strong> is how you are that something.
       </p>
       <p class="advice" id="ps-error"></p>
+      <p class="advice hidden" id="ps-itself"></p>
       <table id="ps-table" class="hidden">
         <thead>
           <tr>
@@ -3980,9 +3981,23 @@ function renderPs(data) {
   }
 
   const processes = data.processes || [];
-  indicator.classList.toggle('hidden', processes.length === 0);
-  if (processes.length) {
-    indicator.textContent = processes.length + (processes.length === 1 ? ' process' : ' processes') + ' running';
+  // N-19: LunaLux itself is always running while this page is up, so the
+  // chip counts only what else is: two of its own read as two strays.
+  const others = processes.filter((p) => !p.part).length;
+  indicator.classList.toggle('hidden', others === 0);
+  if (others) {
+    indicator.textContent = others + (others === 1 ? ' process' : ' processes') + ' running';
+  }
+
+  // N-19: LunaLux is the engine and its Settings window, two processes
+  // since R-43. Said once, here, rather than left to look like a stray.
+  const app = processes.find((p) => p.part === 'app');
+  const settings = processes.find((p) => p.part === 'settings');
+  const itself = $('ps-itself');
+  itself.classList.toggle('hidden', !(app && settings));
+  if (app && settings) {
+    itself.textContent = 'LunaLux itself is two of these: ' + app.name +
+      ' and its Settings window, ' + settings.name + '. That is normal.';
   }
 
   empty.classList.toggle('hidden', processes.length !== 0);

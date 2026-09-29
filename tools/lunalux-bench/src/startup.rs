@@ -497,15 +497,45 @@ fn termination_set() -> libc::sigset_t {
 /// thread: every thread started afterwards inherits the mask, so none of
 /// them can be the one a signal kills the process through.
 ///
-/// Children are not affected — `std::process::Command` clears the mask in
-/// every child it starts, so a viewer or a pattern sender still stops on
-/// `SIGTERM` as it always did.
+/// **Children inherit it too.** A signal mask survives `exec`, and
+/// `std::process::Command` does not clear it (measured on macOS and on
+/// the-brain, N-19). Every process this engine starts for the long term
+/// goes through [`release_held_signals`], or it cannot be stopped by
+/// anything but SIGKILL — MV-20's five-hour pattern.
 pub fn hold_termination_signals() {
     #[cfg(unix)]
     {
         let set = termination_set();
         // SAFETY: a valid, initialised set, and no previous mask wanted.
         unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    }
+}
+
+/// Starts `command`'s process with the termination signals this engine
+/// holds let through again (N-19), so it stops on `SIGTERM` like any
+/// process started from a terminal.
+///
+/// Done between `fork` and `exec`, in the child only: releasing them on
+/// the spawning thread would open a window in which a signal meant for
+/// the engine's clean quit killed it instead.
+pub fn release_held_signals(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let set = termination_set();
+        // SAFETY: the closure runs in the child between `fork` and `exec`,
+        // where only async-signal-safe calls are allowed; `sigprocmask` is
+        // one, and it reads a set built before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
     }
 }
 
@@ -976,5 +1006,53 @@ mod tests {
             None
         );
         assert!(!lunalux_log::is_on());
+    }
+
+    /// N-19: a child this engine starts can be stopped with `SIGTERM`,
+    /// though the engine holds it. The child is `sleep`, which never
+    /// touches its own mask — unlike a shell: Linux's `dash` clears it at
+    /// startup, which would pass the control below for the wrong reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_is_started_with_the_held_signals_released() {
+        use std::os::unix::process::ExitStatusExt;
+        let stopped_by_term = |release: bool| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("5");
+            if release {
+                release_held_signals(&mut command);
+            }
+            // Held on this thread only, as the engine holds them on every
+            // thread, and put back after.
+            let set = termination_set();
+            let mut before: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: valid sets; this changes only the calling thread.
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before) };
+            let spawned = command.spawn();
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) };
+            let mut child = spawned.expect("run sleep");
+            // SAFETY: a signal to a child this test started.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let asked = std::time::Instant::now();
+            while asked.elapsed() < std::time::Duration::from_secs(1) {
+                if let Some(status) = child.try_wait().expect("waitable") {
+                    return status.signal() == Some(libc::SIGTERM);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        };
+        assert!(
+            stopped_by_term(true),
+            "a child the engine started could not be stopped with SIGTERM"
+        );
+        // The control: without it the child inherits the held signal and
+        // keeps running (MV-20).
+        assert!(
+            !stopped_by_term(false),
+            "an inherited mask no longer holds the signal, so the assertion above proves nothing"
+        );
     }
 }
