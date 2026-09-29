@@ -228,6 +228,6 @@ pub use sender_config::{
     DEFAULT_TX_POOL_BUFFERS, DEFAULT_TX_QUEUE_CAPACITY, SMPTE_STANDARD_NUMBER, TP_MODE,
 };
 pub use sender_stats::{SenderStats, SenderStatsSnapshot};
-pub use session::{ReceiverSession, SessionId};
+pub use session::{ReceiverSession, SessionId, RASTER_MISMATCH_AFTER};
 pub use source::PacketSource;
 pub use stats::{SessionStats, SessionStatsSnapshot};

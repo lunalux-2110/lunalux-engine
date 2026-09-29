@@ -411,18 +411,12 @@ pub struct Rebind {
 /// a second call to [`run`] could do. It is also the wrong behaviour —
 /// routing one stream onto one tile should not blank the other eight.
 ///
-/// What it does instead is replace the whole engine: a patch builds a new
-/// [`RunningSources`] with every tile's current stream in it, the window
-/// swaps to it between two passes, and the old one is shut down afterwards
-/// on a thread of its own. Replacing the engine whole rather than adding
-/// one receiver to the live one is deliberate, and it is invariant 3's
-/// doing: one engine is one RX thread and one BPF tap, and a tap per
-/// patched tile is the configuration M4-08 measured at 37.6% loss.
-///
-/// The cost, stated honestly: the tiles that were already showing a
-/// picture go dark for as long as the new engine takes to receive a first
-/// frame, and for that moment both engines exist. MV-01's SESSION-NOTES
-/// propose the follow-up that would make a patch touch only its own tile.
+/// What it does instead: a patch builds a new [`RunningSources`] over the
+/// same engine, keeping every unchanged tile's own session (MV-03), and the
+/// window swaps to it between two passes. The render thread keeps each
+/// kept stream's tile and view — its picture, its pacer, its last frame —
+/// so the tiles the patch did not touch are not disturbed on screen
+/// either (MV-16). Only a patched tile waits for its first frame.
 #[derive(Clone)]
 pub struct Patcher {
     proxy: EventLoopProxy<HostEvent>,
@@ -1717,8 +1711,10 @@ impl Viewer {
             composition,
         } = *rebind;
         // Fresh counters and a fresh pacer per stream: a pacer's schedule
-        // is a claim about one sender's clock, and the stream that just
-        // arrived is not the one that left.
+        // is a claim about one sender's clock, and a stream that just
+        // arrived is not the one that left. The render thread uses these
+        // only for the streams that are new, and keeps a kept stream's own
+        // (MV-16).
         let views: Vec<StreamView> = sources
             .streams()
             .iter()
@@ -2998,6 +2994,9 @@ fn draw_tiles(
             .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
 
         let state = stream.map(|(_, shown)| shown.stats.signal(now));
+        // MV-16: a stream smaller than its description is dark at once,
+        // however recently its last right-sized frame was shown.
+        let mismatch = stream.and_then(|(_, shown)| shown.session.raster_mismatch);
         let card = match (stream, state) {
             // Nothing is routed here: NO SIGNAL, drawn by the painter the
             // wire's is (MV-09), so the window and an SDI monitor show the
@@ -3015,6 +3014,12 @@ fn draw_tiles(
                 );
                 None
             }
+            (Some((stream, _)), _) if mismatch.is_some() => Some(raster_mismatch_lines(
+                stream.label(),
+                mismatch.unwrap_or_default(),
+                stream.description(),
+                iface,
+            )),
             (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
                 Some(no_signal_lines(
                     stream.label(),
@@ -3158,7 +3163,10 @@ fn wall_words(
                 .stream_in_tile(index)
                 .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
             let style = crate::labels::UmdStyle::for_cell(h, 0.0);
-            let fed = stream.is_some_and(|(_, shown)| shown.stats.signal(now) == SignalState::Live);
+            let fed = stream.is_some_and(|(_, shown)| {
+                shown.stats.signal(now) == SignalState::Live
+                    && shown.session.raster_mismatch.is_none()
+            });
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
@@ -3236,6 +3244,15 @@ fn draw_no_signal(
     }
     let mut cards: Vec<Vec<String>> = Vec::new();
     for (stream, shown) in sources.streams().iter().zip(display) {
+        if let Some(arriving) = shown.session.raster_mismatch {
+            cards.push(raster_mismatch_lines(
+                stream.label(),
+                arriving,
+                stream.description(),
+                iface,
+            ));
+            continue;
+        }
         let state = shown.stats.signal(now);
         if state == SignalState::Live {
             continue;
@@ -3460,6 +3477,30 @@ fn no_signal_lines(
     // Live counter: "0" and "counting but not decodable" are different
     // problems, and this line is what tells them apart at a glance.
     lines.push(format!("packets received {packets}"));
+    lines
+}
+
+/// The no-signal card's lines for a stream whose picture is smaller than
+/// its description (MV-16) — pure, like [`no_signal_lines`].
+///
+/// Its frames are arriving, so "waiting" and "last seen" would be wrong;
+/// what the operator needs is what is arriving and what to do about it.
+fn raster_mismatch_lines(
+    label: &str,
+    (width, height): (u32, u32),
+    description: &str,
+    iface: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("{label} — no signal"),
+        format!("It is sending {width}x{height}."),
+        "That is smaller than its description.".to_string(),
+        "Re-route it.".to_string(),
+    ];
+    match iface {
+        Some(iface) => lines.push(format!("listening on {description} via {iface}")),
+        None => lines.push(format!("listening on {description}")),
+    }
     lines
 }
 
@@ -3950,6 +3991,24 @@ mod raster_change_tests {
 
 #[cfg(test)]
 mod no_signal_tests {
+    /// MV-16: the card says what is arriving and what to do, in short
+    /// lines, and nothing about waiting — frames are arriving.
+    #[test]
+    fn a_smaller_picture_says_so_and_what_to_do() {
+        let lines =
+            super::raster_mismatch_lines("CAM 2", (1280, 720), "239.1.1.2:5004", Some("en8"));
+        assert_eq!(
+            lines,
+            [
+                "CAM 2 — no signal",
+                "It is sending 1280x720.",
+                "That is smaller than its description.",
+                "Re-route it.",
+                "listening on 239.1.1.2:5004 via en8",
+            ]
+        );
+    }
+
     use super::*;
     use crate::viewstats::SignalState;
     use std::time::Duration;

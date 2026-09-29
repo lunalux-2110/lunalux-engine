@@ -154,6 +154,10 @@ pub struct DestinationView {
     /// receiver's own report of the frames it is getting, where it has one,
     /// or the sender's word that it is sending. `None` when not judged.
     pub signal_by: Option<SignalBy>,
+    /// Why there is no signal, when the receiver knows more than "nothing
+    /// is arriving" (MV-16: its stream is sending a smaller picture than
+    /// its description). Operator words, from the receiver's report.
+    pub signal_reason: Option<String>,
     /// Why this route is **broken**, when it is (N-12, MV-07): patched to
     /// a sender whose media type this receiver no longer lists — a wall
     /// restarted without its codec, the route kept for it (N-08). The
@@ -1961,6 +1965,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     media_types: receiver.media_types.clone(),
                     signal: None,
                     signal_by: None,
+                    signal_reason: None,
                     broken: None,
                 }
             })
@@ -2164,10 +2169,12 @@ pub(crate) fn judge_from_receivers(
             .iter_mut()
             .flat_map(|d| d.destinations.iter_mut())
         {
-            let judged = reports.get(&destination.id).and_then(|r| r.signal());
+            let report = reports.get(&destination.id);
+            let judged = report.and_then(|r| r.signal());
             if let (true, Some(signal)) = (destination.receiving, judged) {
                 destination.signal = Some(signal);
                 destination.signal_by = Some(SignalBy::Receiver);
+                destination.signal_reason = report.and_then(|r| r.reason());
             }
         }
     }
@@ -2219,6 +2226,7 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
                 if !destination.receiving {
                     destination.signal = None;
                     destination.signal_by = None;
+                    destination.signal_reason = None;
                     continue;
                 }
                 if destination.signal_by == Some(SignalBy::Receiver) {
@@ -3510,11 +3518,15 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            signal_reason: None,
             broken: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
-        routing.nodes[0].devices[0].destinations =
-            vec![destination("viewer"), destination("joining")];
+        routing.nodes[0].devices[0].destinations = vec![
+            destination("viewer"),
+            destination("joining"),
+            destination("short"),
+        ];
         routing.nodes[1].devices[0].destinations = vec![destination("remote")];
 
         let getting_nothing = ReceiverReport {
@@ -3526,9 +3538,17 @@ mod tests {
             listening: Some(Duration::from_millis(300)),
             ..ReceiverReport::NOT_LISTENING
         };
+        // MV-16: frames arriving, and every one smaller than described.
+        let smaller = ReceiverReport {
+            listening: Some(Duration::from_secs(20)),
+            last_frame_age: Some(Duration::from_millis(16)),
+            raster_mismatch: Some((1280, 720)),
+            ..ReceiverReport::NOT_LISTENING
+        };
         let reports = HashMap::from([
             ("viewer".to_string(), getting_nothing),
             ("joining".to_string(), just_joined),
+            ("short".to_string(), smaller),
             ("remote".to_string(), getting_nothing),
         ]);
         judge_from_receivers(&mut routing, &reports);
@@ -3543,6 +3563,16 @@ mod tests {
             "too early to say: the sender's word"
         );
         assert_eq!(own[1].signal_by, Some(SignalBy::Sender));
+        assert_eq!(own[0].signal_reason, None, "nothing arriving needs no why");
+        assert_eq!(
+            own[2].signal,
+            Some(false),
+            "smaller than described: no signal"
+        );
+        assert_eq!(
+            own[2].signal_reason.as_deref(),
+            Some("The stream is sending 1280x720, smaller than its description. Re-route it.")
+        );
         let remote = &routing.nodes[1].devices[0].destinations[0];
         assert_eq!(
             remote.signal_by,
@@ -3552,9 +3582,14 @@ mod tests {
 
         // Unpatched: nothing to judge, whatever was said before.
         routing.nodes[0].devices[0].destinations[0].receiving = false;
+        routing.nodes[0].devices[0].destinations[2].receiving = false;
         judge_signal(&mut routing);
         let own = &routing.nodes[0].devices[0].destinations[0];
         assert_eq!((own.signal, own.signal_by), (None, None));
+        assert_eq!(
+            routing.nodes[0].devices[0].destinations[2].signal_reason,
+            None
+        );
     }
 
     /// N-12 (MV-07): a wall restarted without its codec keeps its route
@@ -3618,6 +3653,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            signal_reason: None,
             broken: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
@@ -4433,6 +4469,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            signal_reason: None,
             broken: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
@@ -4756,6 +4793,7 @@ mod tests {
                             media_types: Vec::new(),
                             signal: None,
                             signal_by: None,
+                            signal_reason: None,
                             broken: None,
                         }],
                     }],
@@ -4938,6 +4976,7 @@ mod tests {
                             media_types: Vec::new(),
                             signal: None,
                             signal_by: None,
+                            signal_reason: None,
                             broken: None,
                         }],
                     }],

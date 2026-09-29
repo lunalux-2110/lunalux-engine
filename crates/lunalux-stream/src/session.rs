@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
 use lunalux_timebase::{MediaTime, TimeBase};
+use st2110_core::format::ScanMode;
+use st2110_core::pgroup::{PGROUP_BYTES, PGROUP_PIXELS};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
 };
@@ -85,6 +87,18 @@ const RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 /// hide real, ongoing loss behind the join forever, which is the failure
 /// mode this project cares about most.
 const MAX_JOINING_FRAMES: u32 = 64;
+
+/// Whole frames in a row, each short of the declared raster by the same
+/// amount, before a session says the stream is a **raster mismatch**
+/// (MV-16) — [`SessionStatsSnapshot::raster_mismatch`].
+///
+/// No short frame is ever shown, whatever this is: the first one is
+/// already withheld. This only sets how soon the *reason* is given. 15 is
+/// a quarter of a second at 60 fps and half a second at 30, so a tile says
+/// why it is dark within the second the bench asks for at any common rate,
+/// and one odd frame from a sender that is otherwise right never names a
+/// mismatch.
+pub const RASTER_MISMATCH_AFTER: u32 = 15;
 
 /// Identifies a session within an [`Engine`](crate::Engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -164,6 +178,7 @@ impl ReceiverSession {
             joining: true,
             frames_seen_while_joining: 0,
             resyncs_seen: 0,
+            raster: RasterWatch::default(),
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -278,8 +293,12 @@ enum Current {
     /// No frame in flight.
     Idle,
     /// Filling this buffer; `arrival` is when the frame's first packet
-    /// arrived.
-    Filling { buf: FrameBuf, arrival: MediaTime },
+    /// arrived, and `cover` is how much of the raster it has reached.
+    Filling {
+        buf: FrameBuf,
+        arrival: MediaTime,
+        cover: Coverage,
+    },
     /// A frame is in flight but will not be delivered — no buffer was free,
     /// or the session joined the stream mid-frame. Its packets are counted
     /// and thrown away until the next frame starts.
@@ -317,6 +336,8 @@ struct Core<S: PacketSource> {
     /// implicitly by never needing to: a session only ever joins once.
     frames_seen_while_joining: u32,
     resyncs_seen: u64,
+    /// Whether the stream fills the raster it was declared (MV-16).
+    raster: RasterWatch,
 }
 
 /// The session thread body. Allocates nothing: every buffer it uses was
@@ -428,7 +449,11 @@ impl<S: PacketSource> Core<S> {
             return;
         }
         self.current = match self.pool.acquire() {
-            Some(buf) => Current::Filling { buf, arrival },
+            Some(buf) => Current::Filling {
+                buf,
+                arrival,
+                cover: Coverage::default(),
+            },
             None => {
                 // Every frame buffer is still held by the consumer or the
                 // queue. Honest failure: count it, keep receiving.
@@ -440,11 +465,17 @@ impl<S: PacketSource> Core<S> {
 
     fn place(&mut self, segments: &[SrdSegment]) {
         match &mut self.current {
-            Current::Filling { buf, .. } => match self.depacketizer.place(segments, buf) {
-                Ok(()) => self.stats.packets_placed(1),
+            Current::Filling { buf, cover, .. } => match self.depacketizer.place(segments, buf) {
+                Ok(()) => {
+                    cover.reach(segments);
+                    self.stats.packets_placed(1);
+                }
                 // The segment does not fit the geometry the SDP declared:
                 // a sender/description mismatch, not packet loss.
-                Err(_) => self.stats.placement_errors(1),
+                Err(_) => {
+                    cover.refused = true;
+                    self.stats.placement_errors(1);
+                }
             },
             // The frame this packet belongs to was abandoned at its start.
             Current::Abandoned => self.stats.packets_dropped_no_frame(1),
@@ -509,11 +540,38 @@ impl<S: PacketSource> Core<S> {
             self.joining = false;
         }
 
-        let (buf, arrival) = match std::mem::replace(&mut self.current, Current::Idle) {
-            Current::Filling { buf, arrival } => (buf, arrival),
+        let (buf, arrival, cover) = match std::mem::replace(&mut self.current, Current::Idle) {
+            Current::Filling {
+                buf,
+                arrival,
+                cover,
+            } => (buf, arrival, cover),
             // Already counted where it was abandoned.
             Current::Abandoned | Current::Idle => return,
         };
+
+        // MV-16: a frame whose every packet came and was placed, and that
+        // still covers only a corner of the raster, is a sender that
+        // changed format without a new SDP. It is never shown — that is
+        // the stale inset — and a run of them says so on the snapshot.
+        //
+        // Judged only on frames this session filled from their first
+        // packet to their last. A frame abandoned or skipped anywhere
+        // before this point (no buffer, a mid-frame join, a consumer that
+        // would not take it) has already returned above, and a frame with
+        // a packet missing or unplaced is not evidence of anything, so a
+        // dropped frame can never pass for a short one.
+        let whole = report.is_complete() && !cover.refused && cover.placed == report.packets;
+        let progressive = self.config.format.scan == ScanMode::Progressive;
+        let declared = (self.config.width, self.config.height);
+        let judged = self.raster.judge(whole && progressive, cover, declared);
+        if let Some(arriving) = judged.changed {
+            self.stats.set_raster_mismatch(arriving);
+        }
+        if !judged.show {
+            self.stats.frames_dropped_raster_mismatch(1);
+            return;
+        }
 
         let integrity = if report.is_complete() {
             self.stats.frames_completed(1);
@@ -587,6 +645,96 @@ impl<S: PacketSource> Core<S> {
 
     fn publish_source_stats(&self) {
         self.stats.set_rx(self.source.stats_snapshot());
+    }
+}
+
+/// How far one frame's placed segments reached into the raster (MV-16).
+///
+/// Two maxima and a count per packet: the hot path's whole cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Coverage {
+    /// One past the lowest row any segment landed on.
+    rows: u32,
+    /// One past the rightmost pixel any segment landed on.
+    width: u32,
+    /// Packets placed without error.
+    placed: u32,
+    /// A packet did not fit the declared geometry.
+    refused: bool,
+}
+
+impl Coverage {
+    /// Record one placed packet's segments.
+    fn reach(&mut self, segments: &[SrdSegment]) {
+        for seg in segments {
+            self.rows = self.rows.max(u32::from(seg.row_number) + 1);
+            let pixels = (seg.data.len() / PGROUP_BYTES * PGROUP_PIXELS) as u32;
+            self.width = self.width.max(u32::from(seg.pixel_offset) + pixels);
+        }
+        self.placed += 1;
+    }
+}
+
+/// Whether a stream fills the raster it was declared (MV-16): the policy
+/// that turns a sender's silent format change into a tile that says so.
+///
+/// RFC 4175 carries no frame width, so a 720p sender on a route declared
+/// 1080p is not an error anywhere: its rows are valid rows of the bigger
+/// buffer, and they land in its top-left corner with the rest keeping
+/// whatever was there (frame-model.md: holes keep the previous pixels).
+/// Only the *shape* of what arrived gives it away — every packet came, and
+/// together they stopped short of the raster.
+#[derive(Debug, Default)]
+struct RasterWatch {
+    /// The short extent the current run is at, `(width, rows)`.
+    extent: Option<(u32, u32)>,
+    /// Whole frames in a row at that extent.
+    run: u32,
+    /// What the snapshot says, as last published.
+    mismatch: Option<(u32, u32)>,
+}
+
+/// What [`RasterWatch::judge`] decided about one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Judged {
+    /// Deliver the frame.
+    show: bool,
+    /// The snapshot's `raster_mismatch` changed to this.
+    changed: Option<Option<(u32, u32)>>,
+}
+
+impl RasterWatch {
+    /// Judge one finished frame. `whole` is true when every packet of it
+    /// arrived and was placed, so its coverage is what the sender sent.
+    fn judge(&mut self, whole: bool, cover: Coverage, declared: (u32, u32)) -> Judged {
+        let before = self.mismatch;
+        let show = if !whole {
+            // No evidence either way. Shown while the stream is known
+            // good, and withheld while it is suspect: a damaged frame from
+            // a short sender is a stale inset with holes in it.
+            self.run == 0 && self.mismatch.is_none()
+        } else if (cover.width, cover.rows) == declared {
+            self.extent = None;
+            self.run = 0;
+            self.mismatch = None;
+            true
+        } else {
+            let extent = (cover.width, cover.rows);
+            if self.extent == Some(extent) {
+                self.run = self.run.saturating_add(1);
+            } else {
+                self.extent = Some(extent);
+                self.run = 1;
+            }
+            if self.run >= RASTER_MISMATCH_AFTER {
+                self.mismatch = Some(extent);
+            }
+            false
+        };
+        Judged {
+            show,
+            changed: (self.mismatch != before).then_some(self.mismatch),
+        }
     }
 }
 

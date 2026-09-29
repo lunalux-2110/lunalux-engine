@@ -376,7 +376,22 @@ fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
             "frames_dropped_partial_start",
             s.frames_dropped_partial_start,
         )
+        .u64(
+            "frames_dropped_raster_mismatch",
+            s.frames_dropped_raster_mismatch,
+        )
         .u64("sequence_resyncs", s.sequence_resyncs);
+    match s.raster_mismatch {
+        Some((width, height)) => {
+            line.begin_object("raster_mismatch")
+                .u64("width", u64::from(width))
+                .u64("height", u64::from(height))
+                .end_object();
+        }
+        None => {
+            line.null("raster_mismatch");
+        }
+    }
     match s.last_loss {
         Some(loss) => {
             line.begin_object("last_loss")

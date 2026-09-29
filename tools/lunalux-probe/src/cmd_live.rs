@@ -602,6 +602,7 @@ fn has_unexplained_drops(s: &SessionStatsSnapshot) -> bool {
         || s.parse_errors_rtp > 0
         || s.parse_errors_srd > 0
         || s.placement_errors > 0
+        || s.frames_dropped_raster_mismatch > 0
 }
 
 /// Logs the link watch's verdict when it changes, in the wording the
@@ -824,7 +825,7 @@ fn render_text(
 ) -> String {
     format!(
         "[{:>8.2}s] {name}: frames {} ok / {} damaged / {} at_teardown / {} at_join / {} dropped \
-         (consumer {}, no_buffer {}, partial_start {}) | packets {} placed / {} lost ({} at_join, \
+         (consumer {}, no_buffer {}, partial_start {}, raster_mismatch {}) | packets {} placed / {} lost ({} at_join, \
          {} events) | rx {} pkts, \
          {} drops, {} kernel-tap drops, {} fallbacks | resyncs {} | {} | latency p50 {} p99 {} | \
          session {} stalls (worst {}), rx queue peak {}\n",
@@ -837,6 +838,7 @@ fn render_text(
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.frames_dropped_partial_start,
+        s.frames_dropped_raster_mismatch,
         s.packets_placed,
         s.packets_lost,
         s.packets_lost_at_join,
@@ -942,6 +944,10 @@ fn render_json(
         d.frame_handoff_max_ns,
         d.frame_handoff_total_ns,
     );
+    let raster_mismatch = match s.raster_mismatch {
+        Some((width, height)) => format!("{{\"width\":{width},\"height\":{height}}}"),
+        None => "null".to_string(),
+    };
     let latency = format!(
         "{{\"samples\":{},\"p50_ns\":{},\"p99_ns\":{},\"max_ns\":{},\"mean_ns\":{}}}",
         s.latency.samples,
@@ -959,7 +965,8 @@ fn render_json(
          \"parse_errors_srd\":{},\"placement_errors\":{},\"frames_completed\":{},\
          \"frames_damaged\":{},\"frames_damaged_at_teardown\":{},\"frames_damaged_at_join\":{},\
          \"frames_dropped_consumer\":{},\"frames_dropped_no_buffer\":{},\
-         \"frames_dropped_partial_start\":{},\"sequence_resyncs\":{},\
+         \"frames_dropped_partial_start\":{},\"frames_dropped_raster_mismatch\":{},\
+         \"raster_mismatch\":{raster_mismatch},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
          \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{},\
          \"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}},\
@@ -986,6 +993,7 @@ fn render_json(
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
         s.frames_dropped_partial_start,
+        s.frames_dropped_raster_mismatch,
         s.sequence_resyncs,
         s.rx.packets,
         s.rx.bytes,

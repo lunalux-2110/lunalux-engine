@@ -1027,6 +1027,7 @@ impl Control {
                     frames: session.packets_delivered,
                     packets_lost: session.packets_lost,
                     frames_damaged: 0,
+                    raster_mismatch: None,
                 });
             client.receiver_counters(&audio_key(&id), audio);
         }
