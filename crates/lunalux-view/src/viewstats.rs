@@ -170,6 +170,9 @@ pub struct ViewStats {
     display_rate: RateMeter,
     upload: UploadCost,
     started: Instant,
+    /// The session keeps one frame in this many (MV-20), so a jump of this
+    /// many in `index` is the stride working, not a frame missed.
+    stride: u32,
 }
 
 impl ViewStats {
@@ -209,6 +212,19 @@ impl ViewStats {
             display_rate: RateMeter::new(now),
             upload: UploadCost::default(),
             started: now,
+            stride: 1,
+        }
+    }
+
+    /// The session keeps one frame in `stride` (MV-20): the frames it
+    /// skips on purpose are not frames this view missed.
+    pub fn set_frame_stride(&mut self, stride: u32) {
+        let stride = stride.max(1);
+        if stride != self.stride {
+            // The frame on either side of the change is a stride of its
+            // own; neither is a gap.
+            self.last_index = None;
+            self.stride = stride;
         }
     }
 
@@ -226,8 +242,12 @@ impl ViewStats {
 
         if let Some(previous) = self.last_index {
             // `index` counts frames the session assembled, so a jump is
-            // real loss between the session and this window.
-            let gap = frame.index().saturating_sub(previous).saturating_sub(1);
+            // real loss between the session and this window — beyond the
+            // stride, which is the session skipping frames on purpose.
+            let gap = frame
+                .index()
+                .saturating_sub(previous)
+                .saturating_sub(u64::from(self.stride));
             self.index_gaps += gap;
             self.largest_gap = self.largest_gap.max(gap);
         }
@@ -412,6 +432,32 @@ mod tests {
         assert_eq!(stats.index_gaps(), 3);
         assert_eq!(stats.largest_gap(), 3);
         assert_eq!(stats.damaged_frames(), 0);
+    }
+
+    /// MV-20: at half rate the session hands over frames 0, 2, 4…; that
+    /// is the stride, not a frame the window missed, and the stream still
+    /// reads at its own rate.
+    #[test]
+    fn a_half_rate_stream_is_neither_a_drop_nor_half_a_stream() {
+        let pool = pool();
+        let mut stats = ViewStats::new();
+        stats.set_frame_stride(2);
+        let now = Instant::now();
+        for i in 0..10u32 {
+            let index = 2 * u64::from(i);
+            stats.record_frame(
+                &frame(&pool, index, 2 * i * 1500, FrameIntegrity::Complete),
+                now,
+            );
+        }
+        // One really missed: index 20 never came, 22 did.
+        stats.record_frame(&frame(&pool, 22, 22 * 1500, FrameIntegrity::Complete), now);
+        assert_eq!(stats.index_gaps(), 2, "frames 20 and 21, not the stride");
+        let fps = stats.stream_fps().expect("a rate");
+        assert!(
+            (fps - 60.0).abs() < 1e-9,
+            "the stream's rate, not what is kept: {fps}"
+        );
     }
 
     #[test]

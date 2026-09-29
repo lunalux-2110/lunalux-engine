@@ -380,6 +380,9 @@ fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
             "frames_dropped_raster_mismatch",
             s.frames_dropped_raster_mismatch,
         )
+        .u64("frames_skipped_rate", s.frames_skipped_rate)
+        .u64("packets_skipped_rate", s.packets_skipped_rate)
+        .u64("frame_stride", u64::from(s.frame_stride.max(1)))
         .u64("sequence_resyncs", s.sequence_resyncs);
     match s.raster_mismatch {
         Some((width, height)) => {

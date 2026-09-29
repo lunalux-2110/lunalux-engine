@@ -169,7 +169,7 @@ mod resend20;
 mod saved;
 mod tiles;
 
-use saved::{Unknown, WallSettings, WallStore};
+use saved::{Rate, Unknown, WallSettings, WallStore};
 
 /// Synthetic streams default to 1080p60 here, unlike `viewer-dev`'s
 /// deliberately odd 64x36: the question this tool is opened to answer is
@@ -213,6 +213,12 @@ struct Cli {
     /// it lost and damaged in the last ten seconds, what decoding costs.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set, value_parser = on_or_off)]
     stats: Option<bool>,
+
+    /// `half`: every tile processes every other frame of its stream, and
+    /// the window draws half as often (MV-20) — cooler on a fanless Mac.
+    /// Outputs left on the automatic rate send at 30 fps.
+    #[arg(long, value_name = "full|half", value_parser = ["full", "half"])]
+    rate: Option<String>,
 
     /// The port the wall's settings page and API are served on. Saved
     /// walls start at 7820 (wall 1) and count up; a wall opened from the
@@ -331,9 +337,10 @@ struct Cli {
     #[arg(long, value_name = "WxH", default_value = "1920x1080")]
     resend_size: String,
 
-    /// The re-send's frame rate.
-    #[arg(long, value_name = "FPS", default_value_t = 60)]
-    resend_fps: u32,
+    /// The re-send's frame rate. Left out, it follows the wall's rate:
+    /// 60, or 30 at `--rate half`.
+    #[arg(long, value_name = "FPS")]
+    resend_fps: Option<u32>,
 
     /// Target bits per pixel for the codec. C-01 measured generator
     /// content transparent at 0.4–1.1 and camera content usable at 4–6.
@@ -420,9 +427,10 @@ struct Cli {
     #[arg(long, value_name = "WxH", default_value = "1920x1080")]
     resend20_size: String,
 
-    /// The uncompressed re-send's frame rate.
-    #[arg(long, value_name = "FPS", default_value_t = 60)]
-    resend20_fps: u32,
+    /// The uncompressed re-send's frame rate. Left out, it follows the
+    /// wall's rate: 60, or 30 at `--rate half`.
+    #[arg(long, value_name = "FPS")]
+    resend20_fps: Option<u32>,
 
     /// Interface to send the uncompressed wall from, overriding `--iface`
     /// and the settings file.
@@ -682,6 +690,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         wall_settings.fullscreen,
     ));
     chrome.set_umd_lines(wall_settings.umd);
+    chrome.set_half_rate(wall_settings.rate == Rate::Half);
     let fullscreen = wall_settings.fullscreen;
     let page_port = wall_settings.page_port;
     let reopen = reopen_args(&cli, wall_settings.id.as_deref());
@@ -897,6 +906,11 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
             }
         }
     }
+    if given("rate") {
+        if let Some(rate) = &cli.rate {
+            patch["rate"] = json!(rate);
+        }
+    }
     if given("page_port") {
         if let Some(port) = cli.page_port {
             patch["page_port"] = json!(port);
@@ -916,7 +930,9 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
         resend.insert("size".into(), json!(cli.resend_size));
     }
     if given("resend_fps") {
-        resend.insert("fps".into(), json!(cli.resend_fps));
+        if let Some(fps) = cli.resend_fps {
+            resend.insert("fps".into(), json!(fps));
+        }
     }
     if given("resend_bpp") {
         if cli.resend_bpp <= 0.0 {
@@ -959,7 +975,9 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
         resend20.insert("size".into(), json!(cli.resend20_size));
     }
     if given("resend20_fps") {
-        resend20.insert("fps".into(), json!(cli.resend20_fps));
+        if let Some(fps) = cli.resend20_fps {
+            resend20.insert("fps".into(), json!(fps));
+        }
     }
     if given("resend20_iface") {
         if let Some(iface) = &cli.resend20_iface {
@@ -1319,6 +1337,17 @@ fn report_run(report: &app::RunReport) {
             stats.rx.drops(),
             stats.rx.drops_bpf_kernel,
         );
+        // MV-20: what half rate passed over on purpose — not in "dropped",
+        // because nothing went wrong with it.
+        if stats.frames_skipped_rate > 0 {
+            lunalux_log::say!(
+                "lunalux-multiview: [{}] half rate: {} frames ({} packets) skipped, one in {}",
+                stream.label,
+                stats.frames_skipped_rate,
+                stats.packets_skipped_rate,
+                stats.frame_stride.max(1),
+            );
+        }
         // The composition side of the bill: what this stream cost to put on
         // the GPU, and what the pacer had to do about the clocks. Together
         // these are the envelope — the point where `frames_repeated` and

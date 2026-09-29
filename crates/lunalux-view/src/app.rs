@@ -883,6 +883,15 @@ impl StreamView {
 
     /// What the pacer this stream uses has done. The sum of both, which is
     /// the one in use: the other has done nothing.
+    /// The session keeps one frame in `stride` (MV-20): the pacers
+    /// schedule a frame every `stride` periods, and the counters do not
+    /// call the frames in between missing.
+    pub(crate) fn set_frame_stride(&mut self, stride: u32) {
+        self.pacer.set_frame_stride(stride);
+        self.gpu_pacer.set_frame_stride(stride);
+        self.stats.set_frame_stride(stride);
+    }
+
     pub(crate) fn pacing(&self) -> PacingStats {
         let (a, b) = (self.pacer.stats(), self.gpu_pacer.stats());
         PacingStats {
@@ -1352,6 +1361,10 @@ impl Viewer {
             deadline: self.deadline,
             display: Arc::clone(&self.display),
             gpu_budget: Arc::clone(&self.gpu_budget),
+            chrome: self
+                .wall
+                .as_ref()
+                .map(|wall| Arc::clone(&wall.chrome.state)),
             notify: Box::new(move |event| {
                 proxy
                     .send_event(HostEvent::Window(key, UserEvent::Render(event)))
@@ -3072,6 +3085,12 @@ fn draw_tiles(
             lines.push(crate::chrome::raster_line(
                 shown.stats.geometry(),
                 ((w * pixels).round() as u32, (h * pixels).round() as u32),
+            ));
+            // MV-20: at half rate, say so — a 30 fps picture is the rate,
+            // not a fault.
+            lines.extend(crate::chrome::rate_line(
+                shown.session.frame_stride,
+                shown.stats.stream_fps(),
             ));
             egui::Area::new(egui::Id::new(("tile-debug", index)))
                 .fixed_pos(egui::pos2(rect.min.x + 4.0, rect.min.y + 4.0))
