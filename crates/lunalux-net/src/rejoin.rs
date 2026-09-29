@@ -260,6 +260,7 @@ pub(crate) struct LinkTarget {
 /// The real one is `getifaddrs`; the scripted one is what lets a test take
 /// an interface out of the picture the code sees and put it back without
 /// anybody touching a cable (V-03's last task).
+#[derive(Clone)]
 pub(crate) enum InterfaceSource {
     Machine,
     #[cfg(test)]

@@ -892,6 +892,11 @@ def utilization_reported():
 # the fix is the page's "Set up capture…" button.
 BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers past that "
                "fall back to the socket path and lose packets.")
+# LX-13: a Linux machine whose net.core.rmem_max would clamp every stream's
+# receive buffer (server.rs's receive_json). The installer sets it.
+RECEIVE_WARNING = ("Receive buffers are capped at 4 MB on this machine. "
+                   "A busy wall has little room to ride out a stall. "
+                   "Installing LunaLux again raises it to 16 MB.")
 # R-46: set up, but this login cannot open the devices yet (capture_setup.rs).
 BPF_NEEDS_LOGIN = ("Capture is set up, but this login does not have it yet. "
                    "Log out and back in, and the warning goes.")
@@ -1028,6 +1033,9 @@ SCENARIOS = [
     {"name": "capture-set-up-log-out", "fixture": fixture(), "steps": [],
      "status": {"bpf": {"usable": 0, "provisioned": 33, "warning": BPF_NEEDS_LOGIN,
                         "fix": "log_in_again"}}},
+    {"name": "low-receive-buffer", "fixture": fixture(), "steps": [],
+     "status": {"receive": {"buffer_ceiling_bytes": 4194304, "wanted_bytes": 8388608,
+                            "warning": RECEIVE_WARNING}}},
     # V-06: Viewer is an application; this page opens it and links to it.
     {"name": "viewer-card", "panel": "viewer"},
     # N-12: a route its receiver can no longer decode reads broken, in red,
@@ -1424,7 +1432,20 @@ def check(results, tokens):
             fail(s, f"expected the log-out line, got {[w['text'] for w in warnings]}")
         elif warnings[0].get("setup"):
             fail(s, "a 'Set up capture…' button where only logging out helps")
-    for name in ("too-few-bpf-devices", "capture-set-up-log-out"):
+    # LX-13: a low receive-buffer ceiling is one amber line on this
+    # machine's destinations row, with nothing to click: installing sets it.
+    s = "low-receive-buffer"
+    if s in ran:
+        warnings = results[s].get("warnings", [])
+        if [w["text"] for w in warnings] != [RECEIVE_WARNING]:
+            fail(s, f"expected the one receive-buffer line, got {[w['text'] for w in warnings]}")
+        elif not warnings[0]["self"]:
+            fail(s, "the receive-buffer line is not on this machine's destinations row")
+        elif warnings[0]["color"] != tokens["warn"]:
+            fail(s, f"the receive-buffer line is {warnings[0]['color']}, not --warn")
+        elif warnings[0].get("setup"):
+            fail(s, "a 'Set up capture…' button on a line that has no setup to run")
+    for name in ("too-few-bpf-devices", "capture-set-up-log-out", "low-receive-buffer"):
         if name in ran and any("sudo" in w["text"] for w in results[name].get("warnings", [])):
             fail(name, "a capture warning tells the operator to run a terminal command")
     if "nothing-chosen" in ran and results["nothing-chosen"].get("warnings"):

@@ -163,7 +163,9 @@ fn sender_config(opts: &CompressedOpts, plugin: &CodecPlugin) -> Result<CodedSen
         config.interface = InterfaceSelector::Name(iface.to_string());
     }
     config.ttl = opts.ttl;
-    config.multicast_loop = opts.multicast_loop;
+    // The flag forces the loop on; without it the platform's default
+    // stands (on for Linux, LX-13).
+    config.multicast_loop |= opts.multicast_loop;
     config.bpp_x1000 = (opts.bpp * 1000.0).round() as u32;
     // Packed frames, codec configured 4:4:4 — the defaults, and ADR 0026
     // decision 4. The session unpacks each frame before the encoder sees

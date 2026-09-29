@@ -62,7 +62,7 @@ const MAX_SURFACES: usize = 3;
 
 const CAP_ENCODE: u32 = 1 << 0;
 const CAP_DECODE: u32 = 1 << 1;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const CAP_SURFACE: u32 = 1 << 2;
 const CAP_HOST_PLANES: u32 = 1 << 3;
 
@@ -87,14 +87,26 @@ const FRAME_HOST_PLANES: u32 = 0;
 #[cfg(target_os = "macos")]
 const FRAME_IOSURFACE: u32 = 1;
 
-/// What this fixture takes. **`CAP_SURFACE` on Darwin only**: the one
-/// surface kind it can read is an `IOSurface`, and on Linux the same bit
-/// means a dma-buf (ruling 10), which an identity codec with no GPU device
-/// cannot import. Claiming it there would have the host hand over frames
-/// this library could only refuse (LX-09).
-#[cfg(target_os = "macos")]
+/// Ruling 10's Linux kind: each `surfaces[i]` points at a [`DmabufPlane`].
+#[cfg(target_os = "linux")]
+const FRAME_DMABUF: u32 = 2;
+
+/// `DRM_FORMAT_MOD_LINEAR`: rows of `pitch` bytes, the one layout a CPU can
+/// read through a mapping without knowing a GPU's tiling.
+#[cfg(target_os = "linux")]
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// What this fixture takes. **`CAP_SURFACE` on Darwin and Linux**: the
+/// surface it reads is an `IOSurface` on Darwin, and on Linux a dma-buf
+/// (ruling 10), which it maps with `mmap` rather than importing into a GPU
+/// device it does not have (LX-13). That only works for a LINEAR plane,
+/// which is what `lunalux-surface` allocates and what LX-13 measured an
+/// NVIDIA dma-buf mapping correctly as; any other modifier is refused by
+/// name. Before LX-13 the bit was Darwin's alone, and the wall's re-send
+/// tests could not run on Linux.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const CAPABILITIES: u32 = CAP_ENCODE | CAP_DECODE | CAP_SURFACE | CAP_HOST_PLANES;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const CAPABILITIES: u32 = CAP_ENCODE | CAP_DECODE | CAP_HOST_PLANES;
 
 #[repr(C)]
@@ -109,6 +121,24 @@ pub struct Frame {
     pub planes: [*mut u8; MAX_PLANES],
     pub strides: [usize; MAX_PLANES],
     pub surfaces: [*mut c_void; MAX_SURFACES],
+}
+
+/// `lunalux_codec_dmabuf_plane` (ruling 10): reached through
+/// `surfaces[i]`'s `void *`, so it carries its own size.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufPlane {
+    pub struct_size: u32,
+    /// Borrowed: never closed here.
+    pub fd: i32,
+    pub offset: u64,
+    /// Bytes per row.
+    pub pitch: u64,
+    pub modifier: u64,
+    /// A borrowed `sync_file`, or -1 when the producer's writes are done.
+    pub acquire_fence_fd: i32,
+    pub reserved: i32,
 }
 
 #[repr(C)]
@@ -315,6 +345,8 @@ fn is_planar(frame: &Frame) -> bool {
         FRAME_HOST_PLANES => frame.plane_count == 3,
         #[cfg(target_os = "macos")]
         FRAME_IOSURFACE => frame.surfaces.iter().all(|s| !s.is_null()),
+        #[cfg(target_os = "linux")]
+        FRAME_DMABUF => frame.surfaces.iter().all(|s| !s.is_null()),
         _ => false,
     }
 }
@@ -358,6 +390,10 @@ unsafe fn frame_bytes_of(frame: &Frame) -> Option<usize> {
             }
             total
         }
+        #[cfg(target_os = "linux")]
+        FRAME_DMABUF => dmabuf::planes(frame)
+            .map(|(_, row, rows)| row.saturating_mul(rows))
+            .sum(),
         _ => return None,
     };
     (bytes > 0).then_some(bytes)
@@ -414,6 +450,27 @@ unsafe fn read_frame(frame: &Frame, out: &mut [u8]) -> bool {
             }
             written == out.len()
         }
+        #[cfg(target_os = "linux")]
+        FRAME_DMABUF => {
+            // Plane after plane, tightly packed rows — exactly the bytes the
+            // host-planes arm concatenates for the same frame.
+            let mut written = 0usize;
+            for (plane, row, rows) in dmabuf::planes(frame) {
+                let bytes = row.saturating_mul(rows);
+                if written + bytes > out.len() {
+                    return false;
+                }
+                // SAFETY: the ABI's contract — a live plane borrowed for
+                // the call, covering `rows` rows of `pitch` from `offset`.
+                if unsafe { dmabuf::copy_out(plane, row, rows, &mut out[written..written + bytes]) }
+                    .is_err()
+                {
+                    return false;
+                }
+                written += bytes;
+            }
+            written == out.len()
+        }
         _ => false,
     }
 }
@@ -465,7 +522,212 @@ unsafe fn write_frame(frame: &mut Frame, src: &[u8]) -> bool {
             }
             read == src.len()
         }
+        #[cfg(target_os = "linux")]
+        FRAME_DMABUF => {
+            // The inverse of `read_frame`'s arm, plane for plane.
+            let mut read = 0usize;
+            for (plane, row, rows) in dmabuf::planes(frame) {
+                let bytes = row.saturating_mul(rows);
+                if read + bytes > src.len() {
+                    return false;
+                }
+                // SAFETY: as in `read_frame`, and the plane is writable.
+                if unsafe { dmabuf::copy_in(plane, row, rows, &src[read..read + bytes]) }.is_err() {
+                    return false;
+                }
+                read += bytes;
+            }
+            read == src.len()
+        }
         _ => false,
+    }
+}
+
+/// Reading and writing a dma-buf plane with the CPU (LX-13).
+///
+/// The fixture has no GPU device to import a plane into, and does not need
+/// one: a LINEAR dma-buf is `pitch`-byte rows, and the kernel maps it for
+/// the CPU. `DMA_BUF_IOCTL_SYNC` brackets each access, as the dma-buf
+/// documentation requires of a CPU reader or writer, so the exporter's
+/// caches are made coherent around it.
+#[cfg(target_os = "linux")]
+mod dmabuf {
+    use super::{DmabufPlane, Frame, CHROMA_420, CHROMA_422, DEPTH_8, DRM_FORMAT_MOD_LINEAR};
+    use std::ffi::c_void;
+
+    /// `_IOW('b', 0, struct dma_buf_sync)`.
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+    const DMA_BUF_SYNC_READ: u64 = 1;
+    const DMA_BUF_SYNC_WRITE: u64 = 2;
+    const DMA_BUF_SYNC_START: u64 = 0;
+    const DMA_BUF_SYNC_END: u64 = 4;
+
+    /// Each plane of a planar frame with its tight row bytes and rows.
+    ///
+    /// A dma-buf plane carries only a pitch, so the geometry comes from the
+    /// frame: plane 0 is luma at full size, planes 1 and 2 are chroma,
+    /// halved across for 4:2:2 and 4:2:0 and down for 4:2:0; a sample is
+    /// one byte at 8 bits and two above.
+    pub(super) fn planes(frame: &Frame) -> impl Iterator<Item = (&DmabufPlane, usize, usize)> + '_ {
+        let sample = if frame.depth == DEPTH_8 { 1 } else { 2 };
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        frame
+            .surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, handle)| !handle.is_null())
+            .map(move |(i, handle)| {
+                let (w, h) = match (i, frame.chroma) {
+                    (0, _) => (width, height),
+                    (_, CHROMA_422) => (width.div_ceil(2), height),
+                    (_, CHROMA_420) => (width.div_ceil(2), height.div_ceil(2)),
+                    _ => (width, height),
+                };
+                // SAFETY: the ABI says a dma-buf frame's non-null
+                // `surfaces[i]` points at a live `DmabufPlane`.
+                let plane = unsafe { &*(*handle as *const DmabufPlane) };
+                (plane, w * sample, h)
+            })
+    }
+
+    /// A plane mapped for the call, synced on the way in and out.
+    struct Mapped {
+        ptr: *mut c_void,
+        len: usize,
+        fd: i32,
+        sync: u64,
+    }
+
+    impl Mapped {
+        /// # Safety
+        ///
+        /// `plane` must describe a live dma-buf covering `rows` rows of
+        /// `pitch` bytes from `offset`.
+        unsafe fn new(plane: &DmabufPlane, rows: usize, write: bool) -> Result<Self, ()> {
+            if (plane.struct_size as usize) < std::mem::size_of::<DmabufPlane>()
+                || plane.modifier != DRM_FORMAT_MOD_LINEAR
+                || plane.fd < 0
+            {
+                return Err(());
+            }
+            if plane.acquire_fence_fd >= 0 {
+                // A `sync_file` is readable once its fence has signalled.
+                let mut poll = libc::pollfd {
+                    fd: plane.acquire_fence_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd.
+                if unsafe { libc::poll(&mut poll, 1, 1000) } != 1 {
+                    return Err(());
+                }
+            }
+            let len = (plane.offset as usize)
+                .checked_add((plane.pitch as usize).checked_mul(rows).ok_or(())?)
+                .ok_or(())?;
+            let prot = if write {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_READ
+            };
+            // SAFETY: mapping a descriptor the caller vouches for, from 0 so
+            // the offset need not be page-aligned.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    prot,
+                    libc::MAP_SHARED,
+                    plane.fd,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(());
+            }
+            let sync = if write {
+                DMA_BUF_SYNC_WRITE
+            } else {
+                DMA_BUF_SYNC_READ
+            };
+            let mapped = Self {
+                ptr,
+                len,
+                fd: plane.fd,
+                sync,
+            };
+            mapped.sync(DMA_BUF_SYNC_START)?;
+            Ok(mapped)
+        }
+
+        fn sync(&self, when: u64) -> Result<(), ()> {
+            let flags: u64 = when | self.sync;
+            // SAFETY: `struct dma_buf_sync` is one u64.
+            let rc = unsafe { libc::ioctl(self.fd, DMA_BUF_IOCTL_SYNC, &flags) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            let _ = self.sync(DMA_BUF_SYNC_END);
+            // SAFETY: the mapping `new` made.
+            unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+
+    /// Copy `rows` rows of `row` bytes out of the plane, tightly packed.
+    ///
+    /// # Safety
+    ///
+    /// As [`Mapped::new`].
+    pub(super) unsafe fn copy_out(
+        plane: &DmabufPlane,
+        row: usize,
+        rows: usize,
+        out: &mut [u8],
+    ) -> Result<(), ()> {
+        if row > plane.pitch as usize || out.len() < row * rows {
+            return Err(());
+        }
+        // SAFETY: the caller's contract.
+        let mapped = unsafe { Mapped::new(plane, rows, false) }?;
+        // SAFETY: `len` bytes were mapped readable.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.ptr as *const u8, mapped.len) };
+        for y in 0..rows {
+            let from = plane.offset as usize + y * plane.pitch as usize;
+            out[y * row..(y + 1) * row].copy_from_slice(&bytes[from..from + row]);
+        }
+        Ok(())
+    }
+
+    /// Copy tightly packed rows into the plane.
+    ///
+    /// # Safety
+    ///
+    /// As [`Mapped::new`], and the plane is writable.
+    pub(super) unsafe fn copy_in(
+        plane: &DmabufPlane,
+        row: usize,
+        rows: usize,
+        src: &[u8],
+    ) -> Result<(), ()> {
+        if row > plane.pitch as usize || src.len() < row * rows {
+            return Err(());
+        }
+        // SAFETY: the caller's contract.
+        let mapped = unsafe { Mapped::new(plane, rows, true) }?;
+        // SAFETY: `len` bytes were mapped writable.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(mapped.ptr as *mut u8, mapped.len) };
+        for y in 0..rows {
+            let to = plane.offset as usize + y * plane.pitch as usize;
+            bytes[to..to + row].copy_from_slice(&src[y * row..(y + 1) * row]);
+        }
+        Ok(())
     }
 }
 

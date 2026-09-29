@@ -15,6 +15,7 @@
 #                             lunalux-settings-window
 #   /usr/lib/systemd/user/    lunalux-bench.service (the login item)
 #   /usr/lib/udev/rules.d/    70-lunalux-ptp.rules
+#   /usr/lib/sysctl.d/        60-lunalux.conf (LX-13: the receive-buffer ceiling)
 #   /usr/share/applications/  Bench, Viewer, Multiviewer launchers
 #   /usr/share/icons/hicolor/ the Mac's icons
 #
@@ -126,7 +127,7 @@ cargo build --release "${BUILT[@]/#/--bin=}"
 echo "==> staging $ROOT"
 rm -rf "$ROOT"
 mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/lib/systemd/user" \
-    "$ROOT/usr/lib/udev/rules.d" "$ROOT/usr/share/applications" \
+    "$ROOT/usr/lib/udev/rules.d" "$ROOT/usr/lib/sysctl.d" "$ROOT/usr/share/applications" \
     "$ROOT/usr/share/doc/lunalux"
 
 for i in "${!BUILT[@]}"; do
@@ -140,6 +141,7 @@ install -m 0755 scripts/assets/linux/lunalux-bench-open "$ROOT/usr/bin/"
 install -m 0755 scripts/assets/linux/lunalux-settings-window "$ROOT/usr/bin/"
 install -m 0644 scripts/deb/lunalux-bench.service "$ROOT/usr/lib/systemd/user/"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
+install -m 0644 scripts/deb/60-lunalux.conf "$ROOT/usr/lib/sysctl.d/"
 
 # The launchers: LX-05's, and Bench's (shared with linux-dev-update.sh
 # since LX-07, so a source build has Bench in the app grid too). Exec is

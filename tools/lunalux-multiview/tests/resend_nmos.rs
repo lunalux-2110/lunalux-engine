@@ -23,7 +23,7 @@
 //! Bench serves with. Bench itself is not started: what is under test is
 //! this tool's client, not Bench's HTTP.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};

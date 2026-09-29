@@ -221,6 +221,38 @@ pub enum ReceivePathPreference {
     Bpf,
 }
 
+/// How many threads read an [`RxThread`]'s sockets (LX-13).
+///
+/// On the socket path every datagram is its own copy out of the kernel, so
+/// a reader's cost grows with the packets it takes. One 1080p60 flow is
+/// ~259,000 datagrams a second and costs a Linux reader ~40 % of a core
+/// (TR-07); three are more than one core has. LX-13 measured exactly that
+/// on the-brain: a 2×2 wall of three converter feeds on one reader lost
+/// 9–16 % of every tile, all of it to full socket buffers
+/// (`Udp.RcvbufErrors`), while the NIC, the driver and the backlog lost
+/// nothing. The same three flows on three readers lost none.
+///
+/// A BPF tap is the other way round — one read returns thousands of
+/// frames, and a tap per flow is what M4-08 measured at 37.6 % loss — so
+/// this only ever applies to the socket path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RxReaders {
+    /// One reader per flow on Linux's socket path, one reader for the
+    /// whole thread everywhere else. `LUNALUX_RX_READERS=shared|per-flow`
+    /// overrides it for an A/B measurement, as `LUNALUX_RX_PATH` does the
+    /// backend.
+    #[default]
+    Auto,
+    /// One reader for every flow: the shape every RX thread had before
+    /// LX-13, and still the Darwin socket path's.
+    Shared,
+    /// One reader per flow slot on the socket path. A flow that joins a
+    /// new slot gets a reader of its own; a retired slot's reader waits
+    /// for the next flow to take that slot. On the BPF path this is
+    /// [`RxReaders::Shared`].
+    PerFlow,
+}
+
 /// Everything about an RX thread that is not its sockets, pool or clock.
 ///
 /// [`spawn_rx`] builds one of these with defaults; [`spawn_rx_with`] takes
@@ -366,6 +398,8 @@ pub struct RxConfig {
     /// nine-tile wall at the receive performance M4-08 measured at 37.6%
     /// loss, silently.
     pub tap_interface: Option<String>,
+    /// How many threads read the sockets. See [`RxReaders`].
+    pub readers: RxReaders,
 }
 
 impl RxConfig {
@@ -386,6 +420,41 @@ impl RxConfig {
             bpf_read_timeout: Duration::from_millis(1),
             flow_headroom: 0,
             tap_interface: None,
+            readers: RxReaders::Auto,
+        }
+    }
+
+    /// One reader, or one per flow. See [`RxReaders`].
+    pub fn with_readers(mut self, readers: RxReaders) -> Self {
+        self.readers = readers;
+        self
+    }
+
+    /// Whether the socket path reads each flow on its own thread: what
+    /// [`RxReaders::Auto`] means on this platform, after the
+    /// `LUNALUX_RX_READERS` override. An unrecognised value is ignored
+    /// loudly, as `LUNALUX_RX_PATH`'s is.
+    fn reader_per_flow(&self) -> bool {
+        let auto = cfg!(target_os = "linux");
+        match self.readers {
+            RxReaders::Shared => false,
+            RxReaders::PerFlow => true,
+            RxReaders::Auto => match std::env::var("LUNALUX_RX_READERS") {
+                Err(_) => auto,
+                Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => auto,
+                    "shared" => false,
+                    "per-flow" => true,
+                    other => {
+                        eprintln!(
+                            "LUNALUX_RX_READERS: {other:?} is not one of auto/shared/per-flow — \
+                             keeping {}",
+                            if auto { "per-flow" } else { "shared" }
+                        );
+                        auto
+                    }
+                },
+            },
         }
     }
 
@@ -1011,6 +1080,11 @@ struct Sink {
     shared: Arc<RxStats>,
     /// Whether `flows` says which lanes a [`FlowId`] belongs to.
     demuxed: bool,
+    /// The [`FlowId`] that `flows[0]` describes (LX-13). Zero for a sink
+    /// that serves every slot of its thread; a per-flow reader's sink
+    /// serves one slot, and this is it — so the `FlowId` a packet carries
+    /// stays the one its session and its caller's handle agree on.
+    base: u16,
     /// Whether flows may still join this thread (RX-01).
     ///
     /// It decides one thing: what an all-disconnected sink *means*. On a
@@ -1096,6 +1170,7 @@ impl Sink {
             flows: Vec::new(),
             shared: stats,
             demuxed: false,
+            base: 0,
             // `spawn_rx_with` hands back no `RxThread`, so nothing can
             // ever join this one: its last consumer leaving really is the
             // end of the work.
@@ -1142,8 +1217,23 @@ impl Sink {
             flows,
             shared,
             demuxed: true,
+            base: 0,
             growable,
         }
+    }
+
+    /// The same sink, serving the slots from `base` up rather than from
+    /// zero: a per-flow reader's, whose one slot is `base` (LX-13).
+    fn based_at(mut self, base: FlowId) -> Self {
+        self.base = base.0;
+        self
+    }
+
+    /// Where `flow` sits in this sink's `flows`, and in its reader's
+    /// socket and poll lists.
+    #[inline]
+    fn local(&self, flow: FlowId) -> usize {
+        flow.0.wrapping_sub(self.base) as usize
     }
 
     /// Put a joining flow's consumers into their slot (MV-03).
@@ -1157,7 +1247,7 @@ impl Sink {
             self.demuxed,
             "a shared-lane sink has no flows to admit into"
         );
-        let index = slot.0 as usize;
+        let index = self.local(slot);
         match self.flows.get(index).copied() {
             // Reusing a retired run: same width by construction — the
             // control side only offers a slot whose width matches.
@@ -1188,14 +1278,14 @@ impl Sink {
             return &self.lanes[..1];
         }
         debug_assert!(
-            (flow.0 as usize) < self.flows.len(),
+            self.local(flow) < self.flows.len(),
             "a FlowId outside the flow set"
         );
         // A `FlowId` is the index of its socket within the set this thread
         // was given, so this cannot miss by construction. Falling back
         // rather than indexing keeps a future caller's bug a misrouted
         // packet instead of a dead RX thread.
-        match self.flows.get(flow.0 as usize) {
+        match self.flows.get(self.local(flow)) {
             Some(&(start, count)) => {
                 let start = start as usize;
                 &self.lanes[start..start + count as usize]
@@ -1580,10 +1670,20 @@ pub struct RxThread {
     /// usually one, several when a stream was fanned out
     /// ([`spawn_rx_fanout`]).
     flows: Vec<Vec<Arc<RxStats>>>,
-    waker: Arc<Waker>,
-    thread: Option<JoinHandle<()>>,
-    thread_policy: Option<ThreadReservation>,
-    loop_stats: Arc<RxLoopStats>,
+    /// The threads reading this one's sockets (LX-13): exactly one, or —
+    /// with [`RxReaders::PerFlow`] on the socket path — one per flow slot,
+    /// indexed by [`FlowId`], **the headroom's slots included**. Every
+    /// reader starts with the thread, so a join hands its socket to a
+    /// reader that is already parked in `poll` and starts nothing (MV-03:
+    /// a join is an assignment, and allocates nothing on an RX thread). A
+    /// retired slot keeps its reader for the next flow into that slot.
+    readers: Vec<StartedThread>,
+    /// Whether `readers` is one per slot.
+    per_flow: bool,
+    /// Until [`RxThread::shutdown`] or drop. Not "has a reader": a
+    /// per-flow wall opened with every tile empty has none yet, and is
+    /// running all the same.
+    running: bool,
     path: ReceivePath,
     path_note: Option<String>,
     /// One entry per flow: see [`RxReceiver::links`].
@@ -1599,7 +1699,6 @@ pub struct RxThread {
 /// the expensive half of a patch happens here rather than on the RX
 /// thread.
 struct FlowControl {
-    to_thread: mpsc::SyncSender<Control>,
     /// Flow slots retired by [`RxThread::leave_flow`], oldest first.
     /// Reused before any new slot is taken, which is what makes ten
     /// patches in a row cost nothing.
@@ -1667,7 +1766,13 @@ impl RxThread {
 
     /// Whether the thread is still running.
     pub fn is_running(&self) -> bool {
-        self.thread.is_some()
+        self.running
+    }
+
+    /// How many threads are reading this one's sockets: one, or one per
+    /// flow slot, the headroom's included (see [`RxReaders`]).
+    pub fn reader_count(&self) -> usize {
+        self.readers.len()
     }
 
     /// What has happened to the interface one flow arrives on. See
@@ -1690,8 +1795,11 @@ impl RxThread {
 
     /// The real-time reservation in force on the thread, read back from
     /// the kernel. See [`RxReceiver::thread_policy`].
+    ///
+    /// With a reader per flow, the first reader's: every reader asks for
+    /// the same one-flow reservation.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
-        self.thread_policy
+        self.readers.first().and_then(|reader| reader.thread_policy)
     }
 
     /// What the RX thread did with its time: duty cycle, syscalls per
@@ -1702,8 +1810,17 @@ impl RxThread {
     /// the ratified one. Cumulative over the thread's life, so take two
     /// and subtract for a window, and pair `busy_ns` with the wall-clock
     /// time between them for the duty cycle.
+    ///
+    /// With a reader per flow (LX-13) this is **every reader's, added
+    /// together**: `busy_ns` is then CPU across the readers, so a duty
+    /// cycle above one means more than one core, and `batch_max` and
+    /// `batch_age_ns_max` are the worst any reader saw.
     pub fn loop_snapshot(&self) -> RxLoopSnapshot {
-        self.loop_stats.snapshot()
+        self.readers
+            .iter()
+            .map(|reader| reader.loop_stats.snapshot())
+            .reduce(add_loop_snapshots)
+            .unwrap_or_default()
     }
 
     /// The whole thread's counters: the tap-level ones plus every
@@ -1780,7 +1897,7 @@ impl RxThread {
     /// - The thread has stopped.
     pub fn join_flow(&mut self, join: &FlowJoin) -> Result<RxFlow, NetError> {
         let control = self.control.as_mut().ok_or(NetError::FlowJoinUnsupported)?;
-        if self.thread.is_none() {
+        if !self.running {
             return Err(NetError::FlowJoinAfterShutdown);
         }
 
@@ -1819,7 +1936,12 @@ impl RxThread {
 
         let request = build_join_request(control, slot, vec![lane], socket)?;
 
-        control
+        // With a reader per flow, the slot's own reader: it started with
+        // the thread and is parked in `poll`, whether its slot is new or
+        // retired.
+        let reader =
+            reader_of(&self.readers, self.per_flow, slot).ok_or(NetError::FlowJoinAfterShutdown)?;
+        reader
             .to_thread
             .try_send(Control::Join(Box::new(request)))
             .map_err(|err| match err {
@@ -1829,7 +1951,7 @@ impl RxThread {
         // The thread may be parked in `poll` with nothing arriving; the
         // waker is what makes a patch land in milliseconds rather than at
         // the next packet of some other flow.
-        self.waker.nudge();
+        reader.waker.nudge();
 
         // Bookkeeping only after the send succeeded, so a failed patch
         // leaves no slot half-claimed.
@@ -1883,14 +2005,16 @@ impl RxThread {
             return Ok(());
         }
         remove_from_filter(control, flow);
-        control
+        let reader =
+            reader_of(&self.readers, self.per_flow, flow).ok_or(NetError::FlowJoinAfterShutdown)?;
+        reader
             .to_thread
             .try_send(Control::Leave(flow))
             .map_err(|err| match err {
                 mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
                 mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
             })?;
-        self.waker.nudge();
+        reader.waker.nudge();
         control.free.push(flow);
         Ok(())
     }
@@ -1913,9 +2037,16 @@ impl RxThread {
     }
 
     fn stop(&mut self) {
-        self.waker.signal();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        self.running = false;
+        // Every reader is told first and waited for after, so a wall of
+        // sixteen readers stops in one reader's time, not sixteen.
+        for reader in &self.readers {
+            reader.waker.signal();
+        }
+        for reader in &mut self.readers {
+            if let Some(thread) = reader.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -1923,6 +2054,35 @@ impl RxThread {
 impl Drop for RxThread {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// The reader that serves `slot`: its own with a reader per flow, the one
+/// reader otherwise.
+fn reader_of(readers: &[StartedThread], per_flow: bool, slot: FlowId) -> Option<&StartedThread> {
+    if per_flow {
+        readers.get(slot.0 as usize)
+    } else {
+        readers.first()
+    }
+}
+
+/// Two readers' loop counters as one (LX-13): the counts and times added,
+/// the worst cases the worse of the two.
+fn add_loop_snapshots(a: RxLoopSnapshot, b: RxLoopSnapshot) -> RxLoopSnapshot {
+    RxLoopSnapshot {
+        passes: a.passes.saturating_add(b.passes),
+        busy_ns: a.busy_ns.saturating_add(b.busy_ns),
+        waits: a.waits.saturating_add(b.waits),
+        wait_ns: a.wait_ns.saturating_add(b.wait_ns),
+        reads: a.reads.saturating_add(b.reads),
+        packets_read: a.packets_read.saturating_add(b.packets_read),
+        batch_max: a.batch_max.max(b.batch_max),
+        batch_age_ns_max: a.batch_age_ns_max.max(b.batch_age_ns_max),
+        batch_age_ns_total: a.batch_age_ns_total.saturating_add(b.batch_age_ns_total),
+        batch_ages: a.batch_ages.saturating_add(b.batch_ages),
+        cpu_user_ns: a.cpu_user_ns.saturating_add(b.cpu_user_ns),
+        cpu_system_ns: a.cpu_system_ns.saturating_add(b.cpu_system_ns),
     }
 }
 
@@ -2024,13 +2184,13 @@ fn spawn_rx_inner(
     let stats = Arc::new(RxStats::default());
     let sink = Sink::shared_lane(producer, Arc::clone(&stats));
 
-    let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
+    let started = start_rx_thread(backend, pool, timebase, sink, config, watch, RECV_BURST)?;
 
     Ok(RxReceiver {
         queue: consumer,
         stats,
         waker: started.waker,
-        thread: Some(started.thread),
+        thread: started.thread,
         thread_policy: started.thread_policy,
         loop_stats: Arc::clone(&started.loop_stats),
         path,
@@ -2169,7 +2329,7 @@ fn spawn_rx_fanout_inner(
     let flow_count = validate_socket_set(&sockets, config)?;
     validate_consumers(consumers, flow_count)?;
 
-    let watch = LinkWatch::new(&link_targets(&sockets), interfaces, Instant::now());
+    let watch = LinkWatch::new(&link_targets(&sockets), interfaces.clone(), Instant::now());
     let links: Vec<Option<RxLink>> = sockets
         .iter()
         .map(|socket| watch.link_for(&socket.interface.name))
@@ -2222,13 +2382,59 @@ fn spawn_rx_fanout_inner(
         flow_stats.push(stats_of_this_flow);
         flows.push(of_this_flow);
     }
-    let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared), config.flow_headroom > 0);
+    let growable = config.flow_headroom > 0;
 
     // The control side is built from the backend *before* it is moved on
     // to the thread: after that, the tap's link type and snaplen are the
     // thread's and nothing here may look at them.
-    let control_plan = (config.flow_headroom > 0).then(|| control_plan_for(&backend));
-    let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
+    let control_plan = growable.then(|| control_plan_for(&backend));
+
+    // LX-13: on the socket path each flow may get a reader of its own.
+    // Its lanes are the flow's own run, so the flows' readers between
+    // them hold exactly the lanes one shared reader would have.
+    let (readers, per_flow) = match backend {
+        Backend::Sockets(sockets) if config.reader_per_flow() => {
+            let slots = flow_count + config.flow_headroom;
+            let targets = link_targets(&sockets);
+            let spawn = ReaderSpawn {
+                pool: &pool,
+                timebase: &timebase,
+                config,
+                shared: &shared,
+                growable,
+                // Every reader watches every interface the thread started
+                // on, as the one shared reader did, so a flow joined into
+                // any slot is rejoined when its interface comes back.
+                targets: &targets,
+                interfaces: &interfaces,
+                // A reader's batch is its share of the pool. A wall's pool
+                // is thousands of buffers a slot and this is RECV_BURST;
+                // a small pool shared by many readers would otherwise be
+                // emptied by one of them mid-batch while another's
+                // datagrams were discarded for want of a buffer.
+                burst: (pool.capacity() / slots.max(1)).clamp(1, RECV_BURST),
+            };
+            let mut lanes = lanes.into_iter();
+            let mut readers = Vec::with_capacity(slots);
+            for (index, (socket, (_, width))) in sockets.into_iter().zip(ranges).enumerate() {
+                let run: Vec<Lane> = lanes.by_ref().take(width as usize).collect();
+                readers.push(spawn.start(FlowId(index as u16), run, Some(socket))?);
+            }
+            for index in flow_count..slots {
+                readers.push(spawn.start(FlowId(index as u16), Vec::with_capacity(1), None)?);
+            }
+            (readers, true)
+        }
+        backend => {
+            let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared), growable);
+            (
+                vec![start_rx_thread(
+                    backend, pool, timebase, sink, config, watch, RECV_BURST,
+                )?],
+                false,
+            )
+        }
+    };
 
     let control = control_plan.map(|plan| {
         // Off Darwin the plan is `()`: there is no tap filter to mirror
@@ -2238,7 +2444,6 @@ fn spawn_rx_fanout_inner(
         #[cfg(not(target_os = "macos"))]
         let () = plan;
         FlowControl {
-            to_thread: started.to_thread,
             free: Vec::with_capacity(config.flow_headroom),
             slots: flow_count,
             headroom: config.flow_headroom,
@@ -2253,10 +2458,9 @@ fn spawn_rx_fanout_inner(
         RxThread {
             shared,
             flows: flow_stats,
-            waker: started.waker,
-            thread: Some(started.thread),
-            thread_policy: started.thread_policy,
-            loop_stats: Arc::clone(&started.loop_stats),
+            readers,
+            per_flow,
+            running: true,
             path,
             path_note,
             links,
@@ -2395,10 +2599,66 @@ struct StartedThread {
     /// reaching it costs one `Receiver` on the thread and keeps the loop
     /// shape identical either way.
     to_thread: mpsc::SyncSender<Control>,
-    thread: JoinHandle<()>,
+    /// `None` once joined, at shutdown.
+    thread: Option<JoinHandle<()>>,
     waker: Arc<Waker>,
     thread_policy: Option<ThreadReservation>,
     loop_stats: Arc<RxLoopStats>,
+}
+
+/// What a per-flow reader is started with (LX-13): everything the
+/// [`RxThread`]'s readers share, so every slot's reader is configured
+/// exactly like every other's.
+struct ReaderSpawn<'a> {
+    pool: &'a BufferPool,
+    timebase: &'a Arc<dyn TimeBase>,
+    config: &'a RxConfig,
+    shared: &'a Arc<RxStats>,
+    growable: bool,
+    targets: &'a [LinkTarget],
+    interfaces: &'a InterfaceSource,
+    /// Datagrams one read may take: see where this is built.
+    burst: usize,
+}
+
+impl std::fmt::Debug for StartedThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartedThread")
+            .field("running", &self.thread.is_some())
+            .field("thread_policy", &self.thread_policy)
+            .finish()
+    }
+}
+
+impl ReaderSpawn<'_> {
+    /// Start the reader for `slot`: holding its socket and its consumers'
+    /// lanes, or — `None`, a slot the headroom reserved — empty, with room
+    /// already made for the one lane and socket a join brings.
+    fn start(
+        &self,
+        slot: FlowId,
+        lanes: Vec<Lane>,
+        socket: Option<RxSocket>,
+    ) -> Result<StartedThread, NetError> {
+        let width = lanes.len() as u16;
+        let runs = if width == 0 {
+            Vec::with_capacity(1)
+        } else {
+            vec![(0, width)]
+        };
+        let sink =
+            Sink::per_flow(lanes, runs, Arc::clone(self.shared), self.growable).based_at(slot);
+        let watch = LinkWatch::new(self.targets, self.interfaces.clone(), Instant::now());
+        start_rx_thread(
+            Backend::Sockets(socket.into_iter().collect()),
+            self.pool.clone(),
+            Arc::clone(self.timebase),
+            sink,
+            self.config,
+            watch,
+            self.burst,
+        )
+    }
 }
 
 /// Start the RX thread on `backend`, delivering into `sink`.
@@ -2412,6 +2672,7 @@ fn start_rx_thread(
     sink: Sink,
     config: &RxConfig,
     watch: LinkWatch,
+    burst: usize,
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
@@ -2462,6 +2723,7 @@ fn start_rx_thread(
                     &thread_loop_stats,
                     watch,
                     control_rx,
+                    burst,
                 ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
@@ -2485,7 +2747,7 @@ fn start_rx_thread(
 
     Ok(StartedThread {
         to_thread,
-        thread,
+        thread: Some(thread),
         waker,
         thread_policy,
         loop_stats,
@@ -2656,7 +2918,7 @@ fn apply_control(
         match message {
             Control::Join(request) => {
                 let request = *request;
-                let slot = request.slot.0 as usize;
+                let slot = sink.local(request.slot);
                 if slot >= sockets.len() {
                     sockets.resize_with(slot + 1, || None);
                 }
@@ -2669,10 +2931,11 @@ fn apply_control(
                 // Closing the socket is what actually stops the cost: the
                 // kernel leaves the group, the NIC filter narrows, and the
                 // sender's traffic stops arriving at this host at all.
-                if let Some(slot) = sockets.get_mut(flow.0 as usize) {
-                    *slot = None;
+                let slot = sink.local(flow);
+                if let Some(held) = sockets.get_mut(slot) {
+                    *held = None;
                 }
-                poller.set_slot(flow.0 as usize, None);
+                poller.set_slot(slot, None);
             }
         }
     }
@@ -2761,6 +3024,7 @@ fn rx_loop(
     loop_stats: &RxLoopStats,
     mut watch: LinkWatch,
     control: mpsc::Receiver<Control>,
+    burst: usize,
 ) {
     // A flow that joins takes a slot in these, so they are sized for the
     // headroom the sink was: a `Vec` that moved while `poller` held
@@ -2842,7 +3106,7 @@ fn rx_loop(
             had_input |= poller.has_input(index);
             drain_socket(
                 &socket.socket,
-                FlowId(index as u16),
+                FlowId(sink.base + index as u16),
                 &pool,
                 timebase.as_ref(),
                 &sink,
@@ -2851,6 +3115,7 @@ fn rx_loop(
                 &mut batch,
                 &mut bufs,
                 loop_stats,
+                burst,
             );
         }
 
@@ -3088,6 +3353,7 @@ fn drain_socket(
     batch: &mut crate::sys::RecvBatch,
     bufs: &mut Vec<PoolBuf>,
     loop_stats: &RxLoopStats,
+    burst: usize,
 ) {
     let fd = socket.as_raw_fd();
     // Every counter this function moves belongs to the flow whose socket
@@ -3096,9 +3362,10 @@ fn drain_socket(
     // `FlowCounters` and not one `RxStats`.
     let stats = sink.flow(flow);
 
-    // Take what the pool can spare, up to a full burst.
+    // Take what the pool can spare, up to a full burst — this reader's
+    // share of the pool when it shares it with others (LX-13).
     debug_assert!(bufs.is_empty(), "the previous drain left buffers behind");
-    while bufs.len() < RECV_BURST {
+    while bufs.len() < burst {
         let Some(buf) = pool.acquire() else { break };
         bufs.push(buf);
     }

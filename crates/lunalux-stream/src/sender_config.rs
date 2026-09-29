@@ -286,9 +286,9 @@ pub struct SenderConfig {
     /// Multicast TTL, and the `/<ttl>` suffix on the SDP's `c=` line.
     pub ttl: u32,
     /// Whether the IP stack loops our own multicast back to sockets on
-    /// this host. Off by default, as `lunalux-net` ships it (M4-01): a
-    /// stream this host originated is not a stream this host received.
-    /// Loopback tests turn it on deliberately.
+    /// this host. `lunalux_net::DEFAULT_MULTICAST_LOOP` unless set: on for
+    /// Linux, so a wall on this box can show this box's own pattern
+    /// (LX-13), and off elsewhere, as M4-01 shipped it.
     pub multicast_loop: bool,
     /// The RTP payload type stamped on every packet and declared in
     /// `a=rtpmap`/`a=fmtp`.
@@ -421,7 +421,7 @@ impl SenderConfig {
             destination,
             interface: InterfaceSelector::Default,
             ttl: lunalux_net::DEFAULT_MULTICAST_TTL,
-            multicast_loop: false,
+            multicast_loop: lunalux_net::DEFAULT_MULTICAST_LOOP,
             payload_type: 96,
             ssrc: default_ssrc(destination),
             rtcp_port: destination.port().checked_add(1),

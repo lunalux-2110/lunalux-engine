@@ -93,6 +93,24 @@ apply_udev_rule() {
     udevadm settle --timeout=5 2>/dev/null || true
 }
 
+# LX-13: 60-lunalux.conf holds net.core.rmem_max for every boot from now
+# on; this applies it to the running kernel, so a wall opened straight after
+# the install gets the buffer. Only ever raised: a machine an admin already
+# set higher keeps its value.
+raise_receive_buffer() {
+    wanted=$(sed -n 's/^net\.core\.rmem_max *= *//p' /usr/lib/sysctl.d/60-lunalux.conf 2>/dev/null || true)
+    current=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    [ -n "$wanted" ] || return 0
+    if [ "$current" -ge "$wanted" ]; then
+        return
+    fi
+    if sysctl -q -w net.core.rmem_max="$wanted" 2>/dev/null; then
+        say "Receive: raised the receive-buffer ceiling to $((wanted / 1048576)) MB (it was $((current / 1024)) KB)."
+    else
+        say "Receive: could not raise the receive-buffer ceiling now; it applies at the next restart."
+    fi
+}
+
 # The Mac's login item: enabled for every account, and started (or, on an
 # upgrade, restarted onto the new binary) for everyone at a desktop now,
 # so the Bench icon opens a page straight away rather than after a login.
@@ -119,6 +137,7 @@ start_service() {
 case "$1" in
     configure)
         grant_capabilities
+        raise_receive_buffer
         join_clock_group
         apply_udev_rule
         start_service

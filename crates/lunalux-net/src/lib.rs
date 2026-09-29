@@ -132,16 +132,16 @@ pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};
 #[cfg(unix)]
 pub use rx::{
     spawn_rx, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, FlowJoin, ReceivePath,
-    ReceivePathPreference, RxConfig, RxFlow, RxReceiver, RxSocket, RxSocketConfig, RxStats,
-    RxStatsSnapshot, RxThread, DEFAULT_RECV_BUFFER_BYTES,
+    ReceivePathPreference, RxConfig, RxFlow, RxReaders, RxReceiver, RxSocket, RxSocketConfig,
+    RxStats, RxStatsSnapshot, RxThread, DEFAULT_RECV_BUFFER_BYTES,
 };
 #[cfg(unix)]
 pub use sys::{reserve_realtime, reserve_receive_thread, ThreadReservation};
 #[cfg(unix)]
 pub use tx::{
     spawn_tx, SendPath, TxConfig, TxPacerSnapshot, TxSender, TxSocket, TxSocketConfig, TxStats,
-    TxStatsSnapshot, DEFAULT_BURST_PERIOD_NS, DEFAULT_MULTICAST_TTL, DEFAULT_SEND_BUFFER_BYTES,
-    DEFAULT_SPIN_MARGIN_NS,
+    TxStatsSnapshot, DEFAULT_BURST_PERIOD_NS, DEFAULT_MULTICAST_LOOP, DEFAULT_MULTICAST_TTL,
+    DEFAULT_SEND_BUFFER_BYTES, DEFAULT_SPIN_MARGIN_NS,
 };
 
 /// The largest kernel buffer a capture tap can be granted on this machine

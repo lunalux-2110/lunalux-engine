@@ -1610,6 +1610,7 @@ dependencies = [
 name = "lunalux-codec-null"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "lunalux-surface",
 ]
 

@@ -22,3 +22,8 @@ crate-type = ["cdylib", "rlib"]
 # that already exists rather than writing the FFI twice.
 [target.'cfg(target_os = "macos")'.dependencies]
 lunalux-surface.workspace = true
+
+# LX-13: `mmap`, `ioctl` and `poll` to read a dma-buf plane the host hands
+# over. Already the workspace's; no new dependency for the workspace.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
