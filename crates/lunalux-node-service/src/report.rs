@@ -73,6 +73,10 @@ pub struct Counters {
     pub packets_lost: u64,
     /// Frames delivered with holes in them.
     pub frames_damaged: u64,
+    /// The picture the stream is actually sending, when the session has
+    /// found it smaller than the raster it was declared (MV-16) — not a
+    /// total, the session's current word.
+    pub raster_mismatch: Option<(u32, u32)>,
 }
 
 impl Counters {
@@ -105,6 +109,10 @@ pub struct ReceiverReport {
     /// How long ago the last frame arrived. `None` when no frame has
     /// arrived on this stream yet.
     pub last_frame_age: Option<Duration>,
+    /// The picture actually arriving, `(width, height)`, when it is smaller
+    /// than the stream's description (MV-16). Its frames are not shown, so
+    /// this is no signal, and [`reason`](Self::reason) says why.
+    pub raster_mismatch: Option<(u32, u32)>,
 }
 
 impl ReceiverReport {
@@ -116,6 +124,7 @@ impl ReceiverReport {
         packets_lost: 0,
         frames_damaged: 0,
         last_frame_age: None,
+        raster_mismatch: None,
     };
 
     /// Whether frames are arriving, by the receiver's own account.
@@ -127,10 +136,16 @@ impl ReceiverReport {
     /// - `None` — joined less than [`NO_SIGNAL_AFTER`] ago and no frame
     ///   yet: too early to say, and a caller falls back to whatever else it
     ///   knows rather than calling a stream that is still arriving dead.
+    ///
+    /// A stream whose picture is smaller than its description is no signal
+    /// at once (MV-16): its frames arrive, and none of them is shown.
     pub fn signal(&self) -> Option<bool> {
         let Some(listening) = self.listening else {
             return Some(false);
         };
+        if self.raster_mismatch.is_some() {
+            return Some(false);
+        }
         match self.last_frame_age {
             Some(age) => Some(age < NO_SIGNAL_AFTER),
             None if listening >= NO_SIGNAL_AFTER => Some(false),
@@ -160,6 +175,12 @@ impl ReceiverReport {
         }
     }
 
+    /// Why this receiver has no signal, when it knows more than "nothing
+    /// is arriving" — for an operator, in the words the tile uses.
+    pub fn reason(&self) -> Option<String> {
+        self.raster_mismatch.map(raster_mismatch_reason)
+    }
+
     /// Bits per second, the unit a utilization document speaks.
     pub fn bits_per_s(&self) -> f64 {
         self.bytes_per_s * 8.0
@@ -177,7 +198,11 @@ pub fn report_json(report: &ReceiverReport) -> Value {
         "packets_lost": report.packets_lost,
         "frames_damaged": report.frames_damaged,
         "last_frame_age_ms": report.last_frame_age.map(millis),
+        "raster_mismatch": report
+            .raster_mismatch
+            .map(|(width, height)| json!({ "width": width, "height": height })),
         "signal": report.signal(),
+        "reason": report.reason(),
     })
 }
 
@@ -206,7 +231,22 @@ pub fn report_of(value: &Value) -> ReceiverReport {
         packets_lost: count("packets_lost"),
         frames_damaged: count("frames_damaged"),
         last_frame_age: duration("last_frame_age_ms"),
+        raster_mismatch: value.get("raster_mismatch").and_then(|raster| {
+            let side = |field: &str| {
+                raster
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            Some((side("width")?, side("height")?))
+        }),
     }
+}
+
+/// What a tile, a row and a report say when a stream's picture is smaller
+/// than its description (MV-16). Short, and ending in what to do.
+pub fn raster_mismatch_reason((width, height): (u32, u32)) -> String {
+    format!("The stream is sending {width}x{height}, smaller than its description. Re-route it.")
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -302,6 +342,7 @@ impl Meter {
             last_frame_age: stream
                 .last_frame
                 .map(|at| stream.latest.0.saturating_duration_since(at)),
+            raster_mismatch: stream.latest.1.raster_mismatch,
         };
         // Made as of the newest sample and aged from there, so a receiver
         // that stops sampling ages exactly as one that stops reporting.
@@ -320,7 +361,44 @@ mod tests {
             frames,
             packets_lost: 0,
             frames_damaged: 0,
+            raster_mismatch: None,
         }
+    }
+
+    /// MV-16: a stream smaller than its description delivers no frame, and
+    /// its report says why at once rather than two seconds later.
+    #[test]
+    fn a_raster_mismatch_is_no_signal_with_a_reason() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        for tick in 0..=10u64 {
+            meter.sample(t0 + Duration::from_millis(tick * 100), Some(counters(tick)));
+        }
+        let short = Counters {
+            raster_mismatch: Some((1280, 720)),
+            ..counters(10)
+        };
+        let now = t0 + Duration::from_millis(1_100);
+        meter.sample(now, Some(short));
+        let report = meter.report(now);
+        assert_eq!(report.signal(), Some(false), "{report:?}");
+        assert_eq!(
+            report.reason().as_deref(),
+            Some("The stream is sending 1280x720, smaller than its description. Re-route it.")
+        );
+        // Across the node service and back.
+        let json = report_json(&report);
+        assert_eq!(json["signal"], false);
+        assert_eq!(json["raster_mismatch"]["width"], 1280);
+        assert_eq!(report_of(&json).raster_mismatch, Some((1280, 720)));
+        assert_eq!(report_of(&json).signal(), Some(false));
+
+        // The right raster again: the next sample clears it.
+        meter.sample(now + Duration::from_millis(100), Some(counters(11)));
+        let report = meter.report(now + Duration::from_millis(100));
+        assert_eq!(report.signal(), Some(true), "{report:?}");
+        assert_eq!(report.reason(), None);
+        assert!(report_json(&report)["raster_mismatch"].is_null());
     }
 
     #[test]
@@ -465,6 +543,7 @@ mod tests {
             packets_lost: 1,
             frames_damaged: 0,
             last_frame_age: Some(Duration::from_millis(10)),
+            raster_mismatch: None,
         };
         let soon = report.aged(Duration::from_millis(900));
         assert_eq!(soon.bytes_per_s, 1e9);
@@ -484,6 +563,7 @@ mod tests {
             packets_lost: 12,
             frames_damaged: 2,
             last_frame_age: Some(Duration::from_millis(16)),
+            raster_mismatch: None,
         };
         assert_eq!(report_of(&report_json(&report)), report);
         assert_eq!(

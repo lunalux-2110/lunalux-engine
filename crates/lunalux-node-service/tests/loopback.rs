@@ -1756,6 +1756,7 @@ fn a_receivers_own_report_says_when_its_frames_stop() {
                 frames,
                 packets_lost: 0,
                 frames_damaged: 0,
+                raster_mismatch: None,
             }),
         )
     };

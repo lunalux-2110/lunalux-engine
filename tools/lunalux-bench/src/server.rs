@@ -1446,6 +1446,17 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
         frames: count("frames"),
         packets_lost: count("packets_lost"),
         frames_damaged: count("frames_damaged"),
+        // MV-16: what the stream is really sending, when it is smaller
+        // than its description.
+        raster_mismatch: object.get("raster_mismatch").and_then(|raster| {
+            let side = |field: &str| {
+                raster
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+            };
+            Some((side("width")?, side("height")?))
+        }),
     })
 }
 

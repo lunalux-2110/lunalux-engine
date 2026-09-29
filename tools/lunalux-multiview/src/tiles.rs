@@ -614,6 +614,7 @@ fn counters(stream: &RunningSource) -> Counters {
             frames: coded.frames_delivered,
             packets_lost: coded.packets_lost,
             frames_damaged: coded.frames_damaged,
+            raster_mismatch: None,
         },
         None => {
             let stats = stream.stats();
@@ -623,6 +624,7 @@ fn counters(stream: &RunningSource) -> Counters {
                 frames: stats.frames_completed + stats.frames_damaged,
                 packets_lost: stats.packets_lost,
                 frames_damaged: stats.frames_damaged,
+                raster_mismatch: stats.raster_mismatch,
             }
         }
     }
