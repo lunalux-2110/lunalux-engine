@@ -193,6 +193,14 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // there. Still nothing automatic — this route exists only because
         // somebody pressed a button next to a row.
         "/api/ps/stop" => stop_process(&body),
+        // R-46: the capture warning's one action — the setup, through
+        // macOS's own password dialog on this Mac's screen (the page is
+        // served on loopback only, so the dialog is always the operator's).
+        // POST only: a link or an image elsewhere must not raise a dialog.
+        "/api/capture/setup" => match request.method() {
+            tiny_http::Method::Post => set_up_capture(),
+            _ => Err("Set up capture with a POST.".into()),
+        },
         // TOOL-06, and the first route under ADR 0033's documented
         // automation prefix: the same document the node service serves,
         // so the page, a controller and a script all read one thing.
@@ -649,8 +657,17 @@ use crate::utilization::BPF_DEVICES_WANTED;
 /// raises it to the kernel's cap, 32 MiB.
 const BPF_BUFFER_WANTED: usize = 16 * 1024 * 1024;
 
-fn bpf_json(usable: Option<u32>, max_buffer: Option<usize>, fix: &str) -> Value {
-    let few_devices = usable.filter(|n| *n < BPF_DEVICES_WANTED).map(|n| {
+/// `provisioned` counts the devices set up for the `access_bpf` group, so a
+/// machine whose setup has run but whose login cannot open them yet is told
+/// to log out, not asked for the password again (R-46). `fix` is what the
+/// page offers: `"set_up"` (the *Set up capture…* button, which runs the
+/// setup through macOS's own password dialog) or `"log_in_again"`. No
+/// terminal command reaches an operator; `dev-update.sh` prints one for
+/// developers.
+fn bpf_json(usable: Option<u32>, provisioned: u32, max_buffer: Option<usize>) -> Value {
+    let few = usable.filter(|n| *n < BPF_DEVICES_WANTED);
+    let needs_login = few.is_some() && provisioned >= BPF_DEVICES_WANTED;
+    let few_devices = few.filter(|_| !needs_login).map(|n| {
         let few = match n {
             0 => "No BPF capture devices are usable on this machine.".to_string(),
             1 => "Only 1 BPF capture device is usable on this machine.".to_string(),
@@ -665,24 +682,35 @@ fn bpf_json(usable: Option<u32>, max_buffer: Option<usize>, fix: &str) -> Value 
             b / 1024
         )
     });
-    let warning = match (few_devices, small_buffer) {
-        (None, None) => None,
-        (Some(one), None) | (None, Some(one)) => Some(format!("{one} Run once: {fix}")),
-        (Some(a), Some(b)) => Some(format!("{a} {b} Run once: {fix}")),
+    let fix = if few_devices.is_some() || small_buffer.is_some() {
+        Some("set_up")
+    } else if needs_login {
+        Some("log_in_again")
+    } else {
+        None
     };
-    json!({ "usable": usable, "max_buffer_bytes": max_buffer, "warning": warning })
+    let lines: Vec<String> = [
+        few_devices,
+        small_buffer,
+        needs_login.then(|| crate::capture_setup::NEEDS_LOGIN.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let warning = (!lines.is_empty()).then(|| lines.join(" "));
+    json!({
+        "usable": usable,
+        "provisioned": usable.map(|_| provisioned),
+        "max_buffer_bytes": max_buffer,
+        "warning": warning,
+        "fix": fix,
+    })
 }
 
-/// The setup command, naming the copy inside this Bench's own bundle when
-/// it has one (`scripts/lib-build.sh` puts it in `Contents/Resources`).
-fn bpf_setup_command() -> String {
-    const SCRIPT: &str = "setup-macos-bpf-capture.sh";
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources").join(SCRIPT)))
-        .filter(|path| path.is_file())
-        .map(|path| format!("sudo bash '{}'", path.display()))
-        .unwrap_or_else(|| format!("sudo bash {SCRIPT}"))
+/// R-46: the warning's button. Blocks until the operator answers macOS's
+/// password dialog; the next status poll then clears the warning.
+fn set_up_capture() -> Result<Value, String> {
+    Ok(json!({ "ok": true, "message": crate::capture_setup::run()? }))
 }
 
 fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> Value {
@@ -722,8 +750,8 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // access(2) calls, no opens: counting takes no device from anyone.
         "bpf": bpf_json(
             lunalux_net::bpf_devices_usable(),
+            crate::capture_setup::provisioned_devices(),
             lunalux_net::bpf_max_buffer_bytes(),
-            &bpf_setup_command(),
         ),
         "channels": status.channels.iter().map(|c| json!({
             "name": c.name,
@@ -1302,26 +1330,34 @@ fn query_value(query: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     /// R-40: one warning line below eight usable devices, none at eight,
-    /// and nothing to say where there is no BPF path at all.
+    /// and nothing to say where there is no BPF path at all. R-46: the fix
+    /// is the page's button, never a terminal command.
     #[test]
     fn too_few_bpf_devices_is_one_warning_line() {
         const ROOMY: Option<usize> = Some(32 * 1024 * 1024);
-        let four = super::bpf_json(Some(4), ROOMY, "FIX");
+        let four = super::bpf_json(Some(4), 4, ROOMY);
         assert_eq!(four["usable"], 4);
+        assert_eq!(four["provisioned"], 4);
         assert_eq!(
             four["warning"],
             "Only 4 BPF capture devices are usable on this machine. Receivers past that fall \
-             back to the socket path and lose packets. Run once: FIX"
+             back to the socket path and lose packets."
         );
-        assert!(super::bpf_json(Some(0), ROOMY, "FIX")["warning"]
+        assert_eq!(four["fix"], "set_up");
+        assert!(super::bpf_json(Some(0), 0, ROOMY)["warning"]
             .as_str()
             .unwrap()
             .starts_with("No BPF capture devices are usable"));
-        assert!(super::bpf_json(Some(8), ROOMY, "FIX")["warning"].is_null());
-        assert!(super::bpf_json(Some(33), ROOMY, "FIX")["warning"].is_null());
-        let linux = super::bpf_json(None, None, "FIX");
+        for fine in [
+            super::bpf_json(Some(8), 8, ROOMY),
+            super::bpf_json(Some(33), 33, ROOMY),
+        ] {
+            assert!(fine["warning"].is_null() && fine["fix"].is_null());
+        }
+        let linux = super::bpf_json(None, 0, None);
         assert!(linux["usable"].is_null() && linux["warning"].is_null());
-        assert!(linux["max_buffer_bytes"].is_null());
+        assert!(linux["max_buffer_bytes"].is_null() && linux["provisioned"].is_null());
+        assert!(linux["fix"].is_null());
     }
 
     /// R-44: a machine still on macOS's 512 KiB capture-buffer ceiling
@@ -1329,20 +1365,54 @@ mod tests {
     /// nothing. Both problems at once are one line with one fix.
     #[test]
     fn a_small_capture_buffer_is_a_warning() {
-        let stock = super::bpf_json(Some(33), Some(512 * 1024), "FIX");
+        let stock = super::bpf_json(Some(33), 33, Some(512 * 1024));
         assert_eq!(stock["max_buffer_bytes"], 512 * 1024);
         assert_eq!(
             stock["warning"],
             "Capture buffers are capped at 512 KiB on this machine. \
-             A busy wall has little room to ride out a stall. Run once: FIX"
+             A busy wall has little room to ride out a stall."
         );
-        let raised = super::bpf_json(Some(33), Some(32 * 1024 * 1024), "FIX");
+        assert_eq!(stock["fix"], "set_up");
+        let raised = super::bpf_json(Some(33), 33, Some(32 * 1024 * 1024));
         assert!(raised["warning"].is_null());
-        let both = super::bpf_json(Some(4), Some(512 * 1024), "FIX");
+        let both = super::bpf_json(Some(4), 4, Some(512 * 1024));
         let both = both["warning"].as_str().unwrap();
         assert!(both.starts_with("Only 4 BPF capture devices"));
         assert!(both.contains("capped at 512 KiB"));
-        assert_eq!(both.matches("Run once").count(), 1);
+    }
+
+    /// R-46: the setup has run (32 devices are the group's) but this login
+    /// cannot open them yet. Asking for the password again would change
+    /// nothing, so the warning says to log out, and offers no button.
+    #[test]
+    fn provisioned_devices_this_login_cannot_open_say_log_out() {
+        let waiting = super::bpf_json(Some(0), 33, Some(32 * 1024 * 1024));
+        assert_eq!(waiting["warning"], crate::capture_setup::NEEDS_LOGIN);
+        assert_eq!(waiting["fix"], "log_in_again");
+        // A buffer still to raise is a setup to run as well: the button.
+        let both = super::bpf_json(Some(0), 33, Some(512 * 1024));
+        assert_eq!(both["fix"], "set_up");
+        assert!(both["warning"]
+            .as_str()
+            .unwrap()
+            .ends_with(crate::capture_setup::NEEDS_LOGIN));
+    }
+
+    /// No operator-facing capture warning names a terminal command.
+    #[test]
+    fn the_capture_warning_never_says_sudo() {
+        for usable in [0, 1, 4] {
+            for buffer in [512 * 1024, 32 * 1024 * 1024] {
+                let warning = super::bpf_json(Some(usable), usable, Some(buffer))["warning"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                assert!(
+                    !warning.contains("sudo") && !warning.contains(".sh"),
+                    "{warning}"
+                );
+            }
+        }
     }
 
     use super::*;

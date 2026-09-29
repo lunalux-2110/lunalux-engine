@@ -45,6 +45,7 @@
 pub mod advertise;
 pub mod app;
 pub mod arrival;
+mod capture_setup;
 pub mod catalog;
 pub mod clock;
 pub mod connections;

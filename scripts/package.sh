@@ -412,6 +412,8 @@ else
         echo "forbid this). LunaLux is installed and works at ordinary rates;"
         echo "high-rate capture will fall back to the socket path."
     fi
+    # So an app already running sees the new membership (R-46).
+    dsmemberutil flushcache 2>/dev/null || true
 fi
 
 echo "Installing LaunchDaemon to provision the BPF devices at every boot..."
