@@ -680,6 +680,27 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'processes') {
+      // N-19: the Processes panel, drawn from one `/api/ps` answer.
+      try {
+        const was = location.hash;
+        location.hash = '#settings';
+        showSection();
+        renderPs(JSON.parse(JSON.stringify(scenario.ps)));
+        const itself = document.getElementById('ps-itself');
+        results[scenario.name] = {
+          panel: 'processes',
+          itself: shown('ps-itself') ? itself.textContent : null,
+          chip: shown('ps-indicator') ? document.getElementById('ps-indicator').textContent : null,
+          rows: [...document.querySelectorAll('#ps-rows tr')].map((tr) => ({
+            text: tr.textContent, color: getComputedStyle(tr).color})),
+        };
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      }
+      continue;
+    }
     if (scenario.panel === 'utilization') {
       try {
         window.__FAKE.utilization = scenario.utilization;
@@ -782,6 +803,29 @@ DRIVER = r"""
 """
 
 GB = 1_000_000_000
+
+
+def ps_lunalux_itself():
+    """`/api/ps` on prawnstar, 2026-09-29: the engine and its Settings
+    window, both launchd's children, which the owner could not tell from
+    orphans (N-19)."""
+    row = lambda pid, name, part: {
+        "pid": pid, "name": name, "runtime": "10:56:23", "cpu_percent": 0.0,
+        "started_by": "launchd (pid 1) — this app was opened normally",
+        "unwatched": False, "part": part, "sender": None}
+    return {"processes": [row(78403, "lunalux-bench-ap", "app"),
+                          row(78445, "lunalux-settings", "settings")],
+            "error": None}
+
+
+def ps_with_a_stray():
+    """LunaLux, and a pattern nobody is watching: the chip's own case."""
+    doc = ps_lunalux_itself()
+    doc["processes"].append({
+        "pid": 731, "name": "lunalux-pattern", "runtime": "05:24:00", "cpu_percent": 63.0,
+        "started_by": "orphaned — its parent is launchd (pid 1)", "unwatched": True,
+        "part": None, "sender": None})
+    return doc
 
 
 def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
@@ -952,6 +996,8 @@ SCENARIOS = [
      "steps": [{"choose": "OBS Program"}]},
     {"name": "raw-chosen-beside-caps", "fixture": fixture_compressed(),
      "steps": [{"choose": SHORT_NAME}]},
+    {"name": "processes-lunalux-itself", "panel": "processes", "ps": ps_lunalux_itself()},
+    {"name": "processes-and-a-stray", "panel": "processes", "ps": ps_with_a_stray()},
     {"name": "utilization-3in-3out", "panel": "utilization", "utilization": utilization()},
     {"name": "utilization-hot", "panel": "utilization",
      "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
@@ -1546,6 +1592,31 @@ def check(results, tokens):
         if not r["estimated"]:
             fail(s, "the ≈ note is gone while a Watch row is still estimated")
 
+    # N-19: LunaLux's own two processes are said once to be LunaLux, and
+    # neither row is red.
+    s = "processes-lunalux-itself"
+    if s in ran:
+        r = results[s]
+        said = r["itself"] or ""
+        if "LunaLux itself is two of these" not in said \
+                or "lunalux-bench-ap" not in said or "lunalux-settings" not in said:
+            fail(s, f"the panel does not say LunaLux is these two: {said!r}")
+        if r["chip"] is not None:
+            fail(s, f"the header chip counts LunaLux itself as running: {r['chip']!r}")
+        if len(r["rows"]) != 2:
+            fail(s, f"expected the two rows, got {len(r['rows'])}")
+        for row in r["rows"]:
+            if row["color"] == tokens["bad"]:
+                fail(s, f"a row of LunaLux itself is red: {row['text']!r}")
+
+    s = "processes-and-a-stray"
+    if s in ran:
+        r = results[s]
+        if r["chip"] != "1 process running":
+            fail(s, f"the chip should count the one stray: {r['chip']!r}")
+        if r["rows"][-1]["color"] != tokens["bad"]:
+            fail(s, "the unwatched pattern is not red")
+
     s = "utilization-measuring"
     if s in ran:
         r = results[s]
@@ -1691,6 +1762,9 @@ def summarise(results):
                 f"{nic} in {shape['in']['text'].strip()} / out {shape['out']['text'].strip()}"
                 for nic, shape in result["nics"].items())
             print(f"  {name:<24} {result['waiting'] or nics}   chip {result['indicator']!r}")
+            continue
+        if result.get("panel") == "processes":
+            print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
             continue
         if result.get("panel") == "machines":
             rows = " · ".join(

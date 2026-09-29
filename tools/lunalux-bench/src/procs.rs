@@ -94,9 +94,22 @@ impl ProcessInfo {
     ///
     /// The LunaLux Viewer application (V-06) is the same case as Bench's
     /// own `.app`: the operator opened it from its icon, and launchd is
-    /// its parent because that is what opening an app does.
+    /// its parent because that is what opening an app does. So is the
+    /// Settings window (R-43), which the engine opens as an app of its own.
     pub fn unwatched(&self) -> bool {
-        self.orphaned && !is_bench(&self.name) && !self.viewer_app
+        self.orphaned && self.part().is_none() && !self.viewer_app
+    }
+
+    /// Which half of LunaLux itself this is, if it is: the engine or its
+    /// Settings window (N-19).
+    fn part(&self) -> Option<&'static str> {
+        if is_bench(&self.name) {
+            Some("app")
+        } else if is_settings_window(&self.name) {
+            Some("settings")
+        } else {
+            None
+        }
     }
 }
 
@@ -150,6 +163,18 @@ fn is_viewer_app(ucomm: &str, args: &str) -> bool {
 /// [`a_kernel_truncated_ucomm_still_matches`]: tests::a_kernel_truncated_ucomm_still_matches
 fn is_bench(name: &str) -> bool {
     basename(name).starts_with("lunalux-bench")
+}
+
+/// Whether a `ps` name is LunaLux Settings' window: `lunalux-settings-app`
+/// on the Mac, `lunalux-settings-window` on Linux (R-43).
+///
+/// Since R-43 the engine and this window are two processes, and the
+/// window is opened the way an app is, so its parent is launchd. Unnamed,
+/// it read as an orphan on every Mac (the owner, 2026-09-29: "prawnstar
+/// has 2 processes running, not sure if that's normal"). Compared on 15
+/// characters, the shorter of the two kernels' `ucomm` caps (Linux).
+fn is_settings_window(name: &str) -> bool {
+    basename(name).starts_with("lunalux-setting")
 }
 
 /// Where a sender process is aimed, and whether that is still a place
@@ -318,7 +343,9 @@ fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
             runtime: r.etime.clone(),
             cpu_percent: r.pcpu,
             started_by: describe_parent(
-                is_bench(&r.ucomm) || is_viewer_app(&r.ucomm, &r.args),
+                is_bench(&r.ucomm)
+                    || is_settings_window(&r.ucomm)
+                    || is_viewer_app(&r.ucomm, &r.args),
                 r.ppid,
                 &names,
             ),
@@ -733,6 +760,7 @@ fn process_json(p: &ProcessInfo) -> Value {
         "cpu_percent": p.cpu_percent,
         "started_by": p.started_by,
         "unwatched": p.unwatched(),
+        "part": p.part(),
         "sender": p.sender.as_ref().map(|s| json!({
             "destination": s.destination,
             "interface": s.interface,
@@ -982,6 +1010,38 @@ mod tests {
 
     /// `kill(pid, 0)` against two pids nothing can be wrong about: this
     /// process, and one that cannot exist.
+    /// N-19: prawnstar's own two rows on 2026-09-29, `ucomm` as Darwin
+    /// cuts it, and the Linux window's name as Linux cuts it. LunaLux is
+    /// the engine and its Settings window, both opened as apps, and
+    /// neither is an orphan.
+    const LUNALUX_ITSELF: &str = "\
+78403     1 10:56:23   0.0 lunalux-bench-ap /Users/engineer/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
+78445     1 10:56:22   0.0 lunalux-settings /Users/engineer/Applications/LunaLux/LunaLux Settings.app/Contents/MacOS/lunalux-settings-app --url http://127.0.0.1:7810
+78500     1 00:01:00   0.0 lunalux-setting /usr/bin/lunalux-settings-window
+";
+
+    #[test]
+    fn the_settings_window_is_part_of_lunalux_not_an_orphan() {
+        let processes = parse(LUNALUX_ITSELF, &[]);
+        assert_eq!(processes.len(), 3, "{processes:?}");
+        for p in &processes {
+            assert!(p.orphaned, "launchd really is its parent: {p:?}");
+            assert!(!p.unwatched(), "{p:?}");
+            assert_eq!(
+                p.started_by,
+                "launchd (pid 1) — this app was opened normally"
+            );
+        }
+        let parts: Vec<_> = processes.iter().map(|p| p.part()).collect();
+        assert_eq!(parts, [Some("app"), Some("settings"), Some("settings")]);
+
+        let (stale, unproven) = leftovers(&processes, 1, &|_| true);
+        assert!(
+            stale.is_empty() && unproven.is_empty(),
+            "{stale:?} {unproven:?}"
+        );
+    }
+
     /// The row that would have cried wolf on every machine: Bench's own
     /// `.app` has launchd as its parent because that is what
     /// double-clicking an app does, not because anything died.

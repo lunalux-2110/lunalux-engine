@@ -478,7 +478,9 @@ impl ProcessLauncher for SystemProcessLauncher {
             with_watch_parent(args, std::process::id()),
             lunalux_log::is_on(),
         );
-        let mut child = Command::new(&path)
+        let mut command = Command::new(&path);
+        crate::startup::release_held_signals(&mut command);
+        let mut child = command
             .args(&full_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -524,6 +526,7 @@ impl ProcessLauncher for SystemProcessLauncher {
         };
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        crate::startup::release_held_signals(&mut command);
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -585,7 +588,9 @@ fn ensure_binary(
         binary.what(),
         binary.package(),
     ));
-    let mut child = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    crate::startup::release_held_signals(&mut cargo);
+    let mut child = cargo
         .args(["build", "--release", "-p", binary.package()])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
