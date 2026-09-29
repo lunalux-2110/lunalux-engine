@@ -12,7 +12,7 @@
 //! session that could not report both halves of it would be asking to be
 //! believed instead of measured.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use lunalux_net::{RxStatsSnapshot, TxStatsSnapshot};
 
@@ -386,6 +386,10 @@ pub struct CodedSessionStats {
     frames_dropped_consumer: AtomicU64,
     frames_dropped_decode: AtomicU64,
     frames_dropped_partial_start: AtomicU64,
+    frames_skipped_rate: AtomicU64,
+    packets_skipped_rate: AtomicU64,
+    /// Keep one frame in this many (MV-20); the -20 session's knob.
+    frame_stride: AtomicU32,
     packets_placed: AtomicU64,
     packets_lost: AtomicU64,
     packets_lost_at_join: AtomicU64,
@@ -431,6 +435,27 @@ impl CodedSessionStats {
     pub(crate) fn frame_dropped_partial_start(&self) {
         add(&self.frames_dropped_partial_start, 1);
     }
+    pub(crate) fn frame_skipped_rate(&self) {
+        add(&self.frames_skipped_rate, 1);
+    }
+    pub(crate) fn packet_skipped_rate(&self) {
+        add(&self.packets_skipped_rate, 1);
+    }
+
+    /// Keep one frame in `stride` from the next frame on (MV-20), exactly
+    /// as [`SessionStats::set_frame_stride`](crate::SessionStats::set_frame_stride)
+    /// does for the -20 path. A skipped frame's payloads never reach the
+    /// unit assembler or the decoder: PyroWave is intra-only, so the next
+    /// kept frame decodes on its own.
+    pub fn set_frame_stride(&self, stride: u32) {
+        self.frame_stride.store(stride.max(1), Ordering::Relaxed);
+    }
+
+    /// One frame kept in this many; 1 is every frame.
+    pub fn frame_stride(&self) -> u32 {
+        self.frame_stride.load(Ordering::Relaxed).max(1)
+    }
+
     pub(crate) fn packet_placed(&self, coded_len: usize) {
         add(&self.packets_placed, 1);
         add(&self.coded_bytes, coded_len as u64);
@@ -492,6 +517,9 @@ impl CodedSessionStats {
             frames_dropped_consumer: get(&self.frames_dropped_consumer),
             frames_dropped_decode: get(&self.frames_dropped_decode),
             frames_dropped_partial_start: get(&self.frames_dropped_partial_start),
+            frames_skipped_rate: get(&self.frames_skipped_rate),
+            packets_skipped_rate: get(&self.packets_skipped_rate),
+            frame_stride: self.frame_stride.load(Ordering::Relaxed),
             packets_placed: get(&self.packets_placed),
             packets_lost: get(&self.packets_lost),
             packets_lost_at_join: get(&self.packets_lost_at_join),
@@ -545,6 +573,15 @@ pub struct CodedSessionStatsSnapshot {
     /// the decoder's fill. A lifecycle artifact (frame-model.md policy 6),
     /// so not read by [`has_unexplained_drops`](Self::has_unexplained_drops).
     pub frames_dropped_partial_start: u64,
+    /// Frames passed over on purpose for the rate (MV-20) — the -20
+    /// session's counter, with the same meaning. Never decoded, never a
+    /// drop, and not read by [`has_unexplained_drops`](Self::has_unexplained_drops).
+    pub frames_skipped_rate: u64,
+    /// Their packets: counted, then discarded before the unit assembler.
+    pub packets_skipped_rate: u64,
+    /// One frame kept in this many, as last set: 2 is a wall's half rate,
+    /// and 0 (never set) and 1 both mean every frame.
+    pub frame_stride: u32,
     pub packets_placed: u64,
     /// Packets the sequence numbers prove never arrived.
     ///

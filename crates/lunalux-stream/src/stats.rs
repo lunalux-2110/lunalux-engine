@@ -12,7 +12,7 @@
 //! session thread, and monitoring threads read them with
 //! [`SessionStats::snapshot`].
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use lunalux_net::RxStatsSnapshot;
@@ -58,6 +58,12 @@ pub struct SessionStats {
     /// "no mismatch" — packed so a reader never sees one raster's width
     /// with another's height (MV-16).
     raster_mismatch: AtomicU64,
+    frames_skipped_rate: AtomicU64,
+    packets_skipped_rate: AtomicU64,
+    /// Keep one frame in this many (MV-20); 0 and 1 both mean every frame.
+    /// Written by whoever owns the window, read by the session thread
+    /// once per frame it starts.
+    frame_stride: AtomicU32,
     sequence_resyncs: AtomicU64,
     /// Mirror of the packet source's counters, refreshed by the session
     /// thread once per drain cycle (not per packet) so a stats reader can
@@ -155,9 +161,30 @@ impl SessionStats {
          SDP declared (MV-16)."
     );
     counter!(
+        frames_skipped_rate,
+        "Count frames passed over on purpose because the session keeps one frame in \
+         `frame_stride` (MV-20): not loss and not a drop."
+    );
+    counter!(
+        packets_skipped_rate,
+        "Count packets of a frame skipped for the rate (MV-20), discarded before placement."
+    );
+    counter!(
         sequence_resyncs,
         "Count sequence-space restarts (sender restart, SSRC reuse)."
     );
+
+    /// Keep one frame in `stride` from the next frame on (MV-20): 2 is a
+    /// wall's half rate, 1 (or 0) every frame. The frames in between are
+    /// counted and dropped before placement; their loss is still counted.
+    pub fn set_frame_stride(&self, stride: u32) {
+        self.frame_stride.store(stride.max(1), Ordering::Relaxed);
+    }
+
+    /// One frame kept in this many; 1 is every frame.
+    pub fn frame_stride(&self) -> u32 {
+        self.frame_stride.load(Ordering::Relaxed).max(1)
+    }
 
     /// Say what the stream is actually filling when it is not the raster it
     /// was declared (MV-16), or `None` once it is again.
@@ -252,6 +279,9 @@ impl SessionStats {
                 0 => None,
                 packed => Some(((packed >> 32) as u32, packed as u32)),
             },
+            frames_skipped_rate: self.frames_skipped_rate.load(Ordering::Relaxed),
+            packets_skipped_rate: self.packets_skipped_rate.load(Ordering::Relaxed),
+            frame_stride: self.frame_stride.load(Ordering::Relaxed),
             sequence_resyncs: self.sequence_resyncs.load(Ordering::Relaxed),
             rx: self.rx.load(),
             rate: self.rate.load(),
@@ -350,6 +380,17 @@ pub struct SessionStatsSnapshot {
     /// in a row. `None` while the stream fills its raster, and again as
     /// soon as a whole frame does.
     pub raster_mismatch: Option<(u32, u32)>,
+    /// Frames passed over on purpose because the session keeps one frame
+    /// in [`frame_stride`](Self::frame_stride) (MV-20, a wall's half rate).
+    /// Not loss and not part of [`frames_dropped`](Self::frames_dropped):
+    /// nothing went wrong with them. Their packets' loss is still counted.
+    pub frames_skipped_rate: u64,
+    /// The packets of those frames, counted and discarded before placement.
+    pub packets_skipped_rate: u64,
+    /// One frame kept in this many, as last set: 2 is a wall's half rate.
+    /// 0 (never set, so a fresh session's snapshot is still the default
+    /// one) and 1 both mean every frame.
+    pub frame_stride: u32,
     /// Sequence-space restarts seen (sender restart, SSRC reuse).
     pub sequence_resyncs: u64,
     /// The packet source's own counters, as of the session thread's last
@@ -389,6 +430,7 @@ impl SessionStatsSnapshot {
             + self.packets_duplicate
             + self.packets_too_late
             + self.packets_dropped_no_frame
+            + self.packets_skipped_rate
             + self.parse_errors_rtp
             + self.parse_errors_srd
     }

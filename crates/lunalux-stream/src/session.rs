@@ -179,6 +179,7 @@ impl ReceiverSession {
             frames_seen_while_joining: 0,
             resyncs_seen: 0,
             raster: RasterWatch::default(),
+            since_kept: 0,
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -303,6 +304,11 @@ enum Current {
     /// or the session joined the stream mid-frame. Its packets are counted
     /// and thrown away until the next frame starts.
     Abandoned,
+    /// A frame passed over for the rate (MV-20): the session keeps one
+    /// frame in [`SessionStats::frame_stride`]. No buffer is taken and
+    /// nothing is placed, so it costs a header parse a packet and nothing
+    /// else; the assembler still sees every packet, so its loss is counted.
+    Skipped,
 }
 
 /// Everything one session thread owns.
@@ -338,6 +344,9 @@ struct Core<S: PacketSource> {
     resyncs_seen: u64,
     /// Whether the stream fills the raster it was declared (MV-16).
     raster: RasterWatch,
+    /// Frames started since the last one kept, when keeping one frame in
+    /// a stride (MV-20). 0 means the next frame is kept.
+    since_kept: u32,
 }
 
 /// The session thread body. Allocates nothing: every buffer it uses was
@@ -448,6 +457,15 @@ impl<S: PacketSource> Core<S> {
             self.current = Current::Abandoned;
             return;
         }
+        // MV-20: the early drop. Decided before a buffer is taken, so a
+        // skipped frame costs no pool, no placement, no upload and no
+        // decode downstream — only the header parse that lets the
+        // assembler go on counting its packets.
+        if !self.keep_for_rate() {
+            self.stats.frames_skipped_rate(1);
+            self.current = Current::Skipped;
+            return;
+        }
         self.current = match self.pool.acquire() {
             Some(buf) => Current::Filling {
                 buf,
@@ -479,6 +497,9 @@ impl<S: PacketSource> Core<S> {
             },
             // The frame this packet belongs to was abandoned at its start.
             Current::Abandoned => self.stats.packets_dropped_no_frame(1),
+            // Or passed over for the rate: dropped on purpose, before
+            // placement (MV-20).
+            Current::Skipped => self.stats.packets_skipped_rate(1),
             // Cannot happen: the assembler only asks for placement while a
             // frame is open. Counted rather than ignored, so a future bug
             // here shows up in the numbers instead of vanishing.
@@ -546,8 +567,10 @@ impl<S: PacketSource> Core<S> {
                 arrival,
                 cover,
             } => (buf, arrival, cover),
-            // Already counted where it was abandoned.
-            Current::Abandoned | Current::Idle => return,
+            // Already counted where it was abandoned or skipped. A skipped
+            // frame leaves here too, before the raster is judged: it placed
+            // nothing, so it can never pass for a short frame (MV-16/MV-20).
+            Current::Abandoned | Current::Skipped | Current::Idle => return,
         };
 
         // MV-16: a frame whose every packet came and was placed, and that
@@ -626,6 +649,22 @@ impl<S: PacketSource> Core<S> {
         if delivery.dropped_a_frame() {
             self.stats.frames_dropped_consumer(1);
         }
+    }
+
+    /// Whether the frame starting now is one the session keeps, when it
+    /// keeps one frame in [`SessionStats::frame_stride`] (MV-20). Counted
+    /// in frames the session saw start, so a frame lost whole shifts which
+    /// ones are kept rather than costing a kept one. Switching to half
+    /// rate keeps the very next frame.
+    fn keep_for_rate(&mut self) -> bool {
+        let stride = self.stats.frame_stride();
+        let keep = self.since_kept == 0 || self.since_kept >= stride;
+        self.since_kept = if keep || stride <= 1 {
+            u32::from(stride > 1)
+        } else {
+            self.since_kept + 1
+        };
+        keep
     }
 
     /// Close the frame in flight at teardown or end of stream.
