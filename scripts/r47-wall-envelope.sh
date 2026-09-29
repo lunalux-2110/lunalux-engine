@@ -7,6 +7,7 @@
 #   bash scripts/r47-wall-envelope.sh --wall r44 --duration 300
 #   bash scripts/r47-wall-envelope.sh --wall heavy --no-resend
 #   bash scripts/r47-wall-envelope.sh --wall r44 --bin target/release   # a branch's wall
+#   bash scripts/r47-wall-envelope.sh --wall r44 --rate half            # MV-20
 #
 # Run from the dev Mac. The wall runs on --host (lab-brat) inside this
 # ssh session: lab-brat's Local Network privacy denies multicast to a
@@ -42,6 +43,7 @@ IFACE=en5
 WALL_BIN=""
 CODEC=""
 EXTRA=""
+RATE=full
 while [ $# -gt 0 ]; do
     case "$1" in
         --wall) WALL="$2"; shift 2 ;;
@@ -53,6 +55,7 @@ while [ $# -gt 0 ]; do
         --bin) WALL_BIN="$2"; shift 2 ;;
         --codec) CODEC="$2"; shift 2 ;;
         --resend-size|--resend-fps) EXTRA="$EXTRA $1 $2"; shift 2 ;;
+        --rate) RATE="$2"; EXTRA="$EXTRA --rate $2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -61,12 +64,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${LUNALUX_BIN:-$HOME/Applications/LunaLux/bin}"
 SUPPORT="$HOME/Library/Application Support/LunaLux"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT="$ROOT/fixtures/validation/r47-$STAMP-$WALL-4k$([ -n "$RESEND" ] && echo on || echo off)"
+OUT="$ROOT/fixtures/validation/r47-$STAMP-$WALL-4k$([ -n "$RESEND" ] && echo on || echo off)$([ "$RATE" = full ] || echo "-$RATE")"
 REMOTE="r47/$STAMP"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 "$HOST")
 OUTPUT=$([ -n "$RESEND" ] && echo on || echo off)
 mkdir -p "$OUT/sdp"
-echo "r47: $WALL wall on $HOST for ${DURATION}s, 4K PyroWave output $OUTPUT"
+echo "r47: $WALL wall on $HOST for ${DURATION}s, 4K PyroWave output $OUTPUT, $RATE rate"
 echo "r47: results in $OUT"
 
 # Converter SDPs from the saved wall; tile 3 is SDI 1, tile 4 Unit B .01.

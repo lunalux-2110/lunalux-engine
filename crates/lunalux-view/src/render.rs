@@ -91,6 +91,12 @@ const BLIT_WGSL: &str = include_str!("blit.wgsl");
 /// loop at all.
 const HIDDEN_PASS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The slowest a half-rate window draws (MV-20), whatever its tiles'
+/// rates: 30 times a second. A wall of 30 fps streams at half rate shows
+/// each tile's picture at 15, but the window itself — its menu, its
+/// cursor, its cards — still answers at 30.
+const SLOWEST_WINDOW_PERIOD: Duration = Duration::from_nanos(33_333_333);
+
 /// What the window thread sends the render thread.
 pub enum ToRender {
     /// One pass of the overlay, already laid out and tessellated.
@@ -200,6 +206,10 @@ pub struct RenderSetup {
     pub display: Arc<Mutex<Vec<StreamDisplay>>>,
     /// The last second's GPU budget (MV-19), for the debug block.
     pub gpu_budget: Arc<Mutex<Option<GpuBudget>>>,
+    /// The wall's switches, for the one of them this thread acts on: the
+    /// rate (MV-20). `None` for a window that is not a wall, which runs at
+    /// full rate.
+    pub chrome: Option<Arc<crate::chrome::ChromeState>>,
     /// How to reach the window thread. Returns `false` once the event loop
     /// has gone away.
     pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
@@ -310,6 +320,7 @@ fn render_thread(
         deadline,
         display,
         gpu_budget,
+        chrome,
         notify,
         walls,
     } = setup;
@@ -331,6 +342,9 @@ fn render_thread(
     };
 
     let mut run_log = crate::runlog::RunLog::new(Instant::now());
+    // When the next pass is due at half rate (MV-20); `None` at full rate,
+    // where vsync paces the loop.
+    let mut next_pass: Option<Instant> = None;
 
     // The window thread has nothing to draw yet; ask before the first
     // pass rather than after it, so the first picture arrives with its
@@ -343,7 +357,13 @@ fn render_thread(
             break;
         }
 
-        state.pass(&sources, &mut views, snapshot.as_mut());
+        let began = Instant::now();
+        // MV-20: the wall's rate, followed every pass — by each tile's
+        // session (which drops the frames in between before placing a
+        // byte of them), its pacers and its counters. A patched-in tile
+        // takes it on the pass it arrives.
+        let stride = chrome.as_ref().map_or(1, |chrome| chrome.frame_stride());
+        state.pass(&sources, &mut views, snapshot.as_mut(), stride);
         publish(&display, &sources, &views);
         // MV-19: once a second, what the GPU spent on this window's passes
         // — to the run log and the debug block.
@@ -384,8 +404,29 @@ fn render_thread(
         // must not count evictions because its consumer stopped listening
         // — but there is no reason to do it at vsync when nothing is
         // visible.
+        let period = state.window_period(stride, &sources);
         if state.no_drawable {
             std::thread::sleep(HIDDEN_PASS_INTERVAL);
+            next_pass = None;
+        } else if let Some(period) = period {
+            // MV-20: at half rate the window draws every other vsync. At
+            // that rate there are drawables to spare, so nothing blocks
+            // and the loop keeps its own time: each pass is due one period
+            // after the last was *due*, not after it began, so the rate
+            // holds at the period's on average whatever a pass costs. A
+            // loop that fell a whole period behind starts counting again
+            // from now rather than running a burst to catch up.
+            let now = Instant::now();
+            let due = match next_pass {
+                Some(due) if due + period > now => due + period,
+                _ => began + period,
+            };
+            next_pass = Some(due);
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        } else {
+            next_pass = None;
         }
     }
 
@@ -401,6 +442,29 @@ fn render_thread(
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
     stopped(counters, &notify, views, state, sources)
+}
+
+/// [`WindowState::window_period`] on plain values: `None` at full rate.
+fn window_period(
+    stride: u32,
+    rates: impl IntoIterator<Item = lunalux_sdp::model::Rational>,
+    outputs: impl IntoIterator<Item = Option<Duration>>,
+) -> Option<Duration> {
+    if stride <= 1 {
+        return None;
+    }
+    let fastest = rates
+        .into_iter()
+        .filter(|rate| rate.num > 0 && rate.den > 0)
+        .map(|rate| Duration::from_secs_f64(f64::from(rate.den) / f64::from(rate.num)))
+        .min()
+        // A wall with nothing on it, or nothing declared: a 60 Hz one.
+        .unwrap_or(Duration::from_nanos(16_666_667));
+    let mut period = (fastest * stride).min(SLOWEST_WINDOW_PERIOD);
+    for output in outputs.into_iter().flatten() {
+        period = period.min(output);
+    }
+    Some(period)
 }
 
 /// For each stream of `fresh`, where the very same stream was in `old`
@@ -1058,6 +1122,7 @@ impl WindowState {
         sources: &RunningSources,
         views: &mut [StreamView],
         mut snapshot: Option<&mut Snapshot>,
+        stride: u32,
     ) {
         let now = Instant::now();
         self.timer.begin_frame();
@@ -1066,6 +1131,10 @@ impl WindowState {
         let sessions: Vec<SessionStatsSnapshot> =
             sources.streams().iter().map(|s| s.stats()).collect();
         for (index, (stream, view)) in sources.streams().iter().zip(views.iter_mut()).enumerate() {
+            if sessions[index].frame_stride.max(1) != stride {
+                stream.set_frame_stride(stride);
+            }
+            view.set_frame_stride(stride);
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
             view.gpu_pacer.update(&sessions[index].rate);
@@ -1146,6 +1215,27 @@ impl WindowState {
             self.egui_renderer.free_texture(&id);
         }
         self.timer.end_frame(&self.gpu.device, &self.gpu.queue);
+    }
+
+    /// How long a pass should take at `stride` (MV-20), or `None` to draw
+    /// at every vsync as ever.
+    ///
+    /// `stride` of the fastest tile's frame period — so the window draws
+    /// as often as a kept frame arrives — but never slower than
+    /// [`SLOWEST_WINDOW_PERIOD`], and never slower than an output that
+    /// sends faster: an output's own fps wins, and it is composed on a
+    /// pass.
+    fn window_period(&self, stride: u32, sources: &RunningSources) -> Option<Duration> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let outputs: Vec<Option<Duration>> =
+            self.resends.iter().map(Resend::frame_period).collect();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let outputs: Vec<Option<Duration>> = Vec::new();
+        window_period(
+            stride,
+            sources.streams().iter().map(|stream| stream.frame_rate()),
+            outputs,
+        )
     }
 
     /// Compose each wall into its re-send's next frame, if there is one.
@@ -1901,6 +1991,44 @@ mod tests {
     /// MV-16: a tile follows its own stream through a patch — kept where
     /// the patch kept it, moved where it moved, new where it is new — by
     /// identity, so two tiles showing one source each keep their own.
+    /// MV-20: a half-rate window draws at half its fastest tile's rate,
+    /// never slower than 30 a second, and never slower than an output.
+    #[test]
+    fn a_half_rate_window_draws_half_as_often_but_never_slower_than_an_output() {
+        use lunalux_sdp::model::Rational;
+        let ms = |d: Option<Duration>| d.map(|d| (d.as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+        let sixty = Rational::new(60, 1);
+        let ntsc = Rational::new(60000, 1001);
+        let thirty = Rational::new(30, 1);
+        let none: [Option<Duration>; 0] = [];
+
+        assert_eq!(
+            window_period(1, [sixty], none),
+            None,
+            "full rate draws at vsync"
+        );
+        assert_eq!(ms(window_period(2, [sixty, thirty], none)), Some(33.3));
+        assert_eq!(ms(window_period(2, [ntsc], none)), Some(33.3));
+        assert_eq!(
+            ms(window_period(2, [thirty], none)),
+            Some(33.3),
+            "15 fps tiles still get a 30 Hz window"
+        );
+        assert_eq!(
+            ms(window_period(2, [], none)),
+            Some(33.3),
+            "an empty wall is a 60 Hz one"
+        );
+        let sixty_out = Some(Duration::from_secs(1) / 60);
+        assert_eq!(
+            ms(window_period(2, [sixty], [None, sixty_out])),
+            Some(16.7),
+            "an output set to 60 fps wins"
+        );
+        let thirty_out = Some(Duration::from_secs(1) / 30);
+        assert_eq!(ms(window_period(2, [sixty], [thirty_out])), Some(33.3));
+    }
+
     #[test]
     fn a_tile_follows_its_own_stream_through_a_patch() {
         let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));

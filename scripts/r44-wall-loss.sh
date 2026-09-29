@@ -5,6 +5,7 @@
 #   bash scripts/r44-wall-loss.sh                  # 45 s, the agent-run cap
 #   bash scripts/r44-wall-loss.sh --duration 300   # the owner's 5 minutes
 #   bash scripts/r44-wall-loss.sh --no-resend      # the four tiles alone
+#   bash scripts/r44-wall-loss.sh --rate half      # MV-20: every other frame
 #   bash scripts/r44-wall-loss.sh --analyze DIR    # the table again, from a run's folder
 #
 # The wall is the one from the 2026-09-27 bench day: wall 1's saved routes
@@ -31,6 +32,12 @@
 # The wall opens a window on this Mac's screen and is not advertised on
 # NMOS (--no-nmos): the saved wall and its routes are not touched.
 # Evidence goes to fixtures/validation/r44-<stamp>/.
+#
+# `--rate half` (MV-20) runs the wall at half rate: each tile keeps one
+# frame in two and drops the rest before placement, and the output sends
+# 30 fps unless `--resend-fps` says otherwise. Loss is still counted on
+# every packet, so the table's percentages are of everything that
+# arrived — placed, skipped and lost — at either rate.
 set -u
 
 DURATION=45
@@ -43,7 +50,9 @@ OUT=""
 ANALYZE=""
 CODEC_DIR=""
 RESEND_SIZE=3840x2160
-RESEND_FPS=60
+# Empty: the output follows the wall's rate (60, or 30 at half rate).
+RESEND_FPS=""
+RATE=full
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -57,6 +66,7 @@ while [ $# -gt 0 ]; do
         --codec-dir) CODEC_DIR="$2"; shift 2 ;;
         --resend-size) RESEND_SIZE="$2"; shift 2 ;;
         --resend-fps) RESEND_FPS="$2"; shift 2 ;;
+        --rate) RATE="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -80,13 +90,18 @@ for line in wall.splitlines():
 tile = re.compile(r"\[(.+?)\] .*?(\d+) packets placed, (\d+) lost in (\d+) events; "
                   r"rx (\d+) packets, (\d+) drops, (\d+) kernel-tap drops")
 summary = tile.findall(wall)
+# MV-20: at half rate a tile skips every other frame's packets before
+# placing them; they arrived, so they count in what was sent.
+skipped = {label: int(n) for label, n in re.findall(
+    r"\[(.+?)\] half rate: \d+ frames \((\d+) packets\) skipped", wall)}
 if not summary:
     print("no per-tile summary in wall.txt — see it for why")
 for label, placed, lost, events, rx, drops, ktap in summary:
-    placed, lost, ktap = int(placed), int(lost), int(ktap)
+    placed, lost, ktap = int(placed) + skipped.get(label, 0), int(lost), int(ktap)
     pct = 100 * lost / max(placed + lost, 1)
     print(f"{label[:40]:40} lost {lost:>9} of {placed + lost:>10} ({pct:6.2f}%)  "
-          f"kernel-tap drops {ktap:>9}")
+          f"kernel-tap drops {ktap:>9}"
+          + (f"  ({skipped[label]:,} skipped for half rate)" if label in skipped else ""))
 # Loss over time, per 30 s: the bench-day complaint was "fine for 30-45 s,
 # then progressively worse", which a whole-run total hides.
 import collections, json, os
@@ -101,7 +116,8 @@ for name, rows in ticks.items():
     buckets = collections.defaultdict(lambda: [0, 0, 0])
     prev = (0, 0, 0)
     for r in rows:
-        cur = (r["packets_lost"], r["packets_placed"], r["rx"]["drops_bpf_kernel"])
+        cur = (r["packets_lost"], r["packets_placed"] + r.get("packets_skipped_rate", 0),
+               r["rx"]["drops_bpf_kernel"])
         b = buckets[int(r["uptime_ms"] / 30000)]
         for i in range(3):
             b[i] += cur[i] - prev[i]
@@ -121,7 +137,8 @@ def ipkts(path):
 # The wall's closing summary covers the whole run; the last per-second
 # tick can stop seconds short of it, which hides the deficit (R-47).
 if summary:
-    expected = sum(int(placed) + int(lost) for _, placed, lost, *_ in summary)
+    expected = sum(int(placed) + int(lost) + skipped.get(label, 0)
+                   for label, placed, lost, *_ in summary)
     delivered = sum(int(rx) for *_, rx, _, _ in summary)
 seen = ipkts(f"{out}/netstat-after.txt") - ipkts(f"{out}/netstat-before.txt")
 print(f"\ninterface counted {seen:,} packets in; the tiles' sequence numbers say "
@@ -260,8 +277,8 @@ fi
     echo "build $(cat "$BIN/../VERSION" 2>/dev/null || echo unknown)"
     sysctl debug.bpf_maxbufsize debug.bpf_bufsize_cap
     sysctl hw.model machdep.cpu.brand_string
-    echo "duration ${DURATION}s resend ${RESEND:-off} iface $IFACE"
-    [ -z "$RESEND" ] || echo "resend $RESEND_SIZE at $RESEND_FPS fps, codec from ${CODEC_DIR:-$SUPPORT/codecs}"
+    echo "duration ${DURATION}s resend ${RESEND:-off} iface $IFACE rate $RATE"
+    [ -z "$RESEND" ] || echo "resend $RESEND_SIZE at ${RESEND_FPS:-auto} fps, codec from ${CODEC_DIR:-$SUPPORT/codecs}"
 } >"$OUT/machine.txt"
 cat "$OUT/machine.txt"
 
@@ -329,10 +346,12 @@ skywalkctl interface >"$OUT/skywalk-before.txt" 2>/dev/null
 
 WALL=("$BIN/lunalux-multiview" --layout 2x2 --iface "$IFACE" --no-nmos --stats on
       --duration "$DURATION" --log "$OUT/wall.jsonl")
+[ "$RATE" = full ] || WALL+=(--rate "$RATE")
 for tile in 1 2 3 4; do WALL+=(--sdp "$OUT/tile$tile.sdp"); done
 if [ -n "$RESEND" ]; then
     WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "${CODEC_DIR:-$SUPPORT/codecs}"
-           --resend-size "$RESEND_SIZE" --resend-fps "$RESEND_FPS" --resend-dest 239.20.2.9:20000)
+           --resend-size "$RESEND_SIZE" --resend-dest 239.20.2.9:20000)
+    [ -z "$RESEND_FPS" ] || WALL+=(--resend-fps "$RESEND_FPS")
 fi
 echo "wall_start_unix $(date +%s)" >>"$OUT/machine.txt"
 echo "r44: wall for ${DURATION}s…"

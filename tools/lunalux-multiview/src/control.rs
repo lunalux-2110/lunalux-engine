@@ -53,7 +53,7 @@ use lunalux_view::resend::WallSink;
 
 use crate::resend::{ReSendOptions, Resend};
 use crate::resend20::{ReSend20, ReSend20Options};
-use crate::saved::{Unknown, WallLock, WallSettings, WallStore};
+use crate::saved::{Rate, Unknown, WallLock, WallSettings, WallStore};
 use crate::tiles;
 
 /// How often the control thread looks at the window's switches when
@@ -456,6 +456,13 @@ impl Controller {
                 });
                 self.apply(&json!({ id: { "enabled": on } }))
             }
+            "rate" => {
+                let next = match self.settings.rate {
+                    Rate::Full => Rate::Half,
+                    Rate::Half => Rate::Full,
+                };
+                self.apply(&json!({ "rate": next.as_str() }))
+            }
             "page" => {
                 self.open_page();
                 Ok(())
@@ -504,7 +511,11 @@ impl Controller {
                     // and drew it as a box (MV-17's snapshot).
                     _ => Some(format!(
                         "{}x{} {} to {}:{}",
-                        output.width, output.height, output.fps, output.group, output.port
+                        output.width,
+                        output.height,
+                        output.fps_at(self.settings.rate),
+                        output.group,
+                        output.port
                     )),
                 };
                 (MenuKind::Toggle(running), detail)
@@ -516,6 +527,14 @@ impl Controller {
                 kind,
             });
         }
+        // MV-20: the owner's "performance mode", beside the outputs it
+        // also slows.
+        items.push(MenuItem {
+            id: "rate".to_string(),
+            label: "Half rate".to_string(),
+            detail: Some(rate_detail(self.settings.rate).to_string()),
+            kind: MenuKind::Toggle(self.settings.rate == Rate::Half),
+        });
         if let Some(port) = self.page_port {
             items.push(MenuItem {
                 id: "page".to_string(),
@@ -586,15 +605,25 @@ impl Controller {
         // Outputs first: the one side effect that fails for reasons of the
         // world rather than of the request. One that will not start puts
         // back every output this change had already moved, as it was.
+        //
+        // MV-20: a new rate moves every running output left on "auto" — it
+        // sends at the rate's fps, and a stream's rate is in its SDP, so
+        // it starts again at the new one. An output with its own fps is
+        // not touched: its setting wins.
         let before = self.settings.clone();
+        let rate_changed = changed.iter().any(|f| f == "rate");
+        self.settings.rate = next.rate;
         let mut moved: Vec<Which> = Vec::new();
         for which in [Which::Resend, Which::Resend20] {
-            if !changed.iter().any(|f| f == which.field()) {
+            let output = next_output(&next, which);
+            let follows_rate = rate_changed && output.enabled && output.fps.is_none();
+            if !changed.iter().any(|f| f == which.field()) && !follows_rate {
                 continue;
             }
             *self.output_mut(which) = next_output(&next, which).clone();
             moved.push(which);
             if let Err(problem) = self.restart_output(which) {
+                self.settings.rate = before.rate;
                 for back in moved {
                     *self.output_mut(back) = next_output(&before, back).clone();
                     if let Err(again) = self.restart_output(back) {
@@ -618,6 +647,9 @@ impl Controller {
         }
         if changed.iter().any(|f| f == "stats") {
             self.chrome.set_stats(self.settings.stats);
+        }
+        if rate_changed {
+            self.chrome.set_half_rate(self.settings.rate == Rate::Half);
         }
         // The window's own report of these comes back through the
         // chrome; it is the page's change, already applied here, so it is
@@ -856,7 +888,7 @@ impl Controller {
                     interface,
                     width: output.width,
                     height: output.height,
-                    fps: output.fps,
+                    fps: output.fps_at(self.settings.rate),
                     bpp_x1000: (output.bpp * 1000.0).round() as u32,
                     codec_dir: self.context.codec_dir.clone(),
                     codec: output.codec.clone(),
@@ -876,7 +908,7 @@ impl Controller {
                     interface,
                     width: output.width,
                     height: output.height,
-                    fps: output.fps,
+                    fps: output.fps_at(self.settings.rate),
                     key: format!("{prefix}{}", self.context.resend20_key),
                     label: output.label.clone(),
                     no_nmos: self.context.no_resend20_nmos,
@@ -1042,6 +1074,14 @@ impl Controller {
             },
             "sdp": self.running(which).then(|| format!("api/v1/wall/sdp/{}", which.field())),
         })
+    }
+}
+
+/// What the menu says under *Half rate* (MV-20).
+fn rate_detail(rate: Rate) -> &'static str {
+    match rate {
+        Rate::Full => "Every frame of every tile.",
+        Rate::Half => "Every other frame. Cooler.",
     }
 }
 

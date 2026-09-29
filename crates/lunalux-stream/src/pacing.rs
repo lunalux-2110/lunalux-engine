@@ -145,6 +145,9 @@ pub struct DisplayPacer<T = VideoFrame> {
     /// schedule — not the queue's contents — decides when it appears.
     pending: Option<T>,
     shown_anything: bool,
+    /// The session keeps one frame in this many (MV-20), so a frame is due
+    /// this many source periods after the last.
+    stride: u32,
     stats: PacingStats,
 }
 
@@ -161,8 +164,17 @@ impl<T> DisplayPacer<T> {
             next_due: None,
             pending: None,
             shown_anything: false,
+            stride: 1,
             stats: PacingStats::default(),
         }
+    }
+
+    /// The session keeps one frame in `stride` (MV-20): pace a frame every
+    /// `stride` source periods. Without this a half-rate stream would read
+    /// as a late frame every other refresh, and the schedule would fall
+    /// behind the arrivals until it stopped smoothing anything.
+    pub fn set_frame_stride(&mut self, stride: u32) {
+        self.stride = stride.max(1);
     }
 
     /// Take the session's current rate estimate. Cheap enough to call
@@ -178,7 +190,9 @@ impl<T> DisplayPacer<T> {
     /// one when there is one, the declared one until then, and `None` for
     /// a stream where neither is known.
     pub fn period_ns(&self) -> Option<u64> {
-        self.measured_period_ns.or(self.nominal_period_ns)
+        self.measured_period_ns
+            .or(self.nominal_period_ns)
+            .map(|period| period * u64::from(self.stride))
     }
 
     /// What has been shown, repeated and skipped.
@@ -400,6 +414,30 @@ mod tests {
                 self.now_ns += self.display_period_ns;
             }
         }
+    }
+
+    /// MV-20: a session keeping one frame in two hands over a frame every
+    /// two source periods, while the estimate still measures the stream's
+    /// own period. Told the stride, the pacer shows every frame it is
+    /// given on a smooth two-period cadence: nothing skipped, the schedule
+    /// never thrown away.
+    #[test]
+    fn a_half_rate_stream_is_paced_every_second_period() {
+        let period = 16_666_667;
+        let mut bench = Bench::new(60, 2 * period, period);
+        bench.pacer.update(&locked(period as u64));
+        bench.pacer.set_frame_stride(2);
+        bench.run(600);
+
+        let stats = bench.pacer.stats();
+        assert_eq!(stats.frames_skipped_pacing, 0, "{stats:?}");
+        assert_eq!(stats.schedule_resyncs, 0, "{stats:?}");
+        assert_eq!(bench.sender.evictions, 0);
+        assert!(
+            stats.frames_shown.abs_diff(300) <= 2,
+            "one new frame every second refresh: {stats:?}"
+        );
+        assert_eq!(bench.pacer.period_ns(), Some(2 * period as u64));
     }
 
     /// A sender and a display in exact agreement: every refresh shows a

@@ -169,14 +169,20 @@ struct Replay {
     /// reports whatever the test wants a source to have reported, which
     /// is the seam the session's mirroring is proved at.
     rx: RxStatsSnapshot,
+    /// Nothing is handed over until this is set, so a test can configure
+    /// the session (MV-20's stride) before its first packet.
+    open: Arc<AtomicBool>,
 }
 
 impl PacketSource for Replay {
     fn try_recv(&mut self) -> Option<RxPacket> {
+        if !self.open.load(Ordering::Acquire) {
+            return None;
+        }
         self.packets.pop_front()
     }
     fn is_running(&self) -> bool {
-        !self.packets.is_empty()
+        !self.open.load(Ordering::Acquire) || !self.packets.is_empty()
     }
     fn stats_snapshot(&self) -> RxStatsSnapshot {
         self.rx
@@ -192,12 +198,32 @@ fn replay(plugin: &CodecPlugin, sdp: &str, datagrams: &[Vec<u8>]) -> CodedSessio
     replay_with_source_stats(plugin, sdp, datagrams, RxStatsSnapshot::default())
 }
 
+/// The same, keeping one frame in `stride` from the first packet (MV-20).
+fn replay_at_stride(
+    plugin: &CodecPlugin,
+    sdp: &str,
+    datagrams: &[Vec<u8>],
+    stride: u32,
+) -> CodedSessionStatsSnapshot {
+    replay_inner(plugin, sdp, datagrams, RxStatsSnapshot::default(), stride)
+}
+
 /// The same, with the packet source reporting counters of its own.
 fn replay_with_source_stats(
     plugin: &CodecPlugin,
     sdp: &str,
     datagrams: &[Vec<u8>],
     rx: RxStatsSnapshot,
+) -> CodedSessionStatsSnapshot {
+    replay_inner(plugin, sdp, datagrams, rx, 1)
+}
+
+fn replay_inner(
+    plugin: &CodecPlugin,
+    sdp: &str,
+    datagrams: &[Vec<u8>],
+    rx: RxStatsSnapshot,
+    stride: u32,
 ) -> CodedSessionStatsSnapshot {
     let parsed = lunalux_sdp::parse(sdp).expect("the sender's SDP parses");
     let mut config =
@@ -222,9 +248,17 @@ fn replay_with_source_stats(
 
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
+    let open = Arc::new(AtomicBool::new(false));
+    let source = Replay {
+        packets,
+        rx,
+        open: Arc::clone(&open),
+    };
     let receiver = engine
-        .add_coded_receiver_with_source(config, Replay { packets, rx }, FlowId(0), plugin)
+        .add_coded_receiver_with_source(config, source, FlowId(0), plugin)
         .expect("a compressed session starts");
+    receiver.set_frame_stride(stride);
+    open.store(true, Ordering::Release);
     let stats = receiver.stats_handle();
     let queue = receiver.into_frames();
 
@@ -712,4 +746,68 @@ fn a_tile_recovers_from_a_stall_left_by_an_interloper_that_stopped() {
         "frames must resume once the stall is forced open, not stay wedged at the one frame \
          before the interloper: {recovered:?}"
     );
+}
+
+/// **MV-20: half rate on a compressed stream.** Every other frame is
+/// never decoded — its payloads reach neither the unit assembler nor the
+/// decoder — and nothing about the stream reads as a fault. A hole in a
+/// skipped frame is still counted lost, and costs no unit and no damage:
+/// nothing was going to be decoded from it.
+#[test]
+fn half_rate_decodes_every_other_frame_and_still_counts_every_loss() {
+    let (_dir, plugin) = codec();
+    let (sdp, datagrams) = capture(&plugin);
+    let first_end = first_frame_end(&datagrams);
+
+    let whole = replay(&plugin, &sdp, &datagrams);
+    let half = replay_at_stride(&plugin, &sdp, &datagrams, 2);
+    assert_eq!(half.frame_stride, 2);
+    assert!(half.frames_skipped_rate > 0, "{half:?}");
+    assert_eq!(
+        half.frames_delivered + half.frames_skipped_rate,
+        whole.frames_delivered,
+        "every frame was either decoded or skipped on purpose: {half:?} against {whole:?}"
+    );
+    assert!(
+        half.frames_delivered.abs_diff(half.frames_skipped_rate) <= 1,
+        "one in two: {half:?}"
+    );
+    assert_eq!(
+        half.packets_placed + half.packets_skipped_rate,
+        whole.packets_placed,
+        "a skipped frame's packets are counted, not placed: {half:?}"
+    );
+    assert!(
+        half.units_decoded < whole.units_decoded,
+        "the decoder never hears of a skipped frame: {half:?} against {whole:?}"
+    );
+    assert!(
+        !half.has_unexplained_drops(),
+        "skipping is not a fault: {half:?}"
+    );
+
+    // A hole in the second frame, which half rate skips.
+    let second_end = first_end
+        + 1
+        + datagrams[first_end + 1..]
+            .iter()
+            .position(|d| st2110_core::rtp::parse(d).is_ok_and(|p| p.header.marker))
+            .expect("a second whole frame");
+    let hole = (first_end + 1 + second_end) / 2;
+    let mut holed = datagrams.clone();
+    holed.remove(hole);
+    let lossy = replay_at_stride(&plugin, &sdp, &holed, 2);
+    assert_eq!(
+        lossy.packets_lost, 1,
+        "loss in a skipped frame is still loss: {lossy:?}"
+    );
+    assert_eq!(
+        lossy.units_lost, 0,
+        "no unit of it was assembled: {lossy:?}"
+    );
+    assert_eq!(
+        lossy.frames_damaged, 0,
+        "nothing shown was damaged: {lossy:?}"
+    );
+    assert_eq!(lossy.frames_delivered, half.frames_delivered, "{lossy:?}");
 }

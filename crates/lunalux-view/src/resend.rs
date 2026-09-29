@@ -410,6 +410,13 @@ impl Resend {
         self.sink.labels()
     }
 
+    /// How often the output sends a frame, when it says
+    /// ([`WallSink::frame_period`]): a half-rate window (MV-20) never
+    /// draws less often than this.
+    pub(crate) fn frame_period(&self) -> Option<Duration> {
+        self.sink.frame_period()
+    }
+
     /// Counters as of now.
     pub fn stats(&self) -> ComposeStats {
         self.stats

@@ -97,6 +97,12 @@
       <label class="check"><input type="checkbox" id="fullscreen"> Fullscreen</label>
       <label class="check"><input type="checkbox" id="open_at_login"> Open at login</label>
     </div>
+    <div class="row">
+      <span class="dim">Rate</span>
+      <label class="check"><input type="radio" name="rate" value="full" id="rate-full"> Full</label>
+      <label class="check"><input type="radio" name="rate" value="half" id="rate-half"> Half</label>
+      <span class="small dim" id="rate-note"></span>
+    </div>
     <div class="problem" id="wall-problem"></div>
     <div class="note small dim" id="wall-note"></div>
   </details>
@@ -136,7 +142,7 @@
       <label>Size</label>
       <div><select data-field="size-pick" data-form="resend"></select>
            <input type="text" class="mid" data-field="size" data-form="resend" placeholder="WIDTHxHEIGHT">
-           at <input type="number" class="short" data-field="fps" data-form="resend"> fps</div>
+           at <input type="number" class="short" data-field="fps" data-form="resend" min="1" max="240"> fps</div>
       <label>Codec</label>
       <div><select data-field="codec" data-form="resend"></select>
            at <input type="number" step="0.1" class="short" data-field="bpp" data-form="resend"> bits a pixel</div>
@@ -164,7 +170,7 @@
       <label>Size</label>
       <div><select data-field="size-pick" data-form="resend20"></select>
            <input type="text" class="mid" data-field="size" data-form="resend20" placeholder="WIDTHxHEIGHT">
-           at <input type="number" class="short" data-field="fps" data-form="resend20"> fps</div>
+           at <input type="number" class="short" data-field="fps" data-form="resend20" min="1" max="240"> fps</div>
       <label>Interface</label>
       <div><select data-field="interface" data-form="resend20"></select></div>
       <label>NMOS name</label>
@@ -280,6 +286,7 @@ function render(next) {
     .map((k) => k === "resend" ? "compressed output on" : "uncompressed output on");
   $("status").textContent =
     `${wall.tiles.length} tiles · ${showing} showing a picture` +
+    (w.rate === "half" ? " · half rate" : "") +
     (outs.length ? ` · ${outs.join(" · ")}` : "") +
     (wall.window.open ? "" : " · window opening");
 
@@ -290,6 +297,11 @@ function render(next) {
   $("umd-address").checked = w.umd.address;
   $("umd-name").disabled = $("umd-address").disabled = !w.labels;
   $("stats").checked = w.stats;
+  // MV-20: said once, here; a tile's debug block says it for that tile.
+  $(`rate-${w.rate}`).checked = true;
+  $("rate-note").textContent = w.rate === "half"
+    ? "Every other frame of each tile. Outputs on auto send 30 fps."
+    : "Every frame. Half is cooler on a fanless Mac.";
   $("fullscreen").checked = wall.window.fullscreen;
   $("open_at_login").checked = w.open_at_login;
   $("open_at_login").disabled = !wall.saved;
@@ -342,7 +354,8 @@ function render(next) {
 }
 
 function renderOutput(key) {
-  const o = wall.wall[key];
+  const w = wall.wall;
+  const o = w[key];
   const s = wall.outputs[key];
   const available = wall.choices.outputs_available;
   const dot = { sending: "on", "stopped by a controller": "held", failed: "fail", off: "off" }[s.state] || "off";
@@ -369,7 +382,10 @@ function renderOutput(key) {
   const sizes = wall.choices.sizes.map((z) => [z, z]);
   options(get("size-pick"), sizes, sizes.some(([z]) => z === o.size) ? o.size : "", [["", "Other…"]]);
   get("size").value = o.size;
-  get("fps").value = o.fps;
+  // An empty fps follows the wall's rate (MV-20); the placeholder says
+  // what that is now.
+  get("fps").value = o.fps === "auto" ? "" : o.fps;
+  get("fps").placeholder = `auto · ${w.rate === "half" ? 30 : 60}`;
   if (key === "resend") {
     const codecs = wall.choices.codecs.map((c) => [c, c]);
     options(get("codec"), codecs, o.codec);
@@ -387,7 +403,7 @@ function outputPatch(key) {
     group: get("group").value.trim(),
     port: Number(get("port").value),
     size: get("size").value.trim(),
-    fps: Number(get("fps").value),
+    fps: get("fps").value.trim() === "" ? "auto" : Number(get("fps").value),
     interface: get("interface").value || null,
     label: get("label").value.trim(),
     labels: get("labels").checked,
@@ -402,6 +418,9 @@ function outputPatch(key) {
 // Switches apply the moment they are clicked.
 for (const id of ["labels", "stats", "fullscreen", "open_at_login"]) {
   $(id).addEventListener("change", (e) => change({ [id]: e.target.checked }, "wall-problem"));
+}
+for (const rate of ["full", "half"]) {
+  $(`rate-${rate}`).addEventListener("change", () => change({ rate }, "wall-problem"));
 }
 for (const line of ["name", "address"]) {
   $(`umd-${line}`).addEventListener("change", (e) => change({ umd: { [line]: e.target.checked } }, "wall-problem"));

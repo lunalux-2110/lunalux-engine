@@ -396,6 +396,16 @@ impl RunningSource {
         }
     }
 
+    /// Keep one frame in `stride` (MV-20): 2 is a wall's half rate, 1
+    /// every frame. The session drops the others before placement or
+    /// decode, from its next frame on, with no restart.
+    pub fn set_frame_stride(&self, stride: u32) {
+        match &self.feed {
+            Feed::Raw(receiver) => receiver.set_frame_stride(stride),
+            Feed::Coded(receiver) => receiver.set_frame_stride(stride),
+        }
+    }
+
     /// The rate the stream's description declared.
     pub fn frame_rate(&self) -> Rational {
         self.frame_rate
@@ -977,6 +987,11 @@ fn mapped_coded_stats(coded: &lunalux_stream::CodedSessionStatsSnapshot) -> Sess
         frames_damaged: coded.frames_damaged,
         frames_dropped_consumer: coded.frames_dropped_consumer,
         frames_dropped_no_buffer: coded.frames_dropped_no_buffer,
+        // MV-20: the same fact on both paths, so a tile's half rate reads
+        // the same whatever its stream is.
+        frames_skipped_rate: coded.frames_skipped_rate,
+        packets_skipped_rate: coded.packets_skipped_rate,
+        frame_stride: coded.frame_stride,
         // The two lifecycle artifacts share a name across the paths
         // because they are the same fact (C-07), so a tile's health check
         // reads them here exactly as it does for a raw neighbour. The

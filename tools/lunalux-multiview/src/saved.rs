@@ -51,7 +51,50 @@ use serde_json::{json, Map, Value};
 /// The shape this build writes. A file from a later build that says a
 /// higher number is still read, field by field, with what this build does
 /// not know ignored.
-pub const SCHEMA: u64 = 1;
+///
+/// 2 (MV-20): the wall has a `rate`, and an output's `fps` may be `"auto"`
+/// — follow the rate. A schema-1 file wrote every output's fps as a number,
+/// and 60 was the only default there was, so a schema-1 `60` is read as
+/// `"auto"`: nobody chose it, and half rate should halve it.
+pub const SCHEMA: u64 = 2;
+
+/// The wall's rate (MV-20): the owner's "performance mode". Every tile
+/// processes one frame in [`Rate::stride`] of its stream; the rest are
+/// dropped before placement or decode, which is where a fanless Mac's heat
+/// comes from. The network still carries every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rate {
+    #[default]
+    Full,
+    Half,
+}
+
+impl Rate {
+    /// As the file, the API and the page say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Rate::Full => "full",
+            Rate::Half => "half",
+        }
+    }
+
+    /// One frame kept in this many.
+    pub fn stride(self) -> u32 {
+        match self {
+            Rate::Full => 1,
+            Rate::Half => 2,
+        }
+    }
+
+    /// What an output left on `"auto"` sends at: 60, or 30 at half rate.
+    pub fn output_fps(self) -> u32 {
+        AUTO_FPS / self.stride()
+    }
+}
+
+/// An output's fps at full rate when nobody chose one — the default every
+/// wall had before MV-20.
+const AUTO_FPS: u32 = 60;
 
 /// The first wall's settings page port. The machine's own ports are 7810
 /// (Bench) and 7811 (its NMOS node); walls count up from here, one each,
@@ -85,7 +128,9 @@ pub struct Output {
     pub port: u16,
     pub width: u32,
     pub height: u32,
-    pub fps: u32,
+    /// Frames a second, or `None` to follow the wall's rate (MV-20):
+    /// [`Rate::output_fps`]. A number chosen here wins over the rate.
+    pub fps: Option<u32>,
     /// Which codec compresses it. Meaningless for the uncompressed output.
     pub codec: String,
     /// Target bits per pixel. Meaningless for the uncompressed output.
@@ -97,6 +142,13 @@ pub struct Output {
     /// Whether the tiles' names are burnt into it — when the wall's own
     /// labels are on. Off is for a downstream that burns in its own.
     pub labels: bool,
+}
+
+impl Output {
+    /// What this output sends at, on a wall running at `rate`.
+    pub fn fps_at(&self, rate: Rate) -> u32 {
+        self.fps.unwrap_or_else(|| rate.output_fps())
+    }
 }
 
 /// Everything a wall is, as it is saved and served.
@@ -116,6 +168,8 @@ pub struct WallSettings {
     /// page's per-line switches (MV-18), `"umd": {"name", "address"}`.
     pub umd: UmdLines,
     pub stats: bool,
+    /// Full, or half: every other frame of every tile (MV-20).
+    pub rate: Rate,
     pub fullscreen: bool,
     pub open_at_login: bool,
     /// The interface the tiles are received on; `None` is the machine's.
@@ -143,6 +197,7 @@ impl WallSettings {
             labels: true,
             umd: UmdLines::ALL,
             stats: false,
+            rate: Rate::Full,
             fullscreen: false,
             open_at_login: false,
             interface: None,
@@ -156,7 +211,7 @@ impl WallSettings {
                 port: 20000,
                 width: 1920,
                 height: 1080,
-                fps: 60,
+                fps: None,
                 codec: "pyrowave".to_string(),
                 bpp: 4.0,
                 interface: None,
@@ -169,7 +224,7 @@ impl WallSettings {
                 port: 20002,
                 width: 1920,
                 height: 1080,
-                fps: 60,
+                fps: None,
                 codec: String::new(),
                 bpp: 0.0,
                 interface: None,
@@ -212,6 +267,7 @@ impl WallSettings {
             "labels": self.labels,
             "umd": { "name": self.umd.name, "address": self.umd.address },
             "stats": self.stats,
+            "rate": self.rate.as_str(),
             "fullscreen": self.fullscreen,
             "open_at_login": self.open_at_login,
             "interface": self.interface,
@@ -229,6 +285,15 @@ impl WallSettings {
     pub fn from_json(id: &str, value: &Value) -> Result<Self, String> {
         let mut wall = Self::new(Some(id));
         wall.apply(value, Unknown::Ignore)?;
+        // Schema 1 wrote the only default there was as a number (see
+        // [`SCHEMA`]); read it as what it was — nobody's choice.
+        if value.get("schema").and_then(Value::as_u64).unwrap_or(1) < 2 {
+            for output in [&mut wall.resend, &mut wall.resend20] {
+                if output.fps == Some(AUTO_FPS) {
+                    output.fps = None;
+                }
+            }
+        }
         Ok(wall)
     }
 
@@ -252,6 +317,7 @@ impl WallSettings {
                 "labels" => next.labels = boolean(value, "labels")?,
                 "umd" => apply_umd(&mut next.umd, value, unknown)?,
                 "stats" => next.stats = boolean(value, "stats")?,
+                "rate" => next.rate = rate(value)?,
                 "fullscreen" => next.fullscreen = boolean(value, "fullscreen")?,
                 "open_at_login" => next.open_at_login = boolean(value, "open_at_login")?,
                 "interface" => next.interface = optional_text(value, "interface")?,
@@ -295,13 +361,14 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 13] = [
+const FIELDS: [&str; 14] = [
     "name",
     "layout",
     "tile_names",
     "labels",
     "umd",
     "stats",
+    "rate",
     "fullscreen",
     "open_at_login",
     "interface",
@@ -327,7 +394,10 @@ fn output_json(output: &Output, coded: bool) -> Value {
         "size".into(),
         json!(format!("{}x{}", output.width, output.height)),
     );
-    map.insert("fps".into(), json!(output.fps));
+    map.insert(
+        "fps".into(),
+        output.fps.map_or_else(|| json!("auto"), |fps| json!(fps)),
+    );
     if coded {
         map.insert("codec".into(), json!(output.codec));
         map.insert("bpp".into(), json!(output.bpp));
@@ -355,7 +425,7 @@ fn apply_output(
             "group" => output.group = group(value, &field)?,
             "port" => output.port = port(value, &field)?,
             "size" => (output.width, output.height) = size(value, &field)?,
-            "fps" => output.fps = fps(value, &field)?,
+            "fps" => output.fps = output_fps(value, &field)?,
             "codec" if coded => output.codec = name(value, &field)?,
             "bpp" if coded => output.bpp = bpp(value, &field)?,
             "interface" => output.interface = optional_text(value, &field)?,
@@ -516,10 +586,28 @@ fn size(value: &Value, field: &str) -> Result<(u32, u32), String> {
     parse_size(text).map_err(|e| format!("`{field}`: {e}"))
 }
 
-fn fps(value: &Value, field: &str) -> Result<u32, String> {
+/// A number of frames a second, or `"auto"` (or `null`, or `""`) to
+/// follow the wall's rate (MV-20).
+fn output_fps(value: &Value, field: &str) -> Result<Option<u32>, String> {
+    match value {
+        Value::Null => return Ok(None),
+        Value::String(text) if text.trim().is_empty() || text.trim() == "auto" => return Ok(None),
+        _ => {}
+    }
     match value.as_u64() {
-        Some(fps @ 1..=240) => Ok(fps as u32),
-        _ => Err(format!("`{field}` is whole frames a second, 1 to 240")),
+        Some(fps @ 1..=240) => Ok(Some(fps as u32)),
+        _ => Err(format!(
+            "`{field}` is whole frames a second, 1 to 240, or \"auto\" to follow the wall's \
+             rate"
+        )),
+    }
+}
+
+fn rate(value: &Value) -> Result<Rate, String> {
+    match value.as_str().map(str::trim) {
+        Some("full") => Ok(Rate::Full),
+        Some("half") => Ok(Rate::Half),
+        _ => Err("`rate` is \"full\" or \"half\"".to_string()),
     }
 }
 
@@ -715,6 +803,68 @@ mod tests {
                 .unwrap_or(0)
         ));
         WallStore::beside(&dir.join("config.toml"))
+    }
+
+    /// MV-20: a wall's rate is saved with it, and an output left on
+    /// "auto" follows it — 60, or 30 at half rate — while an output's own
+    /// fps wins.
+    #[test]
+    fn half_rate_is_saved_and_halves_the_outputs_left_on_auto() {
+        let store = scratch("mv20-rate");
+        let mut wall = WallSettings::new(Some("1"));
+        assert_eq!(wall.rate, Rate::Full);
+        assert_eq!(
+            wall.resend.fps, None,
+            "a new wall's outputs follow the rate"
+        );
+        assert_eq!(wall.resend.fps_at(wall.rate), 60);
+
+        let changed = wall
+            .apply(
+                &json!({ "rate": "half", "resend20": { "fps": 50 } }),
+                Unknown::Refuse,
+            )
+            .expect("a rate and an fps");
+        assert_eq!(changed, vec!["rate".to_string(), "resend20".to_string()]);
+        assert_eq!(wall.resend.fps_at(wall.rate), 30, "auto halves");
+        assert_eq!(wall.resend20.fps_at(wall.rate), 50, "a chosen fps wins");
+
+        store.save(&wall).expect("saves");
+        let back = store.load("1").expect("reads").expect("is there");
+        assert_eq!(back, wall);
+        assert_eq!(back.to_json()["rate"], json!("half"));
+        assert_eq!(back.to_json()["resend"]["fps"], json!("auto"));
+        assert_eq!(back.to_json()["resend20"]["fps"], json!(50));
+
+        for auto in [json!("auto"), json!(null), json!("")] {
+            wall.apply(&json!({ "resend20": { "fps": auto } }), Unknown::Refuse)
+                .expect("auto, null and empty all mean follow the rate");
+            assert_eq!(wall.resend20.fps, None);
+        }
+        let refused = wall
+            .apply(&json!({ "rate": "quarter" }), Unknown::Refuse)
+            .expect_err("two rates");
+        assert!(refused.contains("\"full\" or \"half\""), "{refused}");
+    }
+
+    /// A file from before MV-20 wrote the only default there was, 60, as
+    /// a number. Nobody chose it, so it reads as "auto" and half rate
+    /// halves it; any other number was chosen, and stays.
+    #[test]
+    fn a_schema_1_sixty_is_read_as_auto() {
+        let old = json!({
+            "schema": 1,
+            "resend": { "enabled": true, "fps": 60 },
+            "resend20": { "fps": 50 },
+        });
+        let wall = WallSettings::from_json("1", &old).expect("reads");
+        assert_eq!(wall.resend.fps, None);
+        assert_eq!(wall.resend20.fps, Some(50));
+        assert_eq!(wall.rate, Rate::Full);
+
+        let new = json!({ "schema": 2, "resend": { "fps": 60 } });
+        let wall = WallSettings::from_json("1", &new).expect("reads");
+        assert_eq!(wall.resend.fps, Some(60), "a schema-2 sixty was chosen");
     }
 
     /// UI-05: a re-send goes to any group typed — the owner's per-machine

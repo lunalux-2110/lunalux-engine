@@ -312,6 +312,7 @@ impl CodedReceiverSession {
             units_this_frame: 0,
             joining: true,
             frames_seen_while_joining: 0,
+            since_kept: 0,
             last_placed: Instant::now(),
             resyncs_seen: 0,
         };
@@ -403,6 +404,10 @@ enum Open {
     /// as `frames_dropped_partial_start` when it started, its payloads go
     /// nowhere, and it is never delivered.
     Abandoned,
+    /// Passed over for the rate (MV-20): its payloads are counted and go
+    /// nowhere — not to the unit assembler, not to the decoder. PyroWave
+    /// is intra-only, so the next kept frame decodes on its own.
+    Skipped,
 }
 
 /// Everything one compressed receiver thread owns.
@@ -449,6 +454,9 @@ struct Core<S: PacketSource> {
     /// the bound that stops "still joining" from hiding real loss
     /// forever. See [`MAX_JOINING_FRAMES`].
     frames_seen_while_joining: u32,
+    /// Frames started since the last one kept, when keeping one frame in
+    /// a stride (MV-20). 0 means the next frame is kept.
+    since_kept: u32,
     /// When a packet on this flow was last *placed* — not merely
     /// received, since a wedged sequence space (MV-08) keeps packets
     /// arriving that are all discarded. Read by [`Core::check_stall`]
@@ -610,7 +618,28 @@ impl<S: PacketSource> Core<S> {
             self.open = Some(Open::Abandoned);
             return;
         }
+        // MV-20: the early drop, before a unit is assembled or the decoder
+        // hears of the frame — the raw session's rule, in the same place.
+        if !self.keep_for_rate() {
+            self.stats.frame_skipped_rate();
+            self.open = Some(Open::Skipped);
+            return;
+        }
         self.open = Some(Open::Filling { arrival });
+    }
+
+    /// Whether the frame starting now is kept, keeping one frame in
+    /// [`CodedSessionStats::frame_stride`] — the raw session's
+    /// `keep_for_rate`, unchanged.
+    fn keep_for_rate(&mut self) -> bool {
+        let stride = self.stats.frame_stride();
+        let keep = self.since_kept == 0 || self.since_kept >= stride;
+        self.since_kept = if keep || stride <= 1 {
+            u32::from(stride > 1)
+        } else {
+            self.since_kept + 1
+        };
+        keep
     }
 
     fn publish_source_stats(&self) {
@@ -641,6 +670,10 @@ impl<S: PacketSource> Core<S> {
     /// Rebuild coded units out of this payload and hand the complete ones
     /// to the decoder.
     fn place(&mut self, payload: &coded::CodedPayload<'_>) {
+        if matches!(self.open, Some(Open::Skipped)) {
+            self.stats.packet_skipped_rate();
+            return;
+        }
         if !matches!(self.open, Some(Open::Filling { .. })) {
             // A payload for a frame the assembler has not opened, or one
             // abandoned at its start. The lifecycle owns that judgement;
@@ -677,9 +710,12 @@ impl<S: PacketSource> Core<S> {
         // An abandoned frame still counts toward the join below — its
         // missing packets are the join's, and it is one of the frames the
         // join is bounded by — exactly as the -20 session's does.
-        let arrival = match self.open.take() {
-            Some(Open::Filling { arrival }) => Some(arrival),
-            Some(Open::Abandoned) => None,
+        let (arrival, skipped) = match self.open.take() {
+            Some(Open::Filling { arrival }) => (Some(arrival), false),
+            Some(Open::Abandoned) => (None, false),
+            // Its loss below is counted like any frame's; it is simply
+            // never decoded (MV-20).
+            Some(Open::Skipped) => (None, true),
             None => return,
         };
         // Captured before anything below can change it, exactly as the
@@ -724,8 +760,14 @@ impl<S: PacketSource> Core<S> {
         if was_joining && (clean || self.frames_seen_while_joining > MAX_JOINING_FRAMES) {
             self.joining = false;
         }
-        // Already counted where it was abandoned, and never delivered.
+        // Already counted where it was abandoned or skipped, and never
+        // delivered. A skipped frame still takes its index, as the -20
+        // assembler's frames do, so a consumer reading the gap between
+        // two kept frames sees the stream's rate rather than half of it.
         let Some(arrival) = arrival else {
+            if skipped {
+                self.frame_index += 1;
+            }
             return;
         };
 

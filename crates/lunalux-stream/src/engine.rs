@@ -103,6 +103,14 @@ impl Receiver {
         self.stats.drain()
     }
 
+    /// Keep one frame in `stride` (MV-20): 2 is a wall's half rate, 1
+    /// every frame. Takes effect at the next frame boundary, with no
+    /// restart; the frames in between are counted and dropped before
+    /// placement, and their loss is still counted.
+    pub fn set_frame_stride(&self, stride: u32) {
+        self.stats.set_frame_stride(stride);
+    }
+
     /// Which receive backend this session's packets are arriving over, or
     /// `None` for a session fed by something other than the network (a
     /// replayed capture, a test harness).
@@ -691,6 +699,13 @@ impl CodedReceiver {
     /// Which session this belongs to.
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    /// Keep one frame in `stride` (MV-20), exactly as
+    /// [`Receiver::set_frame_stride`] does: a skipped frame is never
+    /// decoded.
+    pub fn set_frame_stride(&self, stride: u32) {
+        self.stats.set_frame_stride(stride);
     }
 
     /// The session's name, for diagnostics.

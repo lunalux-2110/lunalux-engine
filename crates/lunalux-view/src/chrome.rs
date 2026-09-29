@@ -101,6 +101,9 @@ pub struct ChromeState {
     umd_address: AtomicBool,
     stats: AtomicBool,
     fullscreen: AtomicBool,
+    /// The wall's rate (MV-20): every tile keeps one frame in two, and
+    /// the window draws half as often.
+    half_rate: AtomicBool,
     generation: AtomicU64,
 }
 
@@ -113,6 +116,7 @@ impl ChromeState {
             umd_address: AtomicBool::new(true),
             stats: AtomicBool::new(stats),
             fullscreen: AtomicBool::new(fullscreen),
+            half_rate: AtomicBool::new(false),
             generation: AtomicU64::new(0),
         }
     }
@@ -156,6 +160,29 @@ impl ChromeState {
 
     pub fn set_stats(&self, on: bool) {
         Self::set(&self.stats, on, &self.generation);
+    }
+
+    /// Whether the wall runs at half rate (MV-20): each tile processes
+    /// every other frame of its stream, and the window draws half as often.
+    pub fn half_rate(&self) -> bool {
+        self.half_rate.load(Ordering::Relaxed)
+    }
+
+    /// Set by the tool, which owns what the rate also changes (the
+    /// outputs' default fps); the render thread follows it on its next
+    /// pass.
+    pub fn set_half_rate(&self, on: bool) {
+        Self::set(&self.half_rate, on, &self.generation);
+    }
+
+    /// One frame kept in this many: what [`Self::half_rate`] means to a
+    /// session.
+    pub fn frame_stride(&self) -> u32 {
+        if self.half_rate() {
+            2
+        } else {
+            1
+        }
     }
 
     /// The window's report of what it now is.
@@ -882,6 +909,37 @@ pub(crate) fn debug_lines(
     lines
 }
 
+/// The debug block's rate line (MV-20), for a tile keeping one frame in
+/// `stride`: what it shows against what the stream sends, so a 30 fps
+/// picture is never read as a fault. `None` at full rate, where there is
+/// nothing to say.
+pub(crate) fn rate_line(stride: u32, stream_fps: Option<f64>) -> Option<String> {
+    if stride <= 1 {
+        return None;
+    }
+    let what = match stride {
+        2 => "half rate".to_string(),
+        n => format!("1 frame in {n}"),
+    };
+    Some(match stream_fps {
+        Some(fps) if fps > 0.0 => format!(
+            "{what} · {} of {} fps",
+            fps_text(fps / f64::from(stride)),
+            fps_text(fps)
+        ),
+        _ => what,
+    })
+}
+
+/// A frame rate as people say it: `60`, `29.97`.
+fn fps_text(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 0.005 {
+        format!("{}", fps.round() as u64)
+    } else {
+        format!("{fps:.2}")
+    }
+}
+
 /// The debug block's raster line (V-06): the raster the stream is sent
 /// at, and the pixels this window actually has for it — the answer to
 /// "is it really 4K?". The picture is letterboxed into the tile, so the
@@ -909,6 +967,39 @@ pub(crate) fn raster_line(stream: Option<(u32, u32)>, tile: (u32, u32)) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MV-20: a half-rate tile says so, and what it shows of what is sent.
+    #[test]
+    fn the_rate_line_says_half_rate_and_what_it_shows() {
+        assert_eq!(rate_line(1, Some(60.0)), None);
+        assert_eq!(rate_line(0, None), None);
+        assert_eq!(
+            rate_line(2, Some(60.0)).as_deref(),
+            Some("half rate · 30 of 60 fps")
+        );
+        assert_eq!(
+            rate_line(2, Some(59.94)).as_deref(),
+            Some("half rate · 29.97 of 59.94 fps")
+        );
+        assert_eq!(rate_line(2, None).as_deref(), Some("half rate"));
+        assert_eq!(
+            rate_line(3, Some(60.0)).as_deref(),
+            Some("1 frame in 3 · 20 of 60 fps")
+        );
+    }
+
+    /// A half-rate wall tells the session one frame in two, and a full
+    /// one every frame; a change moves the generation like any switch.
+    #[test]
+    fn the_rate_is_a_stride_and_a_switch() {
+        let state = ChromeState::new(true, false, false);
+        assert_eq!(state.frame_stride(), 1);
+        let seen = state.generation();
+        state.set_half_rate(true);
+        assert!(state.half_rate());
+        assert_eq!(state.frame_stride(), 2);
+        assert!(state.generation() > seen);
+    }
 
     /// V-06: "is it really 4K?" has an answer on the window.
     #[test]
