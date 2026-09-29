@@ -1058,6 +1058,19 @@ fn report_resend20(resend20: &resend20::ReSend20) {
         stats.frames_dropped_queue_full,
         stats.slots_skipped,
     );
+    lunalux_log::say!("lunalux-multiview: -20 re-send — {}", late_line(&stats.tx));
+}
+
+/// The pacer's word on the wire (LX-11): packets that left after their
+/// scheduled time, and by how much at worst.
+fn late_line(tx: &lunalux_net::TxStatsSnapshot) -> String {
+    format!(
+        "{} of {} packets late (worst {:.3} ms, mean {:.3} ms late)",
+        tx.packets_late,
+        tx.packets,
+        tx.late_ns_max as f64 / 1e6,
+        tx.mean_late_ns().unwrap_or(0.0) / 1e6,
+    )
 }
 
 /// What the re-send did — the C-01 panel for this sender, plus the one
@@ -1096,6 +1109,7 @@ fn report_resend(resend: &resend::Resend) {
         stats.frames_dropped_queue_full,
         stats.frames_dropped_encode,
     );
+    lunalux_log::say!("lunalux-multiview: re-send — {}", late_line(&stats.tx));
 }
 
 /// A preset by name, or a file by path.

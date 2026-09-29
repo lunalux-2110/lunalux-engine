@@ -225,14 +225,39 @@ impl CodedSenderSession {
                     bytes,
                 )
             }
-            ProducerFrames::Planar { .. } => {
-                let pool = PlanarFramePool::new(
-                    config.width,
-                    config.height,
-                    planar_chroma,
-                    matched,
-                    config.frame_pool_frames,
-                )?;
+            ProducerFrames::Planar { .. } | ProducerFrames::GpuPlanar { .. } => {
+                // LX-11: a GPU producer on Linux gets dma-bufs when the
+                // codec takes GPU frames in this chroma — the only frames a
+                // Linux compositor can write and a plugin can encode with
+                // nothing staged. Refused dma-bufs fall back to host planes,
+                // which `surface_path` then reports, as a refused IOSurface
+                // does on a Mac.
+                #[cfg(target_os = "linux")]
+                let gpu = matches!(config.producer, ProducerFrames::GpuPlanar { .. })
+                    && matched
+                    && plugin.info().accepts_surface();
+                #[cfg(not(target_os = "linux"))]
+                let gpu = false;
+                let pool = match gpu {
+                    true => PlanarFramePool::gpu_resident(
+                        config.width,
+                        config.height,
+                        planar_chroma,
+                        config.frame_pool_frames,
+                    )
+                    .ok(),
+                    false => None,
+                };
+                let pool = match pool {
+                    Some(pool) => pool,
+                    None => PlanarFramePool::new(
+                        config.width,
+                        config.height,
+                        planar_chroma,
+                        matched,
+                        config.frame_pool_frames,
+                    )?,
+                };
                 let (frames_tx, frames_rx) =
                     crate::queue::channel::<PlanarFrame>(config.frame_queue_capacity)?;
                 let bytes = pool
@@ -804,8 +829,10 @@ impl Core {
             // ADR 0025 at the plugin boundary, in its addendum's shape: on
             // Darwin these planes are three IOSurfaces, so the codec takes
             // the frame with no upload of its own — C-04 measured 1.77 ms
-            // against 3.25 for exactly that difference. Elsewhere they are
-            // three host planes and the same samples.
+            // against 3.25 for exactly that difference. On Linux a GPU
+            // producer's planes are three dma-bufs (LX-11) the plugin
+            // imports the same way. Otherwise they are three host planes
+            // and the same samples.
             let view: StageView<'_> = match (arrived, intake) {
                 (Arrived::Packed(_), Intake::Packed { stage, .. }) => stage.read_view(),
                 (Arrived::Planar(frame), _) => frame.stage().read_view(),

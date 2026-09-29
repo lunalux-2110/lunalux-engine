@@ -251,8 +251,9 @@ impl PlanarPass {
     }
 
     /// The pack pass's bindings: `planes` packed into `pgroups`, which is
-    /// a tile's `Unpacker::source_buffer` (or a test's own buffer).
-    fn bind_pack(
+    /// a tile's `Unpacker::source_buffer`, a test's own buffer, or (LX-11)
+    /// the raw wall's.
+    pub(crate) fn bind_pack(
         &self,
         device: &wgpu::Device,
         pgroups: &wgpu::Buffer,
@@ -282,20 +283,22 @@ impl PlanarPass {
         })
     }
 
-    /// Record the pack of one frame into a buffer of `bytes` bytes.
-    fn record_pack(
+    /// Record the pack of one frame into a buffer of `bytes` bytes, timed
+    /// as `stage`.
+    pub(crate) fn record_pack(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
         bytes: u64,
         timer: &GpuTimer,
+        stage: Stage,
     ) {
         let words = bytes.div_ceil(4) as u32;
         let groups = words.div_ceil(PACK_WORKGROUP);
         let per_row = PACK_WORDS_PER_ROW / PACK_WORKGROUP;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("pack_planar"),
-            timestamp_writes: timer.compute(Stage::Tiles),
+            timestamp_writes: timer.compute(stage),
         });
         pass.set_pipeline(&self.pack);
         pass.set_bind_group(0, bind_group, &[]);
@@ -455,7 +458,7 @@ impl TilePlanes {
             let bind_group = bound
                 .pack
                 .get_or_insert_with(|| pass.bind_pack(device, source, &bound.views));
-            pass.record_pack(encoder, bind_group, source.size(), timer);
+            pass.record_pack(encoder, bind_group, source.size(), timer, Stage::Tiles);
         }
         Ok(())
     }
@@ -840,7 +843,13 @@ mod tests {
         let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let bind_group = pass.bind_pack(&gpu.device, &packed, &bound.views);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        pass.record_pack(&mut encoder, &bind_group, size, &GpuTimer::disabled());
+        pass.record_pack(
+            &mut encoder,
+            &bind_group,
+            size,
+            &GpuTimer::disabled(),
+            Stage::Tiles,
+        );
         encoder.copy_buffer_to_buffer(&packed, 0, &readback, 0, size);
         gpu.queue.submit([encoder.finish()]);
         readback

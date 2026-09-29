@@ -47,15 +47,18 @@ pub(crate) enum Stage {
     Compose,
     WordsPaint,
     WordsBurn,
+    /// The raw wall packed into pgroups on the GPU (LX-11, Linux).
+    Pack,
     Window,
 }
 
-const STAGES: [Stage; 6] = [
+const STAGES: [Stage; 7] = [
     Stage::Tiles,
     Stage::Clear,
     Stage::Compose,
     Stage::WordsPaint,
     Stage::WordsBurn,
+    Stage::Pack,
     Stage::Window,
 ];
 
@@ -72,6 +75,7 @@ impl Stage {
             Stage::Compose => "compose_ms",
             Stage::WordsPaint => "words_paint_ms",
             Stage::WordsBurn => "words_burn_ms",
+            Stage::Pack => "pack_ms",
             Stage::Window => "window_ms",
         }
     }
@@ -84,6 +88,7 @@ impl Stage {
             Stage::Compose => "compose",
             Stage::WordsPaint => "words paint",
             Stage::WordsBurn => "words burn",
+            Stage::Pack => "pack",
             Stage::Window => "window",
         }
     }
@@ -114,7 +119,7 @@ pub(crate) struct GpuBudget {
     pub passes: u64,
     /// Wall-clock seconds the budget covers.
     pub seconds: f64,
-    ns: [f64; 6],
+    ns: [f64; STAGES.len()],
 }
 
 impl GpuBudget {
@@ -421,7 +426,7 @@ impl Inner {
                 PENDING => continue,
                 MAPPED => {
                     let pairs = slot.stages.len();
-                    let mut frame = [0.0f64; 6];
+                    let mut frame = [0.0f64; STAGES.len()];
                     if let Ok(bytes) = slot
                         .readback
                         .slice(0..(pairs as u64) * 16)

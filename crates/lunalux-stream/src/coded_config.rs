@@ -63,6 +63,18 @@ pub enum ProducerFrames {
     /// composes 4:4:4 against a codec configured 4:4:4, which is the first
     /// configuration in this engine where they agree.
     Planar { chroma: Chroma },
+    /// Planar samples a producer writes **on the GPU**, in this chroma
+    /// structure (LX-11).
+    ///
+    /// [`ProducerFrames::Planar`] with one more promise: nothing writes
+    /// these planes from the CPU. On macOS that changes nothing — an
+    /// `IOSurface` is memory both processors address. On Linux it is what
+    /// allows a **dma-buf**, which the CPU cannot map: a CPU producer (the
+    /// OBS output) handed one would write every frame through a staging
+    /// copy, so only a producer that says this gets them, and then only
+    /// when the codec takes GPU frames and its chroma is the frame's. The
+    /// wall's compositor is that producer.
+    GpuPlanar { chroma: Chroma },
 }
 
 /// What shape of frames a compressed receiver hands its consumer (LX-09).
@@ -350,7 +362,7 @@ impl CodedSenderConfig {
     pub fn frame_chroma(&self) -> Chroma {
         match self.producer {
             ProducerFrames::Packed => frame_chroma(self.format.pixel),
-            ProducerFrames::Planar { chroma } => chroma,
+            ProducerFrames::Planar { chroma } | ProducerFrames::GpuPlanar { chroma } => chroma,
         }
     }
 

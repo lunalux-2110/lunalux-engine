@@ -3,16 +3,27 @@
 //! This module is the *render thread's* half of MV-02: it composes, waits
 //! for the GPU, and hands frames over.
 //!
-//! # What this module is off Darwin
+//! # Where this module is whole
 //!
-//! [`WallSink`] and [`ComposeStats`] only — the trait the tool implements
-//! and the counters it reports. [`Resend`] itself is Darwin-only, because
-//! everything it drives is: the compositor writes into plane textures
-//! imported from an `IOSurface` (ADR 0025), and no other zero-copy import
-//! is written. `render.rs`'s `compose_wall` says the same thing from the
-//! calling side. Compiling the type away rather than leaving one that
-//! constructs and then does nothing is what keeps `--resend` on another
-//! platform a refusal instead of a silence. It knows nothing about codecs, SDP,
+//! On macOS and, since LX-11, Linux: the compositor writes into plane
+//! textures imported from an `IOSurface` (ADR 0025) or a dma-buf. Anywhere
+//! else it is [`WallSink`] and [`ComposeStats`] only — the trait the tool
+//! implements and the counters it reports — and [`Resend`] is compiled
+//! away rather than left to construct and do nothing, which is what keeps
+//! `--resend` there a refusal instead of a silence.
+//!
+//! # The raw wall on Linux: packed on the GPU (LX-11)
+//!
+//! A Mac's raw (-20) re-send maps the composed surfaces and packs pgroups
+//! on a worker thread. A Linux plane is a dma-buf in GPU memory that the
+//! CPU cannot map, and reading 12 MB of 4:4:4 back so that half of the
+//! chroma can be dropped would be the wrong copy. So a sink that says
+//! [`WallSink::pgroups`] gets the wall packed on the GPU, 4:2:2 pixel groups
+//! in the -20 frame's own layout (LX-09's `pack_planar`, the even chroma
+//! columns), and read back as those bytes only — 5.2 MB at 1080p, not
+//! 12.4 — in a [`PackedWall`].
+//!
+//! It knows nothing about codecs, SDP,
 //! NMOS or IS-05 — [`WallSink`] is the whole of what it asks of whoever
 //! wants the wall, and `lunalux-multiview` implements that over a
 //! `lunalux_stream::CodedSender`. Keeping the trait this thin is what
@@ -61,21 +72,24 @@
 use std::time::Duration;
 
 // The in-flight queue and its completion flag belong to `Resend`, which is
-// Darwin-only; `ComposeStats` below needs only the duration.
-#[cfg(target_os = "macos")]
+// built where the compositor is; `ComposeStats` below needs only the
+// duration.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::VecDeque;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU8;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Instant;
 
 use lunalux_stream::PlanarFrame;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::compose::{ComposeError, TileSource, WallCompositor, Words};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::gpu_timing::GpuTimer;
 
 /// Where a composed wall goes, and whether it wants one right now.
@@ -114,6 +128,25 @@ pub trait WallSink: Send {
     /// Hand a finished wall over.
     fn submit(&self, frame: PlanarFrame);
 
+    /// Whether this sink wants the wall as packed 4:2:2 pixel groups
+    /// rather than as planes (LX-11).
+    ///
+    /// Honoured on Linux, where the planes are dma-bufs the CPU cannot map
+    /// and the raw re-send's pack is done on the GPU instead: such a sink
+    /// is handed [`PackedWall`]s through [`Self::submit_pgroups`]. Elsewhere
+    /// the planes are mapped where they are and this is not asked. False by
+    /// default.
+    fn pgroups(&self) -> bool {
+        false
+    }
+
+    /// Hand a finished wall over, packed, to a sink whose [`Self::pgroups`]
+    /// is true. By default the pgroups are dropped and the frame goes to
+    /// [`Self::submit`].
+    fn submit_pgroups(&self, wall: PackedWall) {
+        self.submit(wall.into_frame());
+    }
+
     /// What composing cost, handed back each pass.
     ///
     /// A push rather than a pull because of where the numbers live: the
@@ -146,12 +179,98 @@ pub trait WallSink: Send {
     fn wants_frames(&self) -> bool;
 }
 
+/// A composed wall packed into ST 2110-20 pixel groups on the GPU and read
+/// back (LX-11): what a [`WallSink::pgroups`] sink is handed on Linux.
+///
+/// Holds the frame the wall was composed into as well as the bytes, and
+/// lets go of both together when dropped: the pool slot is what keeps the
+/// compositor from packing the next wall into these bytes while they are
+/// still being read.
+pub struct PackedWall {
+    buffer: Option<wgpu::Buffer>,
+    bytes: usize,
+    frame: Option<PlanarFrame>,
+}
+
+impl PackedWall {
+    /// Read the wall as RFC 4175 4:2:2 pixel groups: rows of `width / 2`
+    /// five-byte groups, back to back — exactly a -20 frame's bytes.
+    pub fn with_pgroups<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        // Mapped by the render thread before this was handed over, so a
+        // range that will not come is a buffer let go of: no bytes.
+        match self.buffer.as_ref().map(|b| b.slice(..).get_mapped_range()) {
+            Some(Ok(view)) => read(&view[..self.bytes.min(view.len())]),
+            _ => read(&[]),
+        }
+    }
+
+    /// How many bytes [`Self::with_pgroups`] reads.
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether there are no bytes, which a packed wall never is.
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// The frame alone, the bytes let go of.
+    pub fn into_frame(mut self) -> PlanarFrame {
+        self.release();
+        self.frame.take().expect("a packed wall holds its frame")
+    }
+
+    fn release(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            buffer.unmap();
+        }
+    }
+}
+
+impl Drop for PackedWall {
+    fn drop(&mut self) {
+        // Unmapped before the frame goes back to its pool: the next wall
+        // composed into this slot is packed into this same buffer, and a
+        // copy into a mapped buffer is a validation error.
+        self.release();
+    }
+}
+
 /// A wall handed to the GPU and not yet handed to the encoder.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct InFlight {
     frame: Option<PlanarFrame>,
     done: Arc<AtomicBool>,
     submitted: Instant,
+    /// The wall's pgroups, being read back (LX-11).
+    #[cfg(target_os = "linux")]
+    packed: Option<Mapping>,
+}
+
+/// A packed wall's read-back buffer between the GPU finishing and the CPU
+/// having it mapped.
+#[cfg(target_os = "linux")]
+struct Mapping {
+    staging: Option<wgpu::Buffer>,
+    bytes: usize,
+    /// `map_async` asked for.
+    requested: bool,
+    /// 0 while mapping, 1 mapped, 2 refused.
+    state: Arc<AtomicU8>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // A mapping dropped before it was handed over — the output was
+        // switched off with a wall in flight — is cancelled, so the slot's
+        // buffer is unmapped when the slot is next composed into.
+        if let Some(staging) = self.staging.take() {
+            if self.requested {
+                staging.unmap();
+            }
+        }
+    }
 }
 
 /// What the re-send did, for the panel.
@@ -232,8 +351,9 @@ impl ComposeStats {
 /// The render thread's re-send: a compositor, a sink, and the frames
 /// between them.
 ///
-/// Darwin-only — see this module's docs. The trait above is not.
-#[cfg(target_os = "macos")]
+/// Built on macOS and Linux — see this module's docs. The trait above is
+/// everywhere.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct Resend {
     sink: Box<dyn WallSink>,
     compositor: WallCompositor,
@@ -247,9 +367,12 @@ pub struct Resend {
     /// When the output is next due a frame, for a sink with a
     /// [`WallSink::frame_period`].
     due: Option<Instant>,
+    /// The GPU pack of a [`WallSink::pgroups`] sink (LX-11).
+    #[cfg(target_os = "linux")]
+    packer: Option<Packer>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Resend {
     /// Build the compositor this sink needs.
     pub fn new(
@@ -260,6 +383,10 @@ impl Resend {
         let (width, height) = sink.raster();
         let slots = sink.slots();
         let compositor = WallCompositor::new(device, width, height, slots, streams)?;
+        #[cfg(target_os = "linux")]
+        let packer = sink
+            .pgroups()
+            .then(|| Packer::new(device, width, height, slots));
         Ok(Self {
             sink,
             compositor,
@@ -268,6 +395,8 @@ impl Resend {
             stats: ComposeStats::default(),
             complained: false,
             due: None,
+            #[cfg(target_os = "linux")]
+            packer,
         })
     }
 
@@ -308,7 +437,6 @@ impl Resend {
     /// Called once per render pass, before the window's own draw so that
     /// the compose is at the head of the queue rather than behind a
     /// present.
-    #[cfg(target_os = "macos")]
     pub fn pass(
         &mut self,
         device: &wgpu::Device,
@@ -331,7 +459,6 @@ impl Resend {
     }
 
     /// [`Self::pass`], its compose passes timed on the GPU (MV-19).
-    #[cfg(target_os = "macos")]
     pub(crate) fn pass_timed(
         &mut self,
         device: &wgpu::Device,
@@ -342,7 +469,7 @@ impl Resend {
     ) {
         // Deliver first: a frame that finished during the last pass should
         // reach the encoder now rather than waiting for this one's work.
-        self.deliver();
+        self.deliver(device);
 
         if !self.sink.wants_frames() {
             // Disabled over IS-05. Let go of anything still held so the
@@ -372,25 +499,7 @@ impl Resend {
         let slot = frame.slot();
 
         if !self.bound.get(slot).copied().unwrap_or(false) {
-            let Some(handles) = frame.surface_handles() else {
-                // Host planes. Not a slow path to take quietly — a wall
-                // composed through host memory is the staging this whole
-                // brief exists to avoid, and the tool refuses to start a
-                // re-send that would do it. Reaching here means something
-                // changed underneath that check.
-                self.complain(
-                    "the wall's frames are host buffers, not surfaces — nothing composed",
-                );
-                self.stats.failed += 1;
-                return;
-            };
-            let (samples, rows) = self.sink.plane_geometry();
-            // SAFETY: the handles belong to `frame`, whose pool the sink
-            // keeps alive for as long as this `Resend` exists.
-            match unsafe {
-                self.compositor
-                    .bind_slot(device, slot, handles, samples, rows)
-            } {
+            match self.bind(device, &frame) {
                 Ok(()) => {
                     if slot >= self.bound.len() {
                         self.bound.resize(slot + 1, false);
@@ -398,7 +507,7 @@ impl Resend {
                     self.bound[slot] = true;
                 }
                 Err(e) => {
-                    self.complain(&format!("the wall's planes could not be imported: {e}"));
+                    self.complain(&e);
                     self.stats.failed += 1;
                     return;
                 }
@@ -427,6 +536,22 @@ impl Resend {
             self.stats.failed += 1;
             return;
         }
+        // LX-11: a raw wall on Linux is packed into pgroups behind the
+        // compose, in the same submission, and read back as those bytes.
+        #[cfg(target_os = "linux")]
+        let packed = match self.packer.as_mut() {
+            Some(packer) => {
+                match packer.record(device, &mut encoder, &self.compositor, slot, timer) {
+                    Some(mapping) => Some(mapping),
+                    None => {
+                        self.complain("the wall's planes could not be packed into pgroups");
+                        self.stats.failed += 1;
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
 
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
@@ -442,6 +567,8 @@ impl Resend {
             frame: Some(frame),
             done,
             submitted: Instant::now(),
+            #[cfg(target_os = "linux")]
+            packed,
         });
         self.sink.report_compose(self.stats);
     }
@@ -452,21 +579,99 @@ impl Resend {
     /// receiver should see the walls in the order they were drawn. A frame
     /// whose predecessor is not done stays where it is rather than
     /// overtaking it.
-    fn deliver(&mut self) {
+    ///
+    /// A packed wall (LX-11) is handed over once its bytes are mapped as
+    /// well: the map is asked for when the GPU is done, and the device
+    /// polled once without waiting, which is usually enough to have it.
+    fn deliver(&mut self, device: &wgpu::Device) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = device;
         while self
             .in_flight
             .front()
             .is_some_and(|entry| entry.done.load(Ordering::Acquire))
         {
+            #[cfg(target_os = "linux")]
+            if let Some(mapping) = self
+                .in_flight
+                .front_mut()
+                .and_then(|entry| entry.packed.as_mut())
+            {
+                if !mapping.request() {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                }
+                if mapping.state.load(Ordering::Acquire) == MAPPING {
+                    break;
+                }
+            }
             let mut entry = self.in_flight.pop_front().expect("just checked");
             let Some(frame) = entry.frame.take() else {
                 continue;
             };
             let took = entry.submitted.elapsed();
+            #[cfg(target_os = "linux")]
+            if let Some(mut mapping) = entry.packed.take() {
+                if mapping.state.load(Ordering::Acquire) != MAPPED {
+                    self.complain("the packed wall could not be read back");
+                    self.stats.failed += 1;
+                    continue;
+                }
+                self.stats.frames += 1;
+                self.stats.total += took;
+                self.stats.worst = self.stats.worst.max(took);
+                self.sink.submit_pgroups(PackedWall {
+                    buffer: mapping.staging.take(),
+                    bytes: mapping.bytes,
+                    frame: Some(frame),
+                });
+                continue;
+            }
             self.stats.frames += 1;
             self.stats.total += took;
             self.stats.worst = self.stats.worst.max(took);
             self.sink.submit(frame);
+        }
+    }
+
+    /// Import a frame's planes for its slot, as whatever this platform's
+    /// frames are.
+    fn bind(&mut self, device: &wgpu::Device, frame: &PlanarFrame) -> Result<(), String> {
+        let slot = frame.slot();
+        #[cfg(target_os = "macos")]
+        {
+            let Some(handles) = frame.surface_handles() else {
+                // Host planes. Not a slow path to take quietly — a wall
+                // composed through host memory is the staging this whole
+                // brief exists to avoid, and the tool refuses to start a
+                // re-send that would do it. Reaching here means something
+                // changed underneath that check.
+                return Err(
+                    "the wall's frames are host buffers, not surfaces — nothing composed"
+                        .to_string(),
+                );
+            };
+            let (samples, rows) = self.sink.plane_geometry();
+            // SAFETY: the handles belong to `frame`, whose pool the sink
+            // keeps alive for as long as this `Resend` exists.
+            unsafe {
+                self.compositor
+                    .bind_slot(device, slot, handles, samples, rows)
+            }
+            .map_err(|e| format!("the wall's planes could not be imported: {e}"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(planes) = frame.dmabuf_planes() else {
+                // The same refusal: the tool asks for GPU planes and says so
+                // before a window opens when it cannot have them.
+                return Err(
+                    "the wall's frames are host buffers, not dma-bufs — nothing composed"
+                        .to_string(),
+                );
+            };
+            self.compositor
+                .bind_slot_dmabufs(device, slot, planes)
+                .map_err(|e| format!("the wall's planes could not be imported: {e}"))
         }
     }
 
@@ -475,6 +680,133 @@ impl Resend {
             self.complained = true;
             lunalux_log::say!("lunalux-multiview: {what}");
         }
+    }
+}
+
+/// [`Mapping::state`]'s values.
+#[cfg(target_os = "linux")]
+const MAPPING: u8 = 0;
+#[cfg(target_os = "linux")]
+const MAPPED: u8 = 1;
+#[cfg(target_os = "linux")]
+const REFUSED: u8 = 2;
+
+#[cfg(target_os = "linux")]
+impl Mapping {
+    /// Ask for the buffer to be mapped, once. Returns whether it already
+    /// had been asked for.
+    fn request(&mut self) -> bool {
+        if self.requested {
+            return true;
+        }
+        self.requested = true;
+        if let Some(staging) = self.staging.as_ref() {
+            let state = Arc::clone(&self.state);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    state.store(
+                        if result.is_ok() { MAPPED } else { REFUSED },
+                        Ordering::Release,
+                    );
+                });
+        } else {
+            self.state.store(REFUSED, Ordering::Release);
+        }
+        false
+    }
+}
+
+/// The raw wall's pack on Linux (LX-11): each pool slot's planes into
+/// pgroups on the GPU, then into a buffer the CPU can map.
+///
+/// Two buffers a slot rather than one mappable storage buffer, because a
+/// buffer that is both needs `MAPPABLE_PRIMARY_BUFFERS`, and the copy
+/// between them is a few hundred microseconds of the GPU's copy engine at
+/// 1080p. Allocated once a slot, on its first frame; the frame path
+/// allocates nothing.
+#[cfg(target_os = "linux")]
+struct Packer {
+    pass: crate::planar_view::PlanarPass,
+    slots: Vec<Option<PackSlot>>,
+    /// Bytes of one packed wall: `width / 2` groups of five bytes, a row.
+    bytes: usize,
+    /// The same, rounded up to a whole word for the GPU.
+    padded: u64,
+}
+
+#[cfg(target_os = "linux")]
+struct PackSlot {
+    pgroups: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+}
+
+#[cfg(target_os = "linux")]
+impl Packer {
+    fn new(device: &wgpu::Device, width: u32, height: u32, slots: usize) -> Self {
+        let bytes = (width as usize / 2) * st2110_core::pgroup::PGROUP_BYTES * height as usize;
+        Self {
+            pass: crate::planar_view::PlanarPass::new(device),
+            slots: (0..slots).map(|_| None).collect(),
+            bytes,
+            padded: (bytes as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        }
+    }
+
+    /// Record the pack of `slot`'s planes, and the copy out, into
+    /// `encoder`; `None` when the slot has no planes to pack.
+    fn record(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        compositor: &WallCompositor,
+        slot: usize,
+        timer: &GpuTimer,
+    ) -> Option<Mapping> {
+        if slot >= self.slots.len() {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        if self.slots[slot].is_none() {
+            let planes = compositor.plane_bytes(slot)?;
+            let buffer = |label, usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: self.padded,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            let pgroups = buffer(
+                "wall pgroups",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let staging = buffer(
+                "wall pgroups read back",
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            );
+            let bind = self.pass.bind_pack(device, &pgroups, planes);
+            self.slots[slot] = Some(PackSlot {
+                pgroups,
+                staging,
+                bind,
+            });
+        }
+        let packed = self.slots[slot].as_ref()?;
+        self.pass.record_pack(
+            encoder,
+            &packed.bind,
+            self.padded,
+            timer,
+            crate::gpu_timing::Stage::Pack,
+        );
+        encoder.copy_buffer_to_buffer(&packed.pgroups, 0, &packed.staging, 0, self.padded);
+        Some(Mapping {
+            staging: Some(packed.staging.clone()),
+            bytes: self.bytes,
+            requested: false,
+            state: Arc::new(AtomicU8::new(MAPPING)),
+        })
     }
 }
 

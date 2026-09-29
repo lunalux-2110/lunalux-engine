@@ -43,9 +43,9 @@ use std::num::NonZeroU64;
 
 use thiserror::Error;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::gpu_timing::{GpuTimer, Stage};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::interop::{InteropError, PlaneTextures, PLANE_FORMAT};
 
 /// The shared WGSL, compiled in rather than loaded at runtime — ADR
@@ -86,12 +86,12 @@ pub enum ComposeError {
     InvalidRaster { width: u32, height: u32 },
     #[error("{width}x{height} exceeds this GPU's maximum 2D texture dimension of {max}")]
     TooLargeForGpu { width: u32, height: u32, max: u32 },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error("the wall's planes could not be imported: {0}")]
     Import(#[from] InteropError),
     #[error(
-        "composing a wall into platform surfaces is a Darwin path (ADR 0025), and this is not \
-         Darwin"
+        "composing a wall needs platform surfaces — IOSurfaces (ADR 0025) or dma-bufs (LX-11) \
+         — and this platform has neither"
     )]
     Unsupported,
 }
@@ -135,7 +135,7 @@ pub struct WallCompositor {
     /// is the empty wall, the one case the clear exists for.
     clear_source: wgpu::Buffer,
     /// Imported plane textures, indexed by frame-pool slot.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     slots: Vec<Option<PlaneTextures>>,
     /// `bind[slot][stream]`, built on first use and dropped by
     /// [`Self::invalidate`].
@@ -269,7 +269,7 @@ impl WallCompositor {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             slots: (0..slots).map(|_| None).collect(),
             bind: vec![vec![None; streams.max(1)]; slots],
             streams: streams.max(1),
@@ -324,6 +324,33 @@ impl WallCompositor {
         samples: [usize; 3],
         rows: [u32; 3],
     ) -> Result<(), ComposeError> {
+        let planes = unsafe { PlaneTextures::import(device, handles, samples, rows)? };
+        self.install(slot, planes);
+        Ok(())
+    }
+
+    /// [`Self::bind_slot`] on Linux (LX-11): one frame-pool slot's three
+    /// dma-bufs, imported once.
+    ///
+    /// Safe where the Darwin call is not: the planes are borrowed as what
+    /// they are rather than as raw handles, and each import keeps its
+    /// buffer alive for the texture's life.
+    #[cfg(target_os = "linux")]
+    pub fn bind_slot_dmabufs(
+        &mut self,
+        device: &wgpu::Device,
+        slot: usize,
+        planes: &[lunalux_surface::DmaBufPlane; 3],
+    ) -> Result<(), ComposeError> {
+        let planes = PlaneTextures::import_dmabufs(device, planes)?;
+        self.install(slot, planes);
+        Ok(())
+    }
+
+    /// A slot's planes, imported: from here every bind group naming the
+    /// slot is rebuilt and its first frame is cleared.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn install(&mut self, slot: usize, planes: PlaneTextures) {
         if slot >= self.slots.len() {
             self.slots.resize_with(slot + 1, || None);
             self.bind.resize_with(slot + 1, || vec![None; self.streams]);
@@ -334,14 +361,13 @@ impl WallCompositor {
         if slot >= self.cleared.len() {
             self.cleared.resize(slot + 1, None);
         }
-        self.slots[slot] = Some(unsafe { PlaneTextures::import(device, handles, samples, rows)? });
+        self.slots[slot] = Some(planes);
         // Any bind group naming this slot's old planes is now wrong — the
         // words' as much as the tiles' — and nothing is known about what
         // the new planes hold.
         self.bind[slot].iter_mut().for_each(|entry| *entry = None);
         self.burn_bind[slot] = None;
         self.cleared[slot] = None;
-        Ok(())
     }
 
     /// Forget every bind group that names this tile's source buffer.
@@ -388,7 +414,7 @@ impl WallCompositor {
     /// over the pictures, last, so a UMD is never under a tile. The whole
     /// texture is burnt: this entry point is told nothing about where the
     /// words are, or whether they changed, so it clears every time too.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn record(
         &mut self,
         device: &wgpu::Device,
@@ -442,7 +468,7 @@ impl WallCompositor {
     ///   [`Words::Unlisted`], is cleared.
     /// - **The words burn only their own blocks** when they are a
     ///   [`Words::Version`] the compositor has a block list for.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_timed(
         &mut self,
@@ -636,12 +662,22 @@ impl WallCompositor {
 
     /// The plane views of one slot, for a test that wants to read what was
     /// composed without going near an `IOSurface`'s CPU mapping.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn plane_views(&self, slot: usize) -> Option<&[wgpu::TextureView; 3]> {
         self.slots
             .get(slot)
             .and_then(Option::as_ref)
             .map(PlaneTextures::views)
+    }
+
+    /// One slot's planes as two bytes a sample (LX-11): what the raw
+    /// re-send's pgroup pack reads, on Linux where the CPU cannot map them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn plane_bytes(&self, slot: usize) -> Option<&[wgpu::TextureView; 3]> {
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(PlaneTextures::byte_views)
     }
 }
 
@@ -737,9 +773,9 @@ fn burn_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             format: PLANE_FORMAT,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             format: wgpu::TextureFormat::R16Unorm,
             view_dimension: wgpu::TextureViewDimension::D2,
         },
@@ -791,9 +827,9 @@ fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             format: PLANE_FORMAT,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             format: wgpu::TextureFormat::R16Unorm,
             view_dimension: wgpu::TextureViewDimension::D2,
         },
@@ -829,7 +865,7 @@ fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use lunalux_stream::{PlanarFrame, PlanarFramePool};
@@ -839,14 +875,38 @@ mod tests {
     const H: u32 = 16;
 
     /// Luma at pixel (x, y) of the slot's Y plane, as a 10-bit code, read
-    /// through the IOSurface's own CPU mapping.
+    /// through the frame's own CPU door: the IOSurface's mapping on a Mac,
+    /// the dma-buf's diagnostic readback on Linux.
     fn luma(frame: &mut PlanarFrame, x: usize, y: usize) -> u16 {
         let mut code = 0;
-        frame.write_planes(|planes, strides| {
+        assert!(frame.read_planes(|planes, strides| {
             let at = y * strides[0] + x * 2;
-            code = u16::from_ne_bytes([planes[0][at], planes[0][at + 1]]) >> 6;
-        });
+            code = u16::from_le_bytes([planes[0][at], planes[0][at + 1]]) >> 6;
+        }));
         code
+    }
+
+    /// A one-frame pool of GPU planes and a compositor bound to its slot.
+    fn wall(gpu: &crate::gpu::GpuContext) -> (PlanarFramePool, PlanarFrame, WallCompositor) {
+        let pool = PlanarFramePool::gpu_resident(W, H, PlanarChroma::Yuv444, 1).expect("a pool");
+        let frame = pool.acquire().expect("a slot");
+        let mut wall = WallCompositor::new(&gpu.device, W, H, 1, 1).expect("a compositor");
+        #[cfg(target_os = "macos")]
+        // SAFETY: `frame` outlives `wall` in every test that calls this.
+        unsafe {
+            wall.bind_slot(
+                &gpu.device,
+                0,
+                frame.surface_handles().expect("surfaces"),
+                pool.geometry().plane_samples(),
+                pool.geometry().plane_rows(),
+            )
+            .expect("imports");
+        }
+        #[cfg(target_os = "linux")]
+        wall.bind_slot_dmabufs(&gpu.device, 0, frame.dmabuf_planes().expect("dma-bufs"))
+            .expect("imports");
+        (pool, frame, wall)
     }
 
     /// Opaque white over the 8x8 blocks `blocks` of the words texture,
@@ -904,20 +964,7 @@ mod tests {
             eprintln!("SKIPPED: no GPU adapter");
             return;
         };
-        let pool = PlanarFramePool::new(W, H, PlanarChroma::Yuv444, true, 1).expect("a pool");
-        let mut frame = pool.acquire().expect("a slot");
-        let mut wall = WallCompositor::new(&gpu.device, W, H, 1, 1).expect("a compositor");
-        // SAFETY: `frame` outlives `wall` in this test.
-        unsafe {
-            wall.bind_slot(
-                &gpu.device,
-                0,
-                frame.surface_handles().expect("surfaces"),
-                pool.geometry().plane_samples(),
-                pool.geometry().plane_rows(),
-            )
-            .expect("imports");
-        }
+        let (_pool, mut frame, mut wall) = wall(&gpu);
         let (white, black) = (940, 64);
 
         // Painted in two places, listed in one: only the listed one burns.

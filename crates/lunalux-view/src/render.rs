@@ -66,12 +66,12 @@ use winit::window::Window;
 use lunalux_stream::{SessionStatsSnapshot, Tick};
 
 use crate::app::{letterbox, StreamDisplay, StreamView};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::compose::{TileSource, Words};
 use crate::gpu::GpuContext;
 use crate::gpu_timing::{GpuBudget, GpuTimer, Stage};
 use crate::layout::Composition;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::resend::Resend;
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
@@ -600,13 +600,13 @@ struct WindowState {
     /// re-send the tool asked for. Empty is every caller before MV-02 and
     /// `lunalux-multiview` with neither re-send, and costs nothing.
     ///
-    /// Darwin-only, like `compose_wall` below and for the same reason: off
-    /// Darwin there is no re-send to hold, and `new` refuses the sinks
-    /// rather than storing ones nothing will ever read.
-    #[cfg(target_os = "macos")]
+    /// Built on macOS and Linux (LX-11), like `compose_wall` below and for
+    /// the same reason: elsewhere there is no re-send to hold, and `new`
+    /// refuses the sinks rather than storing ones nothing will ever read.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     resends: Vec<Resend>,
     /// What paints the wall's words, and what it was last given (MV-09).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     words: WallWords,
     /// What each stage of a pass costs the GPU (MV-19).
     timer: GpuTimer,
@@ -615,7 +615,7 @@ struct WindowState {
 /// The wall's words on this thread: their own egui renderer — their own
 /// font atlas, laid out by their own context on the window thread, so its
 /// texture ids are not the window's — and the newest layout per raster.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct WallWords {
     renderer: egui_wgpu::Renderer,
     by_raster: Vec<((u32, u32), Layout)>,
@@ -627,14 +627,14 @@ struct WallWords {
 
 /// One raster's words (MV-19): what egui laid out, which version of the
 /// words that is, and the 8x8 blocks it covers.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Layout {
     primitives: Vec<egui::ClippedPrimitive>,
     version: u64,
     blocks: Vec<u32>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl WallWords {
     fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -775,7 +775,7 @@ impl WindowState {
         // device, and refused loudly rather than silently: a tool that
         // asked for a re-send and got a window with no re-send in it would
         // look like it was working.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let resends = {
             let mut built = Vec::with_capacity(walls.len());
             for sink in walls {
@@ -798,15 +798,16 @@ impl WindowState {
         // without one would look like it was working — which is the thing
         // the Darwin branch above is careful not to do, and it would be a
         // strange kind of portability to be honest on one leg only.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         if !walls.is_empty() {
             return Err(
-                "the wall cannot be composed: re-send needs the IOSurface compositor, which is \
-                 built on macOS only (ADR 0025)"
+                "the wall cannot be composed: re-send needs a platform surface to compose \
+                 into, an IOSurface (ADR 0025) or a dma-buf (LX-11), and this platform has \
+                 neither"
                     .to_string(),
             );
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let words = WallWords::new(&gpu.device);
         let blit = Blit::new(&gpu.device, format);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -829,9 +830,9 @@ impl WindowState {
             pixels_per_point: 1.0,
             freed: Vec::new(),
             no_drawable: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             words,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             resends,
             timer,
         })
@@ -912,7 +913,7 @@ impl WindowState {
                     // re-sending across a patch — a multiviewer being
                     // routed to must not drop off the network while it
                     // happens.
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     for resend in self.resends.iter_mut() {
                         resend.rebind(&self.gpu.device, fresh_views.len().max(1));
                     }
@@ -932,7 +933,7 @@ impl WindowState {
                     primitives,
                     textures,
                 }) => {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     self.words.take(
                         &self.gpu.device,
                         &self.gpu.queue,
@@ -940,8 +941,8 @@ impl WindowState {
                         primitives,
                         &textures.0,
                     );
-                    // Nowhere to burn them in off Darwin (ADR 0025).
-                    #[cfg(not(target_os = "macos"))]
+                    // Nowhere to burn them in without a compositor.
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     let _ = (raster, primitives);
                     drop(textures);
                 }
@@ -967,7 +968,7 @@ impl WindowState {
     /// the GPU. A sink whose compositor cannot be built is said and
     /// skipped rather than taking the window down with it — the operator
     /// asked for an output, not for the picture to go.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn replace_walls(&mut self, sinks: Vec<Box<dyn crate::resend::WallSink>>, streams: usize) {
         self.resends.clear();
         for sink in sinks {
@@ -987,12 +988,12 @@ impl WindowState {
 
     /// The same, where there is no compositor to build (ADR 0025): said,
     /// not silently dropped.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn replace_walls(&mut self, sinks: Vec<Box<dyn crate::resend::WallSink>>, _streams: usize) {
         if !sinks.is_empty() {
             lunalux_log::say!(
-                "lunalux-multiview: the wall cannot be composed: re-send needs the IOSurface \
-                 compositor, which is built on macOS only (ADR 0025)"
+                "lunalux-multiview: the wall cannot be composed: re-send needs a platform \
+                 surface to compose into, an IOSurface (ADR 0025) or a dma-buf (LX-11)"
             );
         }
     }
@@ -1161,7 +1162,7 @@ impl WindowState {
     /// to both. The placement work is redone per wall as well, because the
     /// two rasters are independently configured; it is a few dozen
     /// rectangles and the pass itself is the cost that matters.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn compose_wall(&mut self) {
         if self.resends.is_empty() {
             return;
@@ -1243,10 +1244,10 @@ impl WindowState {
         words_state.release();
     }
 
-    /// The other platforms' re-send: there is not one. ADR 0025 puts
-    /// platform surfaces on Darwin, and a wall composed through host
-    /// memory would be the staging this path exists to avoid.
-    #[cfg(not(target_os = "macos"))]
+    /// The other platforms' re-send: there is not one. Platform surfaces
+    /// are `IOSurface`s and dma-bufs (ADR 0025, LX-11), and a wall composed
+    /// through host memory would be the staging this path exists to avoid.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn compose_wall(&mut self) {}
 
     /// Draw every stream's picture into its cell, and the overlay on top.
@@ -1410,7 +1411,7 @@ impl WindowState {
             gpu,
             tiles,
             blit,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             resends,
             timer,
             ..
@@ -1458,7 +1459,7 @@ impl WindowState {
             // The compose pass binds this tile's *source* buffer, which a
             // resize replaces along with the texture. A stale bind group
             // there would point at a freed buffer.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             for resend in resends.iter_mut() {
                 resend.invalidate(index);
             }
@@ -1552,16 +1553,16 @@ impl WindowState {
             tiles,
             blit,
             planar,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             resends,
             timer,
             ..
         } = self;
         // A wall that re-sends composes from each tile's pgroups, which a
         // tile fed GPU planes only has if they are packed for it (V-06).
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let pack = !resends.is_empty();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let pack = false;
         let tile = &mut tiles[index];
         let reallocated = match tile.unpacker.as_mut() {
@@ -1604,7 +1605,7 @@ impl WindowState {
             tile.planes.invalidate();
             // The compose pass's bind group names the source buffer a
             // resize replaced, as in `advance_picture`.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             for resend in resends.iter_mut() {
                 resend.invalidate(index);
             }
@@ -1643,7 +1644,7 @@ impl WindowState {
 /// Whether two layouts of the words would paint the same pixels: the same
 /// meshes under the same clips. A callback cannot be compared, so a layout
 /// holding one is always new.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn same_words(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
@@ -1658,7 +1659,7 @@ fn same_words(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -> boo
 /// The 8x8 blocks of `raster` that a layout of the words paints into,
 /// `x | y << 16` (MV-19): every triangle's bounds, clipped, a pixel wider
 /// for anti-aliasing. A callback's whole clip counts.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn words_blocks_of(
     primitives: &[egui::ClippedPrimitive],
     raster: (u32, u32),
@@ -1875,7 +1876,7 @@ mod tests {
     /// MV-19: the words' blocks come from the painted triangles — a plate
     /// in one corner is the blocks under it and a pixel of anti-aliasing,
     /// nothing else — and an identical layout is the same words.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_words_blocks_are_the_blocks_their_triangles_cover() {
         let mut mesh = egui::epaint::Mesh::default();

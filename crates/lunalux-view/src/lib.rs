@@ -56,11 +56,12 @@ pub mod autopick;
 /// per-tile debug block; MV-17: its MENU button and Mac menu bar.
 pub mod chrome;
 /// MV-02: the composed wall as three 10-bit planes, written on the GPU
-/// straight into the frames the codec encodes. Darwin-only for the reason
-/// `interop` below is: every entry point that does work writes into plane
-/// textures imported from an `IOSurface` (ADR 0025), and the compositor
-/// without them is a pipeline nothing can bind.
-#[cfg(target_os = "macos")]
+/// straight into the frames the codec encodes. Built where `interop` below
+/// is: every entry point that does work writes into plane textures
+/// imported from a platform surface — an `IOSurface` (ADR 0025) or, since
+/// LX-11, a dma-buf — and the compositor without them is a pipeline
+/// nothing can bind.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod compose;
 pub mod gpu;
 /// What each stage of a window's pass costs the GPU (MV-19).
@@ -71,9 +72,9 @@ mod host_frames;
 /// MV-02: an `IOSurface` plane imported into `wgpu` as a writable texture,
 /// so the composed wall is written straight into the frames the codec
 /// reads; V-06: a decoded plane imported read-only, so a compressed stream
-/// reaches the window with nothing copied. Darwin-only, like the surfaces
-/// themselves (ADR 0025).
-#[cfg(target_os = "macos")]
+/// reaches the window with nothing copied; LX-11: a dma-buf plane imported
+/// writable on Linux, so the wall is composed there too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod interop;
 /// MV-09: a tile's UMD — what it says and how it is drawn, one painter
 /// for the window and the wire alike (MV-04 had two).

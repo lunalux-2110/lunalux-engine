@@ -1,0 +1,180 @@
+#!/bin/bash
+# LX-11: the wall re-sends on Linux — measured.
+#
+# Run on the Linux machine itself (a terminal on the-brain, or over ssh):
+#
+#   bash scripts/lx11-linux-resend.sh                        # 2x2, PyroWave + raw at 1080p60, 45 s
+#   bash scripts/lx11-linux-resend.sh --resend-size 3840x2160 --no-raw   # the 4K PyroWave wall
+#   bash scripts/lx11-linux-resend.sh --tile4-sdp FILE       # tile 4 from a stream already running
+#   bash scripts/lx11-linux-resend.sh --analyze DIR          # the numbers again, from a run's folder
+#
+# The wall is four 1080p60 tiles: converter A's SDI 1-3 (read off its NMOS
+# node, so whatever is on those inputs today) and one colour-bars pattern
+# this script starts on this machine and stops after — or, with
+# --tile4-sdp, a stream that is already running (a Bench pattern row), so
+# the run adds no sender of its own to the link. The wall opens on
+# this machine's desktop, is not advertised on NMOS, and re-sends:
+#
+#   PyroWave  239.20.11.1:20000   (--resend-size, default 1920x1080)
+#   raw -20   239.20.11.2:20002   (1920x1080; --no-raw leaves it off)
+#
+# What a run prints, from the wall's own closing lines and its run log:
+# compose (render thread and GPU), encode, the raw wall's GPU pack and its
+# one copy, and late packets on each output — plus the GPU's utilisation
+# once a second. Everything lands in one folder under
+# ~/lunalux/scratch/lx11/ (LX-08's layout), so a session on another machine
+# can be handed the folder.
+#
+# Watching it with your own eyes is a separate step, and the one the
+# acceptance turns on: patch the raw wall into a converter's SDI output
+# and the PyroWave wall into a Mac's Viewer from Settings (Connections),
+# while a run with a longer --duration is up.
+set -u
+
+DURATION=45
+RESEND_SIZE=1920x1080
+RAW=yes
+IFACE=ens6
+BIN="$HOME/.local/bin"
+CODEC_DIR="$HOME/.local/share/lunalux/codecs"
+CONVERTER=10.0.0.2
+ANALYZE=""
+TILE4=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --duration) DURATION="$2"; shift 2 ;;
+        --resend-size) RESEND_SIZE="$2"; shift 2 ;;
+        --no-raw) RAW=""; shift ;;
+        --iface) IFACE="$2"; shift 2 ;;
+        --bin) BIN="$2"; shift 2 ;;
+        --codec-dir) CODEC_DIR="$2"; shift 2 ;;
+        --converter) CONVERTER="$2"; shift 2 ;;
+        --analyze) ANALYZE="$2"; shift 2 ;;
+        --tile4-sdp) TILE4="$2"; shift 2 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+analyze() {
+    local out="$1"
+    echo
+    echo "== the wall's closing lines"
+    grep -E "re-send —|GPU ms/frame" "$out/wall.txt" | sed 's/^/  /'
+    echo
+    echo "== GPU budget, mean of the run log's one-second windows (ms a frame)"
+    python3 - "$out/wall.jsonl" <<'EOF'
+import json, sys
+keys = {}
+for line in open(sys.argv[1]):
+    try:
+        event = json.loads(line)
+    except ValueError:
+        continue
+    if event.get("event") != "gpu_budget":
+        continue
+    for key, value in event.items():
+        if key.endswith("_ms") and isinstance(value, (int, float)):
+            keys.setdefault(key, []).append(value)
+if not keys:
+    print("  (no gpu_budget events — no TIMESTAMP_QUERY on this device?)")
+for key, values in keys.items():
+    print(f"  {key:16} {sum(values) / len(values):7.3f} mean  {max(values):7.3f} worst  over {len(values)} s")
+EOF
+    echo
+    echo "== GPU utilisation (nvidia-smi, once a second)"
+    awk -F, 'NR > 0 { gsub(/ %/, "", $2); s += $2; n++; if ($2 > m) m = $2 }
+             END { if (n) printf "  %.0f %% mean, %d %% worst over %d samples\n", s / n, m, n }' \
+        "$out/gpu.csv"
+}
+
+if [ -n "$ANALYZE" ]; then
+    analyze "$ANALYZE"
+    exit 0
+fi
+
+[ -x "$BIN/lunalux-multiview" ] ||
+    { echo "no $BIN/lunalux-multiview (--bin DIR names another build)" >&2; exit 1; }
+# The pattern is only a source: a branch's build directory may not have
+# one, and the installed one does the same job.
+PATTERN_BIN="$BIN/lunalux-pattern"
+[ -x "$PATTERN_BIN" ] || PATTERN_BIN="$HOME/.local/bin/lunalux-pattern"
+[ -x "$PATTERN_BIN" ] || { echo "no lunalux-pattern in $BIN or ~/.local/bin" >&2; exit 1; }
+[ -e "$CODEC_DIR/lunalux-codec-pyrowave.so" ] ||
+    { echo "no PyroWave plugin in $CODEC_DIR" >&2; exit 1; }
+
+# The desktop session's display, for a run started over ssh.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+OUT="$HOME/lunalux/scratch/lx11/$STAMP"
+mkdir -p "$OUT"
+echo "==> $OUT"
+
+echo "==> tiles 1-3: converter $CONVERTER's SDI 1-3, read off its NMOS node"
+python3 - "$CONVERTER" "$OUT" <<'EOF' || exit 1
+import json, sys, urllib.request
+host, out = sys.argv[1], sys.argv[2]
+senders = json.load(urllib.request.urlopen(f"http://{host}:8090/x-nmos/node/v1.3/senders/", timeout=3))
+found = {}
+for sender in senders:
+    try:
+        sdp = urllib.request.urlopen(sender["manifest_href"], timeout=3).read().decode()
+    except Exception:
+        continue
+    if "m=video" in sdp and " raw/" in sdp:
+        found[sender["label"]] = sdp
+for n in (1, 2, 3):
+    sdp = found.get(f"SDI {n}")
+    if sdp is None:
+        sys.exit(f"converter {host} has no raw video sender for SDI {n}")
+    open(f"{out}/tile{n}.sdp", "w").write(sdp)
+    group = [line for line in sdp.splitlines() if line.startswith("c=")]
+    print(f"    tile{n}: SDI {n} {group[0] if group else ''}")
+EOF
+
+PATTERN=""
+if [ -n "$TILE4" ]; then
+    echo "==> tile 4: $TILE4"
+    cp "$TILE4" "$OUT/tile4.sdp" || exit 1
+else
+    echo "==> tile 4: a 1080p60 pattern from this machine"
+    "$PATTERN_BIN" bars --level 100 --ptp --ptp-wait 2 --no-nmos --size 1920x1080 \
+        --rate 60 --dest 239.21.11.4:5004 --sdp-out "$OUT/tile4.sdp" --iface "$IFACE" \
+        --name "$(hostname) · LX-11 pattern" > "$OUT/pattern.txt" 2>&1 &
+    PATTERN=$!
+    trap 'kill $PATTERN 2>/dev/null' EXIT
+    for _ in $(seq 1 50); do [ -s "$OUT/tile4.sdp" ] && break; sleep 0.2; done
+    [ -s "$OUT/tile4.sdp" ] || { echo "the pattern wrote no SDP:"; cat "$OUT/pattern.txt"; exit 1; }
+fi
+
+ARGS=(--layout 2x2 --no-nmos --iface "$IFACE" --duration "$DURATION" --log "$OUT/wall.jsonl"
+      --codec-dir "$CODEC_DIR"
+      --sdp "$OUT/tile1.sdp" --sdp "$OUT/tile2.sdp" --sdp "$OUT/tile3.sdp" --sdp "$OUT/tile4.sdp"
+      --resend --no-resend-nmos --resend-dest 239.20.11.1:20000 --resend-size "$RESEND_SIZE"
+      --resend-iface "$IFACE" --resend-sdp "$OUT/resend.sdp")
+if [ -n "$RAW" ]; then
+    ARGS+=(--resend20 --no-resend20-nmos --resend20-dest 239.20.11.2:20002
+           --resend20-size 1920x1080 --resend20-iface "$IFACE" --resend20-sdp "$OUT/resend20.sdp")
+fi
+
+{
+    echo "machine: $(hostname), $(uname -r)"
+    echo "gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
+    echo "wall: 2x2 1080p60 tiles; PyroWave $RESEND_SIZE; raw $([ -n "$RAW" ] && echo 1920x1080 || echo off); $DURATION s"
+    echo "command: $BIN/lunalux-multiview ${ARGS[*]}"
+} > "$OUT/run.txt"
+cat "$OUT/run.txt" | sed 's/^/    /'
+
+echo "==> the wall, $DURATION s"
+nvidia-smi --query-gpu=timestamp,utilization.gpu --format=csv,noheader -l 1 \
+    > "$OUT/gpu.csv" 2>/dev/null &
+SMI=$!
+trap 'kill $PATTERN $SMI 2>/dev/null' EXIT
+"$BIN/lunalux-multiview" "${ARGS[@]}" > "$OUT/wall.txt" 2>&1
+echo "    exit $?"
+kill $SMI 2>/dev/null
+
+analyze "$OUT"
+echo
+echo "==> folder: $OUT"
