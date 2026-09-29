@@ -6,6 +6,8 @@
 #   bash scripts/lx11-linux-resend.sh                        # 2x2, PyroWave + raw at 1080p60, 45 s
 #   bash scripts/lx11-linux-resend.sh --resend-size 3840x2160 --no-raw   # the 4K PyroWave wall
 #   bash scripts/lx11-linux-resend.sh --tile4-sdp FILE       # tile 4 from a stream already running
+#   bash scripts/lx11-linux-resend.sh --tile-sdps DIR        # tiles 1-3 from tile1-3.sdp in DIR, not NMOS
+#   bash scripts/lx11-linux-resend.sh --pattern-rows         # this box also sends two 1080p60 patterns
 #   bash scripts/lx11-linux-resend.sh --analyze DIR          # the numbers again, from a run's folder
 #
 # The wall is four 1080p60 tiles: converter A's SDI 1-3 (read off its NMOS
@@ -21,7 +23,10 @@
 # What a run prints, from the wall's own closing lines and its run log:
 # compose (render thread and GPU), encode, the raw wall's GPU pack and its
 # one copy, and late packets on each output — plus the GPU's utilisation
-# once a second. Everything lands in one folder under
+# once a second — and, since LX-13, where the tiles' packets die, layer by
+# layer: the NIC (`ethtool -S`), the kernel (`/proc/net/snmp`, softnet, CPU
+# time per core), each socket's drop counter (`/proc/net/udp`, sampled once
+# a second) and the session (scripts/lx13-layers.py). Everything lands in one folder under
 # ~/lunalux/scratch/lx11/ (LX-08's layout), so a session on another machine
 # can be handed the folder.
 #
@@ -40,6 +45,8 @@ CODEC_DIR="$HOME/.local/share/lunalux/codecs"
 CONVERTER=10.0.0.2
 ANALYZE=""
 TILE4=""
+TILE_SDPS=""
+PATTERN_ROWS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -51,6 +58,8 @@ while [ $# -gt 0 ]; do
         --converter) CONVERTER="$2"; shift 2 ;;
         --analyze) ANALYZE="$2"; shift 2 ;;
         --tile4-sdp) TILE4="$2"; shift 2 ;;
+        --tile-sdps) TILE_SDPS="$2"; shift 2 ;;
+        --pattern-rows) PATTERN_ROWS=yes; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +94,27 @@ EOF
     awk -F, 'NR > 0 { gsub(/ %/, "", $2); s += $2; n++; if ($2 > m) m = $2 }
              END { if (n) printf "  %.0f %% mean, %d %% worst over %d samples\n", s / n, m, n }' \
         "$out/gpu.csv"
+    if [ -e "$out/layers/before-ethtool.txt" ]; then
+        echo
+        python3 "$(dirname "$0")/lx13-layers.py" "$out"
+    fi
+}
+
+# One snapshot of every layer's counters, for lx13-layers.py to subtract.
+snapshot() {
+    local dir="$1/layers" tag="$2"
+    mkdir -p "$dir"
+    ethtool -S "$IFACE" > "$dir/$tag-ethtool.txt" 2>&1
+    cat /proc/net/snmp > "$dir/$tag-snmp.txt"
+    cat /proc/net/softnet_stat > "$dir/$tag-softnet.txt"
+    cat /proc/stat > "$dir/$tag-stat.txt"
+    cat /proc/softirqs > "$dir/$tag-softirqs.txt"
+    cat /proc/interrupts > "$dir/$tag-interrupts.txt"
+    {
+        ethtool -g "$IFACE"; ethtool -c "$IFACE"; ethtool -n "$IFACE" rx-flow-hash udp4
+        sysctl net.core.rmem_max net.core.rmem_default net.core.netdev_max_backlog \
+            net.core.netdev_budget net.core.netdev_budget_usecs net.core.busy_read net.core.busy_poll
+    } > "$dir/$tag-settings.txt" 2>&1
 }
 
 if [ -n "$ANALYZE" ]; then
@@ -111,6 +141,13 @@ OUT="$HOME/lunalux/scratch/lx11/$STAMP"
 mkdir -p "$OUT"
 echo "==> $OUT"
 
+if [ -n "$TILE_SDPS" ]; then
+    echo "==> tiles 1-3: $TILE_SDPS/tile1-3.sdp"
+    for n in 1 2 3; do
+        cp "$TILE_SDPS/tile$n.sdp" "$OUT/tile$n.sdp" || exit 1
+        echo "    tile$n: $(grep -m1 '^c=' "$OUT/tile$n.sdp")"
+    done
+else
 echo "==> tiles 1-3: converter $CONVERTER's SDI 1-3, read off its NMOS node"
 python3 - "$CONVERTER" "$OUT" <<'EOF' || exit 1
 import json, sys, urllib.request
@@ -132,6 +169,7 @@ for n in (1, 2, 3):
     group = [line for line in sdp.splitlines() if line.startswith("c=")]
     print(f"    tile{n}: SDI {n} {group[0] if group else ''}")
 EOF
+fi
 
 PATTERN=""
 if [ -n "$TILE4" ]; then
@@ -148,6 +186,21 @@ else
     [ -s "$OUT/tile4.sdp" ] || { echo "the pattern wrote no SDP:"; cat "$OUT/pattern.txt"; exit 1; }
 fi
 
+# The box's own sending, as when its two Bench pattern rows are on: two
+# more 1080p60 patterns out of the same NIC, to groups nothing here joins.
+ROWS=()
+if [ -n "$PATTERN_ROWS" ]; then
+    echo "==> this box also sends two 1080p60 patterns (239.21.13.1-2)"
+    for n in 1 2; do
+        "$PATTERN_BIN" bars --level 100 --ptp --ptp-wait 2 --no-nmos --size 1920x1080 \
+            --rate 60 --dest "239.21.13.$n:5004" --iface "$IFACE" \
+            --name "$(hostname) · LX-13 row $n" > "$OUT/row$n.txt" 2>&1 &
+        ROWS+=($!)
+    done
+    trap 'kill $PATTERN ${ROWS[*]} 2>/dev/null' EXIT
+    sleep 3
+fi
+
 ARGS=(--layout 2x2 --no-nmos --iface "$IFACE" --duration "$DURATION" --log "$OUT/wall.jsonl"
       --codec-dir "$CODEC_DIR"
       --sdp "$OUT/tile1.sdp" --sdp "$OUT/tile2.sdp" --sdp "$OUT/tile3.sdp" --sdp "$OUT/tile4.sdp"
@@ -162,6 +215,7 @@ fi
     echo "machine: $(hostname), $(uname -r)"
     echo "gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
     echo "wall: 2x2 1080p60 tiles; PyroWave $RESEND_SIZE; raw $([ -n "$RAW" ] && echo 1920x1080 || echo off); $DURATION s"
+    echo "this box's own pattern rows: $([ -n "$PATTERN_ROWS" ] && echo "two, 1080p60" || echo off)"
     echo "command: $BIN/lunalux-multiview ${ARGS[*]}"
 } > "$OUT/run.txt"
 cat "$OUT/run.txt" | sed 's/^/    /'
@@ -170,10 +224,18 @@ echo "==> the wall, $DURATION s"
 nvidia-smi --query-gpu=timestamp,utilization.gpu --format=csv,noheader -l 1 \
     > "$OUT/gpu.csv" 2>/dev/null &
 SMI=$!
-trap 'kill $PATTERN $SMI 2>/dev/null' EXIT
+snapshot "$OUT" before
+# Each socket's drop counter (the last column of /proc/net/udp), once a
+# second: the wall's own "drops" are its thread's, never the kernel's.
+( while :; do echo "t $(date +%s.%N)"; awk 'NR > 1 && $13 > 0' /proc/net/udp; sleep 1; done ) \
+    > "$OUT/layers/udp.txt" 2>&1 &
+UDP=$!
+trap 'kill $PATTERN ${ROWS[*]} $SMI $UDP 2>/dev/null' EXIT
+echo "    started $(date +%T)"
 "$BIN/lunalux-multiview" "${ARGS[@]}" > "$OUT/wall.txt" 2>&1
-echo "    exit $?"
-kill $SMI 2>/dev/null
+echo "    exit $?, ended $(date +%T)"
+kill $SMI $UDP 2>/dev/null
+snapshot "$OUT" after
 
 analyze "$OUT"
 echo

@@ -55,9 +55,10 @@
 //! your own sender:
 //!
 //! - `IP_MULTICAST_LOOP` (this module's
-//!   [`TxSocketConfig::multicast_loop`], **off** by default) decides
-//!   whether the *IP stack* delivers a copy of a locally-originated
-//!   multicast datagram back to sockets on this host.
+//!   [`TxSocketConfig::multicast_loop`], [`DEFAULT_MULTICAST_LOOP`]: on
+//!   for Linux, off elsewhere) decides whether the *IP stack* delivers a
+//!   copy of a locally-originated multicast datagram back to sockets on
+//!   this host.
 //! - A **BPF tap does not care** (M2-09): `BIOCSSEESENT` defaults to on, so
 //!   a tap sees frames this host sent, loopback option or not. A host
 //!   running [`ReceivePath::Bpf`](crate::ReceivePath) on the same group it
@@ -124,6 +125,24 @@ const MIN_SEND_BUFFER_BYTES: usize = 256 * 1024;
 /// nothing; not 255 either. 64 is the ordinary unicast default and what
 /// 2110 senders on a routed media network want.
 pub const DEFAULT_MULTICAST_TTL: u32 = 64;
+
+/// Whether a sender loops its multicast back to this host by default
+/// (`IP_MULTICAST_LOOP`): **on for Linux, off elsewhere** (LX-13).
+///
+/// On Linux the socket path is the receive path, and with the loop off a
+/// wall on the-brain showed nothing of the-brain's own pattern (LX-11
+/// finding 2): 0 packets, where the same probe with the loop on received
+/// every frame. A Mac already hears itself — its BPF tap sees the frames
+/// it sends — so on Darwin the default stays off and nothing changes.
+///
+/// **The cost is the local receiver's, paid on the sender's core.** Linux
+/// delivers the looped copy inside the send call, so while something on
+/// this host has joined the group the sender does that receive work too:
+/// measured on the-brain, a 1080p60 pattern went from 0.7 % of packets
+/// late to ~25 % late for as long as a local probe watched it. The kernel
+/// loops only to a group this host has joined, so a stream nothing here
+/// watches costs nothing extra.
+pub const DEFAULT_MULTICAST_LOOP: bool = cfg!(target_os = "linux");
 
 /// Most packets one burst will emit before returning to the pacer.
 ///
@@ -274,11 +293,12 @@ pub struct TxSocketConfig {
     /// Whether the IP stack delivers a copy of each multicast datagram
     /// back to sockets on this host (`IP_MULTICAST_LOOP`).
     ///
-    /// Off by default, unlike the kernel: a stream this host originated is
-    /// not a stream this host received, and a receiver that quietly picks
-    /// up its own sender's packets has been the source of more than one
-    /// confusing measurement. Turn it on deliberately — the loopback tests
-    /// do. It has no effect on a BPF tap; see the module docs.
+    /// [`DEFAULT_MULTICAST_LOOP`] unless set: on for Linux, where it is the
+    /// only way a wall hears this host's own pattern (LX-13), and off
+    /// elsewhere, where a stream this host originated is not a stream this
+    /// host received and a receiver that quietly picked up its own
+    /// sender's packets was the source of more than one confusing
+    /// measurement. It has no effect on a BPF tap; see the module docs.
     pub multicast_loop: bool,
     /// `SO_SNDBUF` to request. Halved until the kernel accepts it; the
     /// accepted size is reported by [`TxSocket::send_buffer_bytes`].
@@ -292,7 +312,7 @@ impl TxSocketConfig {
             destination: SocketAddrV4::new(group, port),
             interface: InterfaceSelector::Default,
             ttl: DEFAULT_MULTICAST_TTL,
-            multicast_loop: false,
+            multicast_loop: DEFAULT_MULTICAST_LOOP,
             send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
         }
     }
@@ -305,7 +325,7 @@ impl TxSocketConfig {
             destination,
             interface: InterfaceSelector::Default,
             ttl: DEFAULT_MULTICAST_TTL,
-            multicast_loop: false,
+            multicast_loop: DEFAULT_MULTICAST_LOOP,
             send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
         }
     }

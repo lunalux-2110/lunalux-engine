@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use lunalux_net::{
     list_interfaces, spawn_rx_with, spawn_tx, BufferPool, FlowId, Interface, InterfaceSelector,
     ReceivePathPreference, RxConfig, RxReceiver, RxSocket, RxSocketConfig, SendPath, TxConfig,
-    TxPacket, TxSender, TxSocket, TxSocketConfig, TxStatsSnapshot,
+    TxPacket, TxSender, TxSocket, TxSocketConfig, TxStatsSnapshot, DEFAULT_MULTICAST_LOOP,
 };
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 
@@ -817,14 +817,16 @@ fn multicast_send_reaches_a_joined_receiver_on_loopback() {
     assert_eq!(received.len(), COUNT as usize, "packets that arrived");
 }
 
-/// Multicast loopback is off unless asked for: a receiver on this host
-/// hears nothing from a default-configured sender.
+/// Multicast loopback follows [`DEFAULT_MULTICAST_LOOP`]: a receiver on
+/// this host hears a default-configured sender on Linux (LX-13: a wall on
+/// the-brain must show the-brain's own pattern) and hears nothing on
+/// Darwin, as M4-01 shipped it.
 ///
 /// The IP stack's behaviour only — a BPF tap sees locally-originated frames
 /// regardless (`BIOCSSEESENT`), which is documented on the `tx` module and
 /// is why this test pins the socket receive path.
 #[test]
-fn multicast_loopback_is_off_by_default() {
+fn multicast_loopback_follows_the_platform_default() {
     let Some(interface) = multicast_loopback() else {
         eprintln!("SKIP: no loopback interface carries multicast on this host");
         return;
@@ -866,9 +868,18 @@ fn multicast_loopback_is_off_by_default() {
 
     std::thread::sleep(Duration::from_millis(100));
     let rx_stats = rx.stats_snapshot();
-    assert_eq!(
-        rx_stats.received(),
-        0,
-        "IP_MULTICAST_LOOP defaulted to on: {rx_stats:?}"
-    );
+    if DEFAULT_MULTICAST_LOOP {
+        assert_eq!(
+            rx_stats.received(),
+            20,
+            "IP_MULTICAST_LOOP should default to on here, and this host's own receiver \
+             should hear every datagram: {rx_stats:?}"
+        );
+    } else {
+        assert_eq!(
+            rx_stats.received(),
+            0,
+            "IP_MULTICAST_LOOP defaulted to on: {rx_stats:?}"
+        );
+    }
 }

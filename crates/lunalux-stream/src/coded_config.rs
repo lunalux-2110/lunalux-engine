@@ -243,7 +243,7 @@ impl CodedSenderConfig {
             destination,
             interface: InterfaceSelector::Default,
             ttl: 64,
-            multicast_loop: false,
+            multicast_loop: lunalux_net::DEFAULT_MULTICAST_LOOP,
             payload_type: 97,
             ssrc: 0x4C55_4E41,
             media_subtype: media_subtype.into(),

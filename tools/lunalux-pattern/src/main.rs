@@ -316,7 +316,8 @@ struct ToneSendOpts {
     /// Multicast TTL (ignored for a unicast destination).
     #[arg(long)]
     ttl: Option<u32>,
-    /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
+    /// Force multicast loopback (`IP_MULTICAST_LOOP`) on. Already on by
+    /// default on Linux, so this machine's own walls can show it (LX-13).
     #[arg(long)]
     multicast_loop: bool,
     /// Sender name, used in the generated SDP's `s=` line.
@@ -572,7 +573,8 @@ struct SendOpts {
     /// refuses a budget the sending interface cannot carry.
     #[arg(long, value_name = "BYTES")]
     payload_budget: Option<usize>,
-    /// Enable multicast loopback (`IP_MULTICAST_LOOP`); off by default.
+    /// Force multicast loopback (`IP_MULTICAST_LOOP`) on. Already on by
+    /// default on Linux, so this machine's own walls can show it (LX-13).
     #[arg(long)]
     multicast_loop: bool,
     /// Sender name, used in the generated SDP's `s=` line. Defaults to this
