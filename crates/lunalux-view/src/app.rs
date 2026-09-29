@@ -2998,6 +2998,9 @@ fn draw_tiles(
             .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
 
         let state = stream.map(|(_, shown)| shown.stats.signal(now));
+        // MV-16: a stream smaller than its description is dark at once,
+        // however recently its last right-sized frame was shown.
+        let mismatch = stream.and_then(|(_, shown)| shown.session.raster_mismatch);
         let card = match (stream, state) {
             // Nothing is routed here: NO SIGNAL, drawn by the painter the
             // wire's is (MV-09), so the window and an SDI monitor show the
@@ -3015,6 +3018,12 @@ fn draw_tiles(
                 );
                 None
             }
+            (Some((stream, _)), _) if mismatch.is_some() => Some(raster_mismatch_lines(
+                stream.label(),
+                mismatch.unwrap_or_default(),
+                stream.description(),
+                iface,
+            )),
             (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
                 Some(no_signal_lines(
                     stream.label(),
@@ -3158,7 +3167,10 @@ fn wall_words(
                 .stream_in_tile(index)
                 .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
             let style = crate::labels::UmdStyle::for_cell(h, 0.0);
-            let fed = stream.is_some_and(|(_, shown)| shown.stats.signal(now) == SignalState::Live);
+            let fed = stream.is_some_and(|(_, shown)| {
+                shown.stats.signal(now) == SignalState::Live
+                    && shown.session.raster_mismatch.is_none()
+            });
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
@@ -3236,6 +3248,15 @@ fn draw_no_signal(
     }
     let mut cards: Vec<Vec<String>> = Vec::new();
     for (stream, shown) in sources.streams().iter().zip(display) {
+        if let Some(arriving) = shown.session.raster_mismatch {
+            cards.push(raster_mismatch_lines(
+                stream.label(),
+                arriving,
+                stream.description(),
+                iface,
+            ));
+            continue;
+        }
         let state = shown.stats.signal(now);
         if state == SignalState::Live {
             continue;
@@ -3460,6 +3481,30 @@ fn no_signal_lines(
     // Live counter: "0" and "counting but not decodable" are different
     // problems, and this line is what tells them apart at a glance.
     lines.push(format!("packets received {packets}"));
+    lines
+}
+
+/// The no-signal card's lines for a stream whose picture is smaller than
+/// its description (MV-16) — pure, like [`no_signal_lines`].
+///
+/// Its frames are arriving, so "waiting" and "last seen" would be wrong;
+/// what the operator needs is what is arriving and what to do about it.
+fn raster_mismatch_lines(
+    label: &str,
+    (width, height): (u32, u32),
+    description: &str,
+    iface: Option<&str>,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("{label} — no signal"),
+        format!("It is sending {width}x{height}."),
+        "That is smaller than its description.".to_string(),
+        "Re-route it.".to_string(),
+    ];
+    match iface {
+        Some(iface) => lines.push(format!("listening on {description} via {iface}")),
+        None => lines.push(format!("listening on {description}")),
+    }
     lines
 }
 
@@ -3950,6 +3995,24 @@ mod raster_change_tests {
 
 #[cfg(test)]
 mod no_signal_tests {
+    /// MV-16: the card says what is arriving and what to do, in short
+    /// lines, and nothing about waiting — frames are arriving.
+    #[test]
+    fn a_smaller_picture_says_so_and_what_to_do() {
+        let lines =
+            super::raster_mismatch_lines("CAM 2", (1280, 720), "239.1.1.2:5004", Some("en8"));
+        assert_eq!(
+            lines,
+            [
+                "CAM 2 — no signal",
+                "It is sending 1280x720.",
+                "That is smaller than its description.",
+                "Re-route it.",
+                "listening on 239.1.1.2:5004 via en8",
+            ]
+        );
+    }
+
     use super::*;
     use crate::viewstats::SignalState;
     use std::time::Duration;

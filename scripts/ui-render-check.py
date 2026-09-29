@@ -230,6 +230,23 @@ def fixture_no_signal():
     return state
 
 
+RASTER_REASON = ("The stream is sending 1280x720, smaller than its description. "
+                 "Re-route it.")
+
+
+def fixture_raster_mismatch():
+    """MV-16: Mac B's Programme went 720p with no new SDP. SDI 3's receiver
+    reports it: no signal, and why."""
+    state = fixture()
+    state["nodes"][1]["devices"][0]["sources"][0]["sending"] = True
+    for row in state["nodes"][2]["devices"][0]["destinations"]:
+        if row["id"] == "sdi3":
+            row["signal"] = False
+            row["signal_by"] = "receiver"
+            row["signal_reason"] = RASTER_REASON
+    return state
+
+
 def fixture_broken():
     """N-12 (MV-07): Mac B's Programme is PyroWave now, and SDI 3 — which
     takes video/raw only — keeps the route it had. The row reads broken."""
@@ -476,6 +493,7 @@ DRIVER = r"""
       rows[row.querySelector('.port b').textContent] = {
         text: row.querySelector('.port').textContent,
         stateColour: getComputedStyle(row.querySelector('.port span')).color,
+        stateTitle: row.querySelector('.port span').title,
         height: row.getBoundingClientRect().height,
         buttons: [...row.querySelectorAll('button')].map((b) => ({
           label: b.textContent, disabled: b.disabled, title: b.title,
@@ -969,6 +987,9 @@ SCENARIOS = [
     # N-12: a route its receiver can no longer decode reads broken, in red,
     # with the reason on hover — and can still be unpatched.
     {"name": "broken-route", "fixture": fixture_broken(), "steps": []},
+    # MV-16: a receiver whose stream is smaller than its description says
+    # no signal, in red, with why on the row and on hover.
+    {"name": "raster-mismatch", "fixture": fixture_raster_mismatch(), "steps": []},
     # N-12: Patch at hh:mm:ss sends the moment; the button still says Patch.
     {"name": "patch-at", "fixture": fixture(),
      "steps": [{"patchAt": "23:59:59"}, {"choose": SHORT_NAME},
@@ -1129,6 +1150,22 @@ def check(results, tokens):
         red(s, "SDI 3", offers(s, "SDI 3", "Unpatch"))
         if "receiving" in results[s]["rows"].get("SDI 3", {}).get("text", "").split("·")[0]:
             fail(s, "SDI 3 still says receiving")
+
+    # MV-16: no signal in red, the reason on the row and on hover, and
+    # still unpatchable.
+    s = "raster-mismatch"
+    if s in ran:
+        row = results[s]["rows"].get("SDI 3") or {}
+        text = row.get("text", "")
+        if "no signal · patched to" not in text:
+            fail(s, f"SDI 3 does not read no signal: {text!r}")
+        if RASTER_REASON not in text:
+            fail(s, f"SDI 3 does not say why: {text!r}")
+        if row.get("stateTitle") != RASTER_REASON:
+            fail(s, f"SDI 3's hover is {row.get('stateTitle')!r}, not the reason")
+        if row.get("stateColour") != tokens["bad"]:
+            fail(s, f"SDI 3's state is {row.get('stateColour')}, not --bad {tokens['bad']}")
+        red(s, "SDI 3", offers(s, "SDI 3", "Unpatch"))
 
     # N-12: Patch at hh:mm:ss — the moment goes with the patch, the button
     # still says Patch and its tooltip says when; a plain patch sends none.

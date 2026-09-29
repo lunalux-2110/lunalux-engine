@@ -1196,6 +1196,9 @@ fn connections_json(routing: &Routing) -> Value {
                     // N-13: which end said so — the receiver's own frames,
                     // or the sender's word.
                     "signal_by": destination.signal_by.map(|by| by.as_str()),
+                    // MV-16: why, when the receiver knows — its stream is
+                    // smaller than its description.
+                    "signal_reason": destination.signal_reason,
                     // N-12 (MV-07): patched to something it can no longer
                     // decode. The page reads this instead of receiving.
                     "broken": destination.broken,
@@ -1768,6 +1771,7 @@ mod tests {
                         media_types: Vec::new(),
                         signal: None,
                         signal_by: None,
+                        signal_reason: None,
                         broken: None,
                     }],
                 }],

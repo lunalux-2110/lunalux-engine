@@ -2066,13 +2066,17 @@ function drawDestination(node, destination) {
   // UI-06: name and state on the first line, never wrapping; what it is
   // and where it is listening on the second; the device's longer name and
   // the whole of both lines on hover.
-  const detail = [destination.essence,
+  // MV-16: a receiver that knows *why* it has no signal (its stream is
+  // smaller than its description) says so first, on the second line.
+  const reason = noSignal ? destination.signal_reason : null;
+  const detail = [reason, destination.essence,
                   destination.receiving ? destination.listening_to : null,
                   destination.note].filter(Boolean).join(' · ');
   info.innerHTML =
     `<div class="line"><b>${escapeHtml(destination.name)}</b>` +
     `<span class="state ${(noSignal || broken) ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
     (broken ? ` title="${escapeHtml(destination.broken)}"` :
+    reason ? ` title="${escapeHtml(reason)}"` :
     // N-13: which end said so, for whoever wonders.
     destination.signal_by === 'receiver' ? ' title="From the frames this receiver reports."'
       : destination.signal_by === 'sender' ? ' title="From the source\'s word that it is sending."' : '') +
@@ -3914,15 +3918,18 @@ function renderUtilization(data) {
     const report = session.report;
     let state = session.direction === 'out' ? 'sending' : 'receiving';
     let stateClass = 'util-unknown';
+    let why = '';
     if (report && report.signal === false) {
       state = 'no signal';
       stateClass = 'no-signal';
+      // MV-16: why, when the receiver knows.
+      why = report.reason || '';
     } else if (report && report.signal === true) {
       state = `${Math.round(report.frames_per_s)} fps` +
         (report.packets_lost ? ` · ${report.packets_lost} lost` : '');
     }
     tr.innerHTML = `<td>${escapeHtml(session.label)}</td>` +
-      `<td class="${stateClass}">${escapeHtml(state)}</td>` +
+      `<td class="${stateClass}"${why ? ` title="${escapeHtml(why)}"` : ''}>${escapeHtml(state)}</td>` +
       `<td class="num">${rate}</td>`;
     sessionRows.appendChild(tr);
   }
