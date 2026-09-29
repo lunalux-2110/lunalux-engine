@@ -7,6 +7,7 @@
 #   bash scripts/r44-wall-loss.sh --no-resend      # the four tiles alone
 #   bash scripts/r44-wall-loss.sh --rate half      # MV-20: every other frame
 #   bash scripts/r44-wall-loss.sh --analyze DIR    # the table again, from a run's folder
+#   bash scripts/r44-wall-loss.sh --resend-dest G:P # the output's group (TR-07)
 #
 # The wall is the one from the 2026-09-27 bench day: wall 1's saved routes
 # (two 720p60 patterns from lab-brat, two 1080p60 converter feeds) in one
@@ -53,6 +54,8 @@ RESEND_SIZE=3840x2160
 # Empty: the output follows the wall's rate (60, or 30 at half rate).
 RESEND_FPS=""
 RATE=full
+# Where the PyroWave output goes. TR-07 moves it onto its own groups.
+RESEND_DEST=239.20.2.9:20000
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -67,6 +70,7 @@ while [ $# -gt 0 ]; do
         --resend-size) RESEND_SIZE="$2"; shift 2 ;;
         --resend-fps) RESEND_FPS="$2"; shift 2 ;;
         --rate) RATE="$2"; shift 2 ;;
+        --resend-dest) RESEND_DEST="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -350,7 +354,7 @@ WALL=("$BIN/lunalux-multiview" --layout 2x2 --iface "$IFACE" --no-nmos --stats o
 for tile in 1 2 3 4; do WALL+=(--sdp "$OUT/tile$tile.sdp"); done
 if [ -n "$RESEND" ]; then
     WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "${CODEC_DIR:-$SUPPORT/codecs}"
-           --resend-size "$RESEND_SIZE" --resend-dest 239.20.2.9:20000)
+           --resend-size "$RESEND_SIZE" --resend-dest "$RESEND_DEST")
     [ -z "$RESEND_FPS" ] || WALL+=(--resend-fps "$RESEND_FPS")
 fi
 echo "wall_start_unix $(date +%s)" >>"$OUT/machine.txt"
