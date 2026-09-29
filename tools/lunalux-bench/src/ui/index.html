@@ -3708,9 +3708,15 @@ function receiversCell(receivers) {
   }).join('<br>');
 }
 
-function appsCell(apps, base) {
-  if (!apps || !apps.length) return '<span class="util-unknown">—</span>';
-  return apps.map(a => `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>`).join('<br>');
+// Walls and Viewer are links to their own pages; OBS keeps its own UI and
+// is named with how many nodes it holds (ADR 0033).
+function appsCell(apps, base, attached) {
+  const links = (apps || []).map(a =>
+    `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>`);
+  for (const a of (attached || []).filter(a => a.app === 'lunalux-obs')) {
+    links.push(`OBS <span class="tag">${a.nodes} node${a.nodes === 1 ? '' : 's'}</span>`);
+  }
+  return links.length ? links.join('<br>') : '<span class="util-unknown">—</span>';
 }
 
 function renderMachines(data) {
@@ -3737,7 +3743,7 @@ function renderMachines(data) {
         `<td class="list">${loadCell(e.utilization)}</td>` +
         `<td class="list">${sendersCell(e.senders)}</td>` +
         `<td class="list">${receiversCell(e.receivers)}</td>` +
-        `<td class="list">${appsCell(e.apps, base)}</td>`;
+        `<td class="list">${appsCell(e.apps, base, e.attached)}</td>`;
     }
     rows.appendChild(tr);
   }

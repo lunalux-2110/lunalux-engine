@@ -382,6 +382,14 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
         "senders": node.map(senders_json).unwrap_or_default(),
         "receivers": node.map(receivers_json).unwrap_or_default(),
         "apps": apps.iter().map(LocalApp::to_json).collect::<Vec<_>>(),
+        // What is attached to this engine's node service — OBS, walls,
+        // Viewer — and how many nodes each holds. OBS keeps its own UI
+        // (ADR 0033); this is where it shows on the network.
+        "attached": app.node_service().attachments().iter().map(|a| json!({
+            "app": a.app,
+            "instance": a.instance,
+            "nodes": a.resources.len(),
+        })).collect::<Vec<_>>(),
         "utilization": app.node_service().utilization(),
         "site_token_set": !config.bench.site_token.is_empty(),
     })
