@@ -1009,15 +1009,16 @@ mod tests {
     }
 
     /// N-19: a child this engine starts can be stopped with `SIGTERM`,
-    /// though the engine holds it. The child signals itself, so the only
-    /// question is whether the signal gets through.
+    /// though the engine holds it. The child is `sleep`, which never
+    /// touches its own mask — unlike a shell: Linux's `dash` clears it at
+    /// startup, which would pass the control below for the wrong reason.
     #[cfg(unix)]
     #[test]
     fn a_child_is_started_with_the_held_signals_released() {
         use std::os::unix::process::ExitStatusExt;
-        let run = |release: bool| {
-            let mut command = std::process::Command::new("/bin/sh");
-            command.args(["-c", "kill -TERM $$; sleep 1"]);
+        let stopped_by_term = |release: bool| {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("5");
             if release {
                 release_held_signals(&mut command);
             }
@@ -1027,19 +1028,30 @@ mod tests {
             let mut before: libc::sigset_t = unsafe { std::mem::zeroed() };
             // SAFETY: valid sets; this changes only the calling thread.
             unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before) };
-            let status = command.status();
+            let spawned = command.spawn();
             unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut()) };
-            status.expect("run /bin/sh")
+            let mut child = spawned.expect("run sleep");
+            // SAFETY: a signal to a child this test started.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let asked = std::time::Instant::now();
+            while asked.elapsed() < std::time::Duration::from_secs(1) {
+                if let Some(status) = child.try_wait().expect("waitable") {
+                    return status.signal() == Some(libc::SIGTERM);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            false
         };
-        assert_eq!(
-            run(true).signal(),
-            Some(libc::SIGTERM),
+        assert!(
+            stopped_by_term(true),
             "a child the engine started could not be stopped with SIGTERM"
         );
         // The control: without it the child inherits the held signal and
-        // runs to the end (MV-20).
+        // keeps running (MV-20).
         assert!(
-            run(false).success(),
+            !stopped_by_term(false),
             "an inherited mask no longer holds the signal, so the assertion above proves nothing"
         );
     }
