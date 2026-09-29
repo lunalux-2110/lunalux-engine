@@ -556,6 +556,12 @@ impl App {
         *self.machines.lock().unwrap() = Some(Arc::new(machines));
     }
 
+    /// Uses `machines` as the network view — [`crate::network::Machines::fixed`]
+    /// in a test that stands its engines up by hand.
+    pub fn set_machines(&self, machines: crate::network::Machines) {
+        *self.machines.lock().unwrap() = Some(Arc::new(machines));
+    }
+
     /// The network view's worker, once started.
     pub fn machines(&self) -> Option<Arc<crate::network::Machines>> {
         self.machines.lock().unwrap().clone()

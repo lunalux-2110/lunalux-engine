@@ -531,6 +531,21 @@ impl Machines {
         Machines { shared, thread }
     }
 
+    /// A list that is not looked for: exactly `machines` and `apps`, for a
+    /// test (or an embedder) that stands engines up by hand.
+    pub fn fixed(machines: Vec<Machine>, apps: Vec<LocalApp>) -> Machines {
+        let shared = Arc::new(Shared::default());
+        *shared
+            .machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = machines;
+        *shared.apps.lock().unwrap_or_else(PoisonError::into_inner) = apps;
+        Machines {
+            shared,
+            thread: None,
+        }
+    }
+
     /// Every other engine found, as last asked.
     pub fn machines(&self) -> Vec<Machine> {
         self.shared
