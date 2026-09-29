@@ -411,18 +411,12 @@ pub struct Rebind {
 /// a second call to [`run`] could do. It is also the wrong behaviour —
 /// routing one stream onto one tile should not blank the other eight.
 ///
-/// What it does instead is replace the whole engine: a patch builds a new
-/// [`RunningSources`] with every tile's current stream in it, the window
-/// swaps to it between two passes, and the old one is shut down afterwards
-/// on a thread of its own. Replacing the engine whole rather than adding
-/// one receiver to the live one is deliberate, and it is invariant 3's
-/// doing: one engine is one RX thread and one BPF tap, and a tap per
-/// patched tile is the configuration M4-08 measured at 37.6% loss.
-///
-/// The cost, stated honestly: the tiles that were already showing a
-/// picture go dark for as long as the new engine takes to receive a first
-/// frame, and for that moment both engines exist. MV-01's SESSION-NOTES
-/// propose the follow-up that would make a patch touch only its own tile.
+/// What it does instead: a patch builds a new [`RunningSources`] over the
+/// same engine, keeping every unchanged tile's own session (MV-03), and the
+/// window swaps to it between two passes. The render thread keeps each
+/// kept stream's tile and view — its picture, its pacer, its last frame —
+/// so the tiles the patch did not touch are not disturbed on screen
+/// either (MV-16). Only a patched tile waits for its first frame.
 #[derive(Clone)]
 pub struct Patcher {
     proxy: EventLoopProxy<HostEvent>,
@@ -1717,8 +1711,10 @@ impl Viewer {
             composition,
         } = *rebind;
         // Fresh counters and a fresh pacer per stream: a pacer's schedule
-        // is a claim about one sender's clock, and the stream that just
-        // arrived is not the one that left.
+        // is a claim about one sender's clock, and a stream that just
+        // arrived is not the one that left. The render thread uses these
+        // only for the streams that are new, and keeps a kept stream's own
+        // (MV-16).
         let views: Vec<StreamView> = sources
             .streams()
             .iter()

@@ -103,12 +103,10 @@ pub enum ToRender {
     Resized { width: u32, height: u32 },
     /// A new set of streams, and where they now go (MV-01).
     ///
-    /// Sent when a controller patches a tile: the window stays open, the
-    /// pictures already on screen keep being drawn until the swap, and the
-    /// engine behind them is replaced whole. Replacing it whole is what
-    /// keeps invariant 3 true through a patch — one engine means one RX
-    /// thread and one tap, and a tap acquired per patched tile is exactly
-    /// the shape M4-08 measured at 37.6% loss.
+    /// Sent when a controller patches a tile: the window stays open, and
+    /// the set is a new snapshot of the same engine (MV-03). A stream the
+    /// patch kept is the same `RunningSource`, and its tile and view follow
+    /// it (MV-16), so a patch darkens only the tiles it changed.
     Rebind {
         sources: Arc<RunningSources>,
         composition: Arc<Composition>,
@@ -403,6 +401,38 @@ fn render_thread(
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
     stopped(counters, &notify, views, state, sources)
+}
+
+/// For each stream of `fresh`, where the very same stream was in `old`
+/// (MV-16): `None` for a stream the patch started.
+///
+/// Identity, not equality. Two tiles showing one source have equal specs
+/// and two sessions, and a patch keeps each tile's own (MV-03); the tile
+/// that follows must be that session's, not merely one showing the same
+/// thing. Each old stream is taken once.
+fn carried<T>(old: &[Arc<T>], fresh: &[Arc<T>]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; old.len()];
+    fresh
+        .iter()
+        .map(|stream| {
+            let at = old
+                .iter()
+                .enumerate()
+                .position(|(i, was)| !taken[i] && Arc::ptr_eq(was, stream))?;
+            taken[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
+/// One entry per fresh stream: the old entry `from` names, or else the
+/// next of `fresh` (MV-16). What is not carried is dropped.
+fn follow<T>(old: Vec<T>, from: &[Option<usize>], fresh: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut old: Vec<Option<T>> = old.into_iter().map(Some).collect();
+    from.iter()
+        .zip(fresh)
+        .map(|(at, fresh)| at.and_then(|i| old.get_mut(i)?.take()).unwrap_or(fresh))
+        .collect()
 }
 
 /// Whether every stream in this set has run out on its own — the rule
@@ -844,17 +874,44 @@ impl WindowState {
                     composition,
                     views: fresh_views,
                 }) => {
-                    // Tiles are per stream and hold GPU textures sized to
-                    // the picture that was in them; a rebind is a different
-                    // set of pictures, so they start again rather than
-                    // inheriting a texture from whatever used to be there.
-                    self.tiles = (0..fresh_views.len().max(1)).map(|_| Tile::new()).collect();
-                    // Every compose bind group names a source buffer that
-                    // belonged to the retired engine, so they all go with
-                    // it. The wall keeps re-sending across a patch — a
-                    // multiviewer being routed to must not drop off the
-                    // network while it happens — and simply composes the
-                    // new tiles once they have pictures.
+                    // MV-16: a patch touches only its own tile, here as in
+                    // the receive path (MV-03). A stream the patch kept is
+                    // the very same `RunningSource` in the new set, so its
+                    // tile — texture, last picture, wrapped pool buffers —
+                    // and its view — pacer, last frame, counters — follow
+                    // it to wherever it now sits. Only a stream that is new
+                    // starts from nothing. Following the stream, not the
+                    // slot, is what keeps a tile's wrapped buffers naming
+                    // its own pool. Nothing held for the GPU is released
+                    // here: a frame being copied is owned by its
+                    // `on_submitted_work_done`, not by the tile.
+                    let from = carried(sources.streams(), fresh.streams());
+                    let kept = from.iter().flatten().count();
+                    if kept < from.len() || from.len() < sources.len() {
+                        lunalux_log::say!(
+                            "lunalux-view: a patch kept {kept} tile(s) as they were, started {} \
+                             and took off {}",
+                            from.len() - kept,
+                            sources.len() - kept
+                        );
+                    }
+                    self.tiles = follow(
+                        std::mem::take(&mut self.tiles),
+                        &from,
+                        from.iter().map(|_| Tile::new()),
+                    );
+                    if self.tiles.is_empty() {
+                        self.tiles.push(Tile::new());
+                    }
+                    let fresh_views = follow(std::mem::take(views), &from, fresh_views);
+                    // Every compose bind group is by stream index, and a
+                    // kept tile may have moved, so they are all rebuilt on
+                    // the next pass from the tiles as they now stand. That
+                    // costs no picture: a kept tile still has one, and is
+                    // composed from it straight away. The wall keeps
+                    // re-sending across a patch — a multiviewer being
+                    // routed to must not drop off the network while it
+                    // happens.
                     #[cfg(target_os = "macos")]
                     for resend in self.resends.iter_mut() {
                         resend.rebind(&self.gpu.device, fresh_views.len().max(1));
@@ -1838,6 +1895,64 @@ mod tests {
         );
         assert!(super::same_words(&primitives, &primitives.clone()));
         assert!(!super::same_words(&primitives, &[]));
+    }
+
+    /// MV-16: a tile follows its own stream through a patch — kept where
+    /// the patch kept it, moved where it moved, new where it is new — by
+    /// identity, so two tiles showing one source each keep their own.
+    #[test]
+    fn a_tile_follows_its_own_stream_through_a_patch() {
+        let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
+        let twin = Arc::new(1); // equal to `a`, and not `a`
+        let old = [Arc::clone(&a), Arc::clone(&b), Arc::clone(&c)];
+
+        // Tile 2 patched to something new; 1 and 3 untouched.
+        let fresh = [Arc::clone(&a), Arc::new(9), Arc::clone(&c)];
+        assert_eq!(carried(&old, &fresh), [Some(0), None, Some(2)]);
+        // Reordered: each follows its stream to its new slot.
+        let fresh = [Arc::clone(&c), Arc::clone(&a), Arc::clone(&b)];
+        assert_eq!(carried(&old, &fresh), [Some(2), Some(0), Some(1)]);
+        // Equal is not the same stream.
+        assert_eq!(carried(&old, &[Arc::clone(&twin)]), [None]);
+        // One stream is followed by one tile, however often it appears.
+        let fresh = [Arc::clone(&a), Arc::clone(&a)];
+        assert_eq!(carried(&old, &fresh), [Some(0), None]);
+        // Emptied, and filled from empty.
+        assert!(carried(&old, &[]).is_empty());
+        assert_eq!(carried::<i32>(&[], &[Arc::clone(&a)]), [None]);
+
+        // What follows: the kept entries themselves, and new ones only
+        // where nothing was kept.
+        let tiles = vec!["tile 1 picture", "tile 2 picture", "tile 3 picture"];
+        let from = [Some(0), None, Some(2), None];
+        assert_eq!(
+            follow(tiles, &from, ["new", "new", "new", "new"]),
+            ["tile 1 picture", "new", "tile 3 picture", "new"]
+        );
+    }
+
+    /// The same, against a real patch of a 2x2 wall: patching tile 2
+    /// leaves tiles 1, 3 and 4 to be followed — including tile 4, which
+    /// shows the same source as tile 1 and is a session of its own.
+    #[test]
+    fn patching_tile_2_of_a_2x2_wall_keeps_the_other_three_tiles() {
+        let spec = |height| crate::source::SourceSpec::Synthetic {
+            width: 64,
+            height,
+            fps: 30,
+            drift_ppm: 0.0,
+        };
+        let specs = [spec(36), spec(38), spec(40), spec(36)];
+        let wall = crate::source::start_growable(&specs, 2, None).expect("a synthetic wall");
+        let patched = wall
+            .patch(&[spec(36), spec(42), spec(40), spec(36)])
+            .expect("patching tile 2");
+        assert_eq!(
+            carried(wall.streams(), patched.streams()),
+            [Some(0), None, Some(2), Some(3)]
+        );
+        patched.shutdown();
+        wall.shutdown();
     }
 
     #[test]
