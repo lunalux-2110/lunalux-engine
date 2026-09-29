@@ -122,11 +122,11 @@ fn a_plugin_describes_itself_and_the_host_believes_exactly_what_it_said() {
     assert!(info.can_encode() && info.can_decode());
     assert!(info.accepts_host_planes());
     // The ADR 0025 path, declared where the fixture can honour it: an
-    // IOSurface on Darwin. On Linux the bit would mean a dma-buf, which an
-    // identity codec with no GPU device cannot import (LX-09).
+    // IOSurface on Darwin, and since LX-13 a LINEAR dma-buf on Linux, which
+    // the fixture maps with `mmap` rather than importing into a GPU device.
     assert_eq!(
         info.accepts_surface(),
-        cfg!(target_os = "macos"),
+        cfg!(any(target_os = "macos", target_os = "linux")),
         "the surface path is declared exactly where it can be honoured"
     );
     assert!(info.supports(Chroma::Yuv444, Depth::Ten));
@@ -381,6 +381,90 @@ fn the_two_frame_storages_interoperate_in_both_directions() {
         .collect();
 
     // Decoded into ordinary host memory.
+    assert_eq!(decode(&plugin, &packets), pixels);
+}
+
+/// Ruling 10's path through the plugin boundary, on Linux (LX-13): the
+/// frame is three dma-bufs, the fixture maps them, and a decode writes three
+/// more. Exact, as every null-codec round trip is — and the same bytes a
+/// host-plane decode of the same packets gives, so the two storages
+/// interoperate as they do on Darwin.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_frame_may_be_handed_over_as_dma_bufs() {
+    use lunalux_codec_host::{FrameStorage, FrameStorageMut};
+    use lunalux_surface::{DmaBufPlane, SurfaceDesc};
+
+    let desc = SurfaceDesc {
+        width: WIDTH as usize,
+        height: HEIGHT as usize,
+        bytes_per_element: 1,
+        pixel_format: 0,
+    };
+    let Ok(y) = DmaBufPlane::new(desc) else {
+        eprintln!("SKIP: this machine cannot allocate a dma-buf (no Vulkan device)");
+        return;
+    };
+    let cb = DmaBufPlane::new(desc).expect("a second plane");
+    let cr = DmaBufPlane::new(desc).expect("a third plane");
+    let pixels = picture();
+    let plane_bytes = desc.bytes();
+    for (i, plane) in [&y, &cb, &cr].into_iter().enumerate() {
+        plane
+            .write(&pixels[i * plane_bytes..(i + 1) * plane_bytes])
+            .expect("a producer fills the plane");
+    }
+
+    let plugin = load_null();
+    assert!(plugin.info().accepts_surface());
+    let mut encoder = plugin.encoder(config()).expect("an encoder");
+    let planes = [&y, &cb, &cr];
+    let count = encoder
+        .begin(&CodecFrame {
+            width: WIDTH,
+            height: HEIGHT,
+            chroma: Chroma::Yuv444,
+            depth: Depth::Eight,
+            storage: FrameStorage::DmaBufs(&planes),
+        })
+        .expect("encodes from dma-bufs");
+    let mut buf = vec![0u8; 16_384];
+    let packets: Vec<Vec<u8>> = (0..count)
+        .map(|i| {
+            let len = encoder.take(i, &mut buf).expect("takes");
+            buf[..len].to_vec()
+        })
+        .collect();
+
+    // Back out into dma-bufs, which is what a GPU consumer wants.
+    let out = [
+        DmaBufPlane::new(desc).expect("a sink plane"),
+        DmaBufPlane::new(desc).expect("a sink plane"),
+        DmaBufPlane::new(desc).expect("a sink plane"),
+    ];
+    let mut decoder = plugin.decoder(config()).expect("a decoder");
+    for packet in &packets {
+        decoder.packet(packet).expect("decodes");
+    }
+    let sinks = [&out[0], &out[1], &out[2]];
+    decoder
+        .finish(&mut CodecFrameMut {
+            width: WIDTH,
+            height: HEIGHT,
+            chroma: Chroma::Yuv444,
+            depth: Depth::Eight,
+            storage: FrameStorageMut::DmaBufs(&sinks),
+        })
+        .expect("finishes into dma-bufs");
+    for (i, plane) in out.iter().enumerate() {
+        assert_eq!(
+            plane.read().expect("reads back"),
+            &pixels[i * plane_bytes..(i + 1) * plane_bytes],
+            "plane {i} came back different"
+        );
+    }
+
+    // And the same packets into ordinary host memory: the same bytes.
     assert_eq!(decode(&plugin, &packets), pixels);
 }
 
