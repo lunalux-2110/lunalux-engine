@@ -74,7 +74,9 @@ use std::time::Instant;
 use lunalux_stream::PlanarFrame;
 
 #[cfg(target_os = "macos")]
-use crate::compose::{ComposeError, TileSource, WallCompositor};
+use crate::compose::{ComposeError, TileSource, WallCompositor, Words};
+#[cfg(target_os = "macos")]
+use crate::gpu_timing::GpuTimer;
 
 /// Where a composed wall goes, and whether it wants one right now.
 ///
@@ -293,6 +295,30 @@ impl Resend {
         tiles: &[TileSource<'_>],
         words: bool,
     ) {
+        let words = if words { Words::Unlisted } else { Words::None };
+        self.pass_timed(device, queue, tiles, words, &GpuTimer::disabled());
+    }
+
+    /// Which painting of the words this wall's texture holds (MV-19).
+    pub(crate) fn words_version(&self) -> Option<u64> {
+        self.compositor.words_version()
+    }
+
+    /// The words were painted again, covering `blocks`.
+    pub(crate) fn set_words(&mut self, queue: &wgpu::Queue, version: u64, blocks: &[u32]) {
+        self.compositor.set_words(queue, version, blocks);
+    }
+
+    /// [`Self::pass`], its compose passes timed on the GPU (MV-19).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pass_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tiles: &[TileSource<'_>],
+        words: Words,
+        timer: &GpuTimer,
+    ) {
         // Deliver first: a frame that finished during the last pass should
         // reach the encoder now rather than waiting for this one's work.
         self.deliver();
@@ -349,9 +375,9 @@ impl Resend {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compose wall"),
         });
-        if let Err(e) = self
-            .compositor
-            .record(device, queue, &mut encoder, slot, tiles, words)
+        if let Err(e) =
+            self.compositor
+                .record_timed(device, queue, &mut encoder, slot, tiles, words, timer)
         {
             self.complain(&format!("the wall could not be composed: {e}"));
             self.stats.failed += 1;

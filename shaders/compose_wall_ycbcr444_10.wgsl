@@ -213,17 +213,28 @@ fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 //
 // MV-04 rasterised its own 5x7 bitmap text here, and the owner saw an SDI
 // monitor that did not match the window: a different font, and only the
-// tile's name. Now the words are painted *once* by the window's own
-// painter (`crate::labels`, egui's shapes and font), at the wall's raster,
-// into an RGBA8 texture; the host copies that texture into the buffer at
-// binding(1) on the GPU, and this entry point burns every opaque pixel of
-// it into the planes. The picture under a transparent pixel is untouched.
+// tile's name. Now the words are painted by the window's own painter
+// (`crate::labels`, egui's shapes and font), at the wall's raster, into an
+// RGBA8 texture, and this entry point burns every opaque pixel of it into
+// the planes. The picture under a transparent pixel is untouched.
+//
+// # Only where there are words (MV-19)
+//
+// MV-09 ran this over the whole raster every frame, after copying the
+// whole texture into a buffer — at 4K, 33 MB copied and 8.3 M
+// invocations a frame to burn a few UMD plates. Now the texture is read
+// where it is, and the host hands over the list of 8x8 blocks the words
+// touch (worked out from the painted triangles, once per change of
+// words); one workgroup burns one block. `src_pgroups == 1` means "every
+// block of the raster", for a caller that painted the texture itself and
+// has no list.
 //
 // # The `Tile` block, read as the words
 //
-//   dst_w, dst_h   the wall raster (the whole of it; dst_x/dst_y are 0)
-//   src_pgroups    the words buffer's row pitch, in u32s (the copy's row
-//                  alignment makes it at least the width)
+//   dst_w, dst_h   the wall raster (the whole of it)
+//   src_w          blocks per row of the raster
+//   src_h          how many blocks to burn
+//   src_pgroups    1: burn every block; 0: burn the blocks in `blocks`
 //
 // # From egui's RGBA to legal 10-bit Y′CbCr
 //
@@ -242,28 +253,52 @@ fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
 // the pixel, below it the picture is — a hard edge, which is what a UMD
 // plate on a broadcast multiviewer is.
 
+// What egui painted, at the wall's raster.
+@group(0) @binding(5) var words: texture_2d<f32>;
+// The blocks to burn, `x | y << 16` in blocks.
+@group(0) @binding(6) var<storage, read> blocks: array<u32>;
+
 // Rec. 709 luma weights.
 const KR: f32 = 0.2126;
 const KB: f32 = 0.0722;
+// Must match `WORDS_BLOCK` in `compose.rs`, and the workgroup below.
+const BLOCK: u32 = 8u;
 
-// One invocation per wall pixel.
 @compute @workgroup_size(8, 8)
-fn overlay(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= tile.dst_w || gid.y >= tile.dst_h {
+fn burn(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+) {
+    let index = group.y * groups.x + group.x;
+    if index >= tile.src_h {
         return;
     }
-    // Rgba8Unorm, little-endian: R in the low byte.
-    let px = src[gid.y * tile.src_pgroups + gid.x];
-    let a = (px >> 24u) & 0xFFu;
-    if a < 128u {
+    var bx = index % tile.src_w;
+    var by = index / tile.src_w;
+    if tile.src_pgroups == 0u {
+        let packed = blocks[index];
+        bx = packed & 0xFFFFu;
+        by = packed >> 16u;
+    }
+    let x = bx * BLOCK + local.x;
+    let y = by * BLOCK + local.y;
+    if x >= tile.dst_w || y >= tile.dst_h {
+        return;
+    }
+    let at = vec2<i32>(i32(x), i32(y));
+    // Rgba8Unorm: each channel is its byte over 255, as MV-09's buffer
+    // read made it by hand.
+    let texel = textureLoad(words, at, 0);
+    if u32(round(texel.a * 255.0)) < 128u {
         return;
     }
     // egui's colours are premultiplied; undo it, so a nearly-opaque edge
     // pixel is not drawn darker than its plate.
-    let alpha = f32(a) / 255.0;
-    let r = min(f32(px & 0xFFu) / 255.0 / alpha, 1.0);
-    let g = min(f32((px >> 8u) & 0xFFu) / 255.0 / alpha, 1.0);
-    let b = min(f32((px >> 16u) & 0xFFu) / 255.0 / alpha, 1.0);
+    let alpha = texel.a;
+    let r = min(texel.r / alpha, 1.0);
+    let g = min(texel.g / alpha, 1.0);
+    let b = min(texel.b / alpha, 1.0);
 
     let luma = KR * r + (1.0 - KR - KB) * g + KB * b;
     let cb = (b - luma) / (2.0 * (1.0 - KB));
@@ -273,7 +308,6 @@ fn overlay(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cb_code = u32(round(512.0 + 896.0 * cb));
     let cr_code = u32(round(512.0 + 896.0 * cr));
 
-    let at = vec2<i32>(i32(gid.x), i32(gid.y));
     textureStore(plane_y, at, vec4<f32>(code_to_unorm(y_code), 0.0, 0.0, 1.0));
     textureStore(plane_cb, at, vec4<f32>(code_to_unorm(cb_code), 0.0, 0.0, 1.0));
     textureStore(plane_cr, at, vec4<f32>(code_to_unorm(cr_code), 0.0, 0.0, 1.0));

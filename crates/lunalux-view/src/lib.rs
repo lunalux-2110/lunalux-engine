@@ -63,6 +63,8 @@ pub mod chrome;
 #[cfg(target_os = "macos")]
 pub mod compose;
 pub mod gpu;
+/// What each stage of a window's pass costs the GPU (MV-19).
+pub(crate) mod gpu_timing;
 /// MV-02: an `IOSurface` plane imported into `wgpu` as a writable texture,
 /// so the composed wall is written straight into the frames the codec
 /// reads; V-06: a decoded plane imported read-only, so a compressed stream

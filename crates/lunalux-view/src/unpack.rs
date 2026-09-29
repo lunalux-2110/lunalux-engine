@@ -252,13 +252,22 @@ impl Unpacker {
     /// Record the compute pass that unpacks the uploaded frame into the
     /// output texture.
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.dispatch_timed(encoder, None);
+    }
+
+    /// [`Self::dispatch`], with the pass's GPU timestamps (MV-19).
+    pub(crate) fn dispatch_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
         let pgroups_per_row = self.width / 2;
         let groups_x = pgroups_per_row.div_ceil(WORKGROUP.0);
         let groups_y = self.height.div_ceil(WORKGROUP.1);
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("unpack_ycbcr422_10"),
-            timestamp_writes: None,
+            timestamp_writes,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);

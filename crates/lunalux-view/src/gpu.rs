@@ -105,7 +105,12 @@ impl GpuContext {
         // GPU planes arrive through (`planar_view`). Asked for, never
         // required, by the same rule: without it those planes reach the
         // window through host memory instead, which is slower and says so.
+        //
+        // MV-19: `TIMESTAMP_QUERY` too, by the same rule — what the wall's
+        // GPU budget is measured with (`gpu_timing`). Without it the budget
+        // says nothing and everything else is unchanged.
         let wanted = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::TIMESTAMP_QUERY
             | if cfg!(target_os = "linux") {
                 wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
                     | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF

@@ -6,6 +6,7 @@
 #   bash scripts/r47-wall-envelope.sh --wall r44                 # 45 s
 #   bash scripts/r47-wall-envelope.sh --wall r44 --duration 300
 #   bash scripts/r47-wall-envelope.sh --wall heavy --no-resend
+#   bash scripts/r47-wall-envelope.sh --wall r44 --bin target/release   # a branch's wall
 #
 # Run from the dev Mac. The wall runs on --host (lab-brat) inside this
 # ssh session: lab-brat's Local Network privacy denies multicast to a
@@ -25,6 +26,10 @@
 # advertises 239.10.10.2:5005 and 239.10.10.3:5006). Evidence lands in
 # fixtures/validation/r47-<stamp>-<wall>-4k<on|off>/, the wall's
 # own folder under <host>/, and the table in analysis.txt.
+#
+# `--bin DIR` (MV-19) runs DIR's lunalux-multiview as the wall instead of
+# the one installed on --host: it is copied into the run's folder there
+# and removed with it. The codec is still the host's installed one.
 set -u
 
 WALL=r44
@@ -33,6 +38,7 @@ RESEND=yes
 HOST=lab-brat
 HOST_IFACE=en0
 IFACE=en5
+WALL_BIN=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --wall) WALL="$2"; shift 2 ;;
@@ -41,6 +47,7 @@ while [ $# -gt 0 ]; do
         --host) HOST="$2"; shift 2 ;;
         --host-iface) HOST_IFACE="$2"; shift 2 ;;
         --iface) IFACE="$2"; shift 2 ;;
+        --bin) WALL_BIN="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -96,6 +103,14 @@ for i in 0 1 2 3; do cp "$OUT/sdp/${TILES[$i]}.sdp" "$OUT/sdp/tile$((i + 1)).sdp
 "${SSH[@]}" "mkdir -p ~/$REMOTE/scripts" || exit 1
 scp -q "$ROOT/scripts/r44-wall-loss.sh" "$HOST:$REMOTE/scripts/" || exit 1
 scp -q "$OUT"/sdp/tile?.sdp "$HOST:$REMOTE/" || exit 1
+REMOTE_ENV=""
+if [ -n "$WALL_BIN" ]; then
+    "${SSH[@]}" "mkdir -p ~/$REMOTE/bin" || exit 1
+    scp -q "$WALL_BIN/lunalux-multiview" "$HOST:$REMOTE/bin/" || exit 1
+    git -C "$ROOT" describe --tags --always --dirty >"$OUT/wall-build.txt" 2>/dev/null
+    "${SSH[@]}" "cat > ~/$REMOTE/VERSION" <"$OUT/wall-build.txt"
+    REMOTE_ENV="LUNALUX_BIN=~/$REMOTE/bin"
+fi
 
 # The patterns outlast the wall on both ends, so it never sees them start
 # or stop; this Mac's own send count brackets the run.
@@ -109,11 +124,12 @@ sleep 5
 
 ARGS="--no-patterns --sdp-dir ~/$REMOTE --iface $HOST_IFACE --duration $DURATION --out ~/$REMOTE/run"
 [ -n "$RESEND" ] || ARGS="$ARGS --no-resend"
-"${SSH[@]}" "bash ~/$REMOTE/scripts/r44-wall-loss.sh $ARGS" 2>&1 | tee "$OUT/remote.txt"
+"${SSH[@]}" "$REMOTE_ENV bash ~/$REMOTE/scripts/r44-wall-loss.sh $ARGS" 2>&1 | tee "$OUT/remote.txt"
 
 wait
 netstat -I "$IFACE" -b >"$OUT/sender-netstat-after.txt"
 scp -q -r "$HOST:$REMOTE/run" "$OUT/$HOST" || exit 1
+"${SSH[@]}" "rm -rf ~/$REMOTE"
 bash "$ROOT/scripts/r44-wall-loss.sh" --analyze "$OUT/$HOST" 2>&1 | tee "$OUT/analysis.txt"
 echo "r47: patterns sent from this Mac:"
 for n in "${PATTERNS[@]}"; do tail -n 2 "$OUT/pattern$n.txt" | sed "s/^/  $n: /"; done

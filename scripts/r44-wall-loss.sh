@@ -157,6 +157,26 @@ for name, xs in (("kernel_task", kt[1:]), ("lunalux-multiview", wall_cpu[1:])):
     if xs:
         print(f"{name:18} CPU mean {statistics.mean(xs):6.1f}%  max {max(xs):6.1f}%  "
               f"({len(xs)} samples)")
+# MV-19: the wall's own GPU budget, by stage — what its passes cost the
+# GPU, per frame, averaged over the run (the codec's encode is not in it:
+# it runs on the plugin's own queue; see the sender's "encode" figure).
+budget = collections.defaultdict(list)
+for line in open(f"{out}/wall.jsonl"):
+    r = json.loads(line)
+    if r.get("event") == "gpu_budget":
+        for k, v in r.items():
+            if k.endswith("_ms") or k in ("busy", "passes", "seconds"):
+                budget[k].append(v)
+if budget:
+    keys = [k for k in ("tiles_ms", "clear_ms", "compose_ms", "words_paint_ms",
+                        "words_burn_ms", "window_ms", "total_ms") if k in budget]
+    print("\nGPU budget, ours (ms/frame, mean over %d s): " % len(budget["total_ms"]) +
+          "  ".join(f"{k[:-3]} {statistics.mean(budget[k]):.2f}" for k in keys) +
+          f"  | {100 * statistics.mean(budget['busy']):.0f} % of the GPU at "
+          f"{sum(budget['passes']) / max(sum(budget['seconds']), 1e-9):.1f} passes/s")
+for line in wall.splitlines():
+    if "encode" in line and "re-send" in line:
+        print(line.strip()[:240])
 # What the Utilization page showed, per 30 s of the wall's own clock: the
 # page is the operator's only window on this, so if a throttle is not in
 # these columns the page could not have shown it.

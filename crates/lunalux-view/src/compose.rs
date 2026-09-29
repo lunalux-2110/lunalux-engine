@@ -44,6 +44,8 @@ use std::num::NonZeroU64;
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
+use crate::gpu_timing::{GpuTimer, Stage};
+#[cfg(target_os = "macos")]
 use crate::interop::{InteropError, PlaneTextures, PLANE_FORMAT};
 
 /// The shared WGSL, compiled in rather than loaded at runtime — ADR
@@ -53,18 +55,20 @@ pub const COMPOSE_WGSL: &str = include_str!("../../../shaders/compose_wall_ycbcr
 const COMPOSE_ENTRY: &str = "compose";
 const CLEAR_ENTRY: &str = "clear";
 /// MV-09's words pass: the wall's UMDs, painted by egui into
-/// [`WallCompositor::overlay_view`] and blended into the planes. A third
-/// entry point on the same pipeline layout, so it runs in the same compute
-/// pass as the other two.
-const OVERLAY_ENTRY: &str = "overlay";
+/// [`WallCompositor::overlay_view`] and burnt into the planes. Since MV-19
+/// it has a layout of its own — the texture itself, and the blocks the
+/// words cover — rather than sharing `compose`'s, which is what used to
+/// cost a whole-raster copy of the texture into a buffer every frame.
+const BURN_ENTRY: &str = "burn";
+
+/// The words are burnt in blocks of this many pixels square, one workgroup
+/// each. Must match `BLOCK` in the shader.
+pub(crate) const WORDS_BLOCK: u32 = 8;
 
 /// What egui paints the wall's words into: 8-bit gamma-coded RGBA, which
 /// is what egui draws in everywhere, and plenty for white text on a black
 /// plate — the pictures under it keep all ten of their bits.
 pub const OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-
-/// A texture-to-buffer copy's row pitch must be a multiple of this.
-const COPY_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
 /// Must match `@workgroup_size(8, 8)` in the shader.
 const WORKGROUP: (u32, u32) = (8, 8);
@@ -115,7 +119,6 @@ pub struct WallCompositor {
     height: u32,
     compose: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
-    overlay: wgpu::ComputePipeline,
     bind_layout: wgpu::BindGroupLayout,
     /// One uniform per stream plus one for the clear pass, because every
     /// dispatch in a pass reads its own block: sharing one buffer would
@@ -141,18 +144,28 @@ pub struct WallCompositor {
     /// raster, with the same painter the window uses.
     overlay_texture: wgpu::Texture,
     overlay_view: wgpu::TextureView,
-    /// The same pixels where the shader can read them. The pipeline layout
-    /// binds a storage buffer at binding 1 — a tile's wire bytes for
-    /// `compose` — and sharing that layout is what lets the words go in
-    /// the same pass as the pictures, so the texture is copied here on the
-    /// GPU rather than bound as a texture.
-    overlay_buffer: wgpu::Buffer,
-    /// `overlay_buffer`'s row pitch in `u32`s: the width, rounded up to
-    /// the copy's row alignment.
-    overlay_stride: u32,
-    overlay_uniform: wgpu::Buffer,
-    /// `overlay_bind[slot]`, on the same terms as `bind`.
-    overlay_bind: Vec<Option<wgpu::BindGroup>>,
+    /// The words' own pipeline and layout (MV-19): the texture read where
+    /// it is, and the blocks to burn.
+    burn: wgpu::ComputePipeline,
+    burn_layout: wgpu::BindGroupLayout,
+    burn_uniform: wgpu::Buffer,
+    /// The 8x8 blocks the words cover, `x | y << 16`: sized for every
+    /// block of the raster, so a change of words never allocates.
+    blocks: wgpu::Buffer,
+    /// How many of `blocks` are the words'. `None` until
+    /// [`Self::set_words`]: a texture painted by a caller that listed no
+    /// blocks is burnt whole, as MV-09 did.
+    block_count: Option<u32>,
+    /// Which painting of the words the texture holds, as
+    /// [`Self::set_words`] was told.
+    words_version: Option<u64>,
+    /// `burn_bind[slot]`, on the same terms as `bind`.
+    burn_bind: Vec<Option<wgpu::BindGroup>>,
+    /// What each slot's planes were last cleared under (MV-19): the tiles'
+    /// rectangles and the words' version, hashed. Everything a tile or a
+    /// word does not cover keeps what the clear left there, so while this
+    /// is unchanged the clear would write what is already in the slot.
+    cleared: Vec<Option<u64>>,
 }
 
 impl WallCompositor {
@@ -213,17 +226,32 @@ impl WallCompositor {
             dimension: wgpu::TextureDimension::D2,
             format: OVERLAY_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let overlay_view = overlay_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let overlay_stride = overlay_row_bytes(width) / 4;
-        let overlay_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compose_wall words, as the shader reads them"),
-            size: u64::from(overlay_row_bytes(width)) * u64::from(height),
+        let (blocks_x, blocks_y) = words_blocks(width, height);
+        let blocks = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compose_wall words blocks"),
+            size: u64::from(blocks_x) * u64::from(blocks_y) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        let burn_layout = burn_group_layout(device);
+        let burn_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compose_wall words bindings"),
+            bind_group_layouts: &[Some(&burn_layout)],
+            immediate_size: 0,
+        });
+        let burn = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("compose_wall words"),
+            layout: Some(&burn_pipeline_layout),
+            module: &module,
+            entry_point: Some(BURN_ENTRY),
+            compilation_options: Default::default(),
+            cache: None,
         });
 
         Ok(Self {
@@ -231,7 +259,6 @@ impl WallCompositor {
             height,
             compose: pipeline(COMPOSE_ENTRY),
             clear: pipeline(CLEAR_ENTRY),
-            overlay: pipeline(OVERLAY_ENTRY),
             bind_layout,
             uniforms,
             clear_uniform: uniform_buffer(device, "compose_wall clear"),
@@ -247,10 +274,14 @@ impl WallCompositor {
             streams: streams.max(1),
             overlay_texture,
             overlay_view,
-            overlay_buffer,
-            overlay_stride,
-            overlay_uniform: uniform_buffer(device, "compose_wall words"),
-            overlay_bind: vec![None; slots],
+            burn,
+            burn_layout,
+            burn_uniform: uniform_buffer(device, "compose_wall words"),
+            blocks,
+            block_count: None,
+            words_version: None,
+            burn_bind: vec![None; slots],
+            cleared: vec![None; slots],
         })
     }
 
@@ -296,14 +327,19 @@ impl WallCompositor {
             self.slots.resize_with(slot + 1, || None);
             self.bind.resize_with(slot + 1, || vec![None; self.streams]);
         }
-        if slot >= self.overlay_bind.len() {
-            self.overlay_bind.resize_with(slot + 1, || None);
+        if slot >= self.burn_bind.len() {
+            self.burn_bind.resize_with(slot + 1, || None);
+        }
+        if slot >= self.cleared.len() {
+            self.cleared.resize(slot + 1, None);
         }
         self.slots[slot] = Some(unsafe { PlaneTextures::import(device, handles, samples, rows)? });
         // Any bind group naming this slot's old planes is now wrong — the
-        // words' as much as the tiles'.
+        // words' as much as the tiles' — and nothing is known about what
+        // the new planes hold.
         self.bind[slot].iter_mut().for_each(|entry| *entry = None);
-        self.overlay_bind[slot] = None;
+        self.burn_bind[slot] = None;
+        self.cleared[slot] = None;
         Ok(())
     }
 
@@ -348,7 +384,9 @@ impl WallCompositor {
     ///
     /// `words` says whether to burn in what egui painted into
     /// [`Self::overlay_view`] — which the caller has already submitted —
-    /// over the pictures, last, so a UMD is never under a tile.
+    /// over the pictures, last, so a UMD is never under a tile. The whole
+    /// texture is burnt: this entry point is told nothing about where the
+    /// words are, or whether they changed, so it clears every time too.
     #[cfg(target_os = "macos")]
     pub fn record(
         &mut self,
@@ -359,21 +397,89 @@ impl WallCompositor {
         tiles: &[TileSource<'_>],
         words: bool,
     ) -> Result<(), ComposeError> {
+        let words = if words { Words::Unlisted } else { Words::None };
+        self.record_timed(
+            device,
+            queue,
+            encoder,
+            slot,
+            tiles,
+            words,
+            &GpuTimer::disabled(),
+        )
+    }
+
+    /// Which painting of the words [`Self::overlay_view`] holds, as the
+    /// last [`Self::set_words`] said.
+    pub(crate) fn words_version(&self) -> Option<u64> {
+        self.words_version
+    }
+
+    /// The words were painted again: `version` names the painting, and
+    /// `blocks` are the 8x8 blocks it covers (`x | y << 16`). From here a
+    /// [`Words::Version`] of `version` burns those blocks only.
+    pub(crate) fn set_words(&mut self, queue: &wgpu::Queue, version: u64, blocks: &[u32]) {
+        let (blocks_x, blocks_y) = words_blocks(self.width, self.height);
+        let listed = &blocks[..blocks.len().min((blocks_x * blocks_y) as usize)];
+        if !listed.is_empty() {
+            let bytes: Vec<u8> = listed.iter().flat_map(|b| b.to_le_bytes()).collect();
+            queue.write_buffer(&self.blocks, 0, &bytes);
+        }
+        self.block_count = Some(listed.len() as u32);
+        self.words_version = Some(version);
+    }
+
+    /// [`Self::record`], for the render thread (MV-19): its passes carry
+    /// GPU timestamps — the clear, the tiles and the words are separate
+    /// passes so the budget can say which one a wall is paying for — and it
+    /// does only the work the frame needs.
+    ///
+    /// - **The clear runs when the slot's shape changed**: the tiles'
+    ///   rectangles, or the words. Everything outside a tile and its words
+    ///   is exactly what the last clear left, so clearing again would write
+    ///   black over black. A slot never cleared, or last composed with
+    ///   [`Words::Unlisted`], is cleared.
+    /// - **The words burn only their own blocks** when they are a
+    ///   [`Words::Version`] the compositor has a block list for.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: usize,
+        tiles: &[TileSource<'_>],
+        words: Words,
+        timer: &GpuTimer,
+    ) -> Result<(), ComposeError> {
         let Some(planes) = self.slots.get(slot).and_then(Option::as_ref) else {
             return Err(ComposeError::Unsupported);
         };
         let views = planes.views();
+
+        let shape = match words {
+            Words::Unlisted => None,
+            Words::None | Words::Version(_) => Some(shape_of(tiles, words)),
+        };
+        if self.cleared.len() <= slot {
+            self.cleared.resize(slot + 1, None);
+        }
+        let clear = shape.is_none() || self.cleared[slot] != shape;
+        self.cleared[slot] = shape;
 
         // Every uniform is written before the pass begins: a
         // `write_buffer` between two dispatches of one compute pass is not
         // ordered against them, and the symptom would be tiles composed
         // with each other's rectangles — occasionally, and never in a
         // debugger.
-        queue.write_buffer(
-            &self.clear_uniform,
-            0,
-            &tile_uniform([0, 0, self.width, self.height, 0, 0, 0, 0]),
-        );
+        if clear {
+            queue.write_buffer(
+                &self.clear_uniform,
+                0,
+                &tile_uniform([0, 0, self.width, self.height, 0, 0, 0, 0]),
+            );
+        }
         for tile in tiles {
             let Some(uniform) = self.uniforms.get(tile.stream) else {
                 continue;
@@ -394,19 +500,6 @@ impl WallCompositor {
                 ]),
             );
         }
-
-        let clear_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compose_wall clear"),
-            layout: &self.bind_layout,
-            entries: &[
-                binding(0, self.clear_uniform.as_entire_binding()),
-                // The clear reads no source; see `clear_source`.
-                binding(1, self.clear_source.as_entire_binding()),
-                binding(2, wgpu::BindingResource::TextureView(&views[0])),
-                binding(3, wgpu::BindingResource::TextureView(&views[1])),
-                binding(4, wgpu::BindingResource::TextureView(&views[2])),
-            ],
-        });
 
         // Bind groups for the tiles, built outside the pass because
         // creating one borrows the device while a pass borrows the
@@ -435,90 +528,107 @@ impl WallCompositor {
                 }));
         }
 
-        if words {
+        // The words: which blocks, if any.
+        let (blocks_x, blocks_y) = words_blocks(self.width, self.height);
+        let burn = match words {
+            Words::None => None,
+            Words::Version(version)
+                if self.words_version == Some(version) && self.block_count.is_some() =>
+            {
+                Some((self.block_count.unwrap_or(0), 0))
+            }
+            // Painted by a caller that listed nothing: every block.
+            Words::Version(_) | Words::Unlisted => Some((blocks_x * blocks_y, 1)),
+        }
+        .filter(|&(count, _)| count > 0);
+        if let Some((count, every)) = burn {
             queue.write_buffer(
-                &self.overlay_uniform,
+                &self.burn_uniform,
                 0,
-                &tile_uniform([0, 0, self.width, self.height, 0, 0, self.overlay_stride, 0]),
+                &tile_uniform([0, 0, self.width, self.height, blocks_x, count, every, 0]),
             );
-            if self.overlay_bind.len() <= slot {
-                self.overlay_bind.resize_with(slot + 1, || None);
+            if self.burn_bind.len() <= slot {
+                self.burn_bind.resize_with(slot + 1, || None);
             }
-            if self.overlay_bind[slot].is_none() {
-                self.overlay_bind[slot] =
-                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("compose_wall words"),
-                        layout: &self.bind_layout,
-                        entries: &[
-                            binding(0, self.overlay_uniform.as_entire_binding()),
-                            // Where `compose` binds a tile's wire bytes, the
-                            // words pass binds the painted words.
-                            binding(1, self.overlay_buffer.as_entire_binding()),
-                            binding(2, wgpu::BindingResource::TextureView(&views[0])),
-                            binding(3, wgpu::BindingResource::TextureView(&views[1])),
-                            binding(4, wgpu::BindingResource::TextureView(&views[2])),
-                        ],
-                    }));
+            if self.burn_bind[slot].is_none() {
+                self.burn_bind[slot] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("compose_wall words"),
+                    layout: &self.burn_layout,
+                    entries: &[
+                        binding(0, self.burn_uniform.as_entire_binding()),
+                        binding(2, wgpu::BindingResource::TextureView(&views[0])),
+                        binding(3, wgpu::BindingResource::TextureView(&views[1])),
+                        binding(4, wgpu::BindingResource::TextureView(&views[2])),
+                        binding(5, wgpu::BindingResource::TextureView(&self.overlay_view)),
+                        binding(6, self.blocks.as_entire_binding()),
+                    ],
+                }));
             }
-            // On the GPU, before the pass: what egui painted, where the
-            // shader can read it. The paint was submitted ahead of this
-            // encoder, so queue order puts it first.
-            encoder.copy_texture_to_buffer(
-                self.overlay_texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.overlay_buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(overlay_row_bytes(self.width)),
-                        rows_per_image: Some(self.height),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
-                    depth_or_array_layers: 1,
-                },
-            );
         }
 
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("compose_wall"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.clear);
-        pass.set_bind_group(0, &clear_bind, &[]);
-        let (gx, gy) = groups(self.width, self.height);
-        pass.dispatch_workgroups(gx, gy, 1);
-
-        pass.set_pipeline(&self.compose);
-        for tile in tiles {
-            let Some(bind) = self
-                .bind
-                .get(slot)
-                .and_then(|slot| slot.get(tile.stream))
-                .and_then(Option::as_ref)
-            else {
-                continue;
-            };
-            let (_, _, w, h) = tile.dst;
-            if w == 0 || h == 0 {
-                continue;
-            }
-            pass.set_bind_group(0, bind, &[]);
-            let (gx, gy) = groups(w, h);
+        if clear {
+            let clear_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("compose_wall clear"),
+                layout: &self.bind_layout,
+                entries: &[
+                    binding(0, self.clear_uniform.as_entire_binding()),
+                    // The clear reads no source; see `clear_source`.
+                    binding(1, self.clear_source.as_entire_binding()),
+                    binding(2, wgpu::BindingResource::TextureView(&views[0])),
+                    binding(3, wgpu::BindingResource::TextureView(&views[1])),
+                    binding(4, wgpu::BindingResource::TextureView(&views[2])),
+                ],
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compose_wall clear"),
+                timestamp_writes: timer.compute(Stage::Clear),
+            });
+            pass.set_pipeline(&self.clear);
+            pass.set_bind_group(0, &clear_bind, &[]);
+            let (gx, gy) = groups(self.width, self.height);
             pass.dispatch_workgroups(gx, gy, 1);
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compose_wall"),
+                timestamp_writes: timer.compute(Stage::Compose),
+            });
+            pass.set_pipeline(&self.compose);
+            for tile in tiles {
+                let Some(bind) = self
+                    .bind
+                    .get(slot)
+                    .and_then(|slot| slot.get(tile.stream))
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                let (_, _, w, h) = tile.dst;
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                pass.set_bind_group(0, bind, &[]);
+                let (gx, gy) = groups(w, h);
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
         }
 
         // The words go on last, over the pictures — a UMD drawn under a
         // tile would be a UMD nobody can read.
-        if let Some(bind) = words
-            .then(|| self.overlay_bind.get(slot).and_then(Option::as_ref))
-            .flatten()
+        if let (Some((count, _)), Some(bind)) =
+            (burn, self.burn_bind.get(slot).and_then(Option::as_ref))
         {
-            pass.set_pipeline(&self.overlay);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("compose_wall words"),
+                timestamp_writes: timer.compute(Stage::WordsBurn),
+            });
+            pass.set_pipeline(&self.burn);
             pass.set_bind_group(0, bind, &[]);
-            let (gx, gy) = groups(self.width, self.height);
-            pass.dispatch_workgroups(gx, gy, 1);
+            // One workgroup a block, folded into two dimensions: a
+            // dispatch's width is capped at 65535.
+            let wide = count.min(MAX_GROUPS);
+            pass.dispatch_workgroups(wide, count.div_ceil(wide), 1);
         }
         Ok(())
     }
@@ -534,10 +644,53 @@ impl WallCompositor {
     }
 }
 
-/// A row of the words' buffer in bytes: four per pixel, rounded up to what
-/// a texture-to-buffer copy allows.
-fn overlay_row_bytes(width: u32) -> u32 {
-    (width * 4).div_ceil(COPY_ALIGN) * COPY_ALIGN
+/// What the words pass burns (MV-19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Words {
+    /// Nothing: this output carries no words.
+    None,
+    /// The whole texture, painted by a caller that says nothing about
+    /// where the words are or when they change.
+    Unlisted,
+    /// The painting [`WallCompositor::set_words`] named, its blocks only.
+    Version(u64),
+}
+
+/// A dispatch dimension's cap (WebGPU's default limit).
+const MAX_GROUPS: u32 = 65535;
+
+/// The raster in words blocks, rounded up.
+pub(crate) fn words_blocks(width: u32, height: u32) -> (u32, u32) {
+    (width.div_ceil(WORDS_BLOCK), height.div_ceil(WORDS_BLOCK))
+}
+
+/// A frame's shape, hashed: the tiles' rectangles and the words. Two
+/// frames of one shape leave the same pixels to the clear.
+fn shape_of(tiles: &[TileSource<'_>], words: Words) -> u64 {
+    // FNV-1a: a few dozen words a frame, no allocation, and a collision
+    // costs one frame's gaps rather than anything worse.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |value: u64| {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match words {
+        Words::None => eat(0),
+        Words::Unlisted => eat(1),
+        Words::Version(version) => {
+            eat(2);
+            eat(version);
+        }
+    }
+    for tile in tiles {
+        let (x, y, w, h) = tile.dst;
+        eat(tile.stream as u64);
+        eat(u64::from(x) | u64::from(y) << 32);
+        eat(u64::from(w) | u64::from(h) << 32);
+    }
+    hash
 }
 
 fn groups(width: u32, height: u32) -> (u32, u32) {
@@ -572,6 +725,62 @@ fn uniform_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
         size: TILE_UNIFORM_BYTES,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+/// The words pass's bindings: the `Tile` uniform, the three planes, the
+/// painted words and the blocks they cover.
+fn burn_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let plane = |slot: u32| wgpu::BindGroupLayoutEntry {
+        binding: slot,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            #[cfg(target_os = "macos")]
+            format: PLANE_FORMAT,
+            #[cfg(not(target_os = "macos"))]
+            format: wgpu::TextureFormat::R16Unorm,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("compose_wall words bindings"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(TILE_UNIFORM_BYTES),
+                },
+                count: None,
+            },
+            plane(2),
+            plane(3),
+            plane(4),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
     })
 }
 
