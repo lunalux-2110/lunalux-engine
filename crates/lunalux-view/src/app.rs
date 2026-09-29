@@ -870,14 +870,19 @@ pub(crate) struct StreamView {
     /// whole life; the idle one's counters stay zero.
     pub gpu_pacer: DisplayPacer<lunalux_stream::GpuVideoFrame>,
     pub stats: ViewStats,
+    /// What the last render pass judged, and so drew (MV-23).
+    pub signal: crate::viewstats::SignalState,
 }
 
 impl StreamView {
     pub(crate) fn new(frame_rate: lunalux_sdp::model::Rational) -> Self {
+        let mut stats = ViewStats::new();
+        stats.set_declared_rate(frame_rate);
         Self {
             pacer: DisplayPacer::new(frame_rate),
             gpu_pacer: DisplayPacer::new(frame_rate),
-            stats: ViewStats::new(),
+            stats,
+            signal: crate::viewstats::SignalState::NeverSeen,
         }
     }
 
@@ -917,6 +922,11 @@ pub(crate) struct StreamDisplay {
     pub session: SessionStatsSnapshot,
     pub stats: ViewStats,
     pub pacing: PacingStats,
+    /// What the render thread judged at the pass it published this from,
+    /// and so what that pass drew (MV-23): a picture only when Live. The
+    /// words go by this rather than judging again at the window thread's
+    /// own moment, so NO SIGNAL and a black tile are one decision.
+    pub signal: crate::viewstats::SignalState,
 }
 
 /// The window and everything that reads input for it — all of it on the
@@ -1641,7 +1651,6 @@ impl Viewer {
                     &shown,
                     composition,
                     umd_lines,
-                    now,
                 );
                 render.send(ToRender::WallWords {
                     raster,
@@ -3006,9 +3015,12 @@ fn draw_tiles(
             .stream_in_tile(index)
             .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
 
-        let state = stream.map(|(_, shown)| shown.stats.signal(now));
-        // MV-16: a stream smaller than its description is dark at once,
-        // however recently its last right-sized frame was shown.
+        // MV-23: what the render pass judged, and so drew — a picture only
+        // when Live. Every other state is a black tile saying NO SIGNAL.
+        let state = stream.map(|(_, shown)| shown.signal);
+        // MV-16: a stream smaller than its description gives the reason.
+        // Its frames are withheld, so its picture went black on the
+        // display's clock like any stream whose frames stopped.
         let mismatch = stream.and_then(|(_, shown)| shown.session.raster_mismatch);
         let card = match (stream, state) {
             // Nothing is routed here: NO SIGNAL, drawn by the painter the
@@ -3027,27 +3039,26 @@ fn draw_tiles(
                 );
                 None
             }
+            (Some(_), Some(SignalState::Live)) => None,
             (Some((stream, _)), _) if mismatch.is_some() => Some(raster_mismatch_lines(
                 stream.label(),
                 mismatch.unwrap_or_default(),
                 stream.description(),
                 iface,
             )),
-            (Some((stream, shown)), Some(state)) if state != SignalState::Live => {
-                Some(no_signal_lines(
-                    stream.label(),
-                    stream.description(),
-                    iface,
-                    state,
-                    now.saturating_duration_since(shown.stats.started()),
-                    shown
-                        .stats
-                        .last_frame_at()
-                        .map(|at| now.saturating_duration_since(at)),
-                    shown.session.packets_placed,
-                    stream.link().and_then(|link| link.note()),
-                ))
-            }
+            (Some((stream, shown)), Some(state)) => Some(no_signal_lines(
+                stream.label(),
+                stream.description(),
+                iface,
+                state,
+                now.saturating_duration_since(shown.stats.started()),
+                shown
+                    .stats
+                    .last_frame_at()
+                    .map(|at| now.saturating_duration_since(at)),
+                shown.session.packets_placed,
+                stream.link().and_then(|link| link.note()),
+            )),
             _ => None,
         };
 
@@ -3155,7 +3166,6 @@ fn wall_words(
     display: &[StreamDisplay],
     composition: &Composition,
     umd_lines: crate::labels::UmdLines,
-    now: Instant,
 ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
     use crate::viewstats::SignalState;
     let (width, height) = raster;
@@ -3182,10 +3192,9 @@ fn wall_words(
                 .stream_in_tile(index)
                 .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
             let style = crate::labels::UmdStyle::for_cell(h, 0.0);
-            let fed = stream.is_some_and(|(_, shown)| {
-                shown.stats.signal(now) == SignalState::Live
-                    && shown.session.raster_mismatch.is_none()
-            });
+            // MV-23: the render pass's verdict, the one that decided
+            // whether this tile's picture is composed into the output.
+            let fed = stream.is_some_and(|(_, shown)| shown.signal == SignalState::Live);
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
@@ -3239,8 +3248,8 @@ struct Placard<'a> {
     renamable: bool,
 }
 
-/// A centered card for every stream with no signal, over whatever is (or
-/// is not) on screen. Independent of the stats overlay's visibility.
+/// A centered card for every stream with no signal, over its black
+/// picture (MV-23). Independent of the stats overlay's visibility.
 ///
 /// **A window with no streams at all still gets a card** (V-05): a viewer
 /// window is a destination the operator opened, and before anything is
@@ -3263,6 +3272,11 @@ fn draw_no_signal(
     }
     let mut cards: Vec<Vec<String>> = Vec::new();
     for (stream, shown) in sources.streams().iter().zip(display) {
+        // MV-23: the verdict the picture was drawn by.
+        let state = shown.signal;
+        if state == SignalState::Live {
+            continue;
+        }
         if let Some(arriving) = shown.session.raster_mismatch {
             cards.push(raster_mismatch_lines(
                 stream.label(),
@@ -3270,10 +3284,6 @@ fn draw_no_signal(
                 stream.description(),
                 iface,
             ));
-            continue;
-        }
-        let state = shown.stats.signal(now);
-        if state == SignalState::Live {
             continue;
         }
         cards.push(no_signal_lines(
@@ -3472,19 +3482,24 @@ fn no_signal_lines(
     link_note: Option<String>,
 ) -> Vec<String> {
     use crate::viewstats::SignalState;
-    let mut lines = Vec::new();
+    // MV-23: "no signal yet" and "signal lost" look the same — a black
+    // picture that says NO SIGNAL — and differ only beneath it.
+    // The head is the wire's words (MV-09), so a tile says the same thing in
+    // the window as on the output.
+    let mut lines = vec![crate::labels::NO_SIGNAL_TEXT.to_string()];
     match state {
         SignalState::NeverSeen => {
-            lines.push(format!("{label} — no signal yet"));
+            lines.push(format!("{label} — nothing has arrived yet"));
             lines.push(format!("waiting {}s", waited.as_secs()));
         }
-        SignalState::Lost => {
-            lines.push(format!("{label} — signal lost"));
-            if let Some(ago) = last_seen {
-                lines.push(format!("last seen {:.1}s ago", ago.as_secs_f32()));
-            }
-        }
-        SignalState::Live => return lines,
+        SignalState::Lost => match last_seen {
+            Some(ago) => lines.push(format!(
+                "{label} — signal lost {:.1}s ago",
+                ago.as_secs_f32()
+            )),
+            None => lines.push(format!("{label} — signal lost")),
+        },
+        SignalState::Live => return Vec::new(),
     }
     if let Some(note) = link_note {
         lines.push(note);
@@ -3511,8 +3526,8 @@ fn raster_mismatch_lines(
     iface: Option<&str>,
 ) -> Vec<String> {
     let mut lines = vec![
-        format!("{label} — no signal"),
-        format!("It is sending {width}x{height}."),
+        crate::labels::NO_SIGNAL_TEXT.to_string(),
+        format!("{label} is sending {width}x{height}."),
         "That is smaller than its description.".to_string(),
         "Re-route it.".to_string(),
     ];
@@ -4019,8 +4034,8 @@ mod no_signal_tests {
         assert_eq!(
             lines,
             [
-                "CAM 2 — no signal",
-                "It is sending 1280x720.",
+                "NO SIGNAL",
+                "CAM 2 is sending 1280x720.",
                 "That is smaller than its description.",
                 "Re-route it.",
                 "listening on 239.1.1.2:5004 via en8",
@@ -4045,7 +4060,8 @@ mod no_signal_tests {
             None,
         );
         let text = lines.join("\n");
-        assert!(text.contains("no signal yet"), "{text}");
+        assert_eq!(lines[0], "NO SIGNAL", "{text}");
+        assert!(text.contains("SDI 1 — nothing has arrived yet"), "{text}");
         assert!(text.contains("waiting 12s"), "{text}");
         assert!(
             text.contains("listening on live 239.10.10.1:5004 via bridge0"),
@@ -4067,12 +4083,44 @@ mod no_signal_tests {
             None,
         );
         let text = lines.join("\n");
-        assert!(text.contains("signal lost"), "{text}");
-        assert!(text.contains("last seen 4.2s ago"), "{text}");
+        assert!(text.contains("SDI 1 — signal lost 4.2s ago"), "{text}");
         assert!(
             text.contains("packets received 15727868"),
             "a live counter distinguishes 'nothing arriving' from 'arriving but undecodable': {text}"
         );
+    }
+
+    /// MV-23: "no signal yet" and "signal lost" look the same — the
+    /// picture is black and the card's head is NO SIGNAL — and differ only
+    /// in the words beneath. The raster mismatch too (MV-16).
+    #[test]
+    fn every_reason_for_no_picture_is_headed_no_signal() {
+        let never = no_signal_lines(
+            "SDI 1",
+            "live",
+            None,
+            SignalState::NeverSeen,
+            Duration::from_secs(3),
+            None,
+            0,
+            None,
+        );
+        let lost = no_signal_lines(
+            "SDI 1",
+            "live",
+            None,
+            SignalState::Lost,
+            Duration::from_secs(3),
+            Some(Duration::from_millis(120)),
+            10,
+            None,
+        );
+        let mismatch = raster_mismatch_lines("SDI 1", (1280, 720), "live", None);
+        for lines in [&never, &lost, &mismatch] {
+            assert_eq!(lines[0], crate::labels::NO_SIGNAL_TEXT, "{lines:?}");
+        }
+        assert_ne!(never[1], lost[1], "the words beneath still differ");
+        assert_eq!(lost[1], "SDI 1 — signal lost 0.1s ago");
     }
 
     /// V-05: a viewer window with nothing routed to it introduces itself
