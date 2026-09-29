@@ -37,8 +37,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Patched and no frame for this long is **no signal** — the wall's rule
-/// (MV-01) and N-11's, now judged by the receiver itself.
+/// Patched and no frame for this long is **no signal** — N-11's rule, now
+/// judged by the receiver itself.
+///
+/// Two seconds stays (MV-23): reports go out once a second
+/// ([`REPORT_EVERY`]), so Connections cannot say "no signal" faster than
+/// that, and a report must not flap on one late second. **The screen does
+/// not wait for this.** A wall tile or viewer window goes black with NO
+/// SIGNAL a tenth of a second after its last frame, by its own rule
+/// (`lunalux-view`'s `viewstats::no_picture_after`) — an engineer switches
+/// from the picture, not from this report.
 pub const NO_SIGNAL_AFTER: Duration = Duration::from_secs(2);
 
 /// How often a receiver's report is sent. Once a second is what the brief

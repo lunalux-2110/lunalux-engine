@@ -70,10 +70,13 @@ pub const COALESCE: Duration = Duration::from_secs(1);
 /// How long a session must see no packets at all before the watch calls
 /// the stream lost.
 ///
-/// The viewer's own `SIGNAL_LOST_AFTER` (V-01) to the second, deliberately:
-/// a viewer run writes both judgements into one file and they should agree
-/// about the threshold even though they are watching different things —
-/// see [`ReceiverWatch`] on why there are two.
+/// Two seconds, like the receiver report's (N-13): this is a verdict about
+/// the *session* — have packets stopped — and one late burst must not read
+/// as a stream that stopped. It is not the screen's rule. Since MV-23 a
+/// viewer's picture goes black a tenth of a second after its last frame
+/// (`lunalux_view::viewstats::no_picture_after`), so in one viewer log the
+/// `signal` event comes first and this one, if the packets really have
+/// stopped, follows — see [`ReceiverWatch`] on why there are two.
 pub const SIGNAL_LOST_AFTER: Duration = Duration::from_secs(2);
 
 /// The window a late fraction is measured over.

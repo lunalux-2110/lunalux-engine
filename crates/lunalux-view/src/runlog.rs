@@ -106,11 +106,51 @@ impl RunLog {
         for (stream, watch) in streams.iter().zip(&mut self.watching) {
             watch.observe(&stream.stats(), now);
         }
-        // Transitions are checked at tick cadence too, not on every pass:
-        // `link()` and `note()` both build a `String`, and a signal going
-        // is a two-second judgement (`viewstats::SIGNAL_LOST_AFTER`), so a
-        // second's resolution loses nothing and costs the render thread
-        // nothing between ticks.
+        // MV-23: the screen's own verdict, on every pass. A picture goes
+        // black a tenth of a second after its last frame, so a second's
+        // resolution would say when to within ten of those — and the
+        // bench measures that moment from this file. The event is written
+        // only on a change, so a steady pass costs a comparison.
+        self.seen.resize_with(views.len(), Seen::default);
+        for ((stream, view), seen) in streams.iter().zip(views).zip(&mut self.seen) {
+            let signal = view.signal;
+            if seen.signal != Some(signal) {
+                // Not on the very first pass for a stream that has never
+                // seen a frame: "no signal yet, 0s in" is the starting
+                // condition of every run, not an event in it.
+                let worth_saying = seen.signal.is_some() || signal != SignalState::NeverSeen;
+                if worth_saying {
+                    let stats = &view.stats;
+                    lunalux_log::event("signal")
+                        .about(stream.label())
+                        .message(signal_sentence(signal, stats.frames_shown()))
+                        .field("state", signal_word(signal))
+                        .field("frames_shown", stats.frames_shown())
+                        .field(
+                            "since_last_frame_ms",
+                            stats.last_frame_at().map_or(0, |at| {
+                                now.saturating_duration_since(at).as_millis() as u64
+                            }),
+                        )
+                        .field(
+                            "since_last_arrival_ms",
+                            stats.last_arrival_at().map_or(0, |at| {
+                                now.saturating_duration_since(at).as_millis() as u64
+                            }),
+                        )
+                        .field(
+                            "no_picture_after_ms",
+                            crate::viewstats::no_picture_after(stats.shown_period()).as_millis()
+                                as u64,
+                        )
+                        .emit();
+                }
+                seen.signal = Some(signal);
+            }
+        }
+        // The rest at tick cadence: `link()` and `note()` both build a
+        // `String`, and none of it is a judgement a second's resolution
+        // loses anything on.
         if self
             .last_tick
             .is_some_and(|last| now.duration_since(last) < TICK)
@@ -118,13 +158,12 @@ impl RunLog {
             return;
         }
         self.last_tick = Some(now);
-        self.seen.resize_with(views.len(), Seen::default);
 
         let elapsed_ms = now.duration_since(self.started).as_millis() as u64;
         for ((stream, view), seen) in streams.iter().zip(views).zip(&mut self.seen) {
             let label = Name::new(stream.label());
             let stats = &view.stats;
-            let signal = stats.signal(now);
+            let signal = view.signal;
 
             lunalux_log::log(Record::ViewerTick {
                 name: label,
@@ -153,22 +192,6 @@ impl RunLog {
                 // gets the default rather than a number nothing measured.
                 drain: stream.drain().unwrap_or_default(),
             });
-
-            if seen.signal != Some(signal) {
-                // Not on the very first tick for a stream that has never
-                // seen a frame: "no signal yet, 0s in" is the starting
-                // condition of every run, not an event in it.
-                let worth_saying = seen.signal.is_some() || signal != SignalState::NeverSeen;
-                if worth_saying {
-                    lunalux_log::event("signal")
-                        .about(stream.label())
-                        .message(signal_sentence(signal, stats.frames_shown()))
-                        .field("state", signal_word(signal))
-                        .field("frames_shown", stats.frames_shown())
-                        .emit();
-                }
-                seen.signal = Some(signal);
-            }
 
             // V-03: the card's own wording, so the file and the screen say
             // the same thing about the same cable.
@@ -202,8 +225,7 @@ fn signal_sentence(state: SignalState, frames_shown: u64) -> String {
         SignalState::NeverSeen => "no signal yet — nothing has reached the screen".to_string(),
         SignalState::Live => format!("signal is live — {frames_shown} frames shown so far"),
         SignalState::Lost => format!(
-            "signal lost after {frames_shown} frames — nothing has reached the screen for over {}s",
-            crate::viewstats::SIGNAL_LOST_AFTER.as_secs()
+            "signal lost after {frames_shown} frames — no new frame, so the picture is black"
         ),
     }
 }

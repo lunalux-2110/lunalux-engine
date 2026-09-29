@@ -123,9 +123,14 @@ impl UploadCost {
 
 /// What a stream is doing right now, judged from when frames last arrived.
 /// Pure so it is testable without a window or a clock we do not control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Only [`Live`](Self::Live) shows a picture (MV-23). The other two look
+/// the same on screen — black, NO SIGNAL — and differ only in the words
+/// beneath.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignalState {
     /// Nothing has ever been decoded: the "is this thing on?" state.
+    #[default]
     NeverSeen,
     Live,
     /// Frames used to arrive and stopped: distinct from NeverSeen because
@@ -134,10 +139,76 @@ pub enum SignalState {
     Lost,
 }
 
-/// How long with no frame counts as the signal being lost rather than the
-/// display being between frames. Two seconds is >100 frame periods at any
-/// rate this project sends, and short enough to notice at a bench.
-pub const SIGNAL_LOST_AFTER: Duration = Duration::from_secs(2);
+/// The shortest a picture outlives its last frame (MV-23).
+///
+/// **A picture with no new frame goes black at once.** An engineer
+/// switches from the wall, and a frozen picture looks like a working
+/// source. "At once" is this or [`NO_PICTURE_PERIODS`] frame periods,
+/// whichever is longer: a floor, so a fast stream's arrivals jittering by
+/// a frame or two do not flash it.
+///
+/// This is the *display's* rule and nobody else's. The receiver report
+/// (N-13, `lunalux-node-service`'s `NO_SIGNAL_AFTER`) keeps two seconds:
+/// reports go out once a second, so Connections cannot say "no signal"
+/// faster than that, and a report must not flap on one late second. The
+/// run log's stream watch (`lunalux_log::SIGNAL_LOST_AFTER`) keeps
+/// two seconds for the same reason. The screen does not wait for either.
+pub const NO_PICTURE_FLOOR: Duration = Duration::from_millis(100);
+
+/// Frame periods with no new frame before a picture goes black (MV-23):
+/// a sender that skips one frame now and then leaves a gap of two, and
+/// must never flash the tile. The period is the one the tile is *shown*
+/// at — at half rate (MV-20) a 60 fps stream is a 30 fps tile.
+pub const NO_PICTURE_PERIODS: u32 = 3;
+
+/// How long a picture may go without a new frame and still be shown
+/// (MV-23): [`NO_PICTURE_PERIODS`] of `shown_period`, never less than
+/// [`NO_PICTURE_FLOOR`]. `None` — a rate nobody has said or measured — is
+/// the floor.
+pub fn no_picture_after(shown_period: Option<Duration>) -> Duration {
+    shown_period.map_or(NO_PICTURE_FLOOR, |period| {
+        (period * NO_PICTURE_PERIODS).max(NO_PICTURE_FLOOR)
+    })
+}
+
+/// One frame at `num`/`den` frames a second, in whole nanoseconds — so a
+/// 60 fps tile at half rate is three 33.3 ms periods that do not round
+/// past the floor.
+fn frame_period(num: u32, den: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 * u64::from(den) / u64::from(num))
+}
+
+/// The furthest a shown picture may lag the frames arriving behind it and
+/// still be shown (MV-23).
+///
+/// The rule is about frames *arriving*: a window whose pass came late — a
+/// render stall, measured at ~115 ms on prawnstar in a 45 s run — has a
+/// stream that is fine and a picture that is one pass behind, and flashing
+/// that tile black would be the display blaming the source. But a tile
+/// whose frames keep arriving and never reach the screen (a frame that
+/// cannot be uploaded) must not keep its last picture up either: past
+/// this, it is a frozen picture, and it goes black like any other.
+pub const PICTURE_MAY_LAG_ARRIVALS: Duration = Duration::from_secs(1);
+
+/// [`ViewStats::signal`] on plain values. `since_shown` is how long since
+/// a frame last reached the screen — `None` before the first — and
+/// `since_arrived` how long since the session last delivered a whole
+/// frame, `None` if it never has.
+pub fn signal_of(
+    since_shown: Option<Duration>,
+    since_arrived: Option<Duration>,
+    shown_period: Option<Duration>,
+) -> SignalState {
+    let Some(shown) = since_shown else {
+        return SignalState::NeverSeen;
+    };
+    let freshest = since_arrived.map_or(shown, |arrived| arrived.min(shown));
+    if freshest > no_picture_after(shown_period) || shown > PICTURE_MAY_LAG_ARRIVALS {
+        SignalState::Lost
+    } else {
+        SignalState::Live
+    }
+}
 
 /// Everything the overlay reports about what has been received and shown.
 ///
@@ -173,6 +244,13 @@ pub struct ViewStats {
     /// The session keeps one frame in this many (MV-20), so a jump of this
     /// many in `index` is the stride working, not a frame missed.
     stride: u32,
+    /// The frame period the stream's description declared (MV-23).
+    declared_period: Option<Duration>,
+    /// The session's count of frames it delivered, as last seen, and when
+    /// that count last moved (MV-23): when a frame last *arrived*, which
+    /// is what the rule is about, whether or not this pass showed it.
+    assembled: Option<u64>,
+    last_arrival_at: Option<Instant>,
 }
 
 impl ViewStats {
@@ -186,13 +264,58 @@ impl ViewStats {
         self.last_frame_at
     }
 
-    /// NeverSeen, Live, or Lost — judged at `now`.
+    /// NeverSeen, Live, or Lost — judged at `now`, by the display's rule
+    /// ([`no_picture_after`]). Only Live shows a picture.
     pub fn signal(&self, now: Instant) -> SignalState {
-        match self.last_frame_at {
-            None => SignalState::NeverSeen,
-            Some(at) if now.duration_since(at) > SIGNAL_LOST_AFTER => SignalState::Lost,
-            Some(_) => SignalState::Live,
+        signal_of(
+            self.last_frame_at
+                .map(|at| now.saturating_duration_since(at)),
+            self.last_arrival_at
+                .map(|at| now.saturating_duration_since(at)),
+            self.shown_period(),
+        )
+    }
+
+    /// Note the session's count of delivered frames
+    /// (`SessionStatsSnapshot::frames_assembled`) at `now` (MV-23): if it
+    /// moved, a whole, showable frame arrived. Frames withheld for their
+    /// raster (MV-16) and frames skipped for half rate (MV-20) are not in
+    /// that count, so neither keeps a picture up.
+    pub fn record_arrivals(&mut self, assembled: u64, now: Instant) {
+        if self.assembled.is_none_or(|seen| assembled > seen) && assembled > 0 {
+            self.last_arrival_at = Some(now);
         }
+        self.assembled = Some(assembled);
+    }
+
+    /// When the session last delivered a frame, as [`record_arrivals`]
+    /// (Self::record_arrivals) saw it.
+    pub fn last_arrival_at(&self) -> Option<Instant> {
+        self.last_arrival_at
+    }
+
+    /// Say what rate the stream's description declared (MV-23): the tile's
+    /// frame period before a frame has measured one.
+    pub fn set_declared_rate(&mut self, rate: lunalux_sdp::model::Rational) {
+        self.declared_period =
+            (rate.num > 0 && rate.den > 0).then(|| frame_period(rate.num, rate.den));
+    }
+
+    /// How often this tile is meant to get a new picture: the stream's
+    /// frame period times the stride (MV-20). The declared period, or the
+    /// measured one when the sender is slower than it said — a sender at
+    /// 25 fps behind a 60 fps description must not flash — and `None` when
+    /// there is neither.
+    pub fn shown_period(&self) -> Option<Duration> {
+        let measured = self
+            .stream_fps()
+            .filter(|fps| *fps > 0.0)
+            .map(|fps| Duration::from_secs_f64(1.0 / fps));
+        let period = match (self.declared_period, measured) {
+            (Some(declared), Some(measured)) => Some(declared.max(measured)),
+            (declared, measured) => declared.or(measured),
+        };
+        period.map(|period| period * self.stride)
     }
 
     pub fn new() -> Self {
@@ -213,6 +336,9 @@ impl ViewStats {
             upload: UploadCost::default(),
             started: now,
             stride: 1,
+            declared_period: None,
+            assembled: None,
+            last_arrival_at: None,
         }
     }
 
@@ -600,24 +726,183 @@ mod signal_tests {
         assert_eq!(stats.signal(Instant::now()), SignalState::NeverSeen);
     }
 
+    fn period(num: u32, den: u32) -> Duration {
+        frame_period(num, den)
+    }
+
+    /// MV-23: the rates the brief names, each with a sender that skips one
+    /// frame now and then. The gap a skip leaves — two frame periods, plus
+    /// a window pass of lateness (a vsync at 60 Hz) — is live; a stream
+    /// that has stopped is black before 0.15 s at 60 fps and never later
+    /// than three periods at any rate.
     #[test]
-    fn a_recent_frame_is_live_and_an_old_one_is_lost() {
-        let mut stats = ViewStats::new();
-        let now = Instant::now();
-        stats.record_redraw(now);
-        // record_frame needs a VideoFrame; poke the field via the same
-        // path the tests above use... keep it honest: use record_frame's
-        // own effect through a helper is heavier than the claim needs, so
-        // this asserts the boundary arithmetic directly.
-        stats.last_frame_at = Some(now);
+    fn a_skipped_frame_is_live_and_a_stopped_stream_is_black_at_every_rate() {
+        let vsync = period(60, 1);
+        for (name, num, den) in [
+            ("60", 60, 1),
+            ("59.94", 60_000, 1001),
+            ("30", 30, 1),
+            ("25", 25, 1),
+        ] {
+            let frame = period(num, den);
+            let skipped = 2 * frame + vsync;
+            assert_eq!(
+                signal_of(Some(skipped), Some(skipped), Some(frame)),
+                SignalState::Live,
+                "{name} fps: one skipped frame must not flash the tile"
+            );
+            let stopped = no_picture_after(Some(frame)) + Duration::from_millis(1);
+            assert_eq!(
+                signal_of(Some(stopped), Some(stopped), Some(frame)),
+                SignalState::Lost,
+                "{name} fps"
+            );
+            assert!(
+                no_picture_after(Some(frame)) <= (3 * frame).max(NO_PICTURE_FLOOR),
+                "{name} fps: black within three periods or the floor"
+            );
+        }
+        assert!(
+            no_picture_after(Some(period(60, 1))) < Duration::from_millis(150),
+            "the acceptance's 0.15 s at 60 fps"
+        );
+        assert_eq!(no_picture_after(Some(period(60, 1))), NO_PICTURE_FLOOR);
+        assert_eq!(no_picture_after(Some(period(25, 1))), 3 * period(25, 1));
+    }
+
+    /// Nothing ever shown is no signal, whatever the rate, and looks the
+    /// same as lost: neither is Live, and only Live shows a picture.
+    #[test]
+    fn never_seen_is_no_signal_at_every_rate() {
+        for shown in [None, Some(period(60, 1)), Some(period(25, 1))] {
+            assert_eq!(signal_of(None, None, shown), SignalState::NeverSeen);
+        }
         assert_eq!(
-            stats.signal(now + Duration::from_millis(500)),
+            no_picture_after(None),
+            NO_PICTURE_FLOOR,
+            "no rate at all is the floor"
+        );
+    }
+
+    /// MV-20: at half rate a tile's period is two of the stream's, so a
+    /// 60 fps stream is a 30 fps tile — 100 ms — and a 25 fps one is a
+    /// 12.5 fps tile, 240 ms.
+    #[test]
+    fn half_rate_doubles_the_period_the_rule_counts() {
+        let mut stats = ViewStats::new();
+        stats.set_declared_rate(lunalux_sdp::model::Rational::new(60, 1));
+        assert_eq!(stats.shown_period(), Some(period(60, 1)));
+        stats.set_frame_stride(2);
+        assert_eq!(stats.shown_period(), Some(2 * period(60, 1)));
+        assert_eq!(
+            no_picture_after(stats.shown_period()),
+            Duration::from_millis(100)
+        );
+
+        stats.set_declared_rate(lunalux_sdp::model::Rational::new(25, 1));
+        let tile = stats.shown_period();
+        assert_eq!(no_picture_after(tile), Duration::from_millis(240));
+        // A kept frame skipped at half rate: four stream periods and a
+        // window pass late, still live.
+        let skipped = 2 * tile.unwrap() + period(25, 1);
+        assert_eq!(
+            signal_of(Some(skipped), Some(skipped), tile),
+            SignalState::Live
+        );
+    }
+
+    /// The 45 s run's flash: the window's pass came 115 ms late and the
+    /// pacer held its frame one more pass, so nothing had been *shown* for
+    /// longer than the rule while frames kept arriving. That is live.
+    #[test]
+    fn a_late_window_pass_is_not_a_lost_stream() {
+        let frame = period(60, 1);
+        let late = Duration::from_millis(119);
+        assert_eq!(
+            signal_of(Some(late), Some(Duration::from_millis(3)), Some(frame)),
             SignalState::Live
         );
         assert_eq!(
-            stats.signal(now + SIGNAL_LOST_AFTER + Duration::from_millis(1)),
+            signal_of(Some(late), Some(late), Some(frame)),
             SignalState::Lost,
-            "past the threshold is lost, not live"
+            "and nothing arriving either is lost"
+        );
+    }
+
+    /// Frames arriving that never reach the screen do not keep the last
+    /// picture up for ever: that would be a frozen picture.
+    #[test]
+    fn arrivals_cannot_keep_a_frozen_picture_up() {
+        let frame = period(60, 1);
+        let fresh = Some(Duration::from_millis(5));
+        assert_eq!(
+            signal_of(Some(PICTURE_MAY_LAG_ARRIVALS), fresh, Some(frame)),
+            SignalState::Live
+        );
+        assert_eq!(
+            signal_of(
+                Some(PICTURE_MAY_LAG_ARRIVALS + Duration::from_millis(1)),
+                fresh,
+                Some(frame)
+            ),
+            SignalState::Lost
+        );
+        assert_eq!(
+            signal_of(None, fresh, Some(frame)),
+            SignalState::NeverSeen,
+            "arrivals never shown are not a picture"
+        );
+    }
+
+    /// Only a count that moves is an arrival: a stopped stream's count
+    /// standing still is not.
+    #[test]
+    fn an_arrival_is_the_delivered_count_moving() {
+        let mut stats = ViewStats::new();
+        stats.set_declared_rate(lunalux_sdp::model::Rational::new(60, 1));
+        let t0 = Instant::now();
+        stats.last_frame_at = Some(t0);
+        stats.record_arrivals(10, t0);
+        assert_eq!(stats.last_arrival_at(), Some(t0));
+        let later = t0 + Duration::from_millis(50);
+        stats.record_arrivals(10, later);
+        assert_eq!(stats.last_arrival_at(), Some(t0), "no new frame");
+        stats.record_arrivals(11, later);
+        assert_eq!(stats.last_arrival_at(), Some(later));
+        // Shown 150 ms ago, arrived 100 ms ago: live on the arrival.
+        let now = t0 + Duration::from_millis(150);
+        assert_eq!(stats.signal(now), SignalState::Live);
+        assert_eq!(
+            stats.signal(later + NO_PICTURE_FLOOR + Duration::from_millis(1)),
+            SignalState::Lost
+        );
+    }
+
+    #[test]
+    fn a_description_with_no_rate_is_the_floor() {
+        let mut stats = ViewStats::new();
+        stats.set_declared_rate(lunalux_sdp::model::Rational::new(0, 1));
+        assert_eq!(stats.shown_period(), None);
+        assert_eq!(no_picture_after(stats.shown_period()), NO_PICTURE_FLOOR);
+    }
+
+    #[test]
+    fn a_recent_frame_is_live_and_an_old_one_is_lost() {
+        let mut stats = ViewStats::new();
+        stats.set_declared_rate(lunalux_sdp::model::Rational::new(60, 1));
+        let now = Instant::now();
+        // The boundary arithmetic directly: record_frame needs a pooled
+        // VideoFrame, which is heavier than the claim needs.
+        stats.last_frame_at = Some(now);
+        assert_eq!(
+            stats.signal(now + Duration::from_millis(50)),
+            SignalState::Live
+        );
+        assert_eq!(
+            stats.signal(now + NO_PICTURE_FLOOR + Duration::from_millis(1)),
+            SignalState::Lost,
+            "past the threshold is lost, not live — and a tenth of a second, \
+             not two"
         );
     }
 }

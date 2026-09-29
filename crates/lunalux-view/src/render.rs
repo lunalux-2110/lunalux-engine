@@ -76,6 +76,7 @@ use crate::resend::Resend;
 use crate::snapshot::Snapshot;
 use crate::source::{RunningSource, RunningSources};
 use crate::unpack::{Unpacker, OUTPUT_FORMAT};
+use crate::viewstats::SignalState;
 
 /// This tool's half of the WGSL story: display plumbing, not shared pixel
 /// math (see `unpack.rs` for the part that is).
@@ -575,6 +576,7 @@ fn publish(display: &Mutex<Vec<StreamDisplay>>, sources: &RunningSources, views:
             session: stream.stats(),
             stats: view.stats.clone(),
             pacing: view.pacing(),
+            signal: view.signal,
         })
         .collect();
     // Poisoning is ignored for the same reason the frame queue ignores it:
@@ -600,8 +602,13 @@ struct Tile {
     /// Rebuilt whenever this tile's texture is (re)allocated.
     bind_group: Option<wgpu::BindGroup>,
     /// Whether a frame has ever been unpacked into this tile, i.e. whether
-    /// its texture holds a picture worth blitting.
+    /// its texture holds a picture at all.
     has_picture: bool,
+    /// Whether that picture is shown (MV-23): its stream is Live by the
+    /// display's rule this pass. A texture whose stream has gone quiet
+    /// still holds the last frame, and that frame is never put up — the
+    /// tile is black, in the window and on the wire, until a new one comes.
+    live: bool,
     /// MV-19: a raw frame's pool buffers, wrapped for the GPU, so the
     /// frame is copied to the tile on the GPU from where it was received
     /// rather than by the render thread.
@@ -617,6 +624,7 @@ impl Tile {
             planes: crate::planar_view::TilePlanes::new(),
             bind_group: None,
             has_picture: false,
+            live: false,
             #[cfg(target_os = "macos")]
             host: crate::host_frames::HostBuffers::new(),
         }
@@ -1139,6 +1147,16 @@ impl WindowState {
             view.pacer.update(&sessions[index].rate);
             view.gpu_pacer.update(&sessions[index].rate);
             self.advance_picture(index, stream, view, now, sources.audio());
+            // MV-23: judged after this pass's frame, if there was one, so a
+            // frame that has just come is shown at once; on frames that
+            // have *arrived*, so a pass that came late does not black a
+            // stream that is fine; and once for the pass, so the window,
+            // the wall's outputs and the words all go by the same verdict.
+            view.stats
+                .record_arrivals(sessions[index].frames_assembled(), now);
+            view.signal = view.stats.signal(now);
+            let tile = &mut self.tiles[index];
+            tile.live = tile.has_picture && view.signal == SignalState::Live;
         }
 
         // MV-02: the wall goes out before the window's own draw is
@@ -1276,7 +1294,9 @@ impl WindowState {
                 .enumerate()
                 .filter_map(|(index, tile)| {
                     let unpacker = tile.unpacker.as_ref()?;
-                    if !tile.has_picture {
+                    // MV-23: a tile with no signal leaves its area to the
+                    // clear, black, with NO SIGNAL burnt in from the words.
+                    if !tile.live {
                         return None;
                     }
                     // A stream the composition has no tile for is not on
@@ -1375,11 +1395,11 @@ impl WindowState {
         let (width, height) = (self.surface_config.width, self.surface_config.height);
         let mut drew = false;
         for (index, tile) in self.tiles.iter().enumerate() {
-            let (Some(bind_group), Some(unpacker), true) = (
-                tile.bind_group.as_ref(),
-                tile.unpacker.as_ref(),
-                tile.has_picture,
-            ) else {
+            // MV-23: only a live tile's picture goes up; the rest are
+            // the clear's black, never the last frame.
+            let (Some(bind_group), Some(unpacker), true) =
+                (tile.bind_group.as_ref(), tile.unpacker.as_ref(), tile.live)
+            else {
                 continue;
             };
             // A stream the composition has no tile for is not on screen —
