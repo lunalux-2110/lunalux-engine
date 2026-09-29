@@ -1921,6 +1921,14 @@ function drawNode(node, which) {
     if (setUp) note.appendChild(setUp);
     group.appendChild(note);
   }
+  // LX-13: a Linux machine whose receive-buffer ceiling would clamp every
+  // stream routed here. Same place, same reason.
+  if (node.is_self && which === 'destinations' && STATUS && STATUS.receive && STATUS.receive.warning) {
+    const note = document.createElement('p');
+    note.className = 'empty-note bpf-warning';
+    note.textContent = STATUS.receive.warning;
+    group.appendChild(note);
+  }
   if (which === 'destinations' && node.reachable && !node.can_be_routed) {
     const note = document.createElement('p');
     note.className = 'empty-note';

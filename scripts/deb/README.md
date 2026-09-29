@@ -16,6 +16,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` on `lunalux-bench` | PTP hardware timestamps (`SIOCSHWTSTAMP`) and the event port 319 (PTP-06). The follower runs inside Bench. | `postinst`, on **every** install and upgrade: replacing a file erases its capabilities. |
 | The `clock` group | `/dev/ptp*` is `root:clock 0660` (PTP-06). | `postinst` adds whoever installed: `SUDO_USER`, `PKEXEC_UID`, or the person at the desktop for an App Center install. |
 | Access to `/dev/ptp*` **now** | A new group only applies at the next login. | `70-lunalux-ptp.rules` tags the clocks `uaccess`, so the active desktop user gets them at once by ACL. It also sets `root:clock 0660`, which older Ubuntu does not. |
+| `net.core.rmem_max` of 16 MiB | Linux clamps each receive socket's buffer to it, and Ubuntu ships 208 KiB. A busy wall then has ~1 ms of room to ride out a stall; LunaLux asks for 8 MiB a stream (16 MiB granted). LX-13 measured the difference on the-brain. Settings warns on a machine below it. | `60-lunalux.conf`, read at every boot; `postinst` applies it now. Only raises: a larger running value is kept, and an admin's later-sorting file wins. |
 | DNS-SD | `libdns_sd.so.1` from `libavahi-compat-libdnssd1`, which talks to `avahi-daemon` (LX-04). | `Depends` |
 | Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
 | Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
@@ -28,6 +29,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | `postinst`, `prerm`, `postrm` | `DEBIAN/` — `maint-common.sh` is pasted into each at `#LUNALUX_COMMON#` |
 | `lunalux-bench.service` | `/usr/lib/systemd/user/` |
 | `70-lunalux-ptp.rules` | `/usr/lib/udev/rules.d/` |
+| `60-lunalux.conf` | `/usr/lib/sysctl.d/` |
 
 Beside them, from `scripts/assets/linux/`: the launchers — Viewer and
 Multiviewer (LX-05), Bench and the `lunalux-bench-open` it runs (LX-07,

@@ -971,6 +971,65 @@ fn bpf_json(usable: Option<u32>, provisioned: u32, max_buffer: Option<usize>) ->
     })
 }
 
+/// What `net.core.rmem_max` must at least be for a receive socket to get
+/// the buffer it asks for (LX-13): Linux clamps an `SO_RCVBUF` request to
+/// it, and Ubuntu ships 208 KiB (the-brain had been raised to 4 MiB).
+/// LunaLux asks for `DEFAULT_RECV_BUFFER_BYTES` (8 MiB) and Linux doubles
+/// what it grants, so a ceiling of at least that gives each stream 16 MiB:
+/// ~28 ms of a 1080p60 flow, against ~14 ms at 4 MiB.
+const RECEIVE_BUFFER_WANTED: usize = lunalux_net::DEFAULT_RECV_BUFFER_BYTES;
+
+/// What the `.deb` and `linux-dev-update.sh` set it to
+/// (`scripts/deb/60-lunalux.conf`), and what LX-13 measured with.
+const RECEIVE_BUFFER_INSTALLED: usize = 16 * 1024 * 1024;
+
+/// This machine's receive-buffer ceiling, and the one warning line this
+/// machine's Connections row shows when it is too low for a busy wall
+/// (LX-13). `ceiling` is `None` where there is no such knob to read (off
+/// Linux: the Mac's streams arrive through BPF, whose buffer is `bpf`'s).
+///
+/// Installing LunaLux sets it, so the warning appears only on a machine
+/// where that did not happen or something lowered it since. No terminal
+/// command reaches an operator.
+fn receive_json(ceiling: Option<usize>) -> Value {
+    let warning = ceiling.filter(|c| *c < RECEIVE_BUFFER_WANTED).map(|c| {
+        format!(
+            "Receive buffers are capped at {} on this machine. \
+             A busy wall has little room to ride out a stall. \
+             Installing LunaLux again raises it to {}.",
+            megabytes(c),
+            megabytes(RECEIVE_BUFFER_INSTALLED)
+        )
+    });
+    json!({
+        "buffer_ceiling_bytes": ceiling,
+        "wanted_bytes": RECEIVE_BUFFER_WANTED,
+        "warning": warning,
+    })
+}
+
+/// A size the way the page says it: whole megabytes, or kilobytes below one.
+fn megabytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{} MB", bytes / (1024 * 1024))
+    } else {
+        format!("{} KB", bytes / 1024)
+    }
+}
+
+/// `net.core.rmem_max`, read from `/proc`. `None` off Linux, or if it
+/// cannot be read.
+fn receive_buffer_ceiling() -> Option<usize> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// R-46: the warning's button. Blocks until the operator answers macOS's
 /// password dialog; the next status poll then clears the warning.
 fn set_up_capture() -> Result<Value, String> {
@@ -1012,6 +1071,7 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         "arrival_paused": status.arrival_paused,
         // R-40: capture devices this machine may open, busy or not. 256
         // access(2) calls, no opens: counting takes no device from anyone.
+        "receive": receive_json(receive_buffer_ceiling()),
         "bpf": bpf_json(
             lunalux_net::bpf_devices_usable(),
             crate::capture_setup::provisioned_devices(),
@@ -1666,6 +1726,31 @@ mod tests {
         assert!(linux["usable"].is_null() && linux["warning"].is_null());
         assert!(linux["max_buffer_bytes"].is_null() && linux["provisioned"].is_null());
         assert!(linux["fix"].is_null());
+    }
+
+    /// LX-13: a Linux machine whose receive-buffer ceiling would clamp
+    /// LunaLux's request says so, once; one the installer raised says
+    /// nothing, and a machine with no such knob says nothing.
+    #[test]
+    fn a_low_receive_buffer_ceiling_is_a_warning() {
+        let stock = super::receive_json(Some(212_992));
+        assert_eq!(
+            stock["warning"],
+            "Receive buffers are capped at 208 KB on this machine. \
+             A busy wall has little room to ride out a stall. \
+             Installing LunaLux again raises it to 16 MB."
+        );
+        assert_eq!(stock["buffer_ceiling_bytes"], 212_992);
+        let the_brain = super::receive_json(Some(4 * 1024 * 1024));
+        assert!(the_brain["warning"]
+            .as_str()
+            .unwrap()
+            .starts_with("Receive buffers are capped at 4 MB"));
+        for fine in [8 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024] {
+            assert!(super::receive_json(Some(fine))["warning"].is_null());
+        }
+        let mac = super::receive_json(None);
+        assert!(mac["warning"].is_null() && mac["buffer_ceiling_bytes"].is_null());
     }
 
     /// R-44: a machine still on macOS's 512 KiB capture-buffer ceiling

@@ -170,6 +170,16 @@ for i, core in enumerate(after):
         print(f"  {core:6} {100 * (user + nice) / total:5.0f} {100 * system / total:5.0f} "
               f"{100 * irq / total:5.0f} {100 * soft / total:5.0f} {100 * idle / total:5.0f}  {processed:,}")
 
+foreign = f"{layers}/foreign.txt"
+if os.path.exists(foreign):
+    busy = [line.split()[0] for line in open(foreign) if len(line.split()) == 2 and line.split()[1] != "0"]
+    print()
+    if busy:
+        print(f"== DISTURBED: a build ran on this machine in {len(busy)} seconds of the run "
+              f"({busy[0]}–{busy[-1]})")
+    else:
+        print("== no build ran on this machine during the run")
+
 settings = f"{layers}/before-settings.txt"
 if os.path.exists(settings):
     text = open(settings).read()

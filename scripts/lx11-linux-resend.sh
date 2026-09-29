@@ -136,6 +136,14 @@ PATTERN_BIN="$BIN/lunalux-pattern"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 
+# LX-13: a measurement holds the machine's gate lock, so another session's
+# gate on this box waits for it instead of loading every core under it
+# (scripts/lib-gate-lock.sh). A gate already running is waited for, loudly.
+# shellcheck source=lib-gate-lock.sh
+source "$(dirname "$0")/lib-gate-lock.sh"
+gate_lock_acquire
+echo "lx11-linux-resend.sh (a wall measurement) since $(date +%T)" > "$GATE_LOCK_INFO" 2>/dev/null
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$HOME/lunalux/scratch/lx11/$STAMP"
 mkdir -p "$OUT"
@@ -230,11 +238,16 @@ snapshot "$OUT" before
 ( while :; do echo "t $(date +%s.%N)"; awk 'NR > 1 && $13 > 0' /proc/net/udp; sleep 1; done ) \
     > "$OUT/layers/udp.txt" 2>&1 &
 UDP=$!
-trap 'kill $PATTERN ${ROWS[*]} $SMI $UDP 2>/dev/null' EXIT
+# Any build on this machine during the run, once a second: a gate that
+# does not take the lock (an old script, a plain cargo) still shows here.
+( while :; do echo "$(date +%T) $(pgrep -xc 'cargo|rustc|clippy-driver|cargo-nextest')"; sleep 1; done ) \
+    > "$OUT/layers/foreign.txt" 2>&1 &
+FOREIGN=$!
+trap 'kill $PATTERN ${ROWS[*]} $SMI $UDP $FOREIGN 2>/dev/null; gate_lock_release' EXIT
 echo "    started $(date +%T)"
 "$BIN/lunalux-multiview" "${ARGS[@]}" > "$OUT/wall.txt" 2>&1
 echo "    exit $?, ended $(date +%T)"
-kill $SMI $UDP 2>/dev/null
+kill $SMI $UDP $FOREIGN 2>/dev/null
 snapshot "$OUT" after
 
 analyze "$OUT"

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Dev-channel updater for a build-from-source box: one command; sudo only
-# to grant the receive capabilities the .deb grants (LX-09).
+# to grant the receive capabilities the .deb grants (LX-09) and raise the
+# receive-buffer ceiling its 60-lunalux.conf sets (LX-13).
 #
 #   bash scripts/linux-dev-update.sh           # pull, build, install, grant capabilities
 #   bash scripts/linux-dev-update.sh setup     # say what this machine needs, change nothing
@@ -21,7 +22,9 @@
 #    through `sudo` when this runs in a terminal a person can answer, and
 #    as a printed line for them to run when it does not (an ssh one-shot).
 #    `--no-caps` skips it. Without the capabilities everything still runs,
-#    at ordinary priority. The launchers and icons go to
+#    at ordinary priority. The same sudo step installs the .deb's
+#    60-lunalux.conf as /etc/sysctl.d/60-lunalux.conf when the running
+#    net.core.rmem_max is below it (LX-13), and `setup` reports the ceiling. The launchers and icons go to
 #    ~/.local/share/applications and ~/.local/share/icons (LX-05), so
 #    Viewer and Bench are in the app grid with the Mac's icons.
 #  - **Bench runs as the .deb's does (LX-07)**: a systemd user service,
@@ -82,6 +85,8 @@ fi
 REPO_URL="${LUNALUX_REPO_URL:-https://github.com/lunalux-2110/lunalux-engine.git}"
 CHECKOUT="${LUNALUX_CHECKOUT:-$LAYOUT_ENGINE}"
 BIN_DIR="${LUNALUX_BIN_DIR:-$HOME/.local/bin}"
+# LX-13: the receive-buffer ceiling scripts/deb/60-lunalux.conf sets.
+RECEIVE_CEILING=16777216
 
 # Every CLI this workspace produces except `lunalux-bench-app`, which is
 # the macOS .app bundle's menu-bar wrapper and means nothing here.
@@ -281,6 +286,12 @@ if [ "${1:-}" = "setup" ]; then
             say "  $name in the app grid  (not installed)"
         fi
     done
+    ceiling=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    if [ "$ceiling" -ge "$RECEIVE_CEILING" ]; then
+        say "  Receive-buffer ceiling: $((ceiling / 1048576)) MB"
+    else
+        say "  Receive-buffer ceiling: $((ceiling / 1024)) KB  (LX-13 wants $((RECEIVE_CEILING / 1048576)) MB; the next update asks sudo to raise it)"
+    fi
     if [ -f "$UNIT_DIR/$UNIT" ] && [ ! -L "$UNIT_DIR/$UNIT" ]; then
         say "  Bench service: $UNIT_DIR/$UNIT ($(systemctl --user is-active "$UNIT" 2>/dev/null || echo unknown))"
     else
@@ -384,6 +395,17 @@ CAP_COMMANDS=(
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-multiview"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-probe"
 )
+# LX-13: the .deb's 60-lunalux.conf, as /etc/sysctl.d's copy (the .deb owns
+# /usr/lib/sysctl.d's; the two never share a file). It holds
+# net.core.rmem_max for every boot, and is applied now only if that raises
+# the running value. Asked for with the capabilities, under the same sudo.
+if [ "$CAPS" = 1 ]; then
+    ceiling=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    if [ "$ceiling" -lt "$RECEIVE_CEILING" ]; then
+        CAP_COMMANDS+=("install -m 0644 $CHECKOUT/scripts/deb/60-lunalux.conf /etc/sysctl.d/60-lunalux.conf"
+                       "sysctl -q -w net.core.rmem_max=$RECEIVE_CEILING")
+    fi
+fi
 if [ "$CAPS" = 1 ]; then
     if ! command -v setcap >/dev/null 2>&1 && [ ! -x /usr/sbin/setcap ]; then
         say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving at ordinary priority"
@@ -391,12 +413,18 @@ if [ "$CAPS" = 1 ]; then
         say "==> granting real-time receive priority (sudo will ask for your password)"
         for command in "${CAP_COMMANDS[@]}"; do
             # shellcheck disable=SC2086
-            sudo /usr/sbin/setcap ${command#setcap } || say "    could not: $command"
+            case "$command" in
+                setcap*) sudo /usr/sbin/setcap ${command#setcap } || say "    could not: $command" ;;
+                *) sudo $command || say "    could not: $command" ;;
+            esac
         done
     else
         say "==> capabilities: not granted (no terminal to ask for a password). To grant them:"
         for command in "${CAP_COMMANDS[@]}"; do
-            say "      sudo /usr/sbin/$command"
+            case "$command" in
+                setcap*) say "      sudo /usr/sbin/$command" ;;
+                *) say "      sudo $command" ;;
+            esac
         done
         say "    Until then the receive threads run at ordinary priority."
     fi

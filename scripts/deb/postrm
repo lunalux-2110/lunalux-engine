@@ -22,6 +22,7 @@ case "$1" in
 
         if [ "$1" = remove ]; then
             say "LunaLux is removed. Left in place, on purpose:"
+            say "  - the receive-buffer ceiling LunaLux raised stays until the next restart."
             say "  - clock group membership. It is the system's own group, and harmless."
             say "    To leave it: sudo gpasswd -d <account> clock"
             say "  - each account's settings (~/.config/lunalux) and results (~/.local/share/lunalux)."
