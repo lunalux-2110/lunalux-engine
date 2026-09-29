@@ -49,8 +49,11 @@ fn config() -> ReceiverConfig {
         width: DECLARED.0,
         height: DECLARED.1,
         frame_rate: Rational::new(60, 1),
-        frame_pool_frames: 8,
-        frame_queue_capacity: 4,
+        // Room for every frame a run delivers: these tests count frames,
+        // and a reader slower than the session (the-brain's gate) must not
+        // turn the count into one of evictions.
+        frame_pool_frames: 72,
+        frame_queue_capacity: 64,
         packet_pool_buffers: 64,
         packet_buffer_bytes: 512,
         packet_queue_capacity: 256,
