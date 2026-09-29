@@ -53,6 +53,11 @@ pub struct SessionStats {
     frames_dropped_consumer: AtomicU64,
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_partial_start: AtomicU64,
+    frames_dropped_raster_mismatch: AtomicU64,
+    /// `width << 32 | height` of the picture actually arriving, or 0 for
+    /// "no mismatch" — packed so a reader never sees one raster's width
+    /// with another's height (MV-16).
+    raster_mismatch: AtomicU64,
     sequence_resyncs: AtomicU64,
     /// Mirror of the packet source's counters, refreshed by the session
     /// thread once per drain cycle (not per packet) so a stats reader can
@@ -145,9 +150,21 @@ impl SessionStats {
         "Count frames abandoned because the session joined the stream mid-frame."
     );
     counter!(
+        frames_dropped_raster_mismatch,
+        "Count frames withheld because the picture they carried was smaller than the raster the \
+         SDP declared (MV-16)."
+    );
+    counter!(
         sequence_resyncs,
         "Count sequence-space restarts (sender restart, SSRC reuse)."
     );
+
+    /// Say what the stream is actually filling when it is not the raster it
+    /// was declared (MV-16), or `None` once it is again.
+    pub fn set_raster_mismatch(&self, arriving: Option<(u32, u32)>) {
+        let packed = arriving.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h));
+        self.raster_mismatch.store(packed, Ordering::Relaxed);
+    }
 
     /// Record where the most recent still-standing gap was.
     pub fn set_last_loss(&self, loss: LossPosition) {
@@ -228,6 +245,13 @@ impl SessionStats {
             frames_dropped_consumer: self.frames_dropped_consumer.load(Ordering::Relaxed),
             frames_dropped_no_buffer: self.frames_dropped_no_buffer.load(Ordering::Relaxed),
             frames_dropped_partial_start: self.frames_dropped_partial_start.load(Ordering::Relaxed),
+            frames_dropped_raster_mismatch: self
+                .frames_dropped_raster_mismatch
+                .load(Ordering::Relaxed),
+            raster_mismatch: match self.raster_mismatch.load(Ordering::Relaxed) {
+                0 => None,
+                packed => Some(((packed >> 32) as u32, packed as u32)),
+            },
             sequence_resyncs: self.sequence_resyncs.load(Ordering::Relaxed),
             rx: self.rx.load(),
             rate: self.rate.load(),
@@ -314,6 +338,18 @@ pub struct SessionStatsSnapshot {
     /// Frames abandoned because the session started mid-frame and could not
     /// know what it had missed.
     pub frames_dropped_partial_start: u64,
+    /// Frames withheld because the picture they carried was smaller than
+    /// the declared raster (MV-16): every packet arrived, and together they
+    /// filled only a corner of it. A sender that changed format with no new
+    /// SDP — a route that needs redoing, not loss. Showing one would be a
+    /// stale inset, so none is shown.
+    pub frames_dropped_raster_mismatch: u64,
+    /// The picture the stream is actually sending, `(width, height)`, once
+    /// it has been short of the declared raster the same way for
+    /// [`RASTER_MISMATCH_AFTER`](crate::RASTER_MISMATCH_AFTER) whole frames
+    /// in a row. `None` while the stream fills its raster, and again as
+    /// soon as a whole frame does.
+    pub raster_mismatch: Option<(u32, u32)>,
     /// Sequence-space restarts seen (sender restart, SSRC reuse).
     pub sequence_resyncs: u64,
     /// The packet source's own counters, as of the session thread's last
@@ -343,6 +379,7 @@ impl SessionStatsSnapshot {
         self.frames_dropped_consumer
             + self.frames_dropped_no_buffer
             + self.frames_dropped_partial_start
+            + self.frames_dropped_raster_mismatch
     }
 
     /// Packets this session took off the source and did not place.
