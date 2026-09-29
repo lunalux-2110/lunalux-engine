@@ -758,6 +758,10 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn main() -> ExitCode {
+    // Before anything else, and before any thread exists: a signal mask
+    // survives `exec`, and one inherited with TERM held is a pattern
+    // nothing but SIGKILL can stop (N-19).
+    stop_signal::accept_stops();
     let cli = Cli::parse();
     if let Some(parent_pid) = cli.watch_parent {
         parent_watch::watch(parent_pid);
@@ -1284,7 +1288,7 @@ fn run_send(
     }
     // Held for the whole run: dropping it is what takes the stream off the
     // machine's node when the pattern stops.
-    let _advertised = send.nmos.advertise(
+    let advertised = send.nmos.advertise(
         settings,
         sender.destination(),
         None,
@@ -1302,7 +1306,7 @@ fn run_send(
         sender.destination(),
         sender.name()
     );
-    let mut _advertised_coded = None;
+    let mut advertised_coded = None;
     if let Some(compressed) = &compressed {
         let path = send.codec_sdp_out.clone().unwrap_or_else(|| {
             compressed::default_sdp_out(send.sdp_out.as_deref(), &compressed.subtype)
@@ -1314,7 +1318,7 @@ fn run_send(
         }
         // Its own source, beside the raw one: the pair is two streams, and
         // a wall reading the delay routes each of them separately.
-        _advertised_coded = send.nmos.advertise(
+        advertised_coded = send.nmos.advertise(
             settings,
             compressed.sender.destination(),
             Some(&compressed.subtype),
@@ -1418,9 +1422,11 @@ fn run_send(
     let mut glitches = lunalux_log::SenderWatch::new(sender.name());
 
     loop {
-        let Some(mut buf) = sender.acquire() else {
-            std::thread::sleep(Duration::from_micros(200));
-            continue;
+        stop_signal::at(stop_signal::Stage::Sending);
+        let Some(mut buf) = wait_for(deadline, stop_signal::Stage::WaitingForBuffer, || {
+            sender.acquire()
+        }) else {
+            break;
         };
         let ctx = FrameContext {
             tick,
@@ -1438,20 +1444,30 @@ fn run_send(
             // then on the two streams would be one frame apart at the
             // source — exactly the offset this exists to measure, made up.
             let coded = &compressed.sender;
-            let Some(mut copy) = wait_for(deadline, || coded.acquire()) else {
+            let Some(mut copy) = wait_for(deadline, stop_signal::Stage::WaitingForBuffer, || {
+                coded.acquire()
+            }) else {
                 break;
             };
             copy.fill_mut().copy_from_slice(buf.fill_mut());
             // Paced on its own queue as well as the raw one's, for the
             // same reason: newest-wins would evict a frame rather than
             // wait, and an evicted frame is a shifted stream.
-            while coded.queued() >= queue_capacity {
-                std::thread::sleep(Duration::from_micros(200));
+            if wait_for(deadline, stop_signal::Stage::WaitingForQueue, || {
+                (coded.queued() < queue_capacity).then_some(())
+            })
+            .is_none()
+            {
+                break;
             }
             let _ = coded.submit(copy);
         }
-        while sender.queued() >= queue_capacity {
-            std::thread::sleep(Duration::from_micros(200));
+        if wait_for(deadline, stop_signal::Stage::WaitingForQueue, || {
+            (sender.queued() < queue_capacity).then_some(())
+        })
+        .is_none()
+        {
+            break;
         }
         let _ = sender.submit(buf);
         if !first_frame_marked {
@@ -1539,6 +1555,12 @@ fn run_send(
             .field("frames_submitted", sender.stats().frames_submitted)
             .emit();
     }
+    // Off the node first, then the session down (N-19): the lease is what
+    // tells a controller this stream is gone, so it goes back before
+    // anything that could take longer.
+    stop_signal::at(stop_signal::Stage::LeavingNode);
+    drop((advertised, advertised_coded));
+    stop_signal::at(stop_signal::Stage::ShuttingDown);
     engine.shutdown();
     timing.mark("shutdown");
     if send.startup_timing {
@@ -1553,8 +1575,17 @@ fn run_send(
 /// Spin (politely) until `get` hands something over, or the run's
 /// deadline passes. `None` only at the deadline: the caller is stopping
 /// anyway, and a frame loop that could not end would be worse than one
-/// missing its last frame.
-fn wait_for<T>(deadline: Option<Instant>, mut get: impl FnMut() -> Option<T>) -> Option<T> {
+/// missing its last frame. `stage` is what the run is doing meanwhile,
+/// for the line a stop's own deadline says (N-19).
+fn wait_for<T>(
+    deadline: Option<Instant>,
+    stage: stop_signal::Stage,
+    mut get: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = get() {
+        return Some(value);
+    }
+    stop_signal::at(stage);
     loop {
         if let Some(value) = get() {
             return Some(value);
@@ -1667,7 +1698,7 @@ fn run_tone(
         Some("-") | None => print!("{sdp}"),
         Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
     }
-    let _advertised = send.nmos.advertise(
+    let advertised = send.nmos.advertise(
         settings,
         sender.destination(),
         None,
@@ -1707,6 +1738,7 @@ fn run_tone(
     let start = Instant::now();
     let mut last_print = start;
     let mut glitches = lunalux_log::SenderWatch::new(sender.name());
+    stop_signal::at(stop_signal::Stage::Sending);
     loop {
         // Nothing to do between stats lines: the session thread is the one
         // generating and pacing. Sleeping short keeps `--duration` and the
@@ -1741,6 +1773,10 @@ fn run_tone(
             .field("packets_queued", sender.stats().packets_queued)
             .emit();
     }
+    // Off the node first, as `run_send` does.
+    stop_signal::at(stop_signal::Stage::LeavingNode);
+    drop(advertised);
+    stop_signal::at(stop_signal::Stage::ShuttingDown);
     engine.shutdown();
     timing.mark("shutdown");
     lunalux_log::stop();

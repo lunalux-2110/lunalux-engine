@@ -258,3 +258,92 @@ fn a_killed_pattern_leaves_the_node_at_once() {
         killed.elapsed()
     );
 }
+
+/// N-19: one TERM, and the run is gone within 2.5 s with its lease given
+/// back — started the way the engine starts one, with the stop signals
+/// held (MV-20), for the picture's frame loop and the tone's.
+#[test]
+fn one_term_stops_a_run_and_gives_its_lease_back_within_the_bound() {
+    let host = Hosted::start();
+    for (label, command) in [
+        (
+            "Stopped grid",
+            &[
+                "grid",
+                "--size",
+                "64x36",
+                "--rate",
+                "30",
+                "--overlay",
+                "off",
+            ][..],
+        ),
+        ("Stopped tone", &["tone"][..]),
+    ] {
+        let mut child = spawn_with_stops_held(
+            Command::new(pattern_bin())
+                .env("LUNALUX_CONFIG", no_settings_file())
+                .args(command)
+                .args(["--dest", &format!("127.0.0.1:{}", free_port())])
+                .args(["--sdp-out", "-", "--label", label])
+                .args(["--node-service-port", &host.port.to_string()])
+                .args(["--duration", "30"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped()),
+        );
+        let advertised = format!("Rack 3 Mac.{label}");
+        until("the pattern to appear on the node", || {
+            host.sender(&advertised).is_some()
+        });
+        std::thread::sleep(Duration::from_secs(1));
+
+        // SAFETY: a signal to a child this test started and has not reaped.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let asked = Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("waitable") {
+                break exit;
+            }
+            if asked.elapsed() > Duration::from_millis(2500) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label}: still running 2.5 s after one SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .ok();
+        assert!(
+            exit.success(),
+            "{label}: a first SIGTERM is a clean stop: {exit:?} {stderr}"
+        );
+        assert!(
+            host.sender(&advertised).is_none(),
+            "{label}: the process is gone and the node still advertises it"
+        );
+    }
+}
+
+/// Spawns `command` the way the engine does: from a thread holding TERM,
+/// INT and HUP. Only this thread's mask changes, and it is put back.
+fn spawn_with_stops_held(command: &mut Command) -> std::process::Child {
+    // SAFETY: a set initialised by `sigemptyset` and filled by
+    // `sigaddset`; `pthread_sigmask` changes only the calling thread.
+    unsafe {
+        let mut held: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut held);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut held, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before);
+        let child = command.spawn();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        child.expect("spawn lunalux-pattern")
+    }
+}
