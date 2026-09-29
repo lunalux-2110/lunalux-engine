@@ -145,9 +145,12 @@ fn a_machine_with_no_site_token_says_so_through_its_door() {
     assert_eq!(call(&page, "GET", "/api/v1/engine", None, None).status, 200);
 }
 
+/// Every request a fake wall was sent: `"<METHOD> <url>"` and its body.
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
 /// A fake wall: `GET /api/v1/wall` says its name, a `PATCH` is recorded
 /// and answered with what the wall now is — MV-10's shape.
-fn fake_wall() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+fn fake_wall() -> (u16, Seen) {
     let port = free_port();
     let server = tiny_http::Server::http(("127.0.0.1", port)).expect("the fake wall binds");
     let seen = Arc::new(Mutex::new(Vec::new()));
