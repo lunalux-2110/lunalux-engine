@@ -10,6 +10,7 @@ fn context() -> Context {
         media_interface: Some("en5".to_string()),
         node_interface: Some("en0".to_string()),
         bpf_devices_usable: Some(5),
+        bpf_max_buffer_bytes: Some(32 * 1024 * 1024),
     }
 }
 
@@ -124,6 +125,87 @@ fn a_counter_that_went_backwards_is_skipped_not_wrapped() {
         [&[], &[]],
     );
     assert!(u.nics.is_empty());
+}
+
+/// R-47, lab-brat: the media NIC was missing from a quarter of the
+/// readings, its row vanished, and en1 moved to the top at 0 Gb/s. A NIC
+/// once measured stays, in its place; a missed reading keeps its last
+/// rates, marked stale; and the next reading is measured against the last
+/// good one, not lost.
+#[test]
+fn a_nic_missing_from_one_reading_keeps_its_row_and_its_place() {
+    let link = Some(10 * GB);
+    let mut sampler = Sampler::new();
+    let start = Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let reading = |nics: Vec<NicCounters>| Counters {
+        nics,
+        ..Counters::default()
+    };
+    let first = reading(vec![nic("en1", 0, 0, None), nic("en5", 0, 0, link)]);
+    assert!(sampler.advance(at(0), 0, first, &[], &context()).is_none());
+    let second = reading(vec![
+        nic("en1", 0, 0, None),
+        nic("en5", 3 * GB / 8, 0, link),
+    ]);
+    let u = sampler
+        .advance(at(1), 1000, second, &[], &context())
+        .unwrap();
+    assert_eq!(u.nics[0].name, "en5");
+    assert!(!u.nics[0].stale);
+
+    // en5 is absent from this reading altogether.
+    let third = reading(vec![nic("en1", 0, 0, None)]);
+    let u = sampler
+        .advance(at(2), 2000, third, &[], &context())
+        .unwrap();
+    let names: Vec<&str> = u.nics.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["en5", "en1"], "the media NIC stays the top row");
+    assert!(u.nics[0].stale);
+    assert_eq!(
+        u.nics[0].rx_bps, 3e9,
+        "a missed reading keeps the last value"
+    );
+    assert_eq!(u.to_json()["nics"][0]["stale"], true);
+
+    // It comes back without its link speed: 6 Gb over the two seconds
+    // since its last good reading, on the link speed it had.
+    let fourth = reading(vec![
+        nic("en1", 0, 0, None),
+        nic("en5", 9 * GB / 8, 0, None),
+    ]);
+    let u = sampler
+        .advance(at(3), 3000, fourth, &[], &context())
+        .unwrap();
+    assert_eq!(u.nics[0].name, "en5");
+    assert!(!u.nics[0].stale);
+    assert_eq!(u.nics[0].rx_bps, 3e9);
+    assert_eq!(u.nics[0].link_bps, link);
+}
+
+/// A counter that reads lower than before (an interface reset) keeps the
+/// row, stale, and measures from the new count next time.
+#[test]
+fn a_counter_that_went_backwards_after_a_rate_keeps_the_row() {
+    let mut sampler = Sampler::new();
+    let start = Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
+    let reading = |rx: u64| Counters {
+        nics: vec![nic("en5", rx, 0, None)],
+        ..Counters::default()
+    };
+    sampler.advance(at(0), 0, reading(1_000), &[], &context());
+    sampler.advance(at(1), 1000, reading(2_000), &[], &context());
+    let u = sampler
+        .advance(at(2), 2000, reading(10), &[], &context())
+        .unwrap();
+    assert!(u.nics[0].stale);
+    assert_eq!(u.nics[0].rx_bps, 8_000.0);
+    let u = sampler
+        .advance(at(3), 3000, reading(510), &[], &context())
+        .unwrap();
+    assert!(!u.nics[0].stale);
+    assert_eq!(u.nics[0].rx_bps, 4_000.0);
 }
 
 #[test]
@@ -291,6 +373,7 @@ fn a_receiver_that_reports_is_measured_and_carries_its_report() {
         "three seconds since a frame"
     );
     assert_eq!(json["receive"]["bpf_devices_usable"], 5);
+    assert_eq!(json["receive"]["max_buffer_bytes"], 32 * 1024 * 1024);
     assert_eq!(json["receive"]["bpf_devices_wanted"], BPF_DEVICES_WANTED);
     // An estimated row has no report to carry.
     let estimated = interval(

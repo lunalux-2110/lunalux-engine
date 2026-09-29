@@ -904,6 +904,9 @@ fn connections_json(routing: &Routing) -> Value {
                     // N-13: which end said so — the receiver's own frames,
                     // or the sender's word.
                     "signal_by": destination.signal_by.map(|by| by.as_str()),
+                    // N-12 (MV-07): patched to something it can no longer
+                    // decode. The page reads this instead of receiving.
+                    "broken": destination.broken,
                     "note": destination.note,
                     "media_types": destination.media_types,
                 })).collect::<Vec<_>>(),
@@ -1393,6 +1396,7 @@ mod tests {
                         media_types: Vec::new(),
                         signal: None,
                         signal_by: None,
+                        broken: None,
                     }],
                 }],
             }],

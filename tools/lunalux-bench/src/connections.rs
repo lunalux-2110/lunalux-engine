@@ -154,6 +154,11 @@ pub struct DestinationView {
     /// receiver's own report of the frames it is getting, where it has one,
     /// or the sender's word that it is sending. `None` when not judged.
     pub signal_by: Option<SignalBy>,
+    /// Why this route is **broken**, when it is (N-12, MV-07): patched to
+    /// a sender whose media type this receiver no longer lists — a wall
+    /// restarted without its codec, the route kept for it (N-08). The
+    /// page reads this instead of "receiving". See [`judge_broken`].
+    pub broken: Option<String>,
 }
 
 /// Who said whether a destination has a signal (N-13).
@@ -1876,6 +1881,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     media_types: receiver.media_types.clone(),
                     signal: None,
                     signal_by: None,
+                    broken: None,
                 }
             })
             .collect();
@@ -2146,6 +2152,71 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
                     _ => None,
                 };
                 destination.signal_by = destination.signal.map(|_| SignalBy::Sender);
+            }
+        }
+    }
+    judge_broken(routing);
+}
+
+/// Says which routes are **broken** (N-12, MV-07): a destination patched
+/// to a sender whose media type it does not list.
+///
+/// Patch refuses such a route before it is made ([`cannot_decode`]). It
+/// can still come to exist: a wall restarts without the codec it had, and
+/// the node keeps the route it was given (N-08) while the tile's
+/// `caps.media_types` no longer include the sender's type. `master_enable`
+/// still says receiving, and nothing will ever decode. So the row says
+/// broken, and why.
+///
+/// A receiver that declares nothing takes anything, as at patch time; a
+/// sender that described no stream, or a source nobody can name, is not
+/// judged.
+pub(crate) fn judge_broken(routing: &mut Routing) {
+    let sources: Vec<(String, String, String, String)> = routing
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            node.devices.iter().flat_map(move |device| {
+                device.sources.iter().filter_map(move |source| {
+                    Some((
+                        node.key.clone(),
+                        source.id.clone(),
+                        source.media_type.clone()?,
+                        format!("{} on {}", source.name, node.label),
+                    ))
+                })
+            })
+        })
+        .collect();
+    for node in &mut routing.nodes {
+        for device in &mut node.devices {
+            for destination in &mut device.destinations {
+                destination.broken = None;
+                if !destination.receiving || destination.media_types.is_empty() {
+                    continue;
+                }
+                let (Some(from), Some(id)) = (&destination.source_node, &destination.source_id)
+                else {
+                    continue;
+                };
+                let Some((_, _, media_type, name)) = sources
+                    .iter()
+                    .find(|(node, sender, _, _)| node == from && sender == id)
+                else {
+                    continue;
+                };
+                let takes = destination
+                    .media_types
+                    .iter()
+                    .any(|declared| declared.eq_ignore_ascii_case(media_type));
+                if !takes {
+                    destination.broken = Some(format!(
+                        "{name} is {media_type}.\nThis receiver now takes {} only, so nothing \
+                         here can decode it.\nThe route is kept. Unpatch it, or restart the \
+                         receiver with {media_type}.",
+                        destination.media_types.join(", ")
+                    ));
+                }
             }
         }
     }
@@ -3267,6 +3338,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            broken: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
         routing.nodes[0].devices[0].destinations =
@@ -3313,6 +3385,44 @@ mod tests {
         assert_eq!((own.signal, own.signal_by), (None, None));
     }
 
+    /// N-12 (MV-07): a wall restarted without its codec keeps its route
+    /// (N-08), and its tile no longer lists the sender's type. The row
+    /// reads broken, with the reason, not receiving. A receiver that lists
+    /// the type, or declares nothing, is not broken; unpatched is not.
+    #[test]
+    fn a_route_the_receiver_can_no_longer_decode_reads_broken() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].sources[0].media_type = Some("video/pyrowave".into());
+        {
+            let tile = &mut routing.nodes[1].devices[0].destinations[0];
+            tile.source_node = Some("a".into());
+            tile.source_id = Some("s1".into());
+            tile.media_types = vec!["video/raw".into()];
+        }
+        judge_signal(&mut routing);
+        let tile = &routing.nodes[1].devices[0].destinations[0];
+        let why = tile.broken.as_deref().expect("the route is broken");
+        assert!(
+            why.contains("Demo on Pattern Mac is video/pyrowave"),
+            "{why}"
+        );
+        assert!(why.contains("video/raw only"), "{why}");
+
+        routing.nodes[1].devices[0].destinations[0].media_types =
+            vec!["video/raw".into(), "video/pyrowave".into()];
+        judge_signal(&mut routing);
+        assert_eq!(routing.nodes[1].devices[0].destinations[0].broken, None);
+
+        routing.nodes[1].devices[0].destinations[0].media_types = Vec::new();
+        judge_signal(&mut routing);
+        assert_eq!(routing.nodes[1].devices[0].destinations[0].broken, None);
+
+        routing.nodes[1].devices[0].destinations[0].media_types = vec!["video/raw".into()];
+        routing.nodes[1].devices[0].destinations[0].receiving = false;
+        judge_signal(&mut routing);
+        assert_eq!(routing.nodes[1].devices[0].destinations[0].broken, None);
+    }
+
     /// N-14: an audio row (OBS's `<uuid>-audio`, N-10) is judged from its
     /// own report exactly like a video one — `judge_from_receivers` matches
     /// by destination id alone and never looks at `essence`, so nothing
@@ -3336,6 +3446,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            broken: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
         routing.nodes[0].devices[0].destinations = vec![destination];
@@ -4150,6 +4261,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            broken: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
             key: key.into(),
@@ -4472,6 +4584,7 @@ mod tests {
                             media_types: Vec::new(),
                             signal: None,
                             signal_by: None,
+                            broken: None,
                         }],
                     }],
                 },
@@ -4653,6 +4766,7 @@ mod tests {
                             media_types: Vec::new(),
                             signal: None,
                             signal_by: None,
+                            broken: None,
                         }],
                     }],
                 },

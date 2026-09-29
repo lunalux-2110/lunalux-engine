@@ -2739,6 +2739,7 @@ mod tests {
             media_types: Vec::new(),
             signal: None,
             signal_by: None,
+            broken: None,
         }
     }
 
