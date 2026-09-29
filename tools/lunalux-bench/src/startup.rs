@@ -243,6 +243,10 @@ fn join_a_registry(
 /// So there is no fallback here, only a sentence.
 pub fn bring_up_nmos(app: &Arc<App>, config: &Config, registry_port: Option<u16>) -> Nmos {
     let mut notes = Vec::new();
+    // N-12: this machine's walls and Viewer, and every other engine found.
+    // Started whether or not NMOS comes up: the walls are this machine's
+    // own, and the page lists them either way.
+    app.spawn_machines();
 
     let link = match crate::node::nmos_link(config) {
         Ok(link) => link,
@@ -306,6 +310,25 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config, registry_port: Option<u16>
                 .ok()
         })
         .flatten();
+
+    // N-12: the door — the page's own routes on the NMOS link's address,
+    // for another machine's Settings presenting the site token. Only where
+    // the node is announced: its `services` is how the others find it.
+    if serving && advertisable {
+        let door = SocketAddr::new(IpAddr::V4(link.address), config.bench.port);
+        match crate::server::open_network_door(Arc::clone(app), door) {
+            Ok(()) if config.bench.site_token.is_empty() => notes.push(format!(
+                "other machines' Settings may open this one at http://{door}/ once a site token \
+                 is set"
+            )),
+            Ok(()) => notes.push(format!(
+                "other machines' Settings open this one at http://{door}/ with the site token"
+            )),
+            Err(message) => notes.push(format!(
+                "other machines cannot open this one's Settings: {message}"
+            )),
+        }
+    }
 
     // The same interface it is advertised on: a node found somewhere this
     // machine's node is not announced is a node video could not be routed

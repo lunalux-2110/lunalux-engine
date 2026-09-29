@@ -1380,3 +1380,16 @@ fn a_development_build_keeps_a_stored_repository_folder() {
     config.bench.results = PathBuf::from("/Volumes/Evidence");
     assert_eq!(config.results_dir(None), PathBuf::from("/Volumes/Evidence"));
 }
+
+/// N-12: the site token round-trips, trimmed, and its absence is empty —
+/// no other machine may reach this one.
+#[test]
+fn the_site_token_round_trips_and_defaults_to_none() {
+    assert_eq!(Config::default().bench.site_token, "");
+    let (config, warnings) =
+        Config::from_toml("[bench]\nsite_token = \"  studio-b-7f3a  \"\n").expect("it reads");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(config.bench.site_token, "studio-b-7f3a");
+    let (again, _) = Config::from_toml(&config.to_toml()).expect("it reads back");
+    assert_eq!(again.bench.site_token, "studio-b-7f3a");
+}

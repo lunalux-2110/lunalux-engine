@@ -5,8 +5,10 @@
 //! and a request only ever reads what they published. That is what keeps
 //! the page responsive while a 45-second measurement is going.
 //!
-//! No authentication and no remote access by design (goal doc): it binds
-//! loopback and serves one operator on one machine.
+//! It binds loopback and serves the operator at this machine with no
+//! authentication. Since N-12 (ADR 0033 §4) the same routes also answer on
+//! the NMOS link's address — **the door** — to another machine's Settings
+//! presenting the site token; see [`crate::network`].
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -52,8 +54,43 @@ const PAGE_WORKERS: usize = 4;
 /// direction that matters.
 const WORKERS: usize = PAGE_WORKERS + lunalux_node_service::DEFAULT_MAX_WAITERS;
 
+/// Which listener a request came in on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Door {
+    /// `127.0.0.1`: this machine's own operator. No token.
+    Loopback,
+    /// The NMOS link's address: another machine's Settings, with the site
+    /// token (N-12).
+    Network,
+}
+
 /// Serves until the process is stopped.
 pub fn serve(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
+    serve_on(app, addr, Door::Loopback)
+}
+
+/// Opens the door (N-12): the same routes on `addr`, the NMOS link's
+/// address, for other machines presenting the site token. Returns once it
+/// is listening; it serves for the life of the process.
+pub fn open_network_door(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
+    let server = Server::http(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+    let server = Arc::new(server);
+    for _ in 0..PAGE_WORKERS {
+        let server = Arc::clone(&server);
+        let app = Arc::clone(&app);
+        std::thread::Builder::new()
+            .name("bench-door".into())
+            .spawn(move || {
+                for request in server.incoming_requests() {
+                    handle(&app, request, Door::Network);
+                }
+            })
+            .map_err(|e| format!("cannot start a server thread: {e}"))?;
+    }
+    Ok(())
+}
+
+fn serve_on(app: Arc<App>, addr: SocketAddr, door: Door) -> Result<(), String> {
     let server = Server::http(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     let server = Arc::new(server);
     let mut workers = Vec::with_capacity(WORKERS);
@@ -65,7 +102,7 @@ pub fn serve(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
                 .name("bench-http".into())
                 .spawn(move || {
                     for request in server.incoming_requests() {
-                        handle(&app, request);
+                        handle(&app, request, door);
                     }
                 })
                 .map_err(|e| format!("cannot start a server thread: {e}"))?,
@@ -77,7 +114,7 @@ pub fn serve(app: Arc<App>, addr: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
-fn handle(app: &Arc<App>, mut request: Request) {
+fn handle(app: &Arc<App>, mut request: Request, door: Door) {
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
@@ -86,7 +123,42 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // token and its patience there.
         None => (url.clone(), String::new()),
     };
+
+    // N-12: the door lets in another machine's Settings with the site
+    // token, and nothing else. The node service is this machine's alone
+    // (ADR 0020 §4), and an engine is never a hop to a third one.
+    if door == Door::Network {
+        let presented = crate::network::presented_token(
+            request
+                .headers()
+                .iter()
+                .map(|h| (h.field.as_str().as_str(), h.value.as_str())),
+        );
+        if let Err((status, why)) =
+            crate::network::admit(&app.config().bench.site_token, presented.as_deref())
+        {
+            return respond_json(request, status, &json!({ "error": why }));
+        }
+        if lunalux_node_service::wire::owns(&path) || path.starts_with("/machines/") {
+            return respond_json(
+                request,
+                403,
+                &json!({ "error": "That answers this machine only." }),
+            );
+        }
+    }
+
     let body = read_body(&mut request);
+
+    // N-12: another engine's page and API, through this one (the browser
+    // only ever talks to its own engine), and this engine's own walls and
+    // Viewer, whose pages listen on loopback.
+    if let Some(rest) = path.strip_prefix("/machines/") {
+        return proxy_machine(app, request, rest, &query, body);
+    }
+    if let Some(rest) = path.strip_prefix("/apps/") {
+        return proxy_app(app, request, rest, &query, body);
+    }
 
     // The machine node service (ADR 0022), under its own versioned prefix
     // so that the daemon which takes this over one day serves the same
@@ -193,6 +265,22 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // there. Still nothing automatic — this route exists only because
         // somebody pressed a button next to a row.
         "/api/ps/stop" => stop_process(&body),
+        // N-12: what this engine is doing, for every other engine's
+        // Machines page — and the list of them all, for this one's.
+        "/api/v1/engine" => Ok(crate::network::engine_json(app, &app.local_apps())),
+        "/api/v1/machines" => Ok(machines_json(app)),
+        "/api/v1/site-token" => site_token(app, &request, &body),
+        // The node service's PTP document, readable through the door: the
+        // PTP page reads this, so it works on another machine's page too.
+        "/api/v1/ptp" | "/api/v1/ptp-scan" => {
+            let service = format!(
+                "/node-service/v1/{}{}{query}",
+                &path["/api/v1/".len()..],
+                if query.is_empty() { "" } else { "?" }
+            );
+            let answer = app.node_service().respond("GET", &service, None);
+            return respond_json(request, answer.status, &answer.body);
+        }
         // TOOL-06, and the first route under ADR 0033's documented
         // automation prefix: the same document the node service serves,
         // so the page, a controller and a script all read one thing.
@@ -219,6 +307,172 @@ fn handle(app: &Arc<App>, mut request: Request) {
         // is a 400 with a sentence, not a stack trace.
         Err(message) => respond_json(request, 400, &json!({ "error": message })),
     }
+}
+
+/// `GET /api/v1/machines`: this engine and every other one found, and
+/// every multicast group in use on the network (N-12).
+fn machines_json(app: &Arc<App>) -> Value {
+    let machines = app.machines();
+    let list = machines.as_ref().map(|m| m.machines()).unwrap_or_default();
+    let config = app.config();
+    json!({
+        "self_key": crate::network::own_node_id(app),
+        "self": crate::network::engine_json(app, &app.local_apps()),
+        "looking": machines.is_some(),
+        "site_token": config.bench.site_token,
+        "machines": list.iter().filter(|m| !m.is_self).map(|m| m.to_json()).collect::<Vec<_>>(),
+        "groups": crate::network::groups_in_use(&app.routing(), &list),
+    })
+}
+
+/// `POST /api/v1/site-token {token}` sets it; empty clears it.
+fn site_token(app: &Arc<App>, request: &Request, body: &str) -> Result<Value, String> {
+    if *request.method() != tiny_http::Method::Post {
+        return Ok(json!({ "set": !app.config().bench.site_token.is_empty() }));
+    }
+    let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or("Say which token to set, or an empty one to clear it.")?;
+    let message = app.set_site_token(token)?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
+/// Forwards `/machines/<key>/<rest>` to that engine's door, with this
+/// machine's site token, and hands its answer back as it came.
+fn proxy_machine(app: &Arc<App>, request: Request, rest: &str, query: &str, body: String) {
+    let (key, path) = match rest.split_once('/') {
+        Some((key, path)) => (key, format!("/{path}")),
+        // The page's URLs are relative, so it has to be served under a
+        // trailing slash for them to land under it too. Relative, so it is
+        // right however many proxies the browser came through.
+        None => return redirect(request, &format!("{rest}/")),
+    };
+    let Some(machine) = app.machines().and_then(|m| m.machine(key)) else {
+        return respond_json(
+            request,
+            404,
+            &json!({ "error": "That machine is not on the network list any more." }),
+        );
+    };
+    let Some((host, port)) = machine
+        .href
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|authority| authority.rsplit_once(':'))
+        .and_then(|(host, port)| Some((host.to_string(), port.parse::<u16>().ok()?)))
+    else {
+        return respond_json(
+            request,
+            502,
+            &json!({ "error": "That machine lists no address." }),
+        );
+    };
+    let token = app.config().bench.site_token;
+    forward(
+        request,
+        &host,
+        port,
+        &path,
+        query,
+        Some(&token),
+        body,
+        &machine.label,
+    );
+}
+
+/// Forwards `/apps/<port>/<rest>` to one of this machine's own walls or
+/// its Viewer on loopback — only a port one of them is serving on.
+fn proxy_app(app: &Arc<App>, request: Request, rest: &str, query: &str, body: String) {
+    let (port, path) = match rest.split_once('/') {
+        Some((port, path)) => (port, format!("/{path}")),
+        None => return redirect(request, &format!("{rest}/")),
+    };
+    let apps = app.local_apps();
+    let Some(found) = port
+        .parse::<u16>()
+        .ok()
+        .and_then(|port| apps.into_iter().find(|a| a.port == port))
+    else {
+        return respond_json(
+            request,
+            404,
+            &json!({ "error": "No wall or Viewer is open on that port on this machine." }),
+        );
+    };
+    forward(
+        request,
+        "127.0.0.1",
+        found.port,
+        &path,
+        query,
+        None,
+        body,
+        &found.name,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward(
+    request: Request,
+    host: &str,
+    port: u16,
+    path: &str,
+    query: &str,
+    token: Option<&str>,
+    body: String,
+    name: &str,
+) {
+    let target = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    let content_type = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Content-Type"))
+        .map(|h| h.value.as_str().to_string());
+    let method = request.method().as_str().to_string();
+    match crate::network::request(
+        host,
+        port,
+        &method,
+        &target,
+        token,
+        content_type.as_deref(),
+        body.as_bytes(),
+        crate::network::PROXY_TIMEOUT,
+    ) {
+        Ok(reply) => {
+            let mut response = Response::from_data(reply.body).with_status_code(reply.status);
+            if let Some(content_type) = reply.content_type {
+                if let Ok(header) =
+                    Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())
+                {
+                    response = response.with_header(header);
+                }
+            }
+            let no_cache = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..])
+                .expect("a valid header");
+            let _ = request.respond(response.with_header(no_cache));
+        }
+        Err(why) => respond_json(
+            request,
+            502,
+            &json!({ "error": format!("{name} is not answering.\n{why}") }),
+        ),
+    }
+}
+
+fn redirect(request: Request, to: &str) {
+    let location = Header::from_bytes(&b"Location"[..], to.as_bytes()).expect("a valid header");
+    let _ = request.respond(
+        Response::from_string("")
+            .with_status_code(301)
+            .with_header(location),
+    );
 }
 
 fn read_body(request: &mut Request) -> String {

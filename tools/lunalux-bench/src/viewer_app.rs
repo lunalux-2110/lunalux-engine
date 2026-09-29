@@ -69,14 +69,18 @@ pub fn state_path(config_path: &Path) -> PathBuf {
 /// Viewer's settings page: the port its file names, or
 /// [`DEFAULT_PAGE_PORT`].
 pub fn page_url(config_path: &Path) -> String {
-    let port = std::fs::read_to_string(state_path(config_path))
+    format!("http://127.0.0.1:{}/", page_port(config_path))
+}
+
+/// The port [`page_url`] names.
+pub fn page_port(config_path: &Path) -> u16 {
+    std::fs::read_to_string(state_path(config_path))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|state| state.get("page_port")?.as_u64())
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
-        .unwrap_or(DEFAULT_PAGE_PORT);
-    format!("http://127.0.0.1:{port}/")
+        .unwrap_or(DEFAULT_PAGE_PORT)
 }
 
 /// The node key of Viewer window `id`'s picture receiver.

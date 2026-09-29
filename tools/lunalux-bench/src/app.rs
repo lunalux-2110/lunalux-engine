@@ -218,6 +218,9 @@ pub struct App {
     /// that change it (M6-05). Starts with discovery, since a controller
     /// with nothing to control is not worth a thread.
     connections: Mutex<Option<Arc<Connections>>>,
+    /// Every other LunaLux engine on the network, and this machine's own
+    /// walls and Viewer (N-12). Started with NMOS, like discovery.
+    machines: Mutex<Option<Arc<crate::network::Machines>>>,
     /// The name this machine goes by on the network, fixed at startup for
     /// the same reason the node's own label is (`interfaces/
     /// configuration.md`): a node that renames itself mid-session is a
@@ -406,6 +409,7 @@ impl App {
             discovery: Mutex::new(None),
             registrar: Mutex::new(None),
             connections: Mutex::new(None),
+            machines: Mutex::new(None),
             settings: Mutex::new(settings),
             config_path,
             status: Mutex::new(status),
@@ -541,6 +545,35 @@ impl App {
             .name_senders(move |id| view.upgrade().and_then(|view| view.sender_name(id)));
         *self.connections.lock().unwrap() = Some(connections);
         *self.discovery.lock().unwrap() = Some(directory);
+    }
+
+    /// Starts keeping the list of every other engine on the network, and of
+    /// this machine's own walls and Viewer (N-12). Separate from
+    /// construction for [`App::spawn_discovery`]'s reason: a test that
+    /// builds an `App` must not go asking the developer's network.
+    pub fn spawn_machines(self: &Arc<Self>) {
+        let machines = crate::network::Machines::start(Arc::downgrade(self));
+        *self.machines.lock().unwrap() = Some(Arc::new(machines));
+    }
+
+    /// The network view's worker, once started.
+    pub fn machines(&self) -> Option<Arc<crate::network::Machines>> {
+        self.machines.lock().unwrap().clone()
+    }
+
+    /// This machine's walls and Viewer, as last found.
+    pub fn local_apps(&self) -> Vec<crate::network::LocalApp> {
+        self.machines()
+            .map(|machines| machines.local_apps())
+            .unwrap_or_default()
+    }
+
+    /// Every node discovery can see right now, for the network view.
+    pub fn discovered_nodes(&self) -> Vec<lunalux_nmos::discovery::DiscoveredNode> {
+        match self.discovery.lock().unwrap().as_ref() {
+            Some(directory) => directory.nodes(),
+            None => Vec::new(),
+        }
     }
 
     /// Keeps this machine's node on a registry, for as long as this `App`
@@ -2364,6 +2397,30 @@ impl App {
             }
         }
         Ok(message)
+    }
+
+    /// Sets this machine's site token (N-12, ADR 0033 §4) — empty clears
+    /// it, and then no other machine may open this one's Settings. Takes
+    /// effect at once: the door reads it on every request.
+    pub fn set_site_token(&self, token: &str) -> Result<String, String> {
+        let token = token.trim();
+        crate::network::check_token(token)?;
+        let config = {
+            let mut settings = self.settings.lock().unwrap();
+            settings.config.bench.site_token = token.to_string();
+            settings.config.clone()
+        };
+        config.write(&self.config_path).map_err(|e| {
+            format!(
+                "The token is set until LunaLux quits, but {} could not be updated: {e}",
+                self.config_path.display()
+            )
+        })?;
+        Ok(if token.is_empty() {
+            "No site token. Other machines cannot open this one's Settings.".to_string()
+        } else {
+            "Site token saved.\nSet the same one on every other machine.".to_string()
+        })
     }
 
     fn interface_address(&self) -> Option<Ipv4Addr> {

@@ -261,6 +261,12 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
             interfaces,
             device_label: "LunaLux".to_string(),
             device_description: "LunaLux senders and receivers on this machine".to_string(),
+            // N-12: where this engine's Settings answer other machines —
+            // the network door, on the NMOS link's address. How every
+            // other engine's Settings finds this one.
+            services: crate::network::settings_service(&host_for_label, config.bench.port)
+                .into_iter()
+                .collect(),
         },
         identity,
     ));
