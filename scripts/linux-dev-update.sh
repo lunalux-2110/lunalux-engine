@@ -35,6 +35,16 @@
 #    updates *to* a build, and this box updates *by* building. That is the
 #    whole difference. `gh` is not required (though it is used to clone if
 #    it is there); the update is a `git pull`.
+#  - **It keeps the box to one layout (LX-08)**: the checkout is
+#    ~/lunalux/engine and codec plugins are in ~/.local/share/lunalux/codecs
+#    — docs/linux-dev-box.md, and scripts/lib-linux-layout.sh for the code.
+#    A box set up before that is moved over on its next update: a checkout
+#    at ~/lunalux-engine is renamed to ~/lunalux/engine (its target/ goes
+#    with it; the first build after the move recompiles the workspace's own
+#    crates), and a plugin in the Mac's ~/Library/Application Support/
+#    LunaLux/codecs, where Linux builds looked until LX-08, is moved after
+#    the new binaries are installed, so no build ever looks in an empty
+#    folder. `linux-tidy.sh` reports anything else out of place.
 #  - **It does not touch capture permission.** There is nothing to touch:
 #    Linux receives over ordinary UDP sockets, so there is no /dev/bpf, no
 #    LaunchDaemon and no group to join. The macOS BPF ceremony has no
@@ -55,8 +65,22 @@ set -euo pipefail
 # project a diagnosis more than once.
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
+# The layout (LX-08), from the file beside this one. A copy of this script
+# run on its own, to make the first clone, gets the same two answers
+# inline.
+LAYOUT_LIB="$(dirname "${BASH_SOURCE[0]}")/lib-linux-layout.sh"
+if [ -f "$LAYOUT_LIB" ]; then
+    # shellcheck source=scripts/lib-linux-layout.sh
+    source "$LAYOUT_LIB"
+else
+    LAYOUT_ENGINE="$HOME/lunalux/engine"
+    LAYOUT_CODECS="$HOME/.local/share/lunalux/codecs"
+    LEGACY_ENGINE="$HOME/lunalux-engine"
+    LEGACY_CODECS="$HOME/Library/Application Support/LunaLux/codecs"
+fi
+
 REPO_URL="${LUNALUX_REPO_URL:-https://github.com/lunalux-2110/lunalux-engine.git}"
-CHECKOUT="${LUNALUX_CHECKOUT:-$HOME/lunalux-engine}"
+CHECKOUT="${LUNALUX_CHECKOUT:-$LAYOUT_ENGINE}"
 BIN_DIR="${LUNALUX_BIN_DIR:-$HOME/.local/bin}"
 
 # Every CLI this workspace produces except `lunalux-bench-app`, which is
@@ -84,6 +108,42 @@ UNIT=lunalux-bench.service
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'linux-dev-update: %s\n' "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------------ layout
+
+# LX-08: a checkout from before the layout, to move. Only when the checkout
+# is the default one: a $LUNALUX_CHECKOUT is somebody's deliberate choice.
+legacy_checkout_to_move() {
+    [ -z "${LUNALUX_CHECKOUT:-}" ] && [ ! -e "$CHECKOUT" ] && [ -d "$LEGACY_ENGINE/.git" ]
+}
+
+# Plugins in the Mac's folder, where a Linux build looked until LX-08.
+legacy_codecs() {
+    local plugin
+    [ -d "$LEGACY_CODECS" ] || return 0
+    for plugin in "$LEGACY_CODECS"/*.so; do
+        [ -f "$plugin" ] && printf '%s\n' "$plugin"
+    done
+    return 0
+}
+
+move_legacy_codecs() {
+    local plugin name
+    while read -r plugin; do
+        [ -n "$plugin" ] || continue
+        name=$(basename "$plugin")
+        mkdir -p "$LAYOUT_CODECS"
+        if [ -e "$LAYOUT_CODECS/$name" ] && ! cmp -s "$plugin" "$LAYOUT_CODECS/$name"; then
+            say "    $name is in both folders and they differ; left both (compare them, then remove one)"
+            continue
+        fi
+        mv -f "$plugin" "$LAYOUT_CODECS/$name"
+        say "    $name -> $LAYOUT_CODECS"
+    done < <(legacy_codecs)
+    # The Mac folders, now empty, as far up as nothing else is in them.
+    rmdir "$LEGACY_CODECS" "$(dirname "$LEGACY_CODECS")" \
+          "$HOME/Library/Application Support" "$HOME/Library" 2>/dev/null || true
+}
 
 # ------------------------------------------------------------ prerequisites
 
@@ -179,7 +239,9 @@ if [ "${1:-}" = "setup" ]; then
         say "  so the Bench that starts at login is yours."
         say ""
     fi
-    if [ -d "$CHECKOUT/.git" ]; then
+    if legacy_checkout_to_move; then
+        say "Checkout: $LEGACY_ENGINE — the next update moves it to $CHECKOUT (LX-08)."
+    elif [ -d "$CHECKOUT/.git" ]; then
         say "Checkout: $CHECKOUT (on $(git -C "$CHECKOUT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?'))"
     else
         say "Checkout: none yet — the first run clones $REPO_URL into $CHECKOUT."
@@ -192,6 +254,14 @@ if [ "${1:-}" = "setup" ]; then
            say "      exists at login, so this fixes itself after the first install + re-login."
            say "      For this shell: export PATH=\"$BIN_DIR:\$PATH\"" ;;
     esac
+    if [ -n "$(legacy_codecs)" ]; then
+        say "Codecs: in $LEGACY_CODECS, the Mac's folder;"
+        say "  the next update moves them to $LAYOUT_CODECS, where Linux builds look now (LX-08)."
+    elif compgen -G "$LAYOUT_CODECS/*.so" >/dev/null; then
+        say "Codecs: $(cd "$LAYOUT_CODECS" && echo *.so) in $LAYOUT_CODECS"
+    else
+        say "Codecs: none in $LAYOUT_CODECS — compressed streams are received but not decoded."
+    fi
     say ""
     say "Installed now:"
     for b in "${BINARIES[@]}"; do
@@ -233,6 +303,14 @@ done
 check_prereqs || die "install the prerequisites above and run this again"
 
 # ------------------------------------------------------------ clone or pull
+
+if legacy_checkout_to_move; then
+    # A rename within one filesystem: instant, and anything running from
+    # the old path (this script, even) keeps the files it has open.
+    say "==> moving $LEGACY_ENGINE to $CHECKOUT (LX-08's layout)"
+    mkdir -p "$(dirname "$CHECKOUT")"
+    mv "$LEGACY_ENGINE" "$CHECKOUT"
+fi
 
 if [ ! -d "$CHECKOUT/.git" ]; then
     [ -e "$CHECKOUT" ] && die "$CHECKOUT exists but is not a git checkout; move it aside"
@@ -365,6 +443,16 @@ if [ -d "$ASSETS" ]; then
     chmod +x "$BIN_DIR/.lunalux-settings-window.new"
     mv -f "$BIN_DIR/.lunalux-settings-window.new" "$BIN_DIR/lunalux-settings-window"
     say "    lunalux-settings-window (to $BIN_DIR)"
+fi
+
+# ------------------------------------------------------------------ codecs
+
+# After the install, so the binaries that look in the new folder are the
+# ones on disk by the time the old folder empties; before the service
+# restart, so the Bench it starts finds them.
+if [ -n "$(legacy_codecs)" ]; then
+    say "==> moving codec plugins to $LAYOUT_CODECS (LX-08)"
+    move_legacy_codecs
 fi
 
 # ----------------------------------------------------------- Bench service

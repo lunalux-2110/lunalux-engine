@@ -175,7 +175,8 @@ enum Command {
         no_audio: bool,
         /// Where to look for codec plugins. Defaults to this machine's
         /// installed codec directory
-        /// (`~/Library/Application Support/LunaLux/codecs`).
+        /// (`~/Library/Application Support/LunaLux/codecs` on a Mac,
+        /// `~/.local/share/lunalux/codecs` on Linux).
         ///
         /// Only consulted for a **compressed** stream: an SDP whose
         /// encoding needs a codec — `video/pyrowave` — opens a compressed

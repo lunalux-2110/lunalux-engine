@@ -33,12 +33,21 @@
 #   box instead. See scripts/lib-gate-lock.sh.
 # - `.git` is not copied. The remote tree is a build scratch, not a
 #   checkout: commit locally, sync, gate.
+# - LX-08: the copies live in ~/lunalux/gate/<worktree> (the layout in
+#   docs/linux-dev-box.md), and each trip ends by pruning them: the three
+#   most recently used are kept, and so is anything used within a day,
+#   because another session may be syncing into it outside the lock. The
+#   rest are taken out of reach under the gate lock and deleted after it
+#   is released. Before this, the-brain collected 25 of them, 330 GB, on a
+#   458 GB disk. The rule is scripts/lib-linux-layout.sh's, shared with
+#   linux-tidy.sh. Copies under the old ~/lunalux-gate are pruned by the
+#   same rule, so that folder drains on its own.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 HOST="${1:-the-brain}"
 NAME="$(basename "$PWD")"
-REMOTE="lunalux-gate/$NAME"
+REMOTE="lunalux/gate/$NAME"
 
 command -v rsync >/dev/null 2>&1 || { echo "linux-gate: rsync not on PATH" >&2; exit 1; }
 ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" true 2>/dev/null || {
@@ -46,16 +55,19 @@ ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" true 2>/dev/null || {
     exit 1
 }
 
-# rsync will not create a missing parent, and `lunalux-gate/` is missing
-# the first time any worktree is gated on a fresh box.
-ssh -o BatchMode=yes "$HOST" "mkdir -p ~/$REMOTE" || exit 1
+# rsync will not create a missing parent, and `lunalux/gate/` is missing
+# the first time any worktree is gated on a fresh box. The marker says this
+# copy is in use as of now (LX-08: the prune's clock).
+ssh -o BatchMode=yes "$HOST" "mkdir -p ~/$REMOTE && touch ~/$REMOTE/.gate-used" || exit 1
 
 echo "==> syncing $NAME -> $HOST:$REMOTE"
 # No --info=stats1: macOS ships an rsync that does not have it.
+# An excluded file is also safe from --delete, which keeps the marker.
 rsync -a --delete \
     --exclude '.git' \
     --exclude 'target' \
     --exclude 'spikes' \
+    --exclude '.gate-used' \
     ./ "$HOST:$REMOTE/" || exit 1
 
 # `bash -l` so rustup's ~/.cargo/bin is on PATH: a non-login SSH command
@@ -84,6 +96,13 @@ ssh -o BatchMode=yes "$HOST" \
             echo TOOL07_GATE_STATUS:\$?
             cargo clippy --workspace --all-targets --all-features -- -D warnings
             echo TOOL07_CLIPPY_STATUS:\$?
+            source scripts/lib-linux-layout.sh
+            echo \"==> pruning gate copies (keeping the last \$GATE_KEEP_COUNT, and any used within a day)\"
+            gate_copies_stale \"\$HOME/$REMOTE\" | while read -r stale; do
+                gate_copy_stage \"\$stale\" || echo \"    could not move \$stale aside\"
+            done
+            gate_lock_release
+            gate_copies_purge
         }
     '" | tee "$GATE_LOG"
 

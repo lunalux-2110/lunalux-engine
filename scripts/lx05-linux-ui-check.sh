@@ -35,7 +35,7 @@ BARS="239.21.10.30:5004"
 GRID="239.21.10.31:5004"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-05-linux-ui/$STAMP"
-REMOTE_DIR="lunalux-lx05"
+REMOTE_DIR="lunalux/scratch/lx05"  # LX-08: the layout's scratch
 GUI='export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus'
 
 PATTERN=./target/release/lunalux-pattern
@@ -46,7 +46,7 @@ VIEWER='$HOME/.local/bin/lunalux-viewer-dev'
 WALL='$HOME/.local/bin/lunalux-multiview'
 ssh "$HOST" "test -x $VIEWER && test -x $WALL && test -f ~/.local/share/applications/org.lunalux.viewer.desktop" || {
     echo "$HOST does not have the LX-05 build installed — run there first:" >&2
-    echo "  bash ~/lunalux-engine/scripts/linux-dev-update.sh" >&2
+    echo "  bash ~/lunalux/engine/scripts/linux-dev-update.sh" >&2
     exit 1; }
 mkdir -p "$OUT" || exit 1
 ANSWERS="$OUT/owner-confirmation.txt"

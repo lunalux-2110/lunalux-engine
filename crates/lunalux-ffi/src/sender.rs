@@ -299,7 +299,7 @@ pub struct LlSenderConfig {
     pub codec: *const c_char,
     /// Where codec plugins are looked for. Null or empty is this user's own
     /// codec directory (`~/Library/Application Support/LunaLux/codecs` on a
-    /// Mac). Ignored for an uncompressed sender.
+    /// Mac, `~/.local/share/lunalux/codecs` on Linux). Ignored for an uncompressed sender.
     pub codec_dir: *const c_char,
     /// Target bits per pixel × 1000 for a compressed sender: `4000` is 4
     /// bpp, camera content's working figure and the wall's `--resend-bpp`

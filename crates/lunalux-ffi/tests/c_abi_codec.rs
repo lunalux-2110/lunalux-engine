@@ -80,7 +80,7 @@ fn null_codec_path() -> PathBuf {
 }
 
 /// A codec directory holding the null codec, removed when dropped — what a
-/// host's `~/Library/Application Support/LunaLux/codecs` would be.
+/// host's own codec directory would be.
 struct CodecDir {
     path: PathBuf,
     text: CString,

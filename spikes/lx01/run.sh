@@ -17,8 +17,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK="${1:-$HOME/spikes/lx01}"
-ENGINE="${ENGINE:-$HOME/lunalux-engine}"          # a checkout with crates/ and tools/
+WORK="${1:-$HOME/lunalux/scratch/lx01}"
+ENGINE="${ENGINE:-$HOME/lunalux/engine}"          # a checkout with crates/ and tools/
 PYROWAVE_REF="d2997ac172bdc00e29c58e3f2938acb7e94580bf"   # the same revision C-01 measured
 DUCKS="${DUCKS:-$WORK/DucksTakeOff_1920x1080_422_10bit.yuv}"
 

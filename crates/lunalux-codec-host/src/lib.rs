@@ -14,6 +14,7 @@
 //!
 //! ```text
 //!   ~/Library/Application Support/LunaLux/codecs/*.dylib   (or --codec-dir)
+//!   ~/.local/share/lunalux/codecs/*.so                     (off the Mac)
 //!        │
 //!        ▼
 //!   CodecRegistry::load_dir  ─── dlopen, describe, validate ──▶ LoadNote per file

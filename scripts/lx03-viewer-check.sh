@@ -36,7 +36,7 @@ HOST="${3:-the-brain}"
 PORT=5004
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-03-viewer/$STAMP"
-REMOTE_DIR="lunalux-lx03"
+REMOTE_DIR="lunalux/scratch/lx03"  # LX-08: the layout's scratch
 
 PATTERN=./target/release/lunalux-pattern
 [ -x "$PATTERN" ] || { echo "build it first: cargo build --release -p lunalux-pattern" >&2; exit 1; }
@@ -50,7 +50,7 @@ mkdir -p "$OUT" || exit 1
 VIEWER='$HOME/.local/bin/viewer-dev'
 ssh "$HOST" "test -x $VIEWER" || {
     echo "$HOST has no installed viewer — run there first:" >&2
-    echo "  bash ~/lunalux-engine/scripts/linux-dev-update.sh" >&2
+    echo "  bash ~/lunalux/engine/scripts/linux-dev-update.sh" >&2
     exit 1; }
 
 cleanup() {
