@@ -358,6 +358,8 @@
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* R-40: too few BPF devices on this machine — one amber line. */
   .bpf-warning { color: var(--warn); }
+  /* R-46: its one action, beside it. */
+  button.capture-setup { margin-left: 8px; padding: 2px 10px; }
   /* R-34: the persistent reminder of what is about to be patched, so the
      operator working their way down a long destination list never has to
      scroll back up to check what they picked. */
@@ -1843,6 +1845,8 @@ function drawNode(node, which) {
     const note = document.createElement('p');
     note.className = 'empty-note bpf-warning';
     note.textContent = STATUS.bpf.warning;
+    const setUp = captureSetupButton(STATUS.bpf);
+    if (setUp) note.appendChild(setUp);
     group.appendChild(note);
   }
   if (which === 'destinations' && node.reachable && !node.can_be_routed) {
@@ -3769,6 +3773,42 @@ async function stopProcess(p, button) {
   await refreshPs();
 }
 
+// R-46: the capture warning's one action. The setup runs through macOS's
+// own password dialog on this Mac — the operator never sees a terminal
+// command. The request waits for the operator to answer that dialog, so
+// the flag outlives the redraws in between: a warning redrawn meanwhile
+// shows the wait, not a second button. Afterwards both places the warning
+// lives are redrawn from a fresh status, so it goes at once.
+let captureSetupWaiting = false;
+function captureSetupButton(bpf) {
+  if (!bpf || bpf.fix !== 'set_up') return null;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'capture-setup';
+  button.textContent = captureSetupWaiting ? 'Waiting for your password\u2026' : 'Set up capture\u2026';
+  button.disabled = captureSetupWaiting;
+  button.title = 'macOS asks for your password, then LunaLux sets up capture on this Mac.';
+  button.onclick = async () => {
+    captureSetupWaiting = true;
+    for (const b of document.querySelectorAll('button.capture-setup')) {
+      b.disabled = true;
+      b.textContent = 'Waiting for your password\u2026';
+    }
+    try {
+      const answer = await postJSON('/api/capture/setup');
+      if (answer && answer.message) toast(answer.message);
+    } catch (e) {
+      toast('LunaLux did not answer. Try again.');
+    }
+    captureSetupWaiting = false;
+    await refreshStatus();
+    if (CONNECTIONS) renderConnections(CONNECTIONS);
+    ptpShown = null;
+    await refreshPtp();
+  };
+  return button;
+}
+
 // The one part of the Settings panel that describes the machine rather
 // than the file: which NICs exist. Redrawn on its own so the list can be
 // refreshed without redrawing the whole panel over unsaved edits.
@@ -4169,6 +4209,8 @@ function renderPtp(status) {
     mech += '<br><span class="bpf-warning">' + escapeHtml(STATUS.bpf.warning) + '</span>';
   }
   $('ptp-mechanism').innerHTML = mech;
+  const setUp = STATUS && captureSetupButton(STATUS.bpf);
+  if (setUp) $('ptp-mechanism').appendChild(setUp);
 
   updatePtpIndicator(status);
 }

@@ -35,8 +35,12 @@
 #
 # Run once, from a real Terminal (needs your password):
 #   sudo bash setup-macos-bpf-capture.sh
-# Then RESTART VS Code / terminals (group membership applies at login), and
-# verify without sudo:  tcpdump -i en0 -c 1
+# Then verify without sudo:  tcpdump -i en0 -c 1
+#
+# Operators never see that line (R-46): LunaLux Settings' "Set up
+# capture…" button runs this same script through macOS's own
+# administrator dialog, as root with no SUDO_USER, so it names the account
+# itself:  setup-macos-bpf-capture.sh --user <name>
 #
 # This file is also carried by `lunalux-engine/scripts/release.sh` into the
 # release tarball, where `install.sh` runs it automatically — it is kept
@@ -49,8 +53,16 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# SUDO_USER is the human who invoked sudo — the account that gets access.
-TARGET_USER="${SUDO_USER:?run via sudo, not as a root login shell}"
+# The account that gets access: the one `--user` names (LunaLux Settings,
+# R-46), else the human who invoked sudo.
+TARGET_USER="${SUDO_USER:-}"
+if [[ "${1:-}" == "--user" ]]; then
+    TARGET_USER="${2:?--user needs an account name}"
+fi
+if [[ -z "$TARGET_USER" ]]; then
+    echo "run via sudo (or with --user <name>), not as a root login shell" >&2
+    exit 1
+fi
 
 # Kept in sync by hand with the while-loop bound in the plist below (R-42).
 PROVISIONED=32
@@ -63,6 +75,10 @@ if ! dscl . -read /Groups/access_bpf >/dev/null 2>&1; then
     dseditgroup -o create access_bpf
 fi
 dseditgroup -o edit -a "${TARGET_USER}" -t user access_bpf
+# macOS resolves group membership when a file is opened, not only at
+# login, but it caches the answer: flush it so an app already running
+# (LunaLux, OBS) sees the new membership without a log-out (R-46).
+dsmemberutil flushcache 2>/dev/null || true
 
 echo "Installing LaunchDaemon to provision the BPF devices at every boot..."
 # The plist is the one definition of what provisioning does: the .pkg's
@@ -118,6 +134,5 @@ if [ "$usable" -gt "$PROVISIONED" ]; then
 else
     echo "Done. ${TARGET_USER} is in access_bpf and ${usable} BPF devices are group-accessible."
 fi
-echo "IMPORTANT: if ${TARGET_USER} was not in access_bpf before, log out and back"
-echo "in so the new group membership reaches every app (OBS included), then"
-echo "verify WITHOUT sudo:   tcpdump -i en0 -c 1"
+echo "If an app still cannot capture, log out and back in (a new group membership"
+echo "can take that on some Macs), then verify WITHOUT sudo:   tcpdump -i en0 -c 1"

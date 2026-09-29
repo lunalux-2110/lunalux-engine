@@ -437,7 +437,10 @@ DRIVER = r"""
       sources,
       // R-40: the too-few-BPF-devices line, wherever it landed.
       warnings: [...document.querySelectorAll('#connections-section .bpf-warning')].map((p) => ({
-        text: p.textContent, color: getComputedStyle(p).color,
+        text: p.firstChild ? p.firstChild.textContent : '', color: getComputedStyle(p).color,
+        // R-46: its one action, when there is one.
+        setup: [...p.querySelectorAll('button.capture-setup')].map((b) => ({
+          label: b.textContent, disabled: b.disabled})),
         self: !!p.closest('#connections-destinations') &&
           p.closest('details').querySelector('summary').textContent.includes('this Mac')})),
       column: document.getElementById('connections-destinations').getBoundingClientRect().height,
@@ -717,10 +720,13 @@ def utilization_reported():
 
 
 # R-40: what /api/status says on a Mac whose boot daemon predates
-# provisioning (server.rs's bpf_json).
+# provisioning (server.rs's bpf_json). R-46: no terminal command in it —
+# the fix is the page's "Set up capture…" button.
 BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers past that "
-               "fall back to the socket path and lose packets. Run once: sudo bash "
-               "setup-macos-bpf-capture.sh")
+               "fall back to the socket path and lose packets.")
+# R-46: set up, but this login cannot open the devices yet (capture_setup.rs).
+BPF_NEEDS_LOGIN = ("Capture is set up, but this login does not have it yet. "
+                   "Log out and back in, and the warning goes.")
 
 
 def demo_on_base(advertised=None):
@@ -847,7 +853,11 @@ SCENARIOS = [
     {"name": "layout-2560", "panel": "layout", "window": [2560, 1440],
      "fixture": fixture_tall(), "steps": [{"choose": "Pattern 3"}]},
     {"name": "too-few-bpf-devices", "fixture": fixture(), "steps": [],
-     "status": {"bpf": {"usable": 4, "warning": BPF_WARNING}}},
+     "status": {"bpf": {"usable": 4, "provisioned": 4, "warning": BPF_WARNING,
+                        "fix": "set_up"}}},
+    {"name": "capture-set-up-log-out", "fixture": fixture(), "steps": [],
+     "status": {"bpf": {"usable": 0, "provisioned": 33, "warning": BPF_NEEDS_LOGIN,
+                        "fix": "log_in_again"}}},
     # V-06: Viewer is an application; this page opens it and links to it.
     {"name": "viewer-card", "panel": "viewer"},
 ]
@@ -1146,6 +1156,22 @@ def check(results, tokens):
             fail(s, "the BPF line is not on this Mac's destinations row")
         elif warnings[0]["color"] != tokens["warn"]:
             fail(s, f"the BPF line is {warnings[0]['color']}, not --warn {tokens['warn']}")
+        # R-46: the operator's fix is a button, never a terminal command.
+        elif [(b["label"], b["disabled"]) for b in warnings[0].get("setup", [])] != [
+                ("Set up capture\u2026", False)]:
+            fail(s, f"expected one enabled 'Set up capture…' button, got {warnings[0].get('setup')}")
+    # R-46: set up but not yet in this login's groups — say so, and offer
+    # no button (the password again would change nothing).
+    s = "capture-set-up-log-out"
+    if s in ran:
+        warnings = results[s].get("warnings", [])
+        if [w["text"] for w in warnings] != [BPF_NEEDS_LOGIN]:
+            fail(s, f"expected the log-out line, got {[w['text'] for w in warnings]}")
+        elif warnings[0].get("setup"):
+            fail(s, "a 'Set up capture…' button where only logging out helps")
+    for name in ("too-few-bpf-devices", "capture-set-up-log-out"):
+        if name in ran and any("sudo" in w["text"] for w in results[name].get("warnings", [])):
+            fail(name, "a capture warning tells the operator to run a terminal command")
     if "nothing-chosen" in ran and results["nothing-chosen"].get("warnings"):
         fail("nothing-chosen", "a BPF line with nothing in /api/status to say")
 
