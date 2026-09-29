@@ -124,6 +124,17 @@ pub trait WallSink: Send {
     /// fields sixty times a second.
     fn report_compose(&self, _stats: ComposeStats) {}
 
+    /// How often the output sends a frame, when it says (MV-19).
+    ///
+    /// A 30 fps output on a 60 Hz window used to be composed sixty times a
+    /// second and have every other wall thrown away by the sender's queue:
+    /// half the compose, words and planes were for nothing. With a period
+    /// the window composes only when the output is due one. `None` (the
+    /// default) composes every pass, as before.
+    fn frame_period(&self) -> Option<Duration> {
+        None
+    }
+
     /// Whether the sink wants frames at all.
     ///
     /// **This is where IS-05 lands.** A controller disabling the sender
@@ -158,6 +169,10 @@ pub struct ComposeStats {
     /// Passes where composing itself failed. Any non-zero value here is
     /// news; it means the wall stopped and the reason is in the log.
     pub failed: u64,
+    /// Passes that composed nothing because the output was not yet due a
+    /// frame (MV-19): a 30 fps output on a 60 Hz window leaves every other
+    /// pass. Not a fault — the wall is keeping the output's rate.
+    pub paced: u64,
     /// Command buffers recorded — what `cpu` is a mean over. Distinct from
     /// `frames`, which counts the ones that came back.
     recorded: u64,
@@ -200,14 +215,16 @@ impl ComposeStats {
     pub fn line(&self) -> String {
         format!(
             "compose cpu {:.3} ms mean / {:.3} worst, ready {:.3} / {:.3} (a pass is the floor) \
-             over {} frames; {} skipped for want of a frame, {} failed",
+             over {} frames; {} skipped for want of a frame, {} failed, {} passes left for the \
+             output's rate",
             self.cpu_mean_ms(),
             self.cpu_worst_ms(),
             self.ready_mean_ms(),
             self.ready_worst_ms(),
             self.frames,
             self.skipped_no_frame,
-            self.failed
+            self.failed,
+            self.paced
         )
     }
 }
@@ -227,6 +244,9 @@ pub struct Resend {
     /// Said once, so a wall that cannot compose does not fill the log at
     /// sixty lines a second.
     complained: bool,
+    /// When the output is next due a frame, for a sink with a
+    /// [`WallSink::frame_period`].
+    due: Option<Instant>,
 }
 
 #[cfg(target_os = "macos")]
@@ -247,6 +267,7 @@ impl Resend {
             in_flight: VecDeque::with_capacity(slots),
             stats: ComposeStats::default(),
             complained: false,
+            due: None,
         })
     }
 
@@ -330,6 +351,19 @@ impl Resend {
             return;
         }
 
+        // MV-19: compose only what the output will send. A pass up to a
+        // quarter period early still counts as due, so a 30 fps output on
+        // a 60 Hz window takes every second pass rather than beating
+        // against the window's jitter; the next due time advances by the
+        // period, so the output's rate holds on average.
+        let now = Instant::now();
+        if let Some(period) = self.sink.frame_period() {
+            if self.due.is_some_and(|due| now + period / 4 < due) {
+                self.stats.paced += 1;
+                return;
+            }
+        }
+
         let Some(frame) = self.sink.acquire() else {
             self.stats.skipped_no_frame += 1;
             self.sink.report_compose(self.stats);
@@ -369,6 +403,16 @@ impl Resend {
                     return;
                 }
             }
+        }
+
+        if let Some(period) = self.sink.frame_period() {
+            self.due = Some(match self.due {
+                Some(due) if now < due + period => due + period,
+                // The first frame, or a wall that fell a whole period
+                // behind: start counting from now rather than composing a
+                // burst to catch up.
+                _ => now + period,
+            });
         }
 
         let began = Instant::now();

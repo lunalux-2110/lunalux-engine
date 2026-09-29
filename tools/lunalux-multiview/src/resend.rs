@@ -233,6 +233,7 @@ impl Resend {
     /// The sink the window composes into.
     pub fn sink(&self) -> Box<dyn WallSink> {
         Box::new(Sink {
+            fps: self.fps,
             sender: Arc::clone(&self.sender),
             enabled: Arc::clone(&self.enabled),
             submitted: Arc::clone(&self.submitted),
@@ -319,6 +320,9 @@ impl Resend {
 /// The `WallSink` the render thread sees: four questions and two verbs,
 /// and nothing about codecs in any of them.
 struct Sink {
+    /// The output's rate, so the window composes only the frames it will
+    /// send (MV-19).
+    fps: u32,
     sender: Arc<CodedSender>,
     enabled: Arc<AtomicBool>,
     submitted: Arc<AtomicU64>,
@@ -448,6 +452,10 @@ fn emit_tick(
 impl WallSink for Sink {
     fn raster(&self) -> (u32, u32) {
         self.raster
+    }
+
+    fn frame_period(&self) -> Option<std::time::Duration> {
+        (self.fps > 0).then(|| std::time::Duration::from_secs(1) / self.fps)
     }
 
     fn labels(&self) -> bool {
