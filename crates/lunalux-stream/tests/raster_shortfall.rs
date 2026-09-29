@@ -171,7 +171,7 @@ fn run(sender: &Sender) -> Run {
             DECLARED,
             "a frame always says the raster it was declared"
         );
-        let inset = frame.data.iter().any(|&b| b == SMALLER_BYTE);
+        let inset = frame.data.contains(&SMALLER_BYTE);
         delivered.push((frame.integrity, inset));
     };
     let deadline = Instant::now() + Duration::from_secs(60);
