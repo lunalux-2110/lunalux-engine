@@ -1038,7 +1038,7 @@ impl Controller {
                 Which::Resend => self.resend.as_ref().map(|r| format!("video/{}", r.media_subtype())),
                 Which::Resend20 => self.resend20.as_ref().map(|_| "video/raw".to_string()),
             },
-            "sdp": self.running(which).then(|| format!("/api/v1/wall/sdp/{}", which.field())),
+            "sdp": self.running(which).then(|| format!("api/v1/wall/sdp/{}", which.field())),
         })
     }
 }

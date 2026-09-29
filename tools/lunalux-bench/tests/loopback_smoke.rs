@@ -255,6 +255,14 @@ fn post(base: &str, path: &str, body: &str) -> Option<Value> {
 
 fn get_bytes(base: &str, path: &str) -> Vec<u8> {
     let addr = base.trim_start_matches("http://");
+    // A link the server hands the page is relative (N-12: the page may be
+    // served under `/machines/<key>/`); a browser resolves it against the
+    // page, which here is at the root.
+    let path = &if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))

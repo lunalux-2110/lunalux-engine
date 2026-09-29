@@ -144,7 +144,7 @@ mod tests {
             "log-directory",
             "log-reveal",
             "log-download",
-            "/api/logging/download",
+            "api/logging/download",
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
@@ -172,7 +172,7 @@ mod tests {
         assert!(PAGE.contains("<a href=\"#utilization\" data-section=\"utilization\">"));
         assert!(PAGE.contains("<section id=\"section-utilization\" class=\"page\">"));
         assert!(PAGE.contains("'tests', 'utilization', 'settings'"));
-        assert!(PAGE.contains("fetch('/api/v1/utilization')"));
+        assert!(PAGE.contains("fetch('api/v1/utilization')"));
         for control in [
             "util-nic-rows",
             "util-session-rows",
@@ -201,10 +201,10 @@ mod tests {
         );
         assert!(PAGE.contains("<section id=\"section-ptp\" class=\"page\">"));
         // Everything a person needs, read from the machine service's own
-        // control channel rather than a Bench route of its own — the same
-        // path a daemon will serve one day (ADR 0022).
+        // document — through `/api/v1/ptp`, which serves it verbatim, so
+        // another machine's Settings reads it through the door (N-12).
         assert!(
-            PAGE.contains("const PTP_URL = '/node-service/v1/ptp'"),
+            PAGE.contains("const PTP_URL = 'api/v1/ptp'"),
             "the page does not read the machine service's clock"
         );
         for control in [
@@ -534,7 +534,7 @@ mod tests {
         // Removable by the operator, so a box that has genuinely left the
         // bench can be dismissed rather than nagging forever.
         assert!(
-            PAGE.contains("/api/nodes/forget") && PAGE.contains("Forget this device"),
+            PAGE.contains("api/nodes/forget") && PAGE.contains("Forget this device"),
             "a row that cannot be dismissed nags forever"
         );
         // And it is absent, not empty, on a bench where nothing has gone:
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn every_process_row_can_be_stopped_by_the_operator_who_is_looking_at_it() {
         assert!(
-            PAGE.contains("/api/ps/stop"),
+            PAGE.contains("api/ps/stop"),
             "the page cannot stop anything"
         );
         assert!(
@@ -621,7 +621,7 @@ mod tests {
         // The box itself, and the readout it fills in.
         assert!(PAGE.contains("<textarea id=\"receiver-sdp\""));
         assert!(PAGE.contains("sdp-understood"));
-        assert!(PAGE.contains("/api/sdp/describe"));
+        assert!(PAGE.contains("api/sdp/describe"));
         // Every field the readout is required to show.
         for field in ["Group", "Port", "Format", "Rate", "Clock"] {
             assert!(
@@ -643,7 +643,7 @@ mod tests {
         for control in ["stream-saved", "stream-use", "stream-forget", "stream-save"] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
-        for route in ["/api/streams", "/api/streams/save", "/api/streams/forget"] {
+        for route in ["api/streams", "api/streams/save", "api/streams/forget"] {
             assert!(PAGE.contains(route), "the page never calls {route}");
         }
     }
@@ -772,9 +772,9 @@ mod tests {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
         for route in [
-            "/api/connections",
-            "/api/connections/patch",
-            "/api/connections/unpatch",
+            "api/connections",
+            "api/connections/patch",
+            "api/connections/unpatch",
         ] {
             assert!(PAGE.contains(route), "the page never calls {route}");
         }
@@ -899,11 +899,11 @@ mod tests {
             "the per-row button does not reuse the panel's existing refusal vocabulary"
         );
         assert!(
-            body.contains("/api/connections/patch") && body.contains("to_node: node.key"),
+            body.contains("api/connections/patch") && body.contains("to_node: node.key"),
             "the per-row button is not wired to patch this destination"
         );
         // Unpatch is unchanged: still per-destination, still its own button.
-        assert!(body.contains("/api/connections/unpatch"));
+        assert!(body.contains("api/connections/unpatch"));
     }
 
     /// R-34: the selected source survives a patch — this is what turns
@@ -1253,9 +1253,9 @@ mod tests {
     fn the_viewer_tab_opens_viewer_and_offers_no_slots() {
         assert!(PAGE.contains("Viewer windows are made in LunaLux Viewer."));
         assert!(PAGE.contains("id=\"viewer-open\""));
-        assert!(PAGE.contains("'/api/viewer/open'"));
+        assert!(PAGE.contains("'api/viewer/open'"));
         assert!(PAGE.contains("id=\"viewer-settings\""));
-        for gone in ["/api/slots", "slot-list", "set-slots", "slot-target"] {
+        for gone in ["api/slots", "slot-list", "set-slots", "slot-target"] {
             assert!(!PAGE.contains(gone), "{gone} is still on the page");
         }
     }

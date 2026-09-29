@@ -1311,7 +1311,7 @@ fn run_json(state: &RunState, results: &ResultsStore) -> Value {
         let id = folder_id(f);
         results
             .has_snapshot(&id)
-            .then(|| format!("/api/history/snapshot?id={id}"))
+            .then(|| format!("api/history/snapshot?id={id}"))
     });
     json!({
         "test": { "id": state.test_id, "name": state.test_name },
@@ -1355,7 +1355,7 @@ fn watch_json(states: &[WatchState], results: &ResultsStore) -> Value {
     json!({
         "channels": states.iter().map(|s| {
             let snapshot_url = s.run_id.as_ref().and_then(|id| {
-                results.has_snapshot(id).then(|| format!("/api/history/snapshot?id={id}"))
+                results.has_snapshot(id).then(|| format!("api/history/snapshot?id={id}"))
             });
             json!({
                 "channel": s.channel,
@@ -1553,7 +1553,7 @@ fn history_json(app: &Arc<App>, query: &str) -> Value {
                 Value::Null
             },
             "has_manifest": run.has_manifest,
-            "snapshot_url": run.has_snapshot.then(|| format!("/api/history/snapshot?id={}", run.id)),
+            "snapshot_url": run.has_snapshot.then(|| format!("api/history/snapshot?id={}", run.id)),
             // What "copy for analysis" puts on the clipboard: the folder a
             // session can read, and one line saying what is in it.
             "for_analysis": format!("{}\n{}", run.path, run.summary()),
@@ -1569,7 +1569,7 @@ fn history_detail_json(app: &Arc<App>, query: &str) -> Value {
         "id": id,
         "manifest": app.results().manifest(&id),
         "ticks": app.results().ticks(&id),
-        "snapshot_url": app.results().has_snapshot(&id).then(|| format!("/api/history/snapshot?id={id}")),
+        "snapshot_url": app.results().has_snapshot(&id).then(|| format!("api/history/snapshot?id={id}")),
     })
 }
 
@@ -1869,7 +1869,7 @@ mod tests {
         let json = watch_json(std::slice::from_ref(&state), &results);
         assert_eq!(
             json["channels"][0]["snapshot_url"],
-            "/api/history/snapshot?id=bench-watchtest"
+            "api/history/snapshot?id=bench-watchtest"
         );
         std::fs::remove_dir_all(dir).ok();
     }

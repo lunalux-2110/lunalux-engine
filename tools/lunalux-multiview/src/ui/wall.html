@@ -213,7 +213,7 @@ for (const el of document.querySelectorAll("[data-form]")) {
 
 async function load() {
   try {
-    const r = await fetch("/api/v1/wall", { cache: "no-store" });
+    const r = await fetch("api/v1/wall", { cache: "no-store" });
     if (!r.ok) throw new Error(`the wall answered ${r.status}`);
     render(await r.json());
   } catch (e) {
@@ -225,7 +225,7 @@ async function change(patch, problemId, form) {
   const problem = $(problemId);
   problem.textContent = "";
   try {
-    const r = await fetch("/api/v1/wall", {
+    const r = await fetch("api/v1/wall", {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
@@ -270,7 +270,7 @@ function render(next) {
   $("where").textContent = wall.saved
     ? `Wall ${w.id} on this machine`
     : "Opened from the command line. Changes last until it closes.";
-  $("api").textContent = `${location.origin}/api/v1/wall`;
+  $("api").textContent = new URL("api/v1/wall", location.href).href;
   $("file").textContent = wall.file ? `Saved in ${wall.file}` : "";
 
   // The one line that says what the wall is doing.
@@ -443,7 +443,7 @@ $("save-network").addEventListener("click", () => change({
 }, "network-problem", "network"));
 $("restart").addEventListener("click", async () => {
   $("restart").disabled = true;
-  const r = await fetch("/api/v1/wall/restart", { method: "POST" });
+  const r = await fetch("api/v1/wall/restart", { method: "POST" });
   if (!r.ok) { $("network-problem").textContent = (await r.json()).error; $("restart").disabled = false; return; }
   $("status").textContent = "Restarting the wall…";
   // The page comes back with the wall; if the port moved, it says so there.
