@@ -239,6 +239,7 @@ impl ReSend20 {
     /// The sink the window composes into.
     pub fn sink(&self) -> Box<dyn WallSink> {
         Box::new(Sink20 {
+            fps: self.fps,
             pool: self.pool.clone(),
             to_worker: self
                 .to_worker
@@ -430,6 +431,9 @@ impl FrameBudget {
 /// The `WallSink` the render thread sees. The same four questions and two
 /// verbs MV-02's answers, and nothing in any of them about pgroups.
 struct Sink20 {
+    /// The output's rate, so the window composes only the frames it will
+    /// send (MV-19).
+    fps: u32,
     pool: PlanarFramePool,
     to_worker: mpsc::Sender<PlanarFrame>,
     enabled: Arc<AtomicBool>,
@@ -444,6 +448,10 @@ struct Sink20 {
 impl WallSink for Sink20 {
     fn raster(&self) -> (u32, u32) {
         self.raster
+    }
+
+    fn frame_period(&self) -> Option<std::time::Duration> {
+        (self.fps > 0).then(|| std::time::Duration::from_secs(1) / self.fps)
     }
 
     fn labels(&self) -> bool {

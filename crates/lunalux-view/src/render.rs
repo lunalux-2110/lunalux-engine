@@ -67,8 +67,9 @@ use lunalux_stream::{SessionStatsSnapshot, Tick};
 
 use crate::app::{letterbox, StreamDisplay, StreamView};
 #[cfg(target_os = "macos")]
-use crate::compose::TileSource;
+use crate::compose::{TileSource, Words};
 use crate::gpu::GpuContext;
+use crate::gpu_timing::{GpuBudget, GpuTimer, Stage};
 use crate::layout::Composition;
 #[cfg(target_os = "macos")]
 use crate::resend::Resend;
@@ -199,6 +200,8 @@ pub struct RenderSetup {
     pub deadline: Option<Instant>,
     /// Where each pass publishes what the overlay should say next.
     pub display: Arc<Mutex<Vec<StreamDisplay>>>,
+    /// The last second's GPU budget (MV-19), for the debug block.
+    pub gpu_budget: Arc<Mutex<Option<GpuBudget>>>,
     /// How to reach the window thread. Returns `false` once the event loop
     /// has gone away.
     pub notify: Box<dyn Fn(FromRender) -> bool + Send>,
@@ -308,6 +311,7 @@ fn render_thread(
         mut snapshot,
         deadline,
         display,
+        gpu_budget,
         notify,
         walls,
     } = setup;
@@ -343,6 +347,15 @@ fn render_thread(
 
         state.pass(&sources, &mut views, snapshot.as_mut());
         publish(&display, &sources, &views);
+        // MV-19: once a second, what the GPU spent on this window's passes
+        // — to the run log and the debug block.
+        if let Some(budget) = state.timer.tick(Instant::now()) {
+            budget.log();
+            match gpu_budget.lock() {
+                Ok(mut slot) => *slot = Some(budget),
+                Err(poisoned) => *poisoned.into_inner() = Some(budget),
+            }
+        }
         // L-01: one line a second per stream, and the transitions between
         // them. With `--log` off this is one relaxed atomic load per pass.
         run_log.tick(sources.streams(), &views, Instant::now());
@@ -381,6 +394,9 @@ fn render_thread(
     // S-01: a glitch the run ended in the middle of still belongs in the
     // file, so the watches are emptied before the log is closed.
     run_log.finish(Instant::now());
+    if let Some(budget) = state.timer.whole_run() {
+        lunalux_log::say!("viewer-dev: {}", budget.line());
+    }
 
     // Anything still in flight is dropped here rather than by the channel
     // going away with the thread: `Textures` makes that safe wherever it
@@ -492,6 +508,11 @@ struct Tile {
     /// Whether a frame has ever been unpacked into this tile, i.e. whether
     /// its texture holds a picture worth blitting.
     has_picture: bool,
+    /// MV-19: a raw frame's pool buffers, wrapped for the GPU, so the
+    /// frame is copied to the tile on the GPU from where it was received
+    /// rather than by the render thread.
+    #[cfg(target_os = "macos")]
+    host: crate::host_frames::HostBuffers,
 }
 
 impl Tile {
@@ -502,6 +523,8 @@ impl Tile {
             planes: crate::planar_view::TilePlanes::new(),
             bind_group: None,
             has_picture: false,
+            #[cfg(target_os = "macos")]
+            host: crate::host_frames::HostBuffers::new(),
         }
     }
 }
@@ -555,6 +578,8 @@ struct WindowState {
     /// What paints the wall's words, and what it was last given (MV-09).
     #[cfg(target_os = "macos")]
     words: WallWords,
+    /// What each stage of a pass costs the GPU (MV-19).
+    timer: GpuTimer,
 }
 
 /// The wall's words on this thread: their own egui renderer — their own
@@ -563,8 +588,20 @@ struct WindowState {
 #[cfg(target_os = "macos")]
 struct WallWords {
     renderer: egui_wgpu::Renderer,
-    by_raster: Vec<((u32, u32), Vec<egui::ClippedPrimitive>)>,
+    by_raster: Vec<((u32, u32), Layout)>,
     freed: Vec<egui::TextureId>,
+    /// Counts changes of words, across every raster: a wall's painted
+    /// texture is current while it holds the version its raster is at.
+    versions: u64,
+}
+
+/// One raster's words (MV-19): what egui laid out, which version of the
+/// words that is, and the 8x8 blocks it covers.
+#[cfg(target_os = "macos")]
+struct Layout {
+    primitives: Vec<egui::ClippedPrimitive>,
+    version: u64,
+    blocks: Vec<u32>,
 }
 
 #[cfg(target_os = "macos")]
@@ -578,6 +615,7 @@ impl WallWords {
             ),
             by_raster: Vec::new(),
             freed: Vec::new(),
+            versions: 0,
         }
     }
 
@@ -598,10 +636,34 @@ impl WallWords {
             }
         }
         self.freed.extend(textures.free.iter().copied());
-        match self.by_raster.iter_mut().find(|(at, _)| *at == raster) {
-            Some((_, held)) => *held = primitives,
-            None => self.by_raster.push((raster, primitives)),
+        // MV-19: the window lays the words out every pass, and they are
+        // nearly always what they were. Only a change — a new layout, or
+        // new glyphs in the atlas — is a new version, and only a new
+        // version is painted.
+        let held = self.by_raster.iter().position(|(at, _)| *at == raster);
+        let changed = !textures.set.is_empty()
+            || held.is_none_or(|i| !same_words(&self.by_raster[i].1.primitives, &primitives));
+        if !changed {
+            return;
         }
+        self.versions += 1;
+        let layout = Layout {
+            blocks: words_blocks_of(&primitives, raster),
+            primitives,
+            version: self.versions,
+        };
+        match held {
+            Some(i) => self.by_raster[i].1 = layout,
+            None => self.by_raster.push((raster, layout)),
+        }
+    }
+
+    /// The newest version of the words at `raster`, and their blocks.
+    fn current(&self, raster: (u32, u32)) -> Option<(u64, &[u32])> {
+        self.by_raster
+            .iter()
+            .find(|(at, _)| *at == raster)
+            .map(|(_, layout)| (layout.version, layout.blocks.as_slice()))
     }
 
     /// Paint the newest words for `raster` into `target`, cleared first.
@@ -612,8 +674,14 @@ impl WallWords {
         queue: &wgpu::Queue,
         raster: (u32, u32),
         target: &wgpu::TextureView,
+        timer: &GpuTimer,
     ) -> bool {
-        let Some((_, primitives)) = self.by_raster.iter().find(|(at, _)| *at == raster) else {
+        let Some(primitives) = self
+            .by_raster
+            .iter()
+            .find(|(at, _)| *at == raster)
+            .map(|(_, layout)| &layout.primitives)
+        else {
             return false;
         };
         let screen = egui_wgpu::ScreenDescriptor {
@@ -642,7 +710,7 @@ impl WallWords {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: timer.render(Stage::WordsPaint),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 })
@@ -715,6 +783,7 @@ impl WindowState {
         let planar = crate::planar_view::PlanarPass::new(&gpu.device);
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        let timer = GpuTimer::new(&gpu.device, &gpu.queue);
         Ok(Self {
             window,
             gpu,
@@ -734,6 +803,7 @@ impl WindowState {
             words,
             #[cfg(target_os = "macos")]
             resends,
+            timer,
         })
     }
 
@@ -932,6 +1002,7 @@ impl WindowState {
         mut snapshot: Option<&mut Snapshot>,
     ) {
         let now = Instant::now();
+        self.timer.begin_frame();
         // One snapshot of each session per pass, shared by that stream's
         // pacer and by what gets published for the overlay.
         let sessions: Vec<SessionStatsSnapshot> =
@@ -981,7 +1052,7 @@ impl WindowState {
                             label: Some("viewer redraw"),
                         });
                 let egui_jobs = self.prepare_overlay(&mut encoder);
-                self.draw_scene(&mut encoder, &view);
+                self.draw_scene(&mut encoder, &view, self.timer.render(Stage::Window));
 
                 self.gpu
                     .queue
@@ -1016,6 +1087,7 @@ impl WindowState {
         for id in self.freed.drain(..) {
             self.egui_renderer.free_texture(&id);
         }
+        self.timer.end_frame(&self.gpu.device, &self.gpu.queue);
     }
 
     /// Compose each wall into its re-send's next frame, if there is one.
@@ -1045,6 +1117,7 @@ impl WindowState {
             composition,
             resends,
             words: words_state,
+            timer,
             ..
         } = self;
 
@@ -1079,17 +1152,36 @@ impl WindowState {
                 .collect();
 
             // The words: the window laid them out at this raster, with the
-            // painter its own UMDs use (MV-09), and they are painted here
-            // and burnt in after the pictures — when this output carries
-            // words at all.
-            let words = resend.labels()
-                && words_state.paint(
-                    &gpu.device,
-                    &gpu.queue,
-                    (width, height),
-                    resend.overlay_view(),
-                );
-            resend.pass(&gpu.device, &gpu.queue, &tiles, words);
+            // painter its own UMDs use (MV-09), and they are burnt in after
+            // the pictures — when this output carries words at all. MV-19:
+            // painted only when they are not the version this wall's
+            // texture already holds, and burnt only where they are.
+            let mut words = Words::None;
+            if resend.labels() {
+                let version = words_state
+                    .current((width, height))
+                    .map(|(version, _)| version);
+                if let Some(version) = version {
+                    let fresh = resend.words_version() != Some(version);
+                    let painted = !fresh
+                        || words_state.paint(
+                            &gpu.device,
+                            &gpu.queue,
+                            (width, height),
+                            resend.overlay_view(),
+                            timer,
+                        );
+                    if fresh && painted {
+                        if let Some((_, blocks)) = words_state.current((width, height)) {
+                            resend.set_words(&gpu.queue, version, blocks);
+                        }
+                    }
+                    if painted {
+                        words = Words::Version(version);
+                    }
+                }
+            }
+            resend.pass_timed(&gpu.device, &gpu.queue, &tiles, words, timer);
         }
         words_state.release();
     }
@@ -1104,7 +1196,12 @@ impl WindowState {
     ///
     /// The whole visible output of this tool, in one place, so the
     /// swapchain and a snapshot cannot drift into showing different things.
-    fn draw_scene(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    fn draw_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let screen = self.screen();
         let mut pass = encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1121,7 +1218,7 @@ impl WindowState {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
@@ -1192,7 +1289,7 @@ impl WindowState {
                 label: Some("viewer snapshot"),
             });
         let egui_jobs = self.prepare_overlay(&mut encoder);
-        self.draw_scene(&mut encoder, &view);
+        self.draw_scene(&mut encoder, &view, None);
         let capture = crate::snapshot::record(&self.gpu.device, &mut encoder, &texture);
         self.gpu
             .queue
@@ -1258,6 +1355,7 @@ impl WindowState {
             blit,
             #[cfg(target_os = "macos")]
             resends,
+            timer,
             ..
         } = self;
         let tile = &mut tiles[index];
@@ -1314,11 +1412,30 @@ impl WindowState {
         // (~5 MB at 1080p, ~20 MB at 4K), and the rest is the driver work
         // of recording and submitting the unpack pass.
         let started = Instant::now();
+        // MV-19: on a Mac, no memcpy on this thread. The GPU copies the
+        // frame into the tile's source from the pool buffer it was
+        // reassembled into (wrapped once per buffer, `host_frames`), and
+        // the frame goes back to its pool when that copy is done. Not read
+        // in place: measured on prawnstar, the unpack and the compose read
+        // host-wrapped pages at half the speed of the tile's own buffer, so
+        // one blit costs less GPU than reading there on every pass.
+        #[cfg(target_os = "macos")]
+        let received = (raw_in_place() && frame.data.len() == unpacker.frame_bytes())
+            .then(|| frame.data.page_span())
+            .flatten()
+            .filter(|_| (unpacker.frame_bytes() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT))
+            // SAFETY: the span is the frame's own pool buffer, and the frame
+            // is kept below until the GPU's copy of it has finished.
+            .and_then(|span| unsafe { tile.host.buffer_for(&gpu.device, span, stream.label()) });
+        #[cfg(not(target_os = "macos"))]
+        let received: Option<wgpu::Buffer> = None;
         // Frame damage is a display fact, not an error: holes carry the
         // previous frame's pixels and frame-model.md says to show them.
-        if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
-            lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
-            return;
+        if received.is_none() {
+            if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
+                lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+                return;
+            }
         }
         let uploaded = Instant::now();
         let mut encoder = gpu
@@ -1326,9 +1443,21 @@ impl WindowState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unpack_ycbcr422_10"),
             });
-        unpacker.dispatch(&mut encoder);
+        if let Some(received) = &received {
+            encoder.copy_buffer_to_buffer(
+                received,
+                0,
+                unpacker.source_buffer(),
+                0,
+                unpacker.frame_bytes() as u64,
+            );
+        }
+        unpacker.dispatch_timed(&mut encoder, timer.compute(Stage::Tiles));
         gpu.queue.submit([encoder.finish()]);
         let dispatched = Instant::now();
+        if received.is_some() {
+            gpu.queue.on_submitted_work_done(move || drop(frame));
+        }
         view.stats
             .record_upload(uploaded - started, dispatched - uploaded);
         tile.has_picture = true;
@@ -1368,6 +1497,7 @@ impl WindowState {
             planar,
             #[cfg(target_os = "macos")]
             resends,
+            timer,
             ..
         } = self;
         // A wall that re-sends composes from each tile's pgroups, which a
@@ -1437,6 +1567,7 @@ impl WindowState {
             &frame,
             stream.label(),
             pack,
+            timer,
         ) {
             lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
             return;
@@ -1449,6 +1580,101 @@ impl WindowState {
         view.stats
             .record_upload(std::time::Duration::ZERO, started.elapsed());
         tile.has_picture = true;
+    }
+}
+
+/// Whether two layouts of the words would paint the same pixels: the same
+/// meshes under the same clips. A callback cannot be compared, so a layout
+/// holding one is always new.
+#[cfg(target_os = "macos")]
+fn same_words(a: &[egui::ClippedPrimitive], b: &[egui::ClippedPrimitive]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.clip_rect == b.clip_rect
+                && match (&a.primitive, &b.primitive) {
+                    (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) => a == b,
+                    _ => false,
+                }
+        })
+}
+
+/// The 8x8 blocks of `raster` that a layout of the words paints into,
+/// `x | y << 16` (MV-19): every triangle's bounds, clipped, a pixel wider
+/// for anti-aliasing. A callback's whole clip counts.
+#[cfg(target_os = "macos")]
+pub(crate) fn words_blocks_of(
+    primitives: &[egui::ClippedPrimitive],
+    raster: (u32, u32),
+) -> Vec<u32> {
+    use crate::compose::{words_blocks, WORDS_BLOCK};
+    let (blocks_x, blocks_y) = words_blocks(raster.0, raster.1);
+    let mut marked = vec![false; (blocks_x * blocks_y) as usize];
+    let full = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(raster.0 as f32, raster.1 as f32),
+    );
+    let mut mark = |rect: egui::Rect| {
+        let rect = rect.expand(1.0).intersect(full);
+        if !rect.is_positive() {
+            return;
+        }
+        let block = WORDS_BLOCK as f32;
+        let x0 = (rect.min.x / block).floor() as u32;
+        let y0 = (rect.min.y / block).floor() as u32;
+        let x1 = ((rect.max.x / block).ceil() as u32).min(blocks_x);
+        let y1 = ((rect.max.y / block).ceil() as u32).min(blocks_y);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                marked[(y * blocks_x + x) as usize] = true;
+            }
+        }
+    };
+    for clipped in primitives {
+        match &clipped.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                for triangle in mesh.indices.chunks_exact(3) {
+                    let mut bounds = egui::Rect::NOTHING;
+                    for &index in triangle {
+                        if let Some(vertex) = mesh.vertices.get(index as usize) {
+                            bounds.extend_with(vertex.pos);
+                        }
+                    }
+                    mark(bounds.intersect(clipped.clip_rect));
+                }
+            }
+            egui::epaint::Primitive::Callback(_) => mark(clipped.clip_rect),
+        }
+    }
+    marked
+        .iter()
+        .enumerate()
+        .filter(|(_, &on)| on)
+        .map(|(i, _)| {
+            let i = i as u32;
+            (i % blocks_x) | (i / blocks_x) << 16
+        })
+        .collect()
+}
+
+/// Whether raw frames are copied to their tile by the GPU from where they
+/// were received (MV-19) — yes, unless `LUNALUX_RAW_IN_PLACE=off` asks for
+/// the render thread's copy, as `LUNALUX_CODED_CONSUMER=packed` does for
+/// decoded frames.
+#[cfg(target_os = "macos")]
+fn raw_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNALUX_RAW_IN_PLACE").map_or(true, |v| v != "off"))
+}
+
+/// The window's GPU work may still be copying received frames out of their
+/// pools (MV-19), and the sessions free those pools: wait for it before
+/// anything is let go of.
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(2)),
+        });
     }
 }
 
@@ -1587,6 +1813,31 @@ mod tests {
             "a wall with every tile empty is waiting to be routed to"
         );
         emptied.shutdown();
+    }
+
+    /// MV-19: the words' blocks come from the painted triangles — a plate
+    /// in one corner is the blocks under it and a pixel of anti-aliasing,
+    /// nothing else — and an identical layout is the same words.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_words_blocks_are_the_blocks_their_triangles_cover() {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.add_colored_rect(
+            egui::Rect::from_min_max(egui::pos2(9.0, 9.0), egui::pos2(15.0, 15.0)),
+            egui::Color32::WHITE,
+        );
+        let primitives = vec![egui::ClippedPrimitive {
+            clip_rect: egui::Rect::EVERYTHING,
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }];
+        // 9..15 widened by a pixel is 8..16: exactly block (1, 1) of a
+        // 64x32 raster, whose blocks are 8 across.
+        assert_eq!(
+            super::words_blocks_of(&primitives, (64, 32)),
+            vec![1 | 1 << 16]
+        );
+        assert!(super::same_words(&primitives, &primitives.clone()));
+        assert!(!super::same_words(&primitives, &[]));
     }
 
     #[test]

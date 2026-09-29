@@ -59,6 +59,7 @@
 
 use lunalux_stream::GpuVideoFrame;
 
+use crate::gpu_timing::{GpuTimer, Stage};
 use crate::unpack::{Unpacker, OUTPUT_FORMAT, UNPACK_WGSL};
 
 /// The compute entry point in [`UNPACK_WGSL`] this module runs.
@@ -287,13 +288,14 @@ impl PlanarPass {
         encoder: &mut wgpu::CommandEncoder,
         bind_group: &wgpu::BindGroup,
         bytes: u64,
+        timer: &GpuTimer,
     ) {
         let words = bytes.div_ceil(4) as u32;
         let groups = words.div_ceil(PACK_WORKGROUP);
         let per_row = PACK_WORDS_PER_ROW / PACK_WORKGROUP;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("pack_planar"),
-            timestamp_writes: None,
+            timestamp_writes: timer.compute(Stage::Tiles),
         });
         pass.set_pipeline(&self.pack);
         pass.set_bind_group(0, bind_group, &[]);
@@ -336,10 +338,11 @@ impl PlanarPass {
         bind_group: &wgpu::BindGroup,
         width: u32,
         height: u32,
+        timer: &GpuTimer,
     ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("unpack_planar"),
-            timestamp_writes: None,
+            timestamp_writes: timer.compute(Stage::Tiles),
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
@@ -418,6 +421,7 @@ impl TilePlanes {
         frame: &GpuVideoFrame,
         label: &str,
         pack: bool,
+        timer: &GpuTimer,
     ) -> Result<(), String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
         let mut bound = None;
@@ -444,13 +448,14 @@ impl TilePlanes {
             &bound.bind_group,
             unpacker.width(),
             unpacker.height(),
+            timer,
         );
         if pack {
             let source = unpacker.source_buffer();
             let bind_group = bound
                 .pack
                 .get_or_insert_with(|| pass.bind_pack(device, source, &bound.views));
-            pass.record_pack(encoder, bind_group, source.size());
+            pass.record_pack(encoder, bind_group, source.size(), timer);
         }
         Ok(())
     }
@@ -835,7 +840,7 @@ mod tests {
         let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let bind_group = pass.bind_pack(&gpu.device, &packed, &bound.views);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        pass.record_pack(&mut encoder, &bind_group, size);
+        pass.record_pack(&mut encoder, &bind_group, size, &GpuTimer::disabled());
         encoder.copy_buffer_to_buffer(&packed, 0, &readback, 0, size);
         gpu.queue.submit([encoder.finish()]);
         readback
@@ -862,7 +867,16 @@ mod tests {
     ) {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         planes
-            .record(gpu, pass, &mut encoder, unpacker, frame, "test", pack)
+            .record(
+                gpu,
+                pass,
+                &mut encoder,
+                unpacker,
+                frame,
+                "test",
+                pack,
+                &GpuTimer::disabled(),
+            )
             .expect("recorded");
         gpu.queue.submit([encoder.finish()]);
         wait_for_gpu(&gpu.device);

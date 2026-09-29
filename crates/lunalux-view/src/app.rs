@@ -989,6 +989,9 @@ struct Viewer {
     views: Vec<StreamView>,
     /// What the render thread last published for the overlay to say.
     display: Arc<Mutex<Vec<StreamDisplay>>>,
+    /// The render thread's last second of GPU time by stage (MV-19), for
+    /// the wall's debug block.
+    gpu_budget: Arc<Mutex<Option<crate::gpu_timing::GpuBudget>>>,
     window: Option<WindowUi>,
     render: Option<RenderThread>,
     show_overlay: bool,
@@ -1164,6 +1167,7 @@ impl Viewer {
             retire,
             sources: Some(sources),
             display,
+            gpu_budget: Arc::new(Mutex::new(None)),
             window: None,
             render: None,
             // **Hidden on a wall, shown on a viewer** (MV-01's review
@@ -1353,6 +1357,7 @@ impl Viewer {
             snapshot: self.snapshot.take(),
             deadline: self.deadline,
             display: Arc::clone(&self.display),
+            gpu_budget: Arc::clone(&self.gpu_budget),
             notify: Box::new(move |event| {
                 proxy
                     .send_event(HostEvent::Window(key, UserEvent::Render(event)))
@@ -1402,6 +1407,7 @@ impl Viewer {
             window,
             render,
             display,
+            gpu_budget,
             sources,
             who,
             show_overlay,
@@ -1479,6 +1485,17 @@ impl Viewer {
             // wall): what cannot be done here and why, over the top.
             if !notes.is_empty() {
                 draw_notes(&ui.egui_context, notes);
+            }
+            // MV-19: with the debug block on, what the GPU spent on this
+            // window's passes in the last second, stage by stage.
+            if stats {
+                let budget = match gpu_budget.lock() {
+                    Ok(budget) => *budget,
+                    Err(poisoned) => *poisoned.into_inner(),
+                };
+                if let Some(budget) = budget {
+                    draw_gpu_budget(&ui.egui_context, &budget.debug_lines());
+                }
             }
         } else {
             draw_no_signal(
@@ -3282,6 +3299,30 @@ fn draw_card(ctx: &egui::Context, cards: &[Vec<String>], identity: Option<&str>)
 /// A window's notes ([`Patcher::set_notes`]) on a window drawn tile by
 /// tile: short, small, top centre, where the MENU button and a tile's
 /// debug block are not.
+/// The wall's GPU budget (MV-19): top right, in the debug block's style.
+fn draw_gpu_budget(ctx: &egui::Context, lines: &[String]) {
+    egui::Area::new(egui::Id::new("gpu-budget"))
+        .anchor(egui::Align2::RIGHT_TOP, [-4.0, 4.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(0xC0))
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .corner_radius(3.0)
+                .show(ui, |ui| {
+                    for line in lines {
+                        ui.label(
+                            egui::RichText::new(line.as_str())
+                                .monospace()
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(0xE0)),
+                        );
+                    }
+                });
+        });
+}
+
 fn draw_notes(ctx: &egui::Context, notes: &[String]) {
     egui::Area::new(egui::Id::new("window-notes"))
         .anchor(egui::Align2::CENTER_TOP, [0.0, 8.0])

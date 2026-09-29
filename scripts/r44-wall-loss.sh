@@ -41,6 +41,9 @@ SDP_DIR=""
 PATTERNS=yes
 OUT=""
 ANALYZE=""
+CODEC_DIR=""
+RESEND_SIZE=3840x2160
+RESEND_FPS=60
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -51,6 +54,9 @@ while [ $# -gt 0 ]; do
         --no-patterns) PATTERNS=""; shift ;;
         --out) OUT="$2"; shift 2 ;;
         --analyze) ANALYZE="$2"; shift 2 ;;
+        --codec-dir) CODEC_DIR="$2"; shift 2 ;;
+        --resend-size) RESEND_SIZE="$2"; shift 2 ;;
+        --resend-fps) RESEND_FPS="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -157,6 +163,26 @@ for name, xs in (("kernel_task", kt[1:]), ("lunalux-multiview", wall_cpu[1:])):
     if xs:
         print(f"{name:18} CPU mean {statistics.mean(xs):6.1f}%  max {max(xs):6.1f}%  "
               f"({len(xs)} samples)")
+# MV-19: the wall's own GPU budget, by stage — what its passes cost the
+# GPU, per frame, averaged over the run (the codec's encode is not in it:
+# it runs on the plugin's own queue; see the sender's "encode" figure).
+budget = collections.defaultdict(list)
+for line in open(f"{out}/wall.jsonl"):
+    r = json.loads(line)
+    if r.get("event") == "gpu_budget":
+        for k, v in r.items():
+            if k.endswith("_ms") or k in ("busy", "passes", "seconds"):
+                budget[k].append(v)
+if budget:
+    keys = [k for k in ("tiles_ms", "clear_ms", "compose_ms", "words_paint_ms",
+                        "words_burn_ms", "window_ms", "total_ms") if k in budget]
+    print("\nGPU budget, ours (ms/frame, mean over %d s): " % len(budget["total_ms"]) +
+          "  ".join(f"{k[:-3]} {statistics.mean(budget[k]):.2f}" for k in keys) +
+          f"  | {100 * statistics.mean(budget['busy']):.0f} % of the GPU at "
+          f"{sum(budget['passes']) / max(sum(budget['seconds']), 1e-9):.1f} passes/s")
+for line in wall.splitlines():
+    if "encode" in line and "re-send" in line:
+        print(line.strip()[:240])
 # What the Utilization page showed, per 30 s of the wall's own clock: the
 # page is the operator's only window on this, so if a throttle is not in
 # these columns the page could not have shown it.
@@ -235,6 +261,7 @@ fi
     sysctl debug.bpf_maxbufsize debug.bpf_bufsize_cap
     sysctl hw.model machdep.cpu.brand_string
     echo "duration ${DURATION}s resend ${RESEND:-off} iface $IFACE"
+    [ -z "$RESEND" ] || echo "resend $RESEND_SIZE at $RESEND_FPS fps, codec from ${CODEC_DIR:-$SUPPORT/codecs}"
 } >"$OUT/machine.txt"
 cat "$OUT/machine.txt"
 
@@ -304,8 +331,8 @@ WALL=("$BIN/lunalux-multiview" --layout 2x2 --iface "$IFACE" --no-nmos --stats o
       --duration "$DURATION" --log "$OUT/wall.jsonl")
 for tile in 1 2 3 4; do WALL+=(--sdp "$OUT/tile$tile.sdp"); done
 if [ -n "$RESEND" ]; then
-    WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "$SUPPORT/codecs"
-           --resend-size 3840x2160 --resend-dest 239.20.2.9:20000)
+    WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "${CODEC_DIR:-$SUPPORT/codecs}"
+           --resend-size "$RESEND_SIZE" --resend-fps "$RESEND_FPS" --resend-dest 239.20.2.9:20000)
 fi
 echo "wall_start_unix $(date +%s)" >>"$OUT/machine.txt"
 echo "r44: wall for ${DURATION}s…"
