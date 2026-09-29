@@ -14,6 +14,16 @@
 //!                 └─▶ readback ─▶ 4:4:4 → 4:2:2 ─▶ pack ─▶ the -20 sender
 //! ```
 //!
+//! **On Linux (LX-11) the pack moves to the GPU.** The planes are dma-bufs
+//! the CPU cannot map, so the render thread packs them into 4:2:2 pixel
+//! groups behind the compose and reads back only those
+//! (`lunalux_view::resend::PackedWall`): this thread's whole part is one
+//! copy into the sender's frame.
+//!
+//! ```text
+//!        └─▶ compose ─▶ three dma-bufs ─▶ pack (GPU) ─▶ readback ─▶ the -20 sender
+//! ```
+//!
 //! **This path stages, and that is not a lapse — it is the format.**
 //! ST 2110-20 carries RFC 4175 pixel groups; a GPU writes planes; so
 //! somewhere the composed wall must reach host memory and be packed. The
@@ -58,7 +68,7 @@ use lunalux_stream::{
     Engine, PlanarFrame, PlanarFramePool, Sender, SenderConfig, SenderStatsSnapshot,
     DEFAULT_PLANAR_POOL_FRAMES,
 };
-use lunalux_view::resend::{ComposeStats, WallSink};
+use lunalux_view::resend::{ComposeStats, PackedWall, WallSink};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::planar::{
     self, PlanarChroma, PlanarGeometry, PlanarPlane, PlanarPlaneMut, PLANAR_BYTES_PER_SAMPLE,
@@ -107,7 +117,7 @@ pub struct ReSend20 {
     compose: Arc<Mutex<ComposeStats>>,
     budget: Arc<Mutex<FrameBudget>>,
     /// Dropped before the worker is joined, which is what ends it.
-    to_worker: Option<mpsc::Sender<PlanarFrame>>,
+    to_worker: Option<mpsc::Sender<Wall>>,
     worker: Option<JoinHandle<()>>,
     /// The sender's NMOS presence, which lives as long as it.
     node: Option<crate::nmos_sender::SenderPresence>,
@@ -145,20 +155,32 @@ impl ReSend20 {
         // named for the codec path's question — whether the consumer takes
         // the chroma these frames are in — and the answer for a producer
         // whose consumer is a memcpy is simply yes.
+        //
+        // On Linux (LX-11) the surfaces are dma-bufs, asked for as GPU
+        // frames because nothing here writes them from the CPU.
+        #[cfg(not(target_os = "linux"))]
         let pool = PlanarFramePool::new(
             options.width,
             options.height,
             PlanarChroma::Yuv444,
             true,
             DEFAULT_PLANAR_POOL_FRAMES,
-        )
-        .map_err(|e| format!("the wall's frames: {e}"))?;
+        );
+        #[cfg(target_os = "linux")]
+        let pool = PlanarFramePool::gpu_resident(
+            options.width,
+            options.height,
+            PlanarChroma::Yuv444,
+            DEFAULT_PLANAR_POOL_FRAMES,
+        );
+        let pool = pool.map_err(|e| format!("the wall's frames: {e}"))?;
         if !pool.is_surface() {
             return Err(format!(
-                "this machine would not allocate three {}x{} IOSurfaces for the wall, and the \
-                 compositor composes into surfaces or not at all (ADR 0025). The compressed \
-                 re-send has the same requirement; a machine that refuses them can still receive \
-                 and display, just not re-send.",
+                "this machine would not allocate three {}x{} GPU surfaces for the wall \
+                 (IOSurfaces on a Mac, dma-bufs on Linux), and the compositor composes into \
+                 surfaces or not at all (ADR 0025, LX-11). The compressed re-send has the same \
+                 requirement; a machine that refuses them can still receive and display, just \
+                 not re-send.",
                 options.width, options.height
             ));
         }
@@ -167,7 +189,7 @@ impl ReSend20 {
         let enabled = Arc::new(AtomicBool::new(options.start_enabled));
         let budget = Arc::new(Mutex::new(FrameBudget::default()));
 
-        let (to_worker, frames) = mpsc::channel::<PlanarFrame>();
+        let (to_worker, frames) = mpsc::channel::<Wall>();
         let worker = {
             let (sender, budget) = (Arc::clone(&sender), Arc::clone(&budget));
             let geometry = pool.geometry();
@@ -435,7 +457,7 @@ struct Sink20 {
     /// send (MV-19).
     fps: u32,
     pool: PlanarFramePool,
-    to_worker: mpsc::Sender<PlanarFrame>,
+    to_worker: mpsc::Sender<Wall>,
     enabled: Arc<AtomicBool>,
     submitted: Arc<AtomicU64>,
     compose: Arc<Mutex<ComposeStats>>,
@@ -482,7 +504,19 @@ impl WallSink for Sink20 {
     /// drops.
     fn submit(&self, frame: PlanarFrame) {
         self.submitted.fetch_add(1, Ordering::Relaxed);
-        let _ = self.to_worker.send(frame);
+        let _ = self.to_worker.send(Wall::Planes(frame));
+    }
+
+    /// On Linux the planes are dma-bufs the worker could not map, so the
+    /// wall is packed on the GPU and handed over as pgroups (LX-11).
+    fn pgroups(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    /// The same hand-over, packed. Never blocks, for `submit`'s reason.
+    fn submit_pgroups(&self, wall: PackedWall) {
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        let _ = self.to_worker.send(Wall::Packed(wall));
     }
 
     fn report_compose(&self, stats: ComposeStats) {
@@ -495,6 +529,13 @@ impl WallSink for Sink20 {
     fn wants_frames(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
+}
+
+/// A composed wall on its way to the worker: planes to map and pack (a
+/// Mac), or pixel groups the GPU packed already (Linux, LX-11).
+enum Wall {
+    Planes(PlanarFrame),
+    Packed(PackedWall),
 }
 
 /// Host room for one wall's planes, allocated once.
@@ -537,7 +578,7 @@ impl Scratch {
 /// part ended when it handed the frame over, and everything here is the
 /// price of ST 2110-20 being a packed format.
 fn convert_frames(
-    frames: &mpsc::Receiver<PlanarFrame>,
+    frames: &mpsc::Receiver<Wall>,
     sender: &Sender,
     geometry: PlanarGeometry,
     budget: &Mutex<FrameBudget>,
@@ -563,7 +604,14 @@ fn convert_frames(
         with(&mut budget.lock().unwrap_or_else(|p| p.into_inner()));
     };
 
-    while let Ok(frame) = frames.recv() {
+    while let Ok(wall) = frames.recv() {
+        let frame = match wall {
+            Wall::Planes(frame) => frame,
+            Wall::Packed(packed) => {
+                send_packed(packed, sender, &note);
+                continue;
+            }
+        };
         let began = Instant::now();
         let (mut readback, mut down) = (Duration::ZERO, Duration::ZERO);
 
@@ -681,6 +729,44 @@ fn convert_frames(
         });
         sender.submit(buffer);
     }
+}
+
+/// A wall the GPU packed (LX-11): one copy into the sender's frame. Timed
+/// as the readback, because that is what it is — the down-sample and the
+/// pack were the GPU's, and cost this thread nothing.
+fn send_packed(wall: PackedWall, sender: &Sender, note: &impl Fn(&dyn Fn(&mut FrameBudget))) {
+    let Some(mut buffer) = sender.acquire() else {
+        note(&|budget| budget.dropped_no_buffer += 1);
+        return;
+    };
+    let began = Instant::now();
+    let copied = wall.with_pgroups(|pgroups| {
+        let to = buffer.fill_mut();
+        match to.get_mut(..pgroups.len()) {
+            Some(to) if !pgroups.is_empty() => {
+                to.copy_from_slice(pgroups);
+                true
+            }
+            _ => false,
+        }
+    });
+    // The frame and its bytes go back before the send: the compositor can
+    // pack the next wall into them while this one is on the wire.
+    drop(wall);
+    let readback = began.elapsed();
+    if !copied {
+        // A packed wall that is not the sender's frame size, or one whose
+        // bytes would not map: counted, as an unreadable wall is.
+        note(&|budget| budget.dropped_unreadable += 1);
+        return;
+    }
+    note(&|budget| {
+        budget.frames += 1;
+        budget.readback += readback;
+        budget.readback_worst = budget.readback_worst.max(readback);
+        budget.worst = budget.worst.max(readback);
+    });
+    sender.submit(buffer);
 }
 
 /// One plane out of a mapped surface into host memory, row by row.

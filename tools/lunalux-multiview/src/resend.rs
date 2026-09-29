@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!   tiles' wire bytes (already on the GPU for the window)
-//!        └─▶ compose ─▶ three IOSurfaces, 4:4:4 10-bit planar
+//!        └─▶ compose ─▶ three IOSurfaces (dma-bufs on Linux), 4:4:4 10-bit planar
 //!                            └─▶ encode_begin ─▶ packets ─▶ pacer ─▶ wire
 //! ```
 //!
@@ -157,10 +157,11 @@ impl Resend {
         // frame.
         if !sender.surface_path() {
             return Err(format!(
-                "the wall's frames came back as host buffers rather than IOSurfaces, so every \
-                 frame would be staged through host memory — which is exactly what this path \
-                 exists to avoid. The codec `{}` must accept 4:4:4 frames (ADR 0026 decision 4) \
-                 and this machine must be able to allocate three {}x{} surfaces.",
+                "the wall's frames came back as host buffers rather than GPU surfaces \
+                 (IOSurfaces on a Mac, dma-bufs on Linux), so every frame would be staged \
+                 through host memory — which is exactly what this path exists to avoid. The \
+                 codec `{}` must accept 4:4:4 frames (ADR 0026 decision 4) and GPU frames, and \
+                 this machine must be able to allocate three {}x{} surfaces.",
                 options.codec, options.width, options.height
             ));
         }
@@ -566,8 +567,10 @@ fn sender_config(
     // **The two lines this whole brief is about.** The producer hands over
     // planar 4:4:4 samples it wrote itself, and the codec is configured
     // 4:4:4 (ADR 0026 decision 4). They are equal, so the surface rule
-    // engages and nothing converts or stages anywhere on this path.
-    config.producer = ProducerFrames::Planar {
+    // engages and nothing converts or stages anywhere on this path. The
+    // compositor writes them on the GPU, which on Linux is what earns it
+    // dma-bufs (LX-11).
+    config.producer = ProducerFrames::GpuPlanar {
         chroma: Chroma::Yuv444,
     };
     config.chroma = Chroma::Yuv444;

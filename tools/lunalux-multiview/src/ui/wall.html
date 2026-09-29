@@ -346,7 +346,7 @@ function renderOutput(key) {
   const s = wall.outputs[key];
   const available = wall.choices.outputs_available;
   const dot = { sending: "on", "stopped by a controller": "held", failed: "fail", off: "off" }[s.state] || "off";
-  $(`${key}-state`).innerHTML = `<span class="dot ${dot}"></span>${esc(available ? s.state : "needs macOS")}`;
+  $(`${key}-state`).innerHTML = `<span class="dot ${dot}"></span>${esc(available ? s.state : "needs macOS or Linux")}`;
   const toggle = $(`${key}-toggle`);
   const running = s.state === "sending" || s.state === "stopped by a controller";
   toggle.textContent = running ? "Turn off" : "Turn on";

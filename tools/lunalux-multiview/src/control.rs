@@ -65,12 +65,14 @@ const TICK: Duration = Duration::from_millis(250);
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether this build can send the wall anywhere: the compositor the
-/// outputs draw through is built on macOS only (ADR 0025, T-02).
-pub const OUTPUTS_AVAILABLE: bool = cfg!(target_os = "macos");
+/// outputs draw through is built on macOS (ADR 0025) and, since LX-11,
+/// Linux.
+pub const OUTPUTS_AVAILABLE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// Why an output cannot be switched on here.
-pub const OUTPUTS_UNAVAILABLE: &str = "The wall's outputs need macOS for now: the compositor they \
-     are drawn through is built there only (ADR 0025). This wall still receives and shows.";
+pub const OUTPUTS_UNAVAILABLE: &str =
+    "The wall's outputs need macOS or Linux: the compositor they \
+     are drawn through is built there only (ADR 0025, LX-11). This wall still receives and shows.";
 
 /// Everything the control thread needs that is not a setting.
 pub struct Context {
@@ -489,7 +491,7 @@ impl Controller {
             let (kind, detail) = if !OUTPUTS_AVAILABLE {
                 (
                     MenuKind::Unavailable,
-                    Some("Needs macOS for now.".to_string()),
+                    Some("Needs macOS or Linux.".to_string()),
                 )
             } else {
                 let running = self.running(which);
