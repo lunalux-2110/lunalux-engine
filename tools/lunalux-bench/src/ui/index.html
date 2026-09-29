@@ -245,6 +245,12 @@
   .patchbar .chip { margin-top: 0; }
   .patchbar .result { margin: 0; padding: 5px 12px; flex: 1 1 320px; }
   .patchbar .empty-note { margin: 0; font-size: 13px; }
+  /* N-12: Patch at hh:mm:ss — one time for every Patch on the page. */
+  .patch-at { font-size: 12px; color: var(--dim); display: inline-flex; gap: 6px;
+              align-items: center; text-transform: none; letter-spacing: 0;
+              font-weight: 400; margin-left: 6px; }
+  .patch-at input { font-size: 13px; }
+  .patch-at.set { color: var(--warn); font-weight: 600; }
   .essences { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px;
               overflow: hidden; flex: none; }
   .essences button { border: none; border-radius: 0; padding: 5px 12px; font-size: 13px; }
@@ -472,6 +478,22 @@
   #section-utilization h3 { font-size: 13px; color: var(--dim); margin: 18px 0 0;
                             text-transform: uppercase; letter-spacing: .5px; }
 
+  /* N-12: every LunaLux machine on the network, one row each. Dense like
+     Utilization: a fact once, red past the line, actions as short links. */
+  #machines-table td { vertical-align: top; }
+  #machines-table td.version { white-space: nowrap; }
+  #machines-table td.list { font-size: 12px; line-height: 1.5; }
+  #machines-table .problem { color: var(--warn); white-space: pre-line; }
+  #machines-table .tag { font-size: 11px; color: var(--dim); }
+  #machines-table .broken { color: var(--bad); font-weight: 600; }
+  #machines-table a.open { margin-left: 8px; font-size: 12px; }
+  #groups-table tr.shared td { color: var(--bad); }
+  #groups-table td.group { font-family: ui-monospace, monospace; white-space: nowrap; }
+  #site-token { font-family: ui-monospace, monospace; width: 22em; }
+  .remote-banner { background: var(--warn); color: var(--action-ink); padding: 8px 16px;
+                   font-weight: 600; }
+  .remote-banner a { color: inherit; margin-left: 12px; }
+
   /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
      or `.mode` have the same specificity, so whichever is declared later
      wins — and every one of those rules sets its own `display`. Declared
@@ -522,6 +544,12 @@
   </div>
 </div>
 
+<!-- N-12: this page is another machine's, served through this one's engine
+     at /machines/<key>/. Said on every tab, with the way home. -->
+<div class="remote-banner hidden" id="remote-banner">
+  <span id="remote-banner-text"></span><a href="/">Back to this machine</a>
+</div>
+
 <!-- Stays global, above the nav: this is "the headline/status line" the
      brief keeps out of any one section (a patch made from NMOS must still
      read as a status change while looking at Settings). -->
@@ -534,6 +562,7 @@
 
 <div class="shell">
   <nav class="sidenav" id="sidenav">
+    <a href="#machines" data-section="machines">Machines</a>
     <a href="#nmos" data-section="nmos">NMOS</a>
     <a href="#viewer" data-section="viewer">Viewer</a>
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
@@ -622,7 +651,14 @@
             <div id="connections-sources"></div>
           </div>
           <div class="pick">
-            <h3>To here</h3>
+            <h3>To here
+              <!-- N-12: an IS-05 scheduled activation. Empty is now. Here
+                   rather than on the bar, which must not change height. -->
+              <label class="patch-at" id="patch-at-label"
+                     title="Every Patch waits until this time. Clear it to patch now.">
+                · patch at <input type="time" step="1" id="patch-at">
+              </label>
+            </h3>
             <div id="connections-destinations"></div>
           </div>
         </div>
@@ -1101,6 +1137,41 @@
   <!-- TOOL-06 (ADR 0034 §4): this machine's load and bandwidth, live, from
        the engine's own measurement — the same document /api/v1/utilization
        serves to any automation and the network view reads per machine. -->
+  <section id="section-machines" class="page">
+  <section>
+    <h2>Machines</h2>
+    <p class="advice">Every LunaLux machine on this network.<br>
+      Open one to change its settings from here.</p>
+    <table id="machines-table">
+      <thead><tr><th>Machine</th><th>Version</th><th>PTP</th><th>Load</th>
+        <th>Sending</th><th>Receiving</th><th>Apps</th></tr></thead>
+      <tbody id="machines-rows"></tbody>
+    </table>
+    <p class="util-note" id="machines-note"></p>
+  </section>
+  <section>
+    <h2>Groups in use</h2>
+    <p class="advice">Every multicast group a sender on this network uses, LunaLux or not.<br>
+      Red is a group two senders share.</p>
+    <table id="groups-table">
+      <thead><tr><th>Group</th><th>Node</th><th>Sender</th><th>Sending</th></tr></thead>
+      <tbody id="groups-rows"></tbody>
+    </table>
+    <p class="util-note hidden" id="groups-empty">No sender on this network says where it sends.</p>
+  </section>
+  <section>
+    <h2>Site token</h2>
+    <p class="advice">Set the same token on every machine.<br>
+      Then each one's Settings can open the others.</p>
+    <div class="row">
+      <input id="site-token" type="text" autocomplete="off" spellcheck="false"
+             placeholder="none set">
+      <button id="site-token-save">Save</button>
+      <button id="site-token-new">New token</button>
+    </div>
+  </section>
+  </section>
+
   <section id="section-utilization" class="page">
   <section>
     <h2>Utilization</h2>
@@ -1331,7 +1402,7 @@
           </p>
           <div class="row">
             <button id="log-reveal">Show in Finder</button>
-            <a id="log-download" href="/api/logging/download" download>Download the latest log</a>
+            <a id="log-download" href="api/logging/download" download>Download the latest log</a>
           </div>
           <p class="result hidden" id="log-result"></p>
         </fieldset>
@@ -1395,7 +1466,7 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['nmos', 'viewer', 'sender', 'ptp', 'tests', 'utilization', 'settings'];
+const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'utilization', 'settings'];
 const DEFAULT_SECTION = 'nmos';
 function currentSection() {
   const name = location.hash.replace(/^#/, '');
@@ -1423,6 +1494,7 @@ window.addEventListener('hashchange', () => {
   // staleness while the slow tick runs down.
   if (currentSectionShown === 'ptp' && was !== 'ptp') refreshPtp();
   if (currentSectionShown === 'utilization' && was !== 'utilization') refreshUtilization();
+  if (currentSectionShown === 'machines' && was !== 'machines') refreshMachines();
 });
 
 // Whether the run engine has anything going, updated on every run poll —
@@ -1513,7 +1585,7 @@ async function heartbeat() {
   try {
     // no-store: this must reach the server, never a cache — the same
     // reason the server itself sends Cache-Control on the page shell.
-    const response = await fetch('/api/status', { cache: 'no-store' });
+    const response = await fetch('api/status', { cache: 'no-store' });
     if (!response.ok) throw new Error(`status ${response.status}`);
     heartbeatMisses = 0;
     $('dead-overlay').classList.add('hidden');
@@ -1984,8 +2056,12 @@ function drawDestination(node, destination) {
   const from = carryingChoice
     ? 'the chosen source'
     : destination.source || destination.listening_to || 'something';
+  // N-12 (MV-07): patched to something it can no longer decode — kept,
+  // and never read as receiving. The reason is on hover.
+  const broken = destination.receiving && destination.broken;
   const routed = !destination.receiving
     ? 'free'
+    : broken ? `broken · patched to ${from}`
     : noSignal ? `no signal · patched to ${from}` : `receiving ${from}`;
   // UI-06: name and state on the first line, never wrapping; what it is
   // and where it is listening on the second; the device's longer name and
@@ -1995,13 +2071,14 @@ function drawDestination(node, destination) {
                   destination.note].filter(Boolean).join(' · ');
   info.innerHTML =
     `<div class="line"><b>${escapeHtml(destination.name)}</b>` +
-    `<span class="state ${noSignal ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
+    `<span class="state ${(noSignal || broken) ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
+    (broken ? ` title="${escapeHtml(destination.broken)}"` :
     // N-13: which end said so, for whoever wonders.
-    (destination.signal_by === 'receiver' ? ' title="From the frames this receiver reports."'
+    destination.signal_by === 'receiver' ? ' title="From the frames this receiver reports."'
       : destination.signal_by === 'sender' ? ' title="From the source\'s word that it is sending."' : '') +
     `>${escapeHtml(routed)}</span></div>` +
     `<div class="sub">${escapeHtml(detail)}</div>`;
-  info.title = [destination.name, destination.also_called, routed, detail]
+  info.title = [destination.name, destination.also_called, routed, broken || null, detail]
     .filter(Boolean).join('\n');
   row.appendChild(info);
 
@@ -2043,17 +2120,20 @@ function drawDestination(node, destination) {
     take.disabled = !!refusal;
     take.title = refusal || (busy
       ? `Patch ${PATCH_FROM.name} to ${destination.name} instead`
-      : `Patch ${PATCH_FROM.name} to ${destination.name}`);
+      : `Patch ${PATCH_FROM.name} to ${destination.name}`) + patchAtWords();
     take.onclick = async () => {
       if (!PATCH_FROM || !node.can_be_routed) return;
       take.disabled = true;
       try {
-        showConnectionsBusy(`Patching ${destination.name}…`);
-        const answer = await postJSON('/api/connections/patch', {
+        const at = patchAtUnixMs();
+        showConnectionsBusy(at ? `Scheduling ${destination.name}…` : `Patching ${destination.name}…`);
+        const answer = await postJSON('api/connections/patch', {
           from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
           to_node: node.key, receiver: destination.id,
           // UI-06: a pictures-only page leaves the audio where it is.
           follow_audio: ESSENCES === 'both',
+          // N-12: when the receiver switches, if a time is set.
+          at_unix_ms: at,
         });
         showConnectionsResult(answer);
         await settleConnections();
@@ -2078,7 +2158,7 @@ function drawDestination(node, destination) {
       stop.disabled = true;
       try {
         showConnectionsBusy(`Unpatching ${destination.name}…`);
-        const answer = await postJSON('/api/connections/unpatch',
+        const answer = await postJSON('api/connections/unpatch',
           {node: node.key, receiver: destination.id});
         showConnectionsResult(answer);
         await settleConnections();
@@ -2133,7 +2213,7 @@ function carrying(destination, choice) {
 async function settleConnections() {
   for (const wait of [0, 300, 700, 1500]) {
     if (wait) await new Promise((done) => setTimeout(done, wait));
-    const data = await getJSON('/api/connections');
+    const data = await getJSON('api/connections');
     if (changed('connections', data)) {
       renderConnections(data);
       return;
@@ -2192,7 +2272,7 @@ function showConnectionsResult(answer) {
 }
 
 async function refreshConnections() {
-  const data = await getJSON('/api/connections');
+  const data = await getJSON('api/connections');
   if (changed('connections', data)) renderConnections(data);
 }
 
@@ -2267,7 +2347,7 @@ function renderStatus(status) {
     button.textContent = channel.transmitting ? 'Stop sending' : 'Start sending';
     button.onclick = async () => {
       button.disabled = true;
-      await postJSON('/api/channel', {channel: channel.name, on: !channel.transmitting});
+      await postJSON('api/channel', {channel: channel.name, on: !channel.transmitting});
       refreshStatus();
     };
     row.appendChild(button);
@@ -2292,7 +2372,7 @@ const VIEWER_PAGE = 'http://127.0.0.1:7815/';
 async function refreshViewerCard() {
   let page = VIEWER_PAGE;
   try {
-    const data = await getJSON('/api/viewer');
+    const data = await getJSON('api/viewer');
     if (data && data.page) page = data.page;
   } catch (_) {
     // Keeps the default.
@@ -2304,7 +2384,7 @@ $('viewer-open').onclick = async () => {
   const button = $('viewer-open');
   button.disabled = true;
   try {
-    const answer = await postJSON('/api/viewer/open', {});
+    const answer = await postJSON('api/viewer/open', {});
     // postJSON has already said a refusal.
     if (!answer.error) toast(answer.message || 'Opening LunaLux Viewer.');
   } finally {
@@ -2352,7 +2432,7 @@ function renderWatchSection() {
         ? `Stop watching (${elapsed})` : (WATCH_PHASE_WORDS[watch.phase] || watch.phase) + '…';
       stop.onclick = async () => {
         stop.disabled = true;
-        await postJSON('/api/watch/stop', {channel: channel.name});
+        await postJSON('api/watch/stop', {channel: channel.name});
         refreshWatch();
       };
       row.appendChild(stop);
@@ -2361,7 +2441,7 @@ function renderWatchSection() {
       start.textContent = 'Watch';
       start.onclick = async () => {
         start.disabled = true;
-        await postJSON('/api/watch/start', {channel: channel.name});
+        await postJSON('api/watch/start', {channel: channel.name});
         refreshWatch();
       };
       row.appendChild(start);
@@ -2476,7 +2556,7 @@ function renderCatalog(catalog) {
     start.textContent = 'Run this test';
     start.onclick = async () => {
       start.disabled = true;
-      await postJSON('/api/run/start', {
+      await postJSON('api/run/start', {
         test: test.id,
         channel: channelPicker ? channelPicker.value : null,
         format: formatPicker ? formatPicker.value : null,
@@ -2531,13 +2611,13 @@ function renderRun(run) {
   if (run.phase === 'needs-you' && run.waiting && !run.waiting.self_verifying) {
     const go = document.createElement('button');
     go.className = 'primary'; go.textContent = 'I have done that — continue';
-    go.onclick = () => postJSON('/api/run/continue').then(refreshRun);
+    go.onclick = () => postJSON('api/run/continue').then(refreshRun);
     buttons.appendChild(go);
   }
   if (!run.finished) {
     const stop = document.createElement('button');
     stop.textContent = 'Stop';
-    stop.onclick = () => postJSON('/api/run/stop').then(refreshRun);
+    stop.onclick = () => postJSON('api/run/stop').then(refreshRun);
     buttons.appendChild(stop);
   }
   for (const folder of run.folders || []) {
@@ -2635,7 +2715,7 @@ function drawSpark(svg, values) {
 }
 
 async function renderHistory() {
-  const history = await getJSON('/api/history?limit=25');
+  const history = await getJSON('api/history?limit=25');
   $('history-root').textContent = 'Saved under ' + history.root;
   const list = $('history');
   list.innerHTML = '';
@@ -2663,7 +2743,7 @@ async function renderHistory() {
 }
 
 async function showDetail(id, item) {
-  const detail = await getJSON('/api/history/detail?id=' + encodeURIComponent(id));
+  const detail = await getJSON('api/history/detail?id=' + encodeURIComponent(id));
   const existing = item.nextElementSibling;
   if (existing && existing.classList.contains('detail-row')) { existing.remove(); return; }
   const row = document.createElement('li');
@@ -2746,7 +2826,7 @@ function drawGoneNode(node) {
   forget.textContent = 'Forget this device';
   forget.onclick = async () => {
     forget.disabled = true;
-    await postJSON('/api/nodes/forget', {name: node.name});
+    await postJSON('api/nodes/forget', {name: node.name});
     refreshStatus();
   };
   row.appendChild(forget);
@@ -2776,21 +2856,26 @@ function escapeHtml(text) {
 }
 
 async function refreshStatus() {
-  const data = await getJSON('/api/status');
+  const data = await getJSON('api/status');
   // LX-07: the tab says which machine this is — three machines' pages
   // open side by side are otherwise three tabs called "LunaLux Bench".
   if (data && data.machine) document.title = 'LunaLux Bench — ' + data.machine;
+  // N-12: another machine's page, through this one's engine.
+  if (data && data.machine && PROXIED) {
+    $('remote-banner-text').textContent = `You are changing ${data.machine}.`;
+    $('remote-banner').classList.remove('hidden');
+  }
   if (changed('status', data, ['checked_at'])) renderStatus(data);
 }
 async function refreshRun() {
-  const run = await getJSON('/api/run');
+  const run = await getJSON('api/run');
   if (!changed('run', run)) return;
   const wasRunning = RUN && !RUN.finished;
   renderRun(run);
   if (wasRunning && run && run.finished) renderHistory();
 }
 async function refreshWatch() {
-  const watch = await getJSON('/api/watch');
+  const watch = await getJSON('api/watch');
   if (!changed('watch', watch)) return;
   WATCH = {};
   for (const channel of (watch && watch.channels) || []) WATCH[channel.channel] = channel;
@@ -2839,7 +2924,7 @@ async function saveShownSdp(prefix) {
 // of its own — every sender card has its own SDP to keep (G-02).
 async function saveSdpText(name, sdp) {
   if (!name) { toast('Give the stream a name to save it under.'); return; }
-  const answer = await postJSON('/api/streams/save', {name, sdp});
+  const answer = await postJSON('api/streams/save', {name, sdp});
   if (answer && !answer.error) toast(answer.message || 'Saved.');
   refreshStreams();
 }
@@ -2913,7 +2998,7 @@ async function describeSdp() {
     $('sdp-understood').classList.add('hidden');
     return;
   }
-  const response = await fetch('/api/sdp/describe', {
+  const response = await fetch('api/sdp/describe', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({sdp: text}),
@@ -2979,7 +3064,7 @@ $('stream-use').onclick = () => {
 $('stream-forget').onclick = async () => {
   const stream = chosenStream();
   if (!stream) { toast('Pick a saved stream first.'); return; }
-  const answer = await postJSON('/api/streams/forget', {name: stream.name});
+  const answer = await postJSON('api/streams/forget', {name: stream.name});
   showReceiverResult(answer);
   refreshStreams();
 };
@@ -2989,7 +3074,7 @@ $('stream-save').onclick = async () => {
   const sdp = $('receiver-sdp').value;
   if (!sdp.trim()) { toast('Paste an SDP before saving it.'); return; }
   if (!name) { toast('Give the stream a name to save it under.'); return; }
-  const answer = await postJSON('/api/streams/save', {name, sdp});
+  const answer = await postJSON('api/streams/save', {name, sdp});
   showReceiverResult(answer);
   await refreshStreams();
   await refreshSettings();
@@ -3006,7 +3091,7 @@ $('receiver-watch-here').onclick = async () => {
     const sdp = $('receiver-sdp').value.trim();
     if (!sdp) { toast('Paste an SDP first.'); return; }
     const name = $('stream-name').value.trim();
-    const answer = await postJSON('/api/watch/start', name ? {sdp, name} : {sdp});
+    const answer = await postJSON('api/watch/start', name ? {sdp, name} : {sdp});
     if (answer.error) { toast(answer.error); return; }
     refreshWatch();
     toast('Opening a viewer window…');
@@ -3026,19 +3111,19 @@ $('receiver-patch').onclick = async () => {
   }
   const request = sdp.trim() ? {channel, sdp, on: true}
                              : {channel, sdp_path: sdpPath, on: true};
-  const answer = await postJSON('/api/receiver', request);
+  const answer = await postJSON('api/receiver', request);
   showReceiverResult(answer);
   refreshStatus();
 };
 $('receiver-disconnect').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
   if (!channel) { toast('Name a channel first.'); return; }
-  const answer = await postJSON('/api/receiver', {channel, on: false});
+  const answer = await postJSON('api/receiver', {channel, on: false});
   showReceiverResult(answer);
   refreshStatus();
 };
 
-async function refreshStreams() { renderStreams(await getJSON('/api/streams')); }
+async function refreshStreams() { renderStreams(await getJSON('api/streams')); }
 
 // ------------------------------------------------- the test pattern senders
 // One card per sender row this machine offers, built once from the
@@ -3321,7 +3406,7 @@ function renderDemoSender(card, sender, clockSetting) {
 }
 
 async function refreshDemo() {
-  const data = await getJSON('/api/demo');
+  const data = await getJSON('api/demo');
   if (changed('demo', data)) renderDemo(data);
 }
 
@@ -3405,7 +3490,7 @@ async function startDemo(card) {
   card._posting = true;
   updateApplyOffer(card);
   try {
-    const answer = await postJSON('/api/demo/start', Object.assign(
+    const answer = await postJSON('api/demo/start', Object.assign(
       // Which of this machine's senders this card is. Everything else is
       // that sender's own settings.
       { sender: Number(card.dataset.row) },
@@ -3429,7 +3514,7 @@ async function stopDemo(card) {
   // Stop answers once this row's generator is actually gone, which is why
   // it can take a moment: a Start that landed while the old one was still
   // winding down would put two senders on one group.
-  await postJSON('/api/demo/stop', { sender: Number(card.dataset.row) });
+  await postJSON('api/demo/stop', { sender: Number(card.dataset.row) });
   await refreshDemo();
   button.disabled = false;
 }
@@ -3532,10 +3617,182 @@ function renderSettings(data) {
 // TOOL-06. The server does every sum and every threshold (`hot_above`
 // comes with the numbers), so this only draws; `null` is "this machine
 // cannot say" and is written as such, never shown as zero.
+// ------------------------------------------------------------ patch at
+// N-12: "Patch at hh:mm:ss". The time is this computer's clock, today; the
+// server turns it into an IS-05 scheduled activation and refuses one that
+// has passed. Empty is now.
+function patchAtUnixMs() {
+  const value = $('patch-at').value;
+  if (!value) return null;
+  const [h, m, sec] = value.split(':').map(Number);
+  const at = new Date();
+  at.setHours(h, m, sec || 0, 0);
+  return at.getTime();
+}
+// The button stays "Patch" (UI-02); the time is on the bar, lit, and in
+// each button's tooltip.
+function patchAtWords() {
+  const value = $('patch-at').value;
+  return value ? `, at ${value.length === 5 ? value + ':00' : value}` : '';
+}
+$('patch-at').addEventListener('input', () => {
+  $('patch-at-label').classList.toggle('set', !!$('patch-at').value);
+  for (const button of document.querySelectorAll('button.take:not(:disabled)')) {
+    button.title = button.title.replace(/, at [0-9:]+$/, '') + patchAtWords();
+  }
+});
+
+// ------------------------------------------------------------ machines
+// N-12 (ADR 0033 §3): every engine this one can find, read from each one's
+// own `/api/v1/engine` by this engine's worker, and every multicast group
+// in use. Opening one is a link to `/machines/<key>/` — this engine serves
+// that machine's page, and the page's relative URLs drive its API.
+const PROXIED = /^\/machines\/[^/]+\//.test(location.pathname);
+let SITE_TOKEN_SHOWN = null;
+
+async function refreshMachines() {
+  let data;
+  try {
+    data = await getJSON('api/v1/machines');
+  } catch (e) {
+    return;
+  }
+  if (changed('machines', data, ['checked_at_unix_ms', 'at_unix_ms', 'interval_ms'])) {
+    renderMachines(data);
+  }
+}
+
+// The busiest things on a machine, each red past its line: CPU, GPU, and
+// the media interface each way.
+function loadCell(u) {
+  if (!u || !u.cpu) return '<span class="util-unknown">not measured</span>';
+  const hot = u.hot_above;
+  const figure = (label, fraction) => fraction === null || fraction === undefined
+    ? `${label} ${UNKNOWN}`
+    : `<span class="${fraction > hot ? 'util-hot' : ''}">${label} ${percent(fraction)}</span>`;
+  const parts = [figure('CPU', u.cpu.fraction)];
+  const gpu = (u.gpus || [])[0];
+  if (gpu) parts.push(figure('GPU', gpu.fraction));
+  const nics = u.nics || [];
+  const nic = nics.find(n => n.role && n.role.startsWith('media')) || nics[0];
+  if (nic) {
+    parts.push(`${escapeHtml(nic.name)} ` + figure('in', nic.rx_fraction) + ' ' +
+               figure('out', nic.tx_fraction) + (nic.stale ? ' <span class="util-unknown">stale</span>' : ''));
+  }
+  return parts.join('<br>');
+}
+
+function ptpCell(ptp) {
+  if (!ptp) return UNKNOWN;
+  if (!ptp.enabled) return '<span class="util-unknown">Off</span>';
+  if (!ptp.running) return '<span class="util-hot">Not running</span>';
+  const words = PTP_WORDS[ptp.state] || {word: ptp.state};
+  const domain = ptp.domain === undefined ? '' : ` <span class="tag">domain ${ptp.domain}</span>`;
+  const hot = ptp.state === 'holdover' || ptp.state === 'acquiring';
+  return `<span class="${hot ? 'util-hot' : ''}">${escapeHtml(words.word)}</span>${domain}`;
+}
+
+function sendersCell(senders) {
+  const out = (senders || []).filter(s => s.destination);
+  if (!out.length) return '<span class="util-unknown">—</span>';
+  return out.map(s => `<span class="dot ${s.sending ? 'live' : ''}" style="display:inline-block"></span> ` +
+    `${escapeHtml(s.name)} → ${escapeHtml(s.destination)}`).join('<br>');
+}
+
+function receiversCell(receivers) {
+  const on = (receivers || []).filter(r => r.receiving);
+  if (!on.length) return '<span class="util-unknown">—</span>';
+  return on.map(r => {
+    if (r.broken) {
+      return `${escapeHtml(r.name)} <span class="broken" title="${escapeHtml(r.broken)}">broken</span>`;
+    }
+    const from = r.source || r.listening_to || 'something';
+    const dead = r.signal === false ? ' <span class="util-hot">no signal</span>' : '';
+    return `${escapeHtml(r.name)} ← ${escapeHtml(from)}${dead}`;
+  }).join('<br>');
+}
+
+// Walls and Viewer are links to their own pages; OBS keeps its own UI and
+// is named with how many nodes it holds (ADR 0033).
+function appsCell(apps, base, attached) {
+  const links = (apps || []).map(a =>
+    `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>`);
+  for (const a of (attached || []).filter(a => a.app === 'lunalux-obs')) {
+    links.push(`OBS <span class="tag">${a.nodes} node${a.nodes === 1 ? '' : 's'}</span>`);
+  }
+  return links.length ? links.join('<br>') : '<span class="util-unknown">—</span>';
+}
+
+function renderMachines(data) {
+  const rows = $('machines-rows');
+  rows.innerHTML = '';
+  const all = [{key: data.self_key, label: data.self.label, is_self: true, engine: data.self}]
+    .concat(data.machines || []);
+  for (const m of all) {
+    const tr = document.createElement('tr');
+    tr.dataset.key = m.key;
+    // This machine's own apps are under this page; another's, under its.
+    const base = m.is_self ? '' : `/machines/${encodeURIComponent(m.key)}/`;
+    const e = m.engine;
+    // Open only what is answering: a refusal is said in the row instead.
+    const name = `<b>${escapeHtml(m.label)}</b>` +
+      (m.is_self ? ' <span class="tag">this machine</span>'
+                 : (e && !m.problem) ? `<a class="open" href="${base}">Open</a>` : '');
+    if (!e || (m.problem && !m.is_self)) {
+      tr.innerHTML = `<td>${name}</td><td colspan="6" class="problem">${escapeHtml(m.problem || 'Asking…')}</td>`;
+    } else {
+      tr.innerHTML = `<td>${name}</td>` +
+        `<td class="version">${escapeHtml(e.version || '')}</td>` +
+        `<td>${ptpCell(e.ptp)}</td>` +
+        `<td class="list">${loadCell(e.utilization)}</td>` +
+        `<td class="list">${sendersCell(e.senders)}</td>` +
+        `<td class="list">${receiversCell(e.receivers)}</td>` +
+        `<td class="list">${appsCell(e.apps, base, e.attached)}</td>`;
+    }
+    rows.appendChild(tr);
+  }
+  $('machines-note').textContent = (data.machines || []).length ? ''
+    : (data.looking ? 'No other LunaLux machine found on this network yet.'
+                    : 'This machine is not looking for others: its NMOS link is not set up.');
+
+  const groups = $('groups-rows');
+  groups.innerHTML = '';
+  for (const g of data.groups || []) {
+    const tr = document.createElement('tr');
+    tr.classList.toggle('shared', !!g.shared);
+    const sending = g.sending === null || g.sending === undefined ? UNKNOWN : (g.sending ? 'yes' : 'no');
+    tr.innerHTML = `<td class="group">${escapeHtml(g.group)}</td>` +
+      `<td>${escapeHtml(g.node)}${g.lunalux ? '' : ' <span class="tag">not LunaLux</span>'}</td>` +
+      `<td>${escapeHtml(g.sender)}</td><td>${sending}</td>`;
+    groups.appendChild(tr);
+  }
+  $('groups-empty').classList.toggle('hidden', (data.groups || []).length > 0);
+
+  // The field is the operator's while they type in it.
+  const field = $('site-token');
+  if (document.activeElement !== field && SITE_TOKEN_SHOWN !== data.site_token) {
+    field.value = data.site_token || '';
+    SITE_TOKEN_SHOWN = data.site_token;
+  }
+}
+
+$('site-token-save').addEventListener('click', async () => {
+  const answer = await postJSON('api/v1/site-token', {token: $('site-token').value.trim()});
+  if (answer && answer.message) toast(answer.message);
+  SITE_TOKEN_SHOWN = null;
+  refreshMachines();
+});
+$('site-token-new').addEventListener('click', () => {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  $('site-token').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  $('site-token').focus();
+});
+
 async function refreshUtilization() {
   let data;
   try {
-    const response = await fetch('/api/v1/utilization');
+    const response = await fetch('api/v1/utilization');
     data = await response.json();
   } catch (e) {
     return;
@@ -3618,8 +3875,11 @@ function renderUtilization(data) {
     const tr = document.createElement('tr');
     tr.dataset.nic = nic.name;
     const role = nic.role ? ` <span class="util-unknown">· ${escapeHtml(nic.role)}</span>` : '';
+    // R-47: a reading that missed this interface keeps its last numbers,
+    // marked, in the same place.
+    const stale = nic.stale ? ' <span class="util-unknown" title="The last reading missed this interface. These are the last numbers measured.">· stale</span>' : '';
     const link = formatLink(nic.link_bps);
-    tr.innerHTML = `<td${nic.hot ? ' class="util-hot"' : ''}><b>${escapeHtml(nic.name)}</b>${role}</td>` +
+    tr.innerHTML = `<td${nic.hot ? ' class="util-hot"' : ''}><b>${escapeHtml(nic.name)}</b>${role}${stale}</td>` +
       `<td>${link ? escapeHtml(link) : UNKNOWN}</td>` +
       directionCell(nic.rx_bps, nic.rx_fraction, hotAbove) +
       directionCell(nic.tx_bps, nic.tx_fraction, hotAbove);
@@ -3694,7 +3954,7 @@ function renderUtilization(data) {
 // P-03: everything LunaLux is running on this machine, as the machine's
 // own process table sees it — not this page's memory of what it opened.
 async function refreshPs() {
-  const data = await getJSON('/api/ps');
+  const data = await getJSON('api/ps');
   if (changed('ps', data)) renderPs(data);
 }
 
@@ -3768,7 +4028,7 @@ async function stopProcess(p, button) {
   if (!confirm('Stop ' + p.name + ' (pid ' + p.pid + ')?\n\nIt is asked to stop first, and killed if it will not.')) return;
   button.disabled = true;
   button.textContent = 'Stopping…';
-  const answer = await postJSON('/api/ps/stop', {pid: p.pid});
+  const answer = await postJSON('api/ps/stop', {pid: p.pid});
   if (answer && answer.message) toast(answer.message);
   await refreshPs();
 }
@@ -3891,7 +4151,7 @@ function fillNmosLinkPicker(interfaces, node) {
 // picker's *options* are rebuilt; whatever is selected (saved or not yet)
 // is kept, and no other field is touched.
 async function refreshInterfaceList(force) {
-  const data = await getJSON('/api/settings');
+  const data = await getJSON('api/settings');
   if (!force && JSON.stringify(data.interfaces) === interfacesShown) return;
   fillInterfacePicker(data.interfaces, $('set-interface').value);
   // The NMOS link is drawn from the same list, so it has to move with it —
@@ -4030,14 +4290,14 @@ function showLogResult(answer) {
   return true;
 }
 
-async function refreshLogging() { renderLogging(await getJSON('/api/logging')); }
+async function refreshLogging() { renderLogging(await getJSON('api/logging')); }
 
 $('log-enabled').onchange = async () => {
   const box = $('log-enabled');
   const wanted = box.checked;
   box.disabled = true;
   try {
-    const answer = await postJSON('/api/logging/set', {on: wanted});
+    const answer = await postJSON('api/logging/set', {on: wanted});
     if (showLogResult(answer)) renderLogging(answer);
     else box.checked = !wanted;
   } finally {
@@ -4046,7 +4306,7 @@ $('log-enabled').onchange = async () => {
 };
 
 $('log-reveal').onclick = async () => {
-  showLogResult(await postJSON('/api/logging/reveal', {}));
+  showLogResult(await postJSON('api/logging/reveal', {}));
 };
 
 // -------------------------------------------------------------- PTP clock
@@ -4055,7 +4315,7 @@ $('log-reveal').onclick = async () => {
 // contract PTP-03 serves and the daemon that takes the node over one day
 // will serve the same path unchanged (ADR 0022). The page is a window,
 // and a window with its own opinion of the glass is a second product.
-const PTP_URL = '/node-service/v1/ptp';
+const PTP_URL = 'api/v1/ptp';
 
 // The trend comes from the service, not from this page.
 //
@@ -4402,7 +4662,7 @@ async function applyPtp(changes) {
   button.disabled = true;
   toggle.disabled = true;
   try {
-    const answer = await postJSON('/api/settings/save', {ptp: changes});
+    const answer = await postJSON('api/settings/save', {ptp: changes});
     showPtpResult(answer);
     // The trend belongs to the service, which starts a new follower on a
     // NIC or domain change and so starts a new history with it — nothing
@@ -4556,7 +4816,7 @@ function renderPtpScan(report) {
 }
 
 async function refreshSettings() {
-  const data = await getJSON('/api/settings');
+  const data = await getJSON('api/settings');
   renderSettings(data);
   // The clock's own fields come from the same document, and only when the
   // operator has not started editing them: a poll that overwrote a
@@ -4569,7 +4829,7 @@ $('settings-save').onclick = async () => {
   const button = $('settings-save');
   button.disabled = true;
   try {
-    const answer = await postJSON('/api/settings/save', settingsFromForm());
+    const answer = await postJSON('api/settings/save', settingsFromForm());
     showSettingsResult(answer);
     await refreshSettings();
     refreshStatus();
@@ -4599,7 +4859,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
 
   await refreshStatus();
   await refreshConnections();
-  renderCatalog(await getJSON('/api/catalog'));
+  renderCatalog(await getJSON('api/catalog'));
   await refreshRun();
   await refreshWatch();
   await refreshViewerCard();
@@ -4608,6 +4868,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   await refreshSettings();
   await refreshPtp();
   await refreshUtilization();
+  await refreshMachines();
   await refreshPs();
   await renderHistory();
 
@@ -4649,6 +4910,9 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // otherwise, only so the header chip can say something is past the
   // line from whichever tab is open. One small in-memory JSON either way.
   poll(refreshUtilization, () => currentSectionShown === 'utilization' ? 1000 : 5000);
+  // N-12: the server asks every engine every 3 s on its own thread; this
+  // reads what it published. Slow off the page — nothing else shows it.
+  poll(refreshMachines, () => currentSectionShown === 'machines' ? 3000 : 15000);
 
   if (!PAGE_HIDDEN) startPolling(false);
 })();

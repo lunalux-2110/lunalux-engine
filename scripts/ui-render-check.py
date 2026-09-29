@@ -230,6 +230,57 @@ def fixture_no_signal():
     return state
 
 
+def fixture_broken():
+    """N-12 (MV-07): Mac B's Programme is PyroWave now, and SDI 3 — which
+    takes video/raw only — keeps the route it had. The row reads broken."""
+    state = fixture()
+    state["nodes"][1]["devices"][0]["sources"][0]["media_type"] = "video/pyrowave"
+    for row in state["nodes"][2]["devices"][0]["destinations"]:
+        if row["id"] == "sdi3":
+            row["media_types"] = ["video/raw"]
+            row["broken"] = ("Programme on Mac B is video/pyrowave.\nThis receiver now takes "
+                             "video/raw only, so nothing here can decode it.")
+    return state
+
+
+def machines_doc():
+    """N-12: `/api/v1/machines` on prawnstar — itself, lab-brat answering
+    with a hot CPU, a wall and a broken route, and the-brain refusing the
+    token; two senders on one group."""
+    engine = lambda label, cpu, **more: {
+        "machine": label, "label": label, "version": "v0.4.0-12-gabc",
+        "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
+        "senders": [], "receivers": [], "apps": [],
+        "utilization": {**utilization(cpu=cpu), "host": label}, **more}
+    return {
+        "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
+        "self": engine("prawnstar", 0.2, senders=[
+            {"id": "p1", "name": "Pattern 1", "essence": "video",
+             "destination": "239.21.10.1:5004", "sending": True}]),
+        "machines": [
+            {"key": "n-lab", "label": "lab-brat", "href": "http://10.0.0.99:7810/",
+             "is_self": False, "found_by": ["dns-sd"], "problem": None,
+             "engine": engine("lab-brat", 0.95,
+                 apps=[{"kind": "wall", "name": "Studio wall", "port": 7820,
+                        "page": "apps/7820/"}],
+                 receivers=[{"id": "t1", "name": "Tile 1", "essence": "video",
+                             "receiving": True, "source": "Pattern 1 on prawnstar",
+                             "broken": "Pattern 1 on prawnstar is video/raw."}])},
+            {"key": "n-brain", "label": "the-brain", "href": "http://10.0.0.50:7810/",
+             "is_self": False, "found_by": ["registry"], "engine": None,
+             "problem": "This machine has a different site token.\nSet the same one on every machine."},
+        ],
+        "groups": [
+            {"group": "239.21.10.1:5004", "node": "BMD Converter", "sender": "SDI 1",
+             "essence": "video", "sending": True, "lunalux": False, "shared": True},
+            {"group": "239.21.10.1:5004", "node": "prawnstar", "sender": "Pattern 1",
+             "essence": "video", "sending": True, "lunalux": True, "shared": True},
+            {"group": "239.21.99.1:5004", "node": "lab-brat", "sender": "Wall out",
+             "essence": "video", "sending": False, "lunalux": True, "shared": False},
+        ],
+    }
+
+
 # The fake server and the fetch it answers through. Runs before the page's
 # own script, so the page never sees a real network.
 STUB = r"""
@@ -237,7 +288,9 @@ STUB = r"""
 window.__FAKE = { state: null };
 window.fetch = async function (url, options) {
   const method = (options && options.method) || 'GET';
-  const path = String(url).split('?')[0];
+  // N-12: the page's URLs are relative (it may be served under
+  // /machines/<key>/); an older page's are absolute. Either is one route.
+  const path = '/' + String(url).split('?')[0].replace(/^\/+/, '');
   const body = options && options.body ? JSON.parse(options.body) : {};
   const reply = (value, status) =>
     new Response(JSON.stringify(value), {status: status || 200,
@@ -283,6 +336,7 @@ window.fetch = async function (url, options) {
     window.__FAKE.viewerOpened = (window.__FAKE.viewerOpened || 0) + 1;
     return reply({ok: true, message: 'Opening LunaLux Viewer.'});
   }
+  if (path === '/api/v1/machines') return reply(window.__FAKE.machines || {});
   if (path === '/api/v1/utilization') {
     const u = window.__FAKE.utilization;
     if (u && u.status) return reply(u.body, u.status);
@@ -567,6 +621,47 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'machines') {
+      const was = location.hash;
+      try {
+        window.__FAKE.machines = scenario.machines;
+        delete LAST_PAYLOAD.machines;
+        location.hash = '#machines';
+        showSection();
+        await refreshMachines();
+        const rows = {};
+        for (const tr of document.querySelectorAll('#machines-rows tr')) {
+          const tds = [...tr.querySelectorAll('td')];
+          const open = tr.querySelector('a.open');
+          rows[tr.dataset.key] = {
+            cells: tds.map((td) => td.textContent),
+            problem: tr.querySelector('.problem') ? {
+              text: tr.querySelector('.problem').textContent,
+              color: getComputedStyle(tr.querySelector('.problem')).color} : null,
+            open: open ? open.getAttribute('href') : null,
+            hot: [...tr.querySelectorAll('.util-hot')].map((el) => ({
+              text: el.textContent, color: getComputedStyle(el).color})),
+            broken: [...tr.querySelectorAll('.broken')].map((el) => ({
+              text: el.textContent, title: el.title, color: getComputedStyle(el).color})),
+            apps: [...tr.querySelectorAll('td.list a')].map((a) => a.getAttribute('href')),
+          };
+        }
+        results[scenario.name] = {
+          panel: 'machines',
+          order: [...document.querySelectorAll('#machines-rows tr')].map((tr) => tr.dataset.key),
+          rows,
+          groups: [...document.querySelectorAll('#groups-rows tr')].map((tr) => ({
+            text: tr.textContent, shared: tr.classList.contains('shared'),
+            color: getComputedStyle(tr.querySelector('td')).color})),
+          token: document.getElementById('site-token').value,
+        };
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
     if (scenario.panel === 'utilization') {
       try {
         window.__FAKE.utilization = scenario.utilization;
@@ -603,8 +698,19 @@ DRIVER = r"""
       delete LAST_PAYLOAD.connections;
       changed('connections', first);
       renderConnections(first);
+      // N-12: every scenario starts patching now, unless it sets a time.
+      // (An older page, checked with --page, has no time to set.)
+      const patchAt = document.getElementById('patch-at');
+      if (patchAt) {
+        patchAt.value = '';
+        patchAt.dispatchEvent(new Event('input'));
+      }
       for (const step of scenario.steps) {
-        if (step.choose) {
+        if (step.patchAt) {
+          if (!patchAt) throw new Error('this page has no Patch at field');
+          patchAt.value = step.patchAt;
+          patchAt.dispatchEvent(new Event('input'));
+        } else if (step.choose) {
           const button = [...document.querySelectorAll('#connections-sources button.port')]
             .find((b) => b.querySelector('b').textContent === step.choose);
           if (!button) throw new Error(`no source named ${step.choose}`);
@@ -860,6 +966,15 @@ SCENARIOS = [
                         "fix": "log_in_again"}}},
     # V-06: Viewer is an application; this page opens it and links to it.
     {"name": "viewer-card", "panel": "viewer"},
+    # N-12: a route its receiver can no longer decode reads broken, in red,
+    # with the reason on hover — and can still be unpatched.
+    {"name": "broken-route", "fixture": fixture_broken(), "steps": []},
+    # N-12: Patch at hh:mm:ss sends the moment; the button still says Patch.
+    {"name": "patch-at", "fixture": fixture(),
+     "steps": [{"patchAt": "23:59:59"}, {"choose": SHORT_NAME},
+               {"press": {"row": "SDI 1", "button": "Patch"}}]},
+    # N-12: every machine on the network, one row each, and the groups.
+    {"name": "machines", "panel": "machines", "machines": machines_doc()},
 ]
 
 
@@ -1002,6 +1117,63 @@ def check(results, tokens):
             fail(s, f"the Viewer settings link is {r['link']}")
         if r["slotsOnPage"]:
             fail(s, f"{r['slotsOnPage']} viewer-slot controls are still on the page")
+
+    # N-12 (MV-07): broken, in red, with the reason; Unpatch still offered.
+    s = "broken-route"
+    if s in ran:
+        row = results[s]["rows"].get("SDI 3")
+        if not row or "broken · patched to" not in row["text"]:
+            fail(s, f"SDI 3 does not read broken: {row and row['text']!r}")
+        elif row["stateColour"] != tokens["bad"]:
+            fail(s, f"SDI 3's state is {row['stateColour']}, not --bad {tokens['bad']}")
+        red(s, "SDI 3", offers(s, "SDI 3", "Unpatch"))
+        if "receiving" in results[s]["rows"].get("SDI 3", {}).get("text", "").split("·")[0]:
+            fail(s, "SDI 3 still says receiving")
+
+    # N-12: Patch at hh:mm:ss — the moment goes with the patch, the button
+    # still says Patch and its tooltip says when; a plain patch sends none.
+    s = "patch-at"
+    if s in ran:
+        sent = results[s]["lastPatch"] or {}
+        if not isinstance(sent.get("at_unix_ms"), int):
+            fail(s, f"the patch carried no time: {sent}")
+    for s in ("patched-unattributable", "both-carries-audio"):
+        if s in ran and (results[s]["lastPatch"] or {}).get("at_unix_ms") is not None:
+            fail(s, "a patch with no time set carried one")
+
+    # N-12: the Machines page.
+    s = "machines"
+    if s in ran:
+        r = results[s]
+        if r["order"] != ["n-prawn", "n-lab", "n-brain"]:
+            fail(s, f"rows are {r['order']}, not this machine first then by name")
+        lab, brain, me = r["rows"].get("n-lab"), r["rows"].get("n-brain"), r["rows"].get("n-prawn")
+        if me and (me["open"] or "this machine" not in me["cells"][0]):
+            fail(s, f"this machine's row is {me}")
+        if lab:
+            if lab["open"] != "/machines/n-lab/":
+                fail(s, f"lab-brat opens {lab['open']}")
+            if lab["apps"] != ["/machines/n-lab/apps/7820/"]:
+                fail(s, f"lab-brat's wall links to {lab['apps']}")
+            if not any(h["text"].startswith("CPU 95%") and h["color"] == tokens["bad"]
+                       for h in lab["hot"]):
+                fail(s, f"lab-brat's CPU at 95% is not red: {lab['hot']}")
+            if not lab["broken"] or lab["broken"][0]["color"] != tokens["bad"] \
+                    or "video/raw" not in lab["broken"][0]["title"]:
+                fail(s, f"lab-brat's broken tile is {lab['broken']}")
+            if "Locked" not in lab["cells"][2]:
+                fail(s, f"lab-brat's PTP reads {lab['cells'][2]!r}")
+        if not brain or not brain["problem"] or "different site token" not in brain["problem"]["text"]:
+            fail(s, f"the-brain's refusal is not said: {brain}")
+        elif brain["open"]:
+            fail(s, "the-brain is not answering, and still offers Open")
+        shared = [g for g in r["groups"] if g["shared"]]
+        if len(shared) != 2 or any(g["color"] != tokens["bad"] for g in shared):
+            fail(s, f"the shared group is not two red rows: {r['groups']}")
+        if not any("not LunaLux" in g["text"] for g in r["groups"]):
+            fail(s, "the converter's group is not marked as not LunaLux")
+        if r["token"] != "studio-b-7f3a":
+            fail(s, f"the token field shows {r['token']!r}")
 
     # UI-04: tone is a checkbox on every pattern.
     s = "sender-every-picture"
@@ -1482,6 +1654,12 @@ def summarise(results):
                 f"{nic} in {shape['in']['text'].strip()} / out {shape['out']['text'].strip()}"
                 for nic, shape in result["nics"].items())
             print(f"  {name:<24} {result['waiting'] or nics}   chip {result['indicator']!r}")
+            continue
+        if result.get("panel") == "machines":
+            rows = " · ".join(
+                f"{key}: {(shape['problem'] or {}).get('text', '').splitlines()[0] if shape['problem'] else shape['cells'][1]}"
+                for key, shape in result["rows"].items())
+            print(f"  {name:<24} {rows} · {len(result['groups'])} groups")
             continue
         rows = " · ".join(
             f"{row} [{', '.join(b['label'] + ('×' if b['disabled'] else '') for b in shape['buttons'])}]"

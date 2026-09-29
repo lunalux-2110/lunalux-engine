@@ -746,6 +746,12 @@ pub struct BenchSettings {
     /// remember to turn it on again tomorrow. Turning it on still opens a
     /// *new* file for each launch: one run, one file.
     pub logging: bool,
+    /// The site token (ADR 0033 §4, N-12): the shared secret that lets
+    /// another machine's LunaLux Settings reach this engine's page and
+    /// `/api/v1`. Empty — the default — means no other machine may: the
+    /// engine then answers every request that did not come over loopback
+    /// with a refusal that says so. Loopback never needs it.
+    pub site_token: String,
 }
 
 impl Default for BenchSettings {
@@ -754,6 +760,7 @@ impl Default for BenchSettings {
             port: DEFAULT_BENCH_PORT,
             results: PathBuf::new(),
             logging: false,
+            site_token: String::new(),
         }
     }
 }
@@ -1571,7 +1578,13 @@ impl Config {
                  Off by default. Unlike the results folder, only the last few are\n\
                  kept and older ones are rotated away.",
             )
-            .boolean("logging", self.bench.logging);
+            .boolean("logging", self.bench.logging)
+            .comment(
+                "The site token: set the same one on every LunaLux machine on this\n\
+                 network, and each one's Settings can open every other's. Empty means\n\
+                 no other machine may reach this one's Settings or its /api/v1.",
+            )
+            .string("site_token", &self.bench.site_token);
 
         w.finish()
     }
@@ -1679,6 +1692,9 @@ impl Config {
         if let Some(on) = boolean(&doc, "bench", "logging")? {
             config.bench.logging = on;
         }
+        if let Some(token) = string(&doc, "bench", "site_token")? {
+            config.bench.site_token = token.trim().to_string();
+        }
 
         let known = KNOWN_KEYS;
         let warnings = doc
@@ -1725,6 +1741,7 @@ const KNOWN_KEYS: &[&str] = &[
     "bench.port",
     "bench.results",
     "bench.logging",
+    "bench.site_token",
 ];
 
 fn read_range(doc: &Document, table: &str, range: &mut MulticastRange) -> Result<(), ConfigError> {

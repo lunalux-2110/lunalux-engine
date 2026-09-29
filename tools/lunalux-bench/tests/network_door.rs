@@ -1,0 +1,275 @@
+//! N-12, end to end on loopback: the door lets in exactly the site token,
+//! and one engine's page drives another engine — and that engine's wall —
+//! through itself.
+//!
+//! The door normally listens on the NMOS link's address; here it listens
+//! on `127.0.0.1` on a port of its own, which exercises the same listener
+//! and the same checks. Nothing is discovered: each engine's list of the
+//! others is set by hand (`Machines::fixed`).
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use lunalux_bench::app::App;
+use lunalux_bench::network::{LocalApp, Machine, Machines};
+use lunalux_config::Config;
+
+mod support;
+use support::{free_port, serve_for_test};
+
+const TOKEN: &str = "studio-b-7f3a";
+
+struct Answer {
+    status: u16,
+    headers: String,
+    body: Value,
+}
+
+fn call(base: &str, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Answer {
+    let address = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).expect("it is listening");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    let body = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Content-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        request.push_str(&format!("X-LunaLux-Token: {token}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).expect("the request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("an answer");
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("a status line");
+    Answer {
+        status,
+        headers: head.to_string(),
+        body: serde_json::from_str(body).unwrap_or(Value::Null),
+    }
+}
+
+fn engine(name: &str, token: &str) -> Arc<App> {
+    let dir =
+        std::env::temp_dir().join(format!("lunalux-bench-door-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let mut config = Config::default();
+    config.bench.results = dir.join("results");
+    config.bench.site_token = token.to_string();
+    App::new(config, dir.join("config.toml"))
+}
+
+/// Opens `app`'s door on a loopback port of its own.
+fn open_door(app: &Arc<App>) -> String {
+    for _ in 0..5 {
+        let port = free_port();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        if lunalux_bench::server::open_network_door(Arc::clone(app), addr).is_ok() {
+            return format!("http://127.0.0.1:{port}");
+        }
+    }
+    panic!("the door could not bind");
+}
+
+#[test]
+fn the_door_lets_in_the_site_token_and_nothing_else() {
+    let app = engine("token", TOKEN);
+    let door = open_door(&app);
+
+    let none = call(&door, "GET", "/api/v1/engine", None, None);
+    assert_eq!(none.status, 401, "{}", none.body);
+    let wrong = call(&door, "GET", "/api/v1/engine", Some("studio-b-0000"), None);
+    assert_eq!(wrong.status, 401);
+    assert!(
+        wrong.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("different site token"),
+        "{}",
+        wrong.body
+    );
+
+    let right = call(&door, "GET", "/api/v1/engine", Some(TOKEN), None);
+    assert_eq!(right.status, 200, "{}", right.body);
+    assert_eq!(right.body["version"], lunalux_bench::VERSION);
+    assert!(right.body["node_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(right.body["senders"].is_array());
+
+    // The node service stays this machine's own, and an engine is never a
+    // hop to a third.
+    let service = call(&door, "GET", "/node-service/v1/ptp", Some(TOKEN), None);
+    assert_eq!(service.status, 403);
+    let hop = call(&door, "GET", "/machines/anything/", Some(TOKEN), None);
+    assert_eq!(hop.status, 403);
+    // …but its PTP document is readable through the automation API.
+    let ptp = call(&door, "GET", "/api/v1/ptp", Some(TOKEN), None);
+    assert_eq!(ptp.status, 200, "{}", ptp.body);
+    assert!(ptp.body.get("enabled").is_some(), "{}", ptp.body);
+}
+
+#[test]
+fn a_machine_with_no_site_token_says_so_through_its_door() {
+    let app = engine("none", "");
+    let door = open_door(&app);
+    let answer = call(&door, "GET", "/api/v1/engine", Some(TOKEN), None);
+    assert_eq!(answer.status, 403);
+    assert!(
+        answer.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no site token set"),
+        "{}",
+        answer.body
+    );
+    // Loopback needs none.
+    let page = serve_for_test(&app);
+    assert_eq!(call(&page, "GET", "/api/v1/engine", None, None).status, 200);
+}
+
+/// R-46 and N-12 together: the capture setup raises macOS's password
+/// dialog on the machine that runs it, so another machine may not ask for
+/// it, even with the site token. Nothing is run and no dialog is raised.
+#[test]
+fn the_door_refuses_a_capture_setup_asked_for_from_another_machine() {
+    let app = engine("capture", TOKEN);
+    let door = open_door(&app);
+    let answer = call(&door, "POST", "/api/capture/setup", Some(TOKEN), None);
+    assert_eq!(answer.status, 403, "{}", answer.body);
+    assert!(
+        answer.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("that machine's own screen"),
+        "{}",
+        answer.body
+    );
+}
+
+/// Every request a fake wall was sent: `"<METHOD> <url>"` and its body.
+type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A fake wall: `GET /api/v1/wall` says its name, a `PATCH` is recorded
+/// and answered with what the wall now is — MV-10's shape.
+fn fake_wall() -> (u16, Seen) {
+    let port = free_port();
+    let server = tiny_http::Server::http(("127.0.0.1", port)).expect("the fake wall binds");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            record.lock().unwrap().push((
+                format!("{} {}", request.method(), request.url()),
+                body.clone(),
+            ));
+            let layout = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|b| b["layout"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "2x2".into());
+            let reply = json!({ "wall": { "name": "Studio wall", "layout": layout } });
+            let _ = request.respond(tiny_http::Response::from_string(reply.to_string()));
+        }
+    });
+    (port, seen)
+}
+
+/// The acceptance line, on loopback: from one engine's page, read another
+/// engine and change its wall's layout. The browser talks only to its own
+/// engine; that engine forwards with the site token; the far engine
+/// forwards to its wall on loopback.
+#[test]
+fn one_engines_page_drives_another_engine_and_its_wall_through_itself() {
+    let (wall_port, seen) = fake_wall();
+    let far = engine("far", TOKEN);
+    far.set_machines(Machines::fixed(
+        Vec::new(),
+        vec![LocalApp {
+            kind: "wall",
+            name: "Studio wall".into(),
+            port: wall_port,
+        }],
+    ));
+    let far_door = open_door(&far);
+
+    let near = engine("near", TOKEN);
+    near.set_machines(Machines::fixed(
+        vec![Machine {
+            key: "node-far".into(),
+            label: "lab-brat".into(),
+            href: format!("{far_door}/"),
+            nmos_name: Some("lab-brat".into()),
+            found_by: vec!["dns-sd"],
+            is_self: false,
+            engine: None,
+            problem: None,
+            checked_at_unix_ms: 0,
+        }],
+        Vec::new(),
+    ));
+    let page = serve_for_test(&near);
+
+    // Its page is served under a trailing slash, so its relative URLs land
+    // under it too.
+    let bare = call(&page, "GET", "/machines/node-far", None, None);
+    assert_eq!(bare.status, 301);
+    assert!(
+        bare.headers.contains("Location: node-far/"),
+        "{}",
+        bare.headers
+    );
+
+    let engine = call(&page, "GET", "/machines/node-far/api/v1/engine", None, None);
+    assert_eq!(engine.status, 200, "{}", engine.body);
+    assert_eq!(engine.body["apps"][0]["kind"], "wall");
+    assert_eq!(engine.body["apps"][0]["page"], format!("apps/{wall_port}/"));
+
+    let changed = call(
+        &page,
+        "PATCH",
+        &format!("/machines/node-far/apps/{wall_port}/api/v1/wall"),
+        None,
+        Some(r#"{"layout":"3x3"}"#),
+    );
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    assert_eq!(changed.body["wall"]["layout"], "3x3");
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(line, body)| line == "PATCH /api/v1/wall" && body == r#"{"layout":"3x3"}"#),
+        "{seen:?}"
+    );
+
+    // A machine not on the list, and a port no wall is on, are refused.
+    assert_eq!(
+        call(&page, "GET", "/machines/nobody/api/v1/engine", None, None).status,
+        404
+    );
+    assert_eq!(
+        call(&page, "GET", "/machines/node-far/apps/9/", None, None).status,
+        404
+    );
+    // A far engine whose token differs refuses the near one's.
+    far.set_site_token("studio-b-0000").expect("a new token");
+    let refused = call(&page, "GET", "/machines/node-far/api/v1/engine", None, None);
+    assert_eq!(refused.status, 401, "{}", refused.body);
+}

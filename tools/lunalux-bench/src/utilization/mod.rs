@@ -211,6 +211,9 @@ pub struct Context {
     /// How many BPF capture devices this process may open — `None` where
     /// there is no BPF receive path (off Darwin). See the module docs.
     pub bpf_devices_usable: Option<u32>,
+    /// The ceiling on one capture buffer, in bytes (R-44) — `None` where
+    /// there is no BPF receive path.
+    pub bpf_max_buffer_bytes: Option<usize>,
 }
 
 /// Below this many usable BPF devices a busy machine runs out: each
@@ -224,6 +227,10 @@ pub struct NicRate {
     pub link_bps: Option<u64>,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    /// This interval's reading of the interface was missed — it was absent
+    /// from the list, or its counter went backwards — so the rates are the
+    /// last ones measured. The row stays where it was (R-47).
+    pub stale: bool,
 }
 
 impl NicRate {
@@ -298,6 +305,8 @@ pub struct Utilization {
     pub processes: Vec<ProcessRate>,
     /// See [`Context::bpf_devices_usable`].
     pub bpf_devices_usable: Option<u32>,
+    /// See [`Context::bpf_max_buffer_bytes`].
+    pub bpf_max_buffer_bytes: Option<usize>,
 }
 
 impl Utilization {
@@ -382,6 +391,7 @@ impl Utilization {
                 "tx_fraction": n.tx_fraction(),
                 "fraction": n.fraction(),
                 "hot": n.fraction().is_some_and(|f| f > HOT),
+                "stale": n.stale,
             })).collect::<Vec<_>>(),
             "lunalux": {
                 "interface": self.media_interface,
@@ -412,6 +422,8 @@ impl Utilization {
             "receive": {
                 "bpf_devices_usable": self.bpf_devices_usable,
                 "bpf_devices_wanted": BPF_DEVICES_WANTED,
+                // R-44: how far one tap can grow before it drops (N-12).
+                "max_buffer_bytes": self.bpf_max_buffer_bytes,
             },
             "processes": self.processes.iter().map(|p| json!({
                 "pid": p.pid,

@@ -57,6 +57,7 @@ pub mod discovery;
 mod groups;
 pub mod launcher;
 pub mod measure;
+pub mod network;
 pub mod node;
 pub mod pattern_sender;
 pub mod procs;

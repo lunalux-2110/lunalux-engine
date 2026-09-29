@@ -356,6 +356,16 @@ impl NodeDirectory {
             .cloned()
     }
 
+    /// Every node advertised right now, for a caller that needs to talk
+    /// to each — the network view reading their `services` (N-12).
+    pub fn nodes(&self) -> Vec<DiscoveredNode> {
+        self.shared
+            .found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Builds a directory that says exactly `nodes` are out there, with no
     /// browsing thread behind it — for a test that needs to drive a
     /// consumer of this type (`connections.rs`'s routing worker) against a

@@ -1,0 +1,1166 @@
+//! One network of LunaLux engines, one Settings page (N-12, ADR 0033 §3–4).
+//!
+//! The owner, at the bench on 2026-09-26: *"having to jump between all
+//! these lunalux nodes is really inconvenient. Any of these settings pages
+//! should be able to be explored over the lunalux network."* So every
+//! engine's Settings lists every other engine it can find, and opens any of
+//! them through itself.
+//!
+//! # No second protocol
+//!
+//! Each engine already serves its page and its `/api`. This adds three
+//! small things around them and nothing between them:
+//!
+//! - **A door** ([`admit`]). The page's server listens on loopback, as it
+//!   always has, and — when the machine has an NMOS link — on that link's
+//!   address too, at the same port. A request through the door must carry
+//!   the **site token** (`X-LunaLux-Token`, or `Authorization: Bearer`),
+//!   the one secret an operator sets on every machine of a site. No token
+//!   set means no other machine gets in, and it is told so in a sentence.
+//!   The node service stays loopback-only (ADR 0020 §4): the door refuses
+//!   its prefix.
+//! - **A way to be found** ([`settings_service`]). The engine lists its
+//!   door in its IS-04 node's `services` as [`SETTINGS_SERVICE`], so the
+//!   discovery every engine already runs — DNS-SD, and the registry's query
+//!   API when there is one — finds every engine without a new announcement.
+//! - **A proxy** (`/machines/<key>/…` in `server.rs`). The browser only
+//!   ever talks to its own engine on loopback; that engine forwards to the
+//!   other one with the token. The page uses relative URLs, so the same
+//!   page, served under `/machines/<key>/`, is that machine's page and
+//!   drives that machine's API. An engine forwards to its own walls and
+//!   Viewer the same way (`/apps/<port>/…`), which is how another machine
+//!   reaches a wall whose page listens on loopback.
+//!
+//! # What each engine says about itself
+//!
+//! `GET /api/v1/engine` ([`engine_json`]): version, PTP, on-air, its own
+//! node's senders and receivers as its own controller sees them, its walls
+//! and Viewer, and its utilization document. The Machines page is that
+//! document for every engine found, one row each.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use lunalux_nmos_node::NodeService;
+use serde_json::{json, Value};
+
+use crate::app::App;
+use crate::connections::{NodeView, Routing};
+
+/// The `type` an engine's Settings door is listed under in its IS-04
+/// node's `services`.
+pub const SETTINGS_SERVICE: &str = "urn:x-lunalux:service:settings/v1";
+
+/// The header a request through the door carries the site token in.
+/// `Authorization: Bearer <token>` is accepted too, for a script.
+pub const TOKEN_HEADER: &str = "X-LunaLux-Token";
+
+/// How often every engine is asked what it is doing. The page polls the
+/// list at about this cadence; an engine answers from memory.
+const POLL: Duration = Duration::from_secs(3);
+
+/// How often each node's `services` (and the registry's node list) are
+/// read again. A node's services change when it restarts, not by the
+/// second.
+const SERVICES_EVERY: Duration = Duration::from_secs(15);
+
+/// How patient one engine is allowed to be. Same reasoning as discovery's
+/// peek: a machine that has gone away costs a second of a background
+/// thread, never a page request.
+const TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How patient a request forwarded for the page is. Longer: a Save or an
+/// Apply on the far machine can take a few seconds, and the operator is
+/// waiting on that button either way.
+pub const PROXY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Where this machine's walls may be serving their pages (MV-10): saved
+/// walls from 7820 up, walls opened from the command line from 7840.
+const WALL_PORTS: std::ops::RangeInclusive<u16> = 7820..=7859;
+
+/// How patient a look at one of this machine's own app ports is. Loopback:
+/// a closed port refuses at once, a live one answers in microseconds.
+const LOCAL_TIMEOUT: Duration = Duration::from_millis(300);
+
+// ---------------------------------------------------------------- the door
+
+/// This engine's Settings door as its node's `services` lists it —
+/// `None` when `host` is not reachable from the network (loopback), which
+/// is also when no door is opened.
+pub fn settings_service(host: &str, port: u16) -> Option<NodeService> {
+    crate::advertise::is_reachable_from_the_network(host).then(|| NodeService {
+        href: format!("http://{host}:{port}/"),
+        kind: SETTINGS_SERVICE.to_string(),
+    })
+}
+
+/// The token a request presented, from [`TOKEN_HEADER`] or
+/// `Authorization: Bearer`.
+pub fn presented_token<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case(TOKEN_HEADER) {
+            return Some(value.trim().to_string());
+        }
+        if name.eq_ignore_ascii_case("Authorization") {
+            if let Some(token) = value.trim().strip_prefix("Bearer ") {
+                return Some(token.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether a request through the door may come in: `Err((status, why))`
+/// when not. `configured` is this machine's site token (empty: none set).
+pub fn admit(configured: &str, presented: Option<&str>) -> Result<(), (u16, String)> {
+    if configured.is_empty() {
+        return Err((
+            403,
+            "This machine has no site token set, so other machines cannot open its Settings.\n\
+             Set one on its own Settings page, under Machines."
+                .to_string(),
+        ));
+    }
+    match presented {
+        None | Some("") => Err((
+            401,
+            "Other machines need the site token to open this machine's Settings.".to_string(),
+        )),
+        Some(token) if same(token.as_bytes(), configured.as_bytes()) => Ok(()),
+        Some(_) => Err((
+            401,
+            "This machine has a different site token.\n\
+             Set the same one on every machine."
+                .to_string(),
+        )),
+    }
+}
+
+/// Compares two secrets in time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether `token` is one an operator may set: empty (none), or at least
+/// eight printable characters with no spaces — it travels in a header.
+pub fn check_token(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    if token.chars().count() < 8 {
+        return Err("A site token needs at least 8 characters.".to_string());
+    }
+    if !token.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("A site token is letters, digits and punctuation, with no spaces.".to_string());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ HTTP client
+
+/// One answer from another engine or app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn json(&self) -> Option<Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+/// One HTTP/1.1 request, `Connection: close`, read to the end.
+///
+/// Small on purpose, like `lunalux_nmos::TcpTransport`, which cannot carry
+/// a header of the caller's or a binary answer (a snapshot PNG): the
+/// proxy needs both. `target` is the path and query.
+#[allow(clippy::too_many_arguments)]
+pub fn request(
+    host: &str,
+    port: u16,
+    method: &str,
+    target: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Reply, String> {
+    let address = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("{host} does not resolve: {e}"))?
+        .next()
+        .ok_or_else(|| format!("{host} does not resolve"))?;
+    let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            format!("{host}:{port} is not answering")
+        }
+        _ => format!("{host}:{port} refused the connection ({e})"),
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\
+         Content-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        head.push_str(&format!("{TOKEN_HEADER}: {token}\r\n"));
+    }
+    if let Some(content_type) = content_type {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| format!("{host}:{port} stopped listening ({e})"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{host}:{port} did not finish answering ({e})"))?;
+    parse_reply(&raw).ok_or_else(|| format!("{host}:{port} answered in something other than HTTP"))
+}
+
+fn parse_reply(raw: &[u8]) -> Option<Reply> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..split]).ok()?;
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let mut content_type = None;
+    let mut chunked = false;
+    let mut length = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("Content-Type") {
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            chunked = value.eq_ignore_ascii_case("chunked");
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            length = value.parse::<usize>().ok();
+        }
+    }
+    let rest = &raw[split + 4..];
+    let body = if chunked {
+        dechunk(rest)?
+    } else {
+        match length {
+            Some(n) => rest.get(..n)?.to_vec(),
+            None => rest.to_vec(),
+        }
+    };
+    Some(Reply {
+        status,
+        content_type,
+        body,
+    })
+}
+
+fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
+    }
+}
+
+/// `http://host:port/` → `(host, port)`.
+fn host_and_port(href: &str) -> Option<(String, u16)> {
+    let rest = href.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+// -------------------------------------------------- this machine's apps
+
+/// A wall or LunaLux Viewer running on this machine, found at its page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalApp {
+    /// `wall` or `viewer`.
+    pub kind: &'static str,
+    pub name: String,
+    /// Its page and API, on loopback.
+    pub port: u16,
+}
+
+impl LocalApp {
+    fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "name": self.name,
+            "port": self.port,
+            // Relative to this engine's page: through its own door.
+            "page": format!("apps/{}/", self.port),
+        })
+    }
+}
+
+/// Every wall and Viewer answering on this machine's loopback, by asking
+/// each port they may be on for the document it serves (MV-10, V-06).
+fn find_local_apps(viewer_port: u16) -> Vec<LocalApp> {
+    let mut apps = Vec::new();
+    let ask = |port: u16, path: &str| -> Option<Value> {
+        let reply = request(
+            "127.0.0.1",
+            port,
+            "GET",
+            path,
+            None,
+            None,
+            &[],
+            LOCAL_TIMEOUT,
+        )
+        .ok()?;
+        (reply.status == 200).then(|| reply.json()).flatten()
+    };
+    if let Some(viewer) = ask(viewer_port, "/api/v1/viewer") {
+        apps.push(LocalApp {
+            kind: "viewer",
+            name: viewer["name"]
+                .as_str()
+                .unwrap_or("LunaLux Viewer")
+                .to_string(),
+            port: viewer_port,
+        });
+    }
+    for port in WALL_PORTS {
+        if let Some(wall) = ask(port, "/api/v1/wall") {
+            apps.push(LocalApp {
+                kind: "wall",
+                name: wall["wall"]["name"]
+                    .as_str()
+                    .unwrap_or("Multiview")
+                    .to_string(),
+                port,
+            });
+        }
+    }
+    apps
+}
+
+// ------------------------------------------------------ the engine document
+
+/// What this engine says about itself at `GET /api/v1/engine`.
+pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
+    let config = app.config();
+    let on_air = app.on_air();
+    let routing = app.routing();
+    let node = routing.nodes.iter().find(|node| node.is_self);
+    let ptp = app
+        .node_service()
+        .respond("GET", "/node-service/v1/ptp", None);
+    json!({
+        "machine": crate::node::tab_name(&config),
+        "label": app.machine_label(),
+        "version": crate::VERSION,
+        "node_id": own_node_id(app),
+        "ptp": (ptp.status == 200).then_some(ptp.body),
+        "on_air": { "sending": on_air.sending, "receiving": on_air.receiving },
+        "senders": node.map(senders_json).unwrap_or_default(),
+        "receivers": node.map(receivers_json).unwrap_or_default(),
+        "apps": apps.iter().map(LocalApp::to_json).collect::<Vec<_>>(),
+        // What is attached to this engine's node service — OBS, walls,
+        // Viewer — and how many nodes each holds. OBS keeps its own UI
+        // (ADR 0033); this is where it shows on the network.
+        "attached": app.node_service().attachments().iter().map(|a| json!({
+            "app": a.app,
+            "instance": a.instance,
+            "nodes": a.resources.len(),
+        })).collect::<Vec<_>>(),
+        "utilization": app.node_service().utilization(),
+        "site_token_set": !config.bench.site_token.is_empty(),
+    })
+}
+
+/// This machine's NMOS node id, as its own Node API says it — the key
+/// every other engine's list names this one by.
+pub fn own_node_id(app: &App) -> String {
+    let resource = app.node().read("/x-nmos/node/v1.3/self");
+    serde_json::from_str::<Value>(&resource.body)
+        .ok()
+        .and_then(|self_resource| self_resource["id"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn senders_json(node: &NodeView) -> Vec<Value> {
+    node.devices
+        .iter()
+        .flat_map(|device| &device.sources)
+        .map(|source| {
+            json!({
+                "id": source.id,
+                "name": source.name,
+                "essence": source.essence,
+                "destination": source.destination,
+                "sending": source.sending,
+                "media_type": source.media_type,
+            })
+        })
+        .collect()
+}
+
+fn receivers_json(node: &NodeView) -> Vec<Value> {
+    node.devices
+        .iter()
+        .flat_map(|device| &device.destinations)
+        .map(|destination| {
+            json!({
+                "id": destination.id,
+                "name": destination.name,
+                "essence": destination.essence,
+                "receiving": destination.receiving,
+                "listening_to": destination.listening_to,
+                "source": destination.source,
+                "signal": destination.signal,
+                "broken": destination.broken,
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------ the machines
+
+/// One LunaLux engine on the network, as the Machines page shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Machine {
+    /// Its NMOS node id — what `/machines/<key>/` names it by.
+    pub key: String,
+    pub label: String,
+    /// Its door, as its node lists it.
+    pub href: String,
+    /// The name DNS-SD found its node under, when it did — the key the
+    /// Connections list uses for the same node.
+    pub nmos_name: Option<String>,
+    /// `dns-sd`, `registry`, or both.
+    pub found_by: Vec<&'static str>,
+    pub is_self: bool,
+    /// What it said at `/api/v1/engine`, the last time it answered.
+    pub engine: Option<Value>,
+    /// Why it did not answer the last time, in a sentence.
+    pub problem: Option<String>,
+    pub checked_at_unix_ms: u64,
+}
+
+impl Machine {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "key": self.key,
+            "label": self.label,
+            "href": self.href,
+            "nmos_name": self.nmos_name,
+            "found_by": self.found_by,
+            "is_self": self.is_self,
+            "engine": self.engine,
+            "problem": self.problem,
+            "checked_at_unix_ms": self.checked_at_unix_ms,
+        })
+    }
+}
+
+/// A node found listing a Settings door.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    node_id: String,
+    label: String,
+    href: String,
+    nmos_name: Option<String>,
+    found_by: &'static str,
+}
+
+/// The engines in a node resource's `services`, or in a registry's list of
+/// them: `(node id, label, href)` for each that lists a door.
+fn settings_doors(nodes: &[Value]) -> Vec<(String, String, String)> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let href = node["services"]
+                .as_array()?
+                .iter()
+                .find(|service| service["type"] == SETTINGS_SERVICE)?["href"]
+                .as_str()?
+                .to_string();
+            Some((
+                node["id"].as_str()?.to_string(),
+                node["label"].as_str().unwrap_or_default().to_string(),
+                href,
+            ))
+        })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    machines: Mutex<Vec<Machine>>,
+    apps: Mutex<Vec<LocalApp>>,
+    stop: AtomicBool,
+}
+
+/// The live list of engines on this network, kept by a worker.
+#[derive(Debug)]
+pub struct Machines {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Machines {
+    /// Starts looking. Weak so the worker never keeps the App alive.
+    pub fn start(app: Weak<App>) -> Machines {
+        let shared = Arc::new(Shared::default());
+        let thread = {
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("bench-machines".into())
+                .spawn(move || run(&shared, &app))
+                .ok()
+        };
+        Machines { shared, thread }
+    }
+
+    /// A list that is not looked for: exactly `machines` and `apps`, for a
+    /// test (or an embedder) that stands engines up by hand.
+    pub fn fixed(machines: Vec<Machine>, apps: Vec<LocalApp>) -> Machines {
+        let shared = Arc::new(Shared::default());
+        *shared
+            .machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = machines;
+        *shared.apps.lock().unwrap_or_else(PoisonError::into_inner) = apps;
+        Machines {
+            shared,
+            thread: None,
+        }
+    }
+
+    /// Every other engine found, as last asked.
+    pub fn machines(&self) -> Vec<Machine> {
+        self.shared
+            .machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The engine `key` names, for the proxy.
+    pub fn machine(&self, key: &str) -> Option<Machine> {
+        self.machines().into_iter().find(|m| m.key == key)
+    }
+
+    /// This machine's walls and Viewer, as last found.
+    pub fn local_apps(&self) -> Vec<LocalApp> {
+        self.shared
+            .apps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for Machines {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run(shared: &Arc<Shared>, app: &Weak<App>) {
+    // Each candidate's last reading of `services`, by where it came from.
+    let mut doors: HashMap<String, (Instant, Vec<Candidate>)> = HashMap::new();
+    while !shared.stop.load(Ordering::Relaxed) {
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        let viewer_port = crate::viewer_app::page_port(&app.config_path());
+        let apps = find_local_apps(viewer_port);
+        *shared.apps.lock().unwrap_or_else(PoisonError::into_inner) = apps;
+
+        let token = app.config().bench.site_token;
+        let own_id = own_node_id(&app);
+        let candidates = find_candidates(&app, &mut doors);
+        drop(app);
+
+        let machines = ask_each(candidates, &own_id, &token);
+        *shared
+            .machines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = machines;
+
+        let until = Instant::now() + POLL;
+        while Instant::now() < until && !shared.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Every node listing a Settings door: each DNS-SD node's own `services`,
+/// and the registry's node list when this machine is on one. Re-read every
+/// [`SERVICES_EVERY`]; merged by node id.
+fn find_candidates(
+    app: &App,
+    doors: &mut HashMap<String, (Instant, Vec<Candidate>)>,
+) -> Vec<Candidate> {
+    let now = Instant::now();
+    let stale = |doors: &HashMap<String, (Instant, Vec<Candidate>)>, key: &str| {
+        doors
+            .get(key)
+            .is_none_or(|(at, _)| now.duration_since(*at) >= SERVICES_EVERY)
+    };
+    let mut live = Vec::new();
+    for node in app.discovered_nodes() {
+        let key = format!("dns-sd:{}", node.name);
+        live.push(key.clone());
+        if !stale(doors, &key) {
+            continue;
+        }
+        let host = node
+            .address
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| node.host.clone());
+        let version = node
+            .api_versions
+            .iter()
+            .max()
+            .map_or("v1.3".to_string(), |v| v.to_string());
+        let found = request(
+            &host,
+            node.port,
+            "GET",
+            &format!("/x-nmos/node/{version}/self"),
+            None,
+            None,
+            &[],
+            TIMEOUT,
+        )
+        .ok()
+        .and_then(|reply| reply.json())
+        .map(|resource| {
+            settings_doors(&[resource])
+                .into_iter()
+                .map(|(node_id, label, href)| Candidate {
+                    node_id,
+                    label,
+                    href,
+                    nmos_name: Some(node.name.clone()),
+                    found_by: "dns-sd",
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+        doors.insert(key, (now, found));
+    }
+    if let Some(registry) = app.registration_status().active {
+        let key = format!("registry:{}", registry.endpoint());
+        live.push(key.clone());
+        if stale(doors, &key) {
+            let found = request(
+                &registry.host,
+                registry.port,
+                "GET",
+                "/x-nmos/query/v1.3/nodes?paging.limit=1000",
+                None,
+                None,
+                &[],
+                TIMEOUT,
+            )
+            .ok()
+            .and_then(|reply| reply.json())
+            .and_then(|list| list.as_array().cloned())
+            .map(|nodes| {
+                settings_doors(&nodes)
+                    .into_iter()
+                    .map(|(node_id, label, href)| Candidate {
+                        node_id,
+                        label,
+                        href,
+                        nmos_name: None,
+                        found_by: "registry",
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+            doors.insert(key, (now, found));
+        }
+    }
+    doors.retain(|key, _| live.contains(key));
+    let mut all: Vec<Candidate> = doors.values().flat_map(|(_, c)| c.clone()).collect();
+    all.sort_by(|a, b| a.node_id.cmp(&b.node_id).then(a.found_by.cmp(b.found_by)));
+    all
+}
+
+/// Asks every engine (but this one) for its `/api/v1/engine`, in parallel,
+/// and folds the answers into the list.
+fn ask_each(candidates: Vec<Candidate>, own_id: &str, token: &str) -> Vec<Machine> {
+    let mut machines: Vec<Machine> = Vec::new();
+    for candidate in candidates {
+        if let Some(machine) = machines.iter_mut().find(|m| m.key == candidate.node_id) {
+            if !machine.found_by.contains(&candidate.found_by) {
+                machine.found_by.push(candidate.found_by);
+            }
+            if machine.nmos_name.is_none() {
+                machine.nmos_name = candidate.nmos_name;
+            }
+            continue;
+        }
+        machines.push(Machine {
+            is_self: candidate.node_id == own_id,
+            key: candidate.node_id,
+            label: candidate.label,
+            href: candidate.href,
+            nmos_name: candidate.nmos_name,
+            found_by: vec![candidate.found_by],
+            engine: None,
+            problem: None,
+            checked_at_unix_ms: 0,
+        });
+    }
+    std::thread::scope(|scope| {
+        for machine in machines.iter_mut().filter(|m| !m.is_self) {
+            scope.spawn(move || ask(machine, token));
+        }
+    });
+    machines.sort_by(|a, b| b.is_self.cmp(&a.is_self).then(a.label.cmp(&b.label)));
+    machines
+}
+
+fn ask(machine: &mut Machine, token: &str) {
+    machine.checked_at_unix_ms = crate::clock::unix_ms();
+    if token.is_empty() {
+        machine.problem = Some(
+            "Set the site token on this machine to open the others.\n\
+             Use the same token on every machine."
+                .to_string(),
+        );
+        return;
+    }
+    let Some((host, port)) = host_and_port(&machine.href) else {
+        machine.problem = Some(format!(
+            "It lists its Settings as {}, which is not an address.",
+            machine.href
+        ));
+        return;
+    };
+    match request(
+        &host,
+        port,
+        "GET",
+        "/api/v1/engine",
+        Some(token),
+        None,
+        &[],
+        TIMEOUT,
+    ) {
+        Ok(reply) if reply.status == 200 => match reply.json() {
+            Some(engine) => {
+                if let Some(label) = engine["label"].as_str() {
+                    machine.label = label.to_string();
+                }
+                machine.engine = Some(engine);
+                machine.problem = None;
+            }
+            None => machine.problem = Some("It answered with something unreadable.".to_string()),
+        },
+        Ok(reply) => {
+            machine.problem = Some(
+                reply
+                    .json()
+                    .and_then(|v| v["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| format!("It answered {}.", reply.status)),
+            );
+        }
+        Err(why) => machine.problem = Some(format!("Not answering: {why}.")),
+    }
+}
+
+// ------------------------------------------------------------ groups in use
+
+/// Every multicast destination a sender on this network advertises, by
+/// node — LunaLux's own and every other device's (IS-04) — with the ones
+/// two senders share marked (N-12, UI-05). `machines` says which nodes are
+/// LunaLux engines; a node whose device is called "LunaLux" is one too (an
+/// engine older than N-12 lists no Settings door).
+///
+/// **Shared** means two senders on one group and port that are, or may be,
+/// sending at once — the broken stream. Every engine declares its idle
+/// pattern rows on the same default range, so counting a sender that says
+/// it is off would mark every such group on a bench of three Macs.
+pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
+    struct Row {
+        group: String,
+        node: String,
+        sender: String,
+        essence: String,
+        sending: Option<bool>,
+        lunalux: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for node in &routing.nodes {
+        let lunalux = node.is_self
+            || machines
+                .iter()
+                .any(|m| m.nmos_name.as_deref() == Some(node.key.as_str()))
+            || node.devices.iter().any(|d| d.name == "LunaLux");
+        for source in node.devices.iter().flat_map(|d| &d.sources) {
+            let Some(group) = &source.destination else {
+                continue;
+            };
+            rows.push(Row {
+                group: group.clone(),
+                node: node.label.clone(),
+                sender: source.name.clone(),
+                essence: source.essence.clone(),
+                sending: source.sending,
+                lunalux,
+            });
+        }
+    }
+    // An engine found only on the registry is not in the Connections list;
+    // its own word for its senders is.
+    for machine in machines.iter().filter(|m| {
+        !m.is_self
+            && m.nmos_name
+                .as_deref()
+                .is_none_or(|name| !routing.nodes.iter().any(|n| n.key == name))
+    }) {
+        let Some(senders) = machine
+            .engine
+            .as_ref()
+            .and_then(|e| e["senders"].as_array())
+        else {
+            continue;
+        };
+        for sender in senders {
+            let Some(group) = sender["destination"].as_str() else {
+                continue;
+            };
+            rows.push(Row {
+                group: group.to_string(),
+                node: machine.label.clone(),
+                sender: sender["name"].as_str().unwrap_or_default().to_string(),
+                essence: sender["essence"].as_str().unwrap_or_default().to_string(),
+                sending: sender["sending"].as_bool(),
+                lunalux: true,
+            });
+        }
+    }
+    rows.sort_by(|a, b| {
+        group_order(&a.group)
+            .cmp(&group_order(&b.group))
+            .then(a.node.cmp(&b.node))
+            .then(a.sender.cmp(&b.sender))
+    });
+    rows.iter()
+        .map(|row| {
+            let live = |r: &Row| r.sending != Some(false);
+            let shared = live(row)
+                && rows
+                    .iter()
+                    .filter(|other| other.group == row.group && live(other))
+                    .count()
+                    > 1;
+            json!({
+                "group": row.group,
+                "node": row.node,
+                "sender": row.sender,
+                "essence": row.essence,
+                "sending": row.sending,
+                "lunalux": row.lunalux,
+                "shared": shared,
+            })
+        })
+        .collect()
+}
+
+/// Sorts `239.21.10.2:5004` numerically, not as text.
+fn group_order(group: &str) -> (u32, u16) {
+    let (ip, port) = group.rsplit_once(':').unwrap_or((group, "0"));
+    let ip: std::net::Ipv4Addr = ip.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+    (u32::from(ip), port.parse().unwrap_or(0))
+}
+
+/// The groups other senders on the network already use — what a pattern
+/// row checks a typed group against, beside this node's own (UI-05).
+/// `(group:port, "<sender> on <node>")`, this machine's own node left out,
+/// and a sender that says it is off left out too: it is not on the wire,
+/// and another engine's idle rows sit on the same default range.
+pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
+    routing
+        .nodes
+        .iter()
+        .filter(|node| !node.is_self)
+        .flat_map(|node| {
+            node.devices
+                .iter()
+                .flat_map(|d| &d.sources)
+                .filter(|source| source.sending != Some(false))
+                .filter_map(move |source| {
+                    Some((
+                        source.destination.clone()?,
+                        format!("{} on {}", source.name, node.label),
+                    ))
+                })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::{DeviceView, SourceView};
+
+    #[test]
+    fn the_door_needs_a_token_set_here_and_the_same_one_presented() {
+        let (status, why) = admit("", Some("anything")).unwrap_err();
+        assert_eq!(status, 403);
+        assert!(why.contains("no site token set"), "{why}");
+
+        assert_eq!(admit("studio-b-7f3a", None).unwrap_err().0, 401);
+        let (status, why) = admit("studio-b-7f3a", Some("studio-b-0000")).unwrap_err();
+        assert_eq!(status, 401);
+        assert!(why.contains("different site token"), "{why}");
+        assert_eq!(admit("studio-b-7f3a", Some("studio-b-7f3a")), Ok(()));
+        assert_eq!(
+            admit("studio-b-7f3a", Some("studio-b-7f3")).unwrap_err().0,
+            401
+        );
+    }
+
+    #[test]
+    fn the_token_is_read_from_its_header_or_a_bearer_authorization() {
+        assert_eq!(
+            presented_token([("x-lunalux-token", " abc12345 ")]),
+            Some("abc12345".into())
+        );
+        assert_eq!(
+            presented_token([("Authorization", "Bearer abc12345")]),
+            Some("abc12345".into())
+        );
+        assert_eq!(presented_token([("Authorization", "Basic xyz")]), None);
+        assert_eq!(presented_token([("Host", "x")]), None);
+    }
+
+    #[test]
+    fn a_token_is_eight_printable_characters_or_none() {
+        assert!(check_token("").is_ok());
+        assert!(check_token("short").is_err());
+        assert!(check_token("has a space").is_err());
+        assert!(check_token("studio-b-7f3a").is_ok());
+    }
+
+    #[test]
+    fn only_a_machine_reachable_from_the_network_lists_a_door() {
+        assert_eq!(settings_service("127.0.0.1", 7810), None);
+        let service = settings_service("10.0.0.99", 7810).expect("a door");
+        assert_eq!(service.href, "http://10.0.0.99:7810/");
+        assert_eq!(service.kind, SETTINGS_SERVICE);
+    }
+
+    #[test]
+    fn engines_are_the_nodes_that_list_a_settings_door() {
+        let nodes = vec![
+            json!({"id": "n1", "label": "lab-brat", "services": [
+                {"type": "urn:x-nmos:service:other", "href": "http://x/"},
+                {"type": SETTINGS_SERVICE, "href": "http://10.0.0.99:7810/"}]}),
+            json!({"id": "n2", "label": "BMD converter", "services": []}),
+            json!({"id": "n3", "label": "no services"}),
+        ];
+        assert_eq!(
+            settings_doors(&nodes),
+            vec![(
+                "n1".to_string(),
+                "lab-brat".to_string(),
+                "http://10.0.0.99:7810/".to_string()
+            )]
+        );
+        assert_eq!(
+            host_and_port("http://10.0.0.99:7810/"),
+            Some(("10.0.0.99".into(), 7810))
+        );
+    }
+
+    #[test]
+    fn a_reply_is_read_by_length_or_in_chunks() {
+        let plain =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let reply = parse_reply(plain).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type.as_deref(), Some("application/json"));
+        assert_eq!(reply.body, b"{}");
+
+        let chunked =
+            b"HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nnot\r\n6\r\n found\r\n0\r\n\r\n";
+        let reply = parse_reply(chunked).unwrap();
+        assert_eq!(reply.status, 404);
+        assert_eq!(reply.body, b"not found");
+    }
+
+    fn source(name: &str, destination: Option<&str>) -> SourceView {
+        SourceView {
+            id: name.into(),
+            name: name.into(),
+            also_called: None,
+            essence: "video".into(),
+            format: None,
+            destination: destination.map(str::to_string),
+            note: None,
+            media_type: None,
+            sending: Some(true),
+        }
+    }
+
+    fn node(key: &str, label: &str, is_self: bool, sources: Vec<SourceView>) -> NodeView {
+        NodeView {
+            key: key.into(),
+            label: label.into(),
+            endpoint: String::new(),
+            is_self,
+            reachable: true,
+            can_be_routed: true,
+            note: None,
+            detail: None,
+            devices: vec![DeviceView {
+                id: "d".into(),
+                name: "d".into(),
+                sources,
+                destinations: Vec::new(),
+            }],
+        }
+    }
+
+    /// The owner: "the lunalux network view must show ALL multicast source
+    /// groups by node, all in one place … to prevent us from patching over
+    /// something important." Converters' IS-04 senders included, LunaLux
+    /// nodes told apart, a group two senders share marked.
+    #[test]
+    fn groups_in_use_lists_every_senders_group_by_node_and_marks_the_shared_ones() {
+        let mut idle = source("Pattern 2", Some("239.21.10.2:5004"));
+        idle.sending = Some(false);
+        // An engine older than N-12 lists no Settings door; its device's
+        // name still says it is LunaLux.
+        let mut older = node(
+            "old-mac",
+            "LunaLux (10.0.0.155)",
+            false,
+            vec![idle.clone(), source("Pattern 3", Some("239.21.10.3:5004"))],
+        );
+        older.devices[0].name = "LunaLux".into();
+        let routing = Routing {
+            nodes: vec![
+                older,
+                node(
+                    "prawnstar",
+                    "prawnstar",
+                    true,
+                    vec![source("Pattern 1", Some("239.21.10.1:5004")), idle],
+                ),
+                node(
+                    "lab-brat",
+                    "lab-brat",
+                    false,
+                    vec![source("Wall out", Some("239.21.99.1:5004"))],
+                ),
+                node(
+                    "bmd",
+                    "BMD Converter",
+                    false,
+                    vec![
+                        source("SDI 1", Some("239.21.10.1:5004")),
+                        source("SDI 2", None),
+                    ],
+                ),
+            ],
+            ..Routing::default()
+        };
+        let machines = vec![Machine {
+            key: "n-lab".into(),
+            label: "lab-brat".into(),
+            href: "http://10.0.0.99:7810/".into(),
+            nmos_name: Some("lab-brat".into()),
+            found_by: vec!["dns-sd"],
+            is_self: false,
+            engine: None,
+            problem: None,
+            checked_at_unix_ms: 0,
+        }];
+        let rows = groups_in_use(&routing, &machines);
+        let summary: Vec<(String, String, bool, bool)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["group"].as_str().unwrap().to_string(),
+                    r["node"].as_str().unwrap().to_string(),
+                    r["lunalux"].as_bool().unwrap(),
+                    r["shared"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "239.21.10.1:5004".into(),
+                    "BMD Converter".into(),
+                    false,
+                    true
+                ),
+                ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
+                // Two idle rows on one default group are not a clash.
+                (
+                    "239.21.10.2:5004".into(),
+                    "LunaLux (10.0.0.155)".into(),
+                    true,
+                    false
+                ),
+                ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
+                (
+                    "239.21.10.3:5004".into(),
+                    "LunaLux (10.0.0.155)".into(),
+                    true,
+                    false
+                ),
+                ("239.21.99.1:5004".into(), "lab-brat".into(), true, false),
+            ]
+        );
+        assert_eq!(
+            foreign_groups(&routing),
+            vec![
+                (
+                    "239.21.10.3:5004".to_string(),
+                    "Pattern 3 on LunaLux (10.0.0.155)".to_string()
+                ),
+                (
+                    "239.21.99.1:5004".to_string(),
+                    "Wall out on lab-brat".to_string()
+                ),
+                (
+                    "239.21.10.1:5004".to_string(),
+                    "SDI 1 on BMD Converter".to_string()
+                ),
+            ],
+            "this machine's own, and an idle row, are not another sender's group in use"
+        );
+    }
+}

@@ -144,6 +144,21 @@ pub struct NodeConfig {
     pub interfaces: Vec<NodeInterface>,
     pub device_label: String,
     pub device_description: String,
+    /// What else this machine serves, in the node resource's `services`
+    /// (IS-04: `href` and a `type` URN). LunaLux lists its engine's
+    /// Settings page here (N-12, ADR 0033 §3), so another machine's
+    /// Settings finds every engine on the network with the discovery it
+    /// already does. Empty is the default and was the only answer before.
+    pub services: Vec<NodeService>,
+}
+
+/// One entry in a node's `services`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeService {
+    pub href: String,
+    /// A URN naming what the service is, e.g.
+    /// `urn:x-lunalux:service:settings/v1`.
+    pub kind: String,
 }
 
 impl Default for NodeConfig {
@@ -156,6 +171,7 @@ impl Default for NodeConfig {
             interfaces: Vec::new(),
             device_label: "LunaLux".to_string(),
             device_description: "LunaLux senders and receivers on this machine".to_string(),
+            services: Vec::new(),
         }
     }
 }
@@ -730,8 +746,18 @@ impl NodeResource {
                 }],
             }),
         );
-        // No IS-09 system service, no registry, nothing else running here.
-        object.insert("services".into(), json!([]));
+        // No IS-09 system service and no registry. What the host lists —
+        // LunaLux's Settings page (N-12) — and nothing else.
+        object.insert(
+            "services".into(),
+            Value::Array(
+                self.config
+                    .services
+                    .iter()
+                    .map(|service| json!({ "href": service.href, "type": service.kind }))
+                    .collect(),
+            ),
+        );
         object.insert(
             "clocks".into(),
             json!([{ "name": CLOCK_NAME, "ref_type": "internal" }]),

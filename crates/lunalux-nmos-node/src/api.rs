@@ -433,6 +433,33 @@ mod tests {
         assert_eq!(self_resource["interfaces"][0]["name"], "en7");
     }
 
+    /// N-12: the host's services are listed as IS-04 spells them; none is
+    /// an empty array, which is what every node said before.
+    #[test]
+    fn the_self_resource_lists_the_hosts_services() {
+        let registry = node();
+        let self_resource = get_json(&registry, "/x-nmos/node/v1.3/self");
+        assert_eq!(self_resource["services"], json!([]));
+
+        let listed = NodeRegistry::new(
+            NodeConfig {
+                host: "10.0.0.5".into(),
+                port: 7811,
+                services: vec![crate::NodeService {
+                    href: "http://10.0.0.5:7810/".into(),
+                    kind: "urn:x-lunalux:service:settings/v1".into(),
+                }],
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        );
+        let self_resource = get_json(&listed, "/x-nmos/node/v1.3/self");
+        assert_eq!(
+            self_resource["services"],
+            json!([{"href": "http://10.0.0.5:7810/", "type": "urn:x-lunalux:service:settings/v1"}])
+        );
+    }
+
     #[test]
     fn each_resource_can_be_fetched_by_the_id_its_collection_gave() {
         let registry = node();

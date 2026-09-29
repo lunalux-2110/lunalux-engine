@@ -106,7 +106,7 @@ const dirty = new Set();
 
 async function load() {
   try {
-    const r = await fetch("/api/v1/viewer", { cache: "no-store" });
+    const r = await fetch("api/v1/viewer", { cache: "no-store" });
     viewer = await r.json();
     render();
   } catch (e) {
@@ -221,7 +221,7 @@ function render() {
   list.innerHTML = windows.map(windowCard).join("");
 }
 
-function win(id) { return `/api/v1/viewer/windows/${encodeURIComponent(id)}`; }
+function win(id) { return `api/v1/viewer/windows/${encodeURIComponent(id)}`; }
 
 $("windows").addEventListener("input", (e) => {
   const key = e.target.dataset.dirty;
@@ -263,7 +263,7 @@ $("windows").addEventListener("change", async (e) => {
   if (["labels", "stats", "fullscreen", "open_on_route"].includes(act)) {
     await send("PATCH", win(id), { [act]: e.target.checked }, problem);
   } else if (act === "sound") {
-    await send("PATCH", "/api/v1/viewer", { sound: id }, problem);
+    await send("PATCH", "api/v1/viewer", { sound: id }, problem);
   } else if (act === "pair") {
     await send("PATCH", win(id), { pair: Number(e.target.value) }, problem);
   }
@@ -278,12 +278,12 @@ $("windows").addEventListener("keydown", (e) => {
 async function makeWindow() {
   const name = $("new-name").value.trim();
   if (!name) { $("new-problem").textContent = "A new window needs a name."; $("new-name").focus(); return; }
-  if (await send("POST", "/api/v1/viewer/windows", { name }, "new-problem")) $("new-name").value = "";
+  if (await send("POST", "api/v1/viewer/windows", { name }, "new-problem")) $("new-name").value = "";
 }
 $("new").addEventListener("click", makeWindow);
 $("new-name").addEventListener("keydown", (e) => { if (e.key === "Enter") makeWindow(); });
 $("open_at_login").addEventListener("change", (e) =>
-  send("PATCH", "/api/v1/viewer", { open_at_login: e.target.checked }, "viewer-problem"));
+  send("PATCH", "api/v1/viewer", { open_at_login: e.target.checked }, "viewer-problem"));
 
 load();
 setInterval(load, 2000);

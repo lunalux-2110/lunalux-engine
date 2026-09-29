@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    delta, process_times, Amount, Context, Counters, Direction, NicRate, Probe, ProcessRate,
-    ProcessTime, SessionRate, SessionTraffic, Utilization, OTHER_PROCESSES,
+    delta, process_times, Amount, Context, Counters, Direction, NicCounters, NicRate, Probe,
+    ProcessRate, ProcessTime, SessionRate, SessionTraffic, Utilization, OTHER_PROCESSES,
 };
 use crate::app::App;
 use crate::watch::WatchSource;
@@ -24,6 +24,10 @@ pub struct Sampler {
     previous: Option<(Instant, Counters)>,
     /// Each measured session's byte count at the previous reading.
     session_bytes: HashMap<String, u64>,
+    /// Each interface's last good reading, and when (R-47).
+    nic_baseline: HashMap<String, (Instant, NicCounters)>,
+    /// Each interface's last row, kept for a reading that misses it.
+    nic_rows: HashMap<String, NicRate>,
 }
 
 impl Sampler {
@@ -42,6 +46,8 @@ impl Sampler {
         context: &Context,
     ) -> Option<Utilization> {
         let session_rates = self.sessions(at, sessions);
+        // Before the first-reading return: every reading is a baseline.
+        let nics = self.nics(at, &counters.nics, context);
         let (before_at, before) = self.previous.replace((at, counters))?;
         let (_, now) = self.previous.as_ref()?;
         let seconds = at.checked_duration_since(before_at)?.as_secs_f64();
@@ -75,32 +81,6 @@ impl Sampler {
                 / f64::from(cores)
         });
 
-        let mut nics: Vec<NicRate> = now
-            .nics
-            .iter()
-            .filter_map(|nic| {
-                let was = before.nics.iter().find(|b| b.name == nic.name)?;
-                Some(NicRate {
-                    name: nic.name.clone(),
-                    link_bps: nic.link_bps,
-                    rx_bps: delta(nic.rx_bytes, was.rx_bytes)? as f64 * 8.0 / seconds,
-                    tx_bps: delta(nic.tx_bytes, was.tx_bytes)? as f64 * 8.0 / seconds,
-                })
-            })
-            .collect();
-        // The media interface first, then the node's, then the rest by
-        // name: the row an operator is asking about is the top one.
-        let rank = |name: &str| {
-            if context.media_interface.as_deref() == Some(name) {
-                0
-            } else if context.node_interface.as_deref() == Some(name) {
-                1
-            } else {
-                2
-            }
-        };
-        nics.sort_by(|a, b| (rank(&a.name), &a.name).cmp(&(rank(&b.name), &b.name)));
-
         Some(Utilization {
             host: context.host.clone(),
             at_unix_ms,
@@ -116,7 +96,72 @@ impl Sampler {
             sessions: session_rates,
             processes,
             bpf_devices_usable: context.bpf_devices_usable,
+            bpf_max_buffer_bytes: context.bpf_max_buffer_bytes,
         })
+    }
+
+    /// Every interface this sampler has ever measured, in a fixed order.
+    ///
+    /// R-47: on lab-brat the media NIC's row vanished in a quarter of the
+    /// samples of every run, and en1 moved to the top at 0 Gb/s. A NIC was
+    /// dropped whenever one reading missed it or its counter read lower
+    /// than before, and on macOS a 10 GbE port with no answer to
+    /// `SIOCGIFXMEDIA` and no IPv4 address at that instant is missing from
+    /// the list. So a rate is taken against the interface's *own* last
+    /// good reading, however long ago, and a missed reading keeps the last
+    /// row, marked stale. A row is added once, when it first has a rate,
+    /// and never removed.
+    fn nics(&mut self, at: Instant, now: &[NicCounters], context: &Context) -> Vec<NicRate> {
+        for nic in now {
+            let last = self
+                .nic_baseline
+                .insert(nic.name.clone(), (at, nic.clone()));
+            let kept = self.nic_rows.get(&nic.name);
+            let row = last.and_then(|(then, was)| {
+                let seconds = at.checked_duration_since(then)?.as_secs_f64();
+                (seconds > 0.0).then_some(())?;
+                Some(NicRate {
+                    name: nic.name.clone(),
+                    // A reading that could not say the link speed keeps
+                    // the one the interface last had.
+                    link_bps: nic.link_bps.or(kept.and_then(|k| k.link_bps)),
+                    rx_bps: delta(nic.rx_bytes, was.rx_bytes)? as f64 * 8.0 / seconds,
+                    tx_bps: delta(nic.tx_bytes, was.tx_bytes)? as f64 * 8.0 / seconds,
+                    stale: false,
+                })
+            });
+            match row {
+                Some(row) => {
+                    self.nic_rows.insert(nic.name.clone(), row);
+                }
+                // A counter that went backwards starts a new count from
+                // here; the row keeps what it last said.
+                None => {
+                    if let Some(kept) = self.nic_rows.get_mut(&nic.name) {
+                        kept.stale = true;
+                    }
+                }
+            }
+        }
+        for (name, row) in self.nic_rows.iter_mut() {
+            if !now.iter().any(|nic| &nic.name == name) {
+                row.stale = true;
+            }
+        }
+        let mut nics: Vec<NicRate> = self.nic_rows.values().cloned().collect();
+        // The media interface first, then the node's, then the rest by
+        // name: the row an operator is asking about is the top one.
+        let rank = |name: &str| {
+            if context.media_interface.as_deref() == Some(name) {
+                0
+            } else if context.node_interface.as_deref() == Some(name) {
+                1
+            } else {
+                2
+            }
+        };
+        nics.sort_by(|a, b| (rank(&a.name), &a.name).cmp(&(rank(&b.name), &b.name)));
+        nics
     }
 
     fn sessions(&mut self, at: Instant, sessions: &[SessionTraffic]) -> Vec<SessionRate> {
@@ -293,6 +338,7 @@ pub fn spawn(app: Arc<App>) {
                     media_interface: config.interface(None),
                     node_interface: config.node_interface(),
                     bpf_devices_usable: lunalux_net::bpf_devices_usable(),
+                    bpf_max_buffer_bytes: lunalux_net::bpf_max_buffer_bytes(),
                 };
                 let counters = probe.read();
                 let traffic = sessions(&app);
