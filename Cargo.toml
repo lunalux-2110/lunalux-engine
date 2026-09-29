@@ -193,11 +193,20 @@ block2 = "0.6"
 # compile error. MIT OR Apache-2.0; maintained by the objc2 project on the
 # same release train as winit's and wgpu's own bindings.
 objc2-io-surface = { version = "0.3", features = ["IOSurfaceRef"] }
+#
+# MV-19 adds three features, no crate: `MTLBuffer`, `MTLAllocation` and
+# `block2` are what `newBufferWithBytesNoCopy:` needs, so a raw frame is
+# unpacked from the pool buffer it was reassembled into
+# (`lunalux-view/src/host_frames.rs`). block2 is already in the tree
+# (Cargo.lock), through objc2-foundation and wgpu-hal.
 objc2-metal = { version = "0.3", features = [
+    "MTLAllocation",
+    "MTLBuffer",
     "MTLDevice",
     "MTLPixelFormat",
     "MTLResource",
     "MTLTexture",
+    "block2",
     "objc2-io-surface",
 ] }
 # LX-09: Linux's GPU-resident planar frame (`lunalux-surface/src/linux.rs`).

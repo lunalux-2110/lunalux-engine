@@ -828,3 +828,120 @@ fn bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         ],
     })
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use lunalux_stream::{PlanarFrame, PlanarFramePool};
+    use st2110_core::planar::PlanarChroma;
+
+    const W: u32 = 64;
+    const H: u32 = 16;
+
+    /// Luma at pixel (x, y) of the slot's Y plane, as a 10-bit code, read
+    /// through the IOSurface's own CPU mapping.
+    fn luma(frame: &mut PlanarFrame, x: usize, y: usize) -> u16 {
+        let mut code = 0;
+        frame.write_planes(|planes, strides| {
+            let at = y * strides[0] + x * 2;
+            code = u16::from_ne_bytes([planes[0][at], planes[0][at + 1]]) >> 6;
+        });
+        code
+    }
+
+    /// Opaque white over the 8x8 blocks `blocks` of the words texture,
+    /// transparent everywhere else.
+    fn paint(gpu: &crate::gpu::GpuContext, wall: &WallCompositor, blocks: &[(u32, u32)]) {
+        let mut rgba = vec![0u8; (W * H * 4) as usize];
+        for &(bx, by) in blocks {
+            for y in by * 8..by * 8 + 8 {
+                for x in bx * 8..bx * 8 + 8 {
+                    let at = ((y * W + x) * 4) as usize;
+                    rgba[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        gpu.queue.write_texture(
+            wall.overlay_texture().as_image_copy(),
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 4),
+                rows_per_image: Some(H),
+            },
+            wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    fn record(gpu: &crate::gpu::GpuContext, wall: &mut WallCompositor, words: Words) {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        wall.record_timed(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            0,
+            &[],
+            words,
+            &GpuTimer::disabled(),
+        )
+        .expect("composes");
+        gpu.queue.submit([encoder.finish()]);
+        crate::gpu::wait_for_gpu(&gpu.device);
+    }
+
+    /// MV-19's two cuts at the pixels: the words are burnt only in the
+    /// blocks listed for them, and a slot is cleared only when its shape
+    /// (here, the words' version) changes.
+    #[test]
+    fn a_versioned_wall_burns_only_its_blocks_and_clears_only_on_a_new_shape() {
+        let Ok(gpu) = crate::gpu::GpuContext::headless() else {
+            eprintln!("SKIPPED: no GPU adapter");
+            return;
+        };
+        let pool = PlanarFramePool::new(W, H, PlanarChroma::Yuv444, true, 1).expect("a pool");
+        let mut frame = pool.acquire().expect("a slot");
+        let mut wall = WallCompositor::new(&gpu.device, W, H, 1, 1).expect("a compositor");
+        // SAFETY: `frame` outlives `wall` in this test.
+        unsafe {
+            wall.bind_slot(
+                &gpu.device,
+                0,
+                frame.surface_handles().expect("surfaces"),
+                pool.geometry().plane_samples(),
+                pool.geometry().plane_rows(),
+            )
+            .expect("imports");
+        }
+        let (white, black) = (940, 64);
+
+        // Painted in two places, listed in one: only the listed one burns.
+        paint(&gpu, &wall, &[(1, 0), (5, 1)]);
+        wall.set_words(&gpu.queue, 1, &[1]);
+        record(&gpu, &mut wall, Words::Version(1));
+        assert_eq!(luma(&mut frame, 12, 4), white, "the listed block is burnt");
+        assert_eq!(luma(&mut frame, 44, 12), black, "an unlisted block is not");
+
+        // The same shape again, over a texture that is now transparent: no
+        // clear, so what the last frame burnt is still there.
+        paint(&gpu, &wall, &[]);
+        record(&gpu, &mut wall, Words::Version(1));
+        assert_eq!(
+            luma(&mut frame, 12, 4),
+            white,
+            "an unchanged shape is not cleared"
+        );
+
+        // New words: the slot is cleared first, then only they are burnt.
+        paint(&gpu, &wall, &[(5, 1)]);
+        wall.set_words(&gpu.queue, 2, &[5 | 1 << 16]);
+        record(&gpu, &mut wall, Words::Version(2));
+        assert_eq!(luma(&mut frame, 12, 4), black, "the old words were cleared");
+        assert_eq!(luma(&mut frame, 44, 12), white, "the new ones are burnt");
+    }
+}

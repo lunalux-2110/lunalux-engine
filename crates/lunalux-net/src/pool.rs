@@ -27,6 +27,7 @@
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -35,10 +36,27 @@ use crate::error::NetError;
 /// End-of-list marker for the free stack. Also caps pool capacity.
 const SENTINEL: u32 = u32::MAX;
 
+/// The page size a GPU can wrap host memory at: 16 KiB on Apple Silicon,
+/// and a multiple of the 4 KiB pages elsewhere (MV-19).
+pub(crate) const PAGE_BYTES: usize = 16 * 1024;
+
+/// Buffers at least this large — frames, not datagrams — start on a page
+/// boundary and are followed by the rest of their last page (MV-19): a
+/// frame's bytes can then be handed to the GPU where they are
+/// (`newBufferWithBytesNoCopy` wants whole pages) instead of copied. Two
+/// extra pages each, which is nothing beside a frame and would be most of
+/// a datagram's buffer.
+const PAGE_ALIGNED_FROM: usize = 64 * 1024;
+
 struct PoolInner {
     /// The buffers themselves. Exactly one [`PoolBuf`] may reference any
     /// given element at a time; see the module docs.
     buffers: Box<[UnsafeCell<Box<[u8]>>]>,
+    /// Where each buffer's bytes start inside its allocation: 0, or the
+    /// first page boundary for a page-aligned pool.
+    offsets: Box<[usize]>,
+    /// Whether `buffers` start on pages and span whole ones.
+    page_aligned: bool,
     /// Free-stack links: `next[i]` is the index below `i`, or [`SENTINEL`].
     next: Box<[AtomicU32]>,
     /// `tag << 32 | index`. The tag defeats ABA on the CAS.
@@ -140,8 +158,27 @@ impl BufferPool {
             });
         }
 
+        let page_aligned = buffer_bytes >= PAGE_ALIGNED_FROM;
+        let allocation = if page_aligned {
+            buffer_bytes + 2 * PAGE_BYTES
+        } else {
+            buffer_bytes
+        };
         let buffers: Box<[UnsafeCell<Box<[u8]>>]> = (0..capacity)
-            .map(|_| UnsafeCell::new(vec![0u8; buffer_bytes].into_boxed_slice()))
+            .map(|_| UnsafeCell::new(vec![0u8; allocation].into_boxed_slice()))
+            .collect();
+        // Up to a page of lead-in puts the start on a boundary, and a page
+        // of tail covers the rest of the last page.
+        let offsets: Box<[usize]> = buffers
+            .iter()
+            .map(|buf| {
+                if page_aligned {
+                    // SAFETY: nothing else can reach the buffers yet.
+                    unsafe { &*buf.get() }.as_ptr().align_offset(PAGE_BYTES)
+                } else {
+                    0
+                }
+            })
             .collect();
         // Link every buffer into the free stack, 0 on top.
         let next: Box<[AtomicU32]> = (0..capacity)
@@ -157,6 +194,8 @@ impl BufferPool {
         Ok(Self {
             inner: Arc::new(PoolInner {
                 buffers,
+                offsets,
+                page_aligned,
                 next,
                 head: AtomicU64::new(0),
                 in_use: AtomicUsize::new(0),
@@ -249,10 +288,36 @@ impl PoolBuf {
     /// pool recycles, it does not clear), so declare the valid length with
     /// [`PoolBuf::set_len`] and never read past it.
     pub fn fill_mut(&mut self) -> &mut [u8] {
+        let (start, bytes) = (self.offset(), self.inner.buffer_bytes);
         // SAFETY: this `PoolBuf` holds `index`, and the free stack cannot
         // hand it out again until `drop` returns it, so no other reference
         // to this element exists. `&mut self` rules out aliasing here.
-        unsafe { &mut *self.inner.buffers[self.index as usize].get() }
+        let buf = unsafe { &mut *self.inner.buffers[self.index as usize].get() };
+        &mut buf[start..start + bytes]
+    }
+
+    fn offset(&self) -> usize {
+        self.inner.offsets[self.index as usize]
+    }
+
+    /// Where this buffer's bytes start, and how many whole pages hold them
+    /// (MV-19) — for a pool of frame-sized buffers only; `None` for a
+    /// pool of datagrams.
+    ///
+    /// The span starts on a 16 KiB page boundary and is a whole number
+    /// of such pages, all inside this buffer's own allocation: what a GPU can
+    /// map as a buffer of its own and read the frame from where it was
+    /// written. The bytes past [`PoolBuf::capacity`] are slack, never
+    /// written. The pointer is valid while this `PoolBuf` is held.
+    pub fn page_span(&self) -> Option<(NonNull<u8>, usize)> {
+        if !self.inner.page_aligned {
+            return None;
+        }
+        // SAFETY: as `Deref`: shared access to the element this `PoolBuf`
+        // holds.
+        let buf = unsafe { &*self.inner.buffers[self.index as usize].get() };
+        let start = NonNull::new(buf[self.offset()..].as_ptr().cast_mut())?;
+        Some((start, self.inner.buffer_bytes.next_multiple_of(PAGE_BYTES)))
     }
 
     /// Declare how many bytes the writer wrote — the region [`Deref`] then
@@ -273,7 +338,8 @@ impl Deref for PoolBuf {
         // concurrent `&mut` through this same `PoolBuf`, and no other
         // `PoolBuf` can reference this index.
         let buf = unsafe { &*self.inner.buffers[self.index as usize].get() };
-        &buf[..self.len]
+        let start = self.offset();
+        &buf[start..start + self.len]
     }
 }
 
@@ -303,6 +369,32 @@ impl fmt::Debug for PoolBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_sized_pool_hands_out_whole_pages_and_a_datagram_pool_does_not() {
+        let bytes = 1920 / 2 * 5 * 1080;
+        let pool = BufferPool::new(3, bytes).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut buf = pool.acquire().unwrap();
+            buf.set_len(bytes);
+            let (start, span) = buf.page_span().expect("a frame-sized buffer has a span");
+            assert_eq!(start.as_ptr() as usize % PAGE_BYTES, 0, "starts on a page");
+            assert_eq!(span % PAGE_BYTES, 0, "whole pages");
+            assert!(span >= bytes && span < bytes + PAGE_BYTES);
+            assert_eq!(
+                start.as_ptr().cast_const(),
+                buf.as_ptr(),
+                "the span is the bytes"
+            );
+            assert_eq!(buf.fill_mut().len(), bytes, "capacity is unchanged");
+            buf.fill_mut()[bytes - 1] = 7;
+            assert_eq!(buf[bytes - 1], 7);
+            held.push(buf);
+        }
+        let datagrams = BufferPool::new(4, 1500).unwrap();
+        assert!(datagrams.acquire().unwrap().page_span().is_none());
+    }
 
     #[test]
     fn rejects_degenerate_configs() {

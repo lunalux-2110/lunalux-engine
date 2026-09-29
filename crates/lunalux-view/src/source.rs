@@ -1822,7 +1822,14 @@ fn prepare_live(
         "{label} — live {} {}x{}",
         config.bind, config.width, config.height
     );
-    Ok((Prepared::Socket { config }, label, description, audio))
+    Ok((
+        Prepared::Socket {
+            config: held_by_the_window(config),
+        },
+        label,
+        description,
+        audio,
+    ))
 }
 
 fn prepare_synthetic(
@@ -1851,7 +1858,32 @@ fn prepare_synthetic(
     let description =
         format!("synthetic {width}x{height}@{fps} — loopback 127.0.0.1:{port}{drift}");
 
-    Ok((generator, Prepared::Socket { config }, label, description))
+    Ok((
+        generator,
+        Prepared::Socket {
+            config: held_by_the_window(config),
+        },
+        label,
+        description,
+    ))
+}
+
+/// Frames a window's raw receiver needs beyond the session's default
+/// (MV-19): on a Mac the GPU copies a raw frame out of the pool buffer
+/// reassembly wrote it into (`render.rs`), so a shown frame stays out of
+/// the pool until that copy has run — a pass or so, one or two frames on
+/// top of the one being filled, the queue and the one in hand.
+const HELD_BY_THE_WINDOW: usize = 2;
+
+/// A raw receiver's config with its pool deepened for the frames the
+/// window holds.
+fn held_by_the_window(mut config: ReceiverConfig) -> ReceiverConfig {
+    if cfg!(target_os = "macos") {
+        config.frame_pool_frames = config
+            .frame_pool_frames
+            .max(DEFAULT_FRAME_POOL_FRAMES + HELD_BY_THE_WINDOW);
+    }
+    config
 }
 
 fn config_from_sdp(sdp: &SdpInput) -> Result<ReceiverConfig, String> {

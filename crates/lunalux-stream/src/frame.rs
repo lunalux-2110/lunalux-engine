@@ -136,6 +136,22 @@ impl FrameBuf {
         }
     }
 
+    /// Where a host frame's bytes start and how many whole pages hold them
+    /// (MV-19): what a window on a unified-memory Mac maps as a GPU buffer
+    /// and unpacks from where reassembly wrote it, instead of copying the
+    /// frame into a buffer of its own. `None` for a surface frame, and for
+    /// a pool too small to be page-aligned (see `lunalux_net::PoolBuf`).
+    ///
+    /// The pointer is valid while this `FrameBuf` is alive; a reader that
+    /// hands it to the GPU keeps the frame until the GPU is done with it.
+    pub fn page_span(&self) -> Option<(std::ptr::NonNull<u8>, usize)> {
+        match &self.storage {
+            FrameStorage::Host(buf) => buf.page_span(),
+            #[cfg(target_os = "macos")]
+            FrameStorage::Surface(_) => None,
+        }
+    }
+
     /// Bytes this buffer could hold, whatever its current length.
     pub fn capacity(&self) -> usize {
         match &self.storage {
@@ -427,6 +443,17 @@ mod tests {
         drop(a);
         drop(b);
         assert_eq!(pool.available(), 2, "dropping a frame recycles its buffer");
+    }
+
+    #[test]
+    fn a_frame_from_the_pool_says_where_its_pages_are() {
+        let pool = FramePool::for_geometry(&format(), 1920, 1080, 1).unwrap();
+        let buf = pool.acquire().unwrap();
+        let (start, span) = buf.page_span().expect("a frame pool is page-aligned");
+        assert_eq!(start.as_ptr().cast_const(), buf.as_ptr());
+        assert!(span >= buf.len());
+        let tiny = FramePool::for_geometry(&format(), 4, 3, 1).unwrap();
+        assert!(tiny.acquire().unwrap().page_span().is_none());
     }
 
     #[test]

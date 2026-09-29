@@ -508,6 +508,11 @@ struct Tile {
     /// Whether a frame has ever been unpacked into this tile, i.e. whether
     /// its texture holds a picture worth blitting.
     has_picture: bool,
+    /// MV-19: a raw frame's pool buffers, wrapped for the GPU, so the
+    /// frame is copied to the tile on the GPU from where it was received
+    /// rather than by the render thread.
+    #[cfg(target_os = "macos")]
+    host: crate::host_frames::HostBuffers,
 }
 
 impl Tile {
@@ -518,6 +523,8 @@ impl Tile {
             planes: crate::planar_view::TilePlanes::new(),
             bind_group: None,
             has_picture: false,
+            #[cfg(target_os = "macos")]
+            host: crate::host_frames::HostBuffers::new(),
         }
     }
 }
@@ -1405,11 +1412,30 @@ impl WindowState {
         // (~5 MB at 1080p, ~20 MB at 4K), and the rest is the driver work
         // of recording and submitting the unpack pass.
         let started = Instant::now();
+        // MV-19: on a Mac, no memcpy on this thread. The GPU copies the
+        // frame into the tile's source from the pool buffer it was
+        // reassembled into (wrapped once per buffer, `host_frames`), and
+        // the frame goes back to its pool when that copy is done. Not read
+        // in place: measured on prawnstar, the unpack and the compose read
+        // host-wrapped pages at half the speed of the tile's own buffer, so
+        // one blit costs less GPU than reading there on every pass.
+        #[cfg(target_os = "macos")]
+        let received = (raw_in_place() && frame.data.len() == unpacker.frame_bytes())
+            .then(|| frame.data.page_span())
+            .flatten()
+            .filter(|_| (unpacker.frame_bytes() as u64).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT))
+            // SAFETY: the span is the frame's own pool buffer, and the frame
+            // is kept below until the GPU's copy of it has finished.
+            .and_then(|span| unsafe { tile.host.buffer_for(&gpu.device, span, stream.label()) });
+        #[cfg(not(target_os = "macos"))]
+        let received: Option<wgpu::Buffer> = None;
         // Frame damage is a display fact, not an error: holes carry the
         // previous frame's pixels and frame-model.md says to show them.
-        if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
-            lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
-            return;
+        if received.is_none() {
+            if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
+                lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
+                return;
+            }
         }
         let uploaded = Instant::now();
         let mut encoder = gpu
@@ -1417,9 +1443,21 @@ impl WindowState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unpack_ycbcr422_10"),
             });
+        if let Some(received) = &received {
+            encoder.copy_buffer_to_buffer(
+                received,
+                0,
+                unpacker.source_buffer(),
+                0,
+                unpacker.frame_bytes() as u64,
+            );
+        }
         unpacker.dispatch_timed(&mut encoder, timer.compute(Stage::Tiles));
         gpu.queue.submit([encoder.finish()]);
         let dispatched = Instant::now();
+        if received.is_some() {
+            gpu.queue.on_submitted_work_done(move || drop(frame));
+        }
         view.stats
             .record_upload(uploaded - started, dispatched - uploaded);
         tile.has_picture = true;
@@ -1618,6 +1656,28 @@ pub(crate) fn words_blocks_of(
         .collect()
 }
 
+/// Whether raw frames are copied to their tile by the GPU from where they
+/// were received (MV-19) — yes, unless `LUNALUX_RAW_IN_PLACE=off` asks for
+/// the render thread's copy, as `LUNALUX_CODED_CONSUMER=packed` does for
+/// decoded frames.
+#[cfg(target_os = "macos")]
+fn raw_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LUNALUX_RAW_IN_PLACE").map_or(true, |v| v != "off"))
+}
+
+/// The window's GPU work may still be copying received frames out of their
+/// pools (MV-19), and the sessions free those pools: wait for it before
+/// anything is let go of.
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(2)),
+        });
+    }
+}
+
 impl Blit {
     fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1753,6 +1813,31 @@ mod tests {
             "a wall with every tile empty is waiting to be routed to"
         );
         emptied.shutdown();
+    }
+
+    /// MV-19: the words' blocks come from the painted triangles — a plate
+    /// in one corner is the blocks under it and a pixel of anti-aliasing,
+    /// nothing else — and an identical layout is the same words.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_words_blocks_are_the_blocks_their_triangles_cover() {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.add_colored_rect(
+            egui::Rect::from_min_max(egui::pos2(9.0, 9.0), egui::pos2(15.0, 15.0)),
+            egui::Color32::WHITE,
+        );
+        let primitives = vec![egui::ClippedPrimitive {
+            clip_rect: egui::Rect::EVERYTHING,
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }];
+        // 9..15 widened by a pixel is 8..16: exactly block (1, 1) of a
+        // 64x32 raster, whose blocks are 8 across.
+        assert_eq!(
+            super::words_blocks_of(&primitives, (64, 32)),
+            vec![1 | 1 << 16]
+        );
+        assert!(super::same_words(&primitives, &primitives.clone()));
+        assert!(!super::same_words(&primitives, &[]));
     }
 
     #[test]
