@@ -1672,12 +1672,14 @@ pub struct RxThread {
     flows: Vec<Vec<Arc<RxStats>>>,
     /// The threads reading this one's sockets (LX-13): exactly one, or —
     /// with [`RxReaders::PerFlow`] on the socket path — one per flow slot,
-    /// indexed by [`FlowId`]. A retired slot keeps its reader, parked in
-    /// `poll`, for the next flow to take that slot.
+    /// indexed by [`FlowId`], **the headroom's slots included**. Every
+    /// reader starts with the thread, so a join hands its socket to a
+    /// reader that is already parked in `poll` and starts nothing (MV-03:
+    /// a join is an assignment, and allocates nothing on an RX thread). A
+    /// retired slot keeps its reader for the next flow into that slot.
     readers: Vec<StartedThread>,
-    /// What a new slot's reader is started with. `Some` exactly when the
-    /// readers are per flow.
-    per_flow: Option<ReaderSpawn>,
+    /// Whether `readers` is one per slot.
+    per_flow: bool,
     /// Until [`RxThread::shutdown`] or drop. Not "has a reader": a
     /// per-flow wall opened with every tile empty has none yet, and is
     /// running all the same.
@@ -1768,7 +1770,7 @@ impl RxThread {
     }
 
     /// How many threads are reading this one's sockets: one, or one per
-    /// flow slot ever used (see [`RxReaders`]).
+    /// flow slot, the headroom's included (see [`RxReaders`]).
     pub fn reader_count(&self) -> usize {
         self.readers.len()
     }
@@ -1934,40 +1936,22 @@ impl RxThread {
 
         let request = build_join_request(control, slot, vec![lane], socket)?;
 
-        match &self.per_flow {
-            // A slot no flow has had yet, with a reader per flow: the
-            // flow gets a reader of its own, started holding it, and there
-            // is nothing to send. Slots are taken in order, so the new
-            // reader's index is the slot's.
-            Some(spawn) if slot.0 as usize == self.readers.len() => {
-                let JoinRequest {
-                    lanes,
-                    socket: Some(socket),
-                    ..
-                } = request
-                else {
-                    unreachable!("the socket backend's join always carries its socket")
-                };
-                let reader = spawn.start(slot, lanes, socket, InterfaceSource::Machine)?;
-                self.readers.push(reader);
-            }
-            _ => {
-                let reader = reader_of(&self.readers, self.per_flow.is_some(), slot)
-                    .ok_or(NetError::FlowJoinAfterShutdown)?;
-                reader
-                    .to_thread
-                    .try_send(Control::Join(Box::new(request)))
-                    .map_err(|err| match err {
-                        mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
-                        mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
-                    })?;
-                // The thread may be parked in `poll` with nothing
-                // arriving; the waker is what makes a patch land in
-                // milliseconds rather than at the next packet of some
-                // other flow.
-                reader.waker.nudge();
-            }
-        }
+        // With a reader per flow, the slot's own reader: it started with
+        // the thread and is parked in `poll`, whether its slot is new or
+        // retired.
+        let reader =
+            reader_of(&self.readers, self.per_flow, slot).ok_or(NetError::FlowJoinAfterShutdown)?;
+        reader
+            .to_thread
+            .try_send(Control::Join(Box::new(request)))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
+        // The thread may be parked in `poll` with nothing arriving; the
+        // waker is what makes a patch land in milliseconds rather than at
+        // the next packet of some other flow.
+        reader.waker.nudge();
 
         // Bookkeeping only after the send succeeded, so a failed patch
         // leaves no slot half-claimed.
@@ -2021,8 +2005,8 @@ impl RxThread {
             return Ok(());
         }
         remove_from_filter(control, flow);
-        let reader = reader_of(&self.readers, self.per_flow.is_some(), flow)
-            .ok_or(NetError::FlowJoinAfterShutdown)?;
+        let reader =
+            reader_of(&self.readers, self.per_flow, flow).ok_or(NetError::FlowJoinAfterShutdown)?;
         reader
             .to_thread
             .try_send(Control::Leave(flow))
@@ -2200,7 +2184,7 @@ fn spawn_rx_inner(
     let stats = Arc::new(RxStats::default());
     let sink = Sink::shared_lane(producer, Arc::clone(&stats));
 
-    let started = start_rx_thread(backend, pool, timebase, sink, config, watch)?;
+    let started = start_rx_thread(backend, pool, timebase, sink, config, watch, RECV_BURST)?;
 
     Ok(RxReceiver {
         queue: consumer,
@@ -2410,28 +2394,44 @@ fn spawn_rx_fanout_inner(
     // them hold exactly the lanes one shared reader would have.
     let (readers, per_flow) = match backend {
         Backend::Sockets(sockets) if config.reader_per_flow() => {
+            let slots = flow_count + config.flow_headroom;
+            let targets = link_targets(&sockets);
             let spawn = ReaderSpawn {
-                pool,
-                timebase,
-                config: config.clone(),
-                shared: Arc::clone(&shared),
+                pool: &pool,
+                timebase: &timebase,
+                config,
+                shared: &shared,
                 growable,
+                // Every reader watches every interface the thread started
+                // on, as the one shared reader did, so a flow joined into
+                // any slot is rejoined when its interface comes back.
+                targets: &targets,
+                interfaces: &interfaces,
+                // A reader's batch is its share of the pool. A wall's pool
+                // is thousands of buffers a slot and this is RECV_BURST;
+                // a small pool shared by many readers would otherwise be
+                // emptied by one of them mid-batch while another's
+                // datagrams were discarded for want of a buffer.
+                burst: (pool.capacity() / slots.max(1)).clamp(1, RECV_BURST),
             };
             let mut lanes = lanes.into_iter();
-            let mut readers = Vec::with_capacity(flow_count + config.flow_headroom);
+            let mut readers = Vec::with_capacity(slots);
             for (index, (socket, (_, width))) in sockets.into_iter().zip(ranges).enumerate() {
                 let run: Vec<Lane> = lanes.by_ref().take(width as usize).collect();
-                readers.push(spawn.start(FlowId(index as u16), run, socket, interfaces.clone())?);
+                readers.push(spawn.start(FlowId(index as u16), run, Some(socket))?);
             }
-            (readers, Some(spawn))
+            for index in flow_count..slots {
+                readers.push(spawn.start(FlowId(index as u16), Vec::with_capacity(1), None)?);
+            }
+            (readers, true)
         }
         backend => {
             let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared), growable);
             (
                 vec![start_rx_thread(
-                    backend, pool, timebase, sink, config, watch,
+                    backend, pool, timebase, sink, config, watch, RECV_BURST,
                 )?],
-                None,
+                false,
             )
         }
     };
@@ -2607,14 +2607,18 @@ struct StartedThread {
 }
 
 /// What a per-flow reader is started with (LX-13): everything the
-/// [`RxThread`]'s readers share, so a flow joining a new slot gets a
-/// reader configured exactly like the ones that were there at startup.
-struct ReaderSpawn {
-    pool: BufferPool,
-    timebase: Arc<dyn TimeBase>,
-    config: RxConfig,
-    shared: Arc<RxStats>,
+/// [`RxThread`]'s readers share, so every slot's reader is configured
+/// exactly like every other's.
+struct ReaderSpawn<'a> {
+    pool: &'a BufferPool,
+    timebase: &'a Arc<dyn TimeBase>,
+    config: &'a RxConfig,
+    shared: &'a Arc<RxStats>,
     growable: bool,
+    targets: &'a [LinkTarget],
+    interfaces: &'a InterfaceSource,
+    /// Datagrams one read may take: see where this is built.
+    burst: usize,
 }
 
 impl std::fmt::Debug for StartedThread {
@@ -2626,41 +2630,33 @@ impl std::fmt::Debug for StartedThread {
     }
 }
 
-impl std::fmt::Debug for ReaderSpawn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReaderSpawn")
-            .field("growable", &self.growable)
-            .finish()
-    }
-}
-
-impl ReaderSpawn {
-    /// Start the reader for `slot`, already holding its socket and its
-    /// consumers' lanes.
+impl ReaderSpawn<'_> {
+    /// Start the reader for `slot`: holding its socket and its consumers'
+    /// lanes, or — `None`, a slot the headroom reserved — empty, with room
+    /// already made for the one lane and socket a join brings.
     fn start(
         &self,
         slot: FlowId,
         lanes: Vec<Lane>,
-        socket: RxSocket,
-        interfaces: InterfaceSource,
+        socket: Option<RxSocket>,
     ) -> Result<StartedThread, NetError> {
         let width = lanes.len() as u16;
-        let sink = Sink::per_flow(
-            lanes,
-            vec![(0, width)],
-            Arc::clone(&self.shared),
-            self.growable,
-        )
-        .based_at(slot);
-        let sockets = vec![socket];
-        let watch = LinkWatch::new(&link_targets(&sockets), interfaces, Instant::now());
+        let runs = if width == 0 {
+            Vec::with_capacity(1)
+        } else {
+            vec![(0, width)]
+        };
+        let sink =
+            Sink::per_flow(lanes, runs, Arc::clone(self.shared), self.growable).based_at(slot);
+        let watch = LinkWatch::new(self.targets, self.interfaces.clone(), Instant::now());
         start_rx_thread(
-            Backend::Sockets(sockets),
+            Backend::Sockets(socket.into_iter().collect()),
             self.pool.clone(),
-            Arc::clone(&self.timebase),
+            Arc::clone(self.timebase),
             sink,
-            &self.config,
+            self.config,
             watch,
+            self.burst,
         )
     }
 }
@@ -2676,6 +2672,7 @@ fn start_rx_thread(
     sink: Sink,
     config: &RxConfig,
     watch: LinkWatch,
+    burst: usize,
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
@@ -2726,6 +2723,7 @@ fn start_rx_thread(
                     &thread_loop_stats,
                     watch,
                     control_rx,
+                    burst,
                 ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
@@ -3026,6 +3024,7 @@ fn rx_loop(
     loop_stats: &RxLoopStats,
     mut watch: LinkWatch,
     control: mpsc::Receiver<Control>,
+    burst: usize,
 ) {
     // A flow that joins takes a slot in these, so they are sized for the
     // headroom the sink was: a `Vec` that moved while `poller` held
@@ -3116,6 +3115,7 @@ fn rx_loop(
                 &mut batch,
                 &mut bufs,
                 loop_stats,
+                burst,
             );
         }
 
@@ -3353,6 +3353,7 @@ fn drain_socket(
     batch: &mut crate::sys::RecvBatch,
     bufs: &mut Vec<PoolBuf>,
     loop_stats: &RxLoopStats,
+    burst: usize,
 ) {
     let fd = socket.as_raw_fd();
     // Every counter this function moves belongs to the flow whose socket
@@ -3361,9 +3362,10 @@ fn drain_socket(
     // `FlowCounters` and not one `RxStats`.
     let stats = sink.flow(flow);
 
-    // Take what the pool can spare, up to a full burst.
+    // Take what the pool can spare, up to a full burst — this reader's
+    // share of the pool when it shares it with others (LX-13).
     debug_assert!(bufs.is_empty(), "the previous drain left buffers behind");
-    while bufs.len() < RECV_BURST {
+    while bufs.len() < burst {
         let Some(buf) = pool.acquire() else { break };
         bufs.push(buf);
     }

@@ -184,23 +184,29 @@ fn every_flow_arrives_whole_on_its_own_reader() {
     thread.shutdown();
 }
 
-/// A join to a new slot starts a reader; a flow leaving parks its reader;
-/// the next flow into that slot is read by it, and the neighbour never
-/// notices any of it.
+/// Every slot's reader starts with the thread, the headroom's included, so
+/// a join starts nothing: it hands its socket to a reader already parked
+/// in `poll` (MV-03: a join is an assignment). A flow leaving parks its
+/// reader again, the next flow into that slot is read by it, and the
+/// neighbour never notices any of it.
 #[test]
-fn a_new_slot_gets_a_reader_and_a_reused_slot_keeps_its_own() {
+fn every_slot_has_its_reader_and_a_join_starts_none() {
     let ports = [free_port(), free_port(), free_port()];
     let (mut thread, mut flows) = spawn(&ports[..1], RxReaders::PerFlow, 2);
     let first = flows.pop().expect("flow 0");
-    assert_eq!(thread.reader_count(), 1);
+    assert_eq!(
+        thread.reader_count(),
+        3,
+        "one flow and two slots of headroom"
+    );
 
     let blast_a = Blast::start(ports[0]);
-    let mut seen = vec![Vec::new(), Vec::new(), Vec::new()];
+    let mut seen = [Vec::new(), Vec::new(), Vec::new()];
     pump(&[&first], &mut seen[..1], Duration::from_millis(200));
 
     let second = thread.join_flow(&join(ports[1])).expect("flow 1 joins");
     assert_eq!(second.flow(), FlowId(1));
-    assert_eq!(thread.reader_count(), 2, "a new slot starts a reader");
+    assert_eq!(thread.reader_count(), 3, "a join starts no reader");
     let blast_b = Blast::start(ports[1]);
     pump(
         &[&first, &second],
@@ -218,19 +224,19 @@ fn a_new_slot_gets_a_reader_and_a_reused_slot_keeps_its_own() {
     assert_eq!(third.flow(), FlowId(1), "the retired slot is reused");
     assert_eq!(
         thread.reader_count(),
-        2,
+        3,
         "a reused slot is read by the reader it already has"
     );
     let blast_c = Blast::start(ports[2]);
     let mut after = vec![Vec::new(), Vec::new()];
     pump(&[&first, &third], &mut after, Duration::from_millis(300));
-    seen[0].extend(after[0].drain(..));
-    seen[2].extend(after[1].drain(..));
+    seen[0].append(&mut after[0]);
+    seen[2].append(&mut after[1]);
     let sent = [blast_a.finish(), blast_c.finish()];
     let mut tail = vec![Vec::new(), Vec::new()];
     pump(&[&first, &third], &mut tail, Duration::from_millis(200));
-    seen[0].extend(tail[0].drain(..));
-    seen[2].extend(tail[1].drain(..));
+    seen[0].append(&mut tail[0]);
+    seen[2].append(&mut tail[1]);
 
     assert!(
         gaps(&seen[0]).is_empty(),
@@ -247,8 +253,9 @@ fn a_new_slot_gets_a_reader_and_a_reused_slot_keeps_its_own() {
     thread.shutdown();
 }
 
-/// A per-flow thread that opens with no flows has no reader until the first
-/// join, and is running all the same — the empty wall waiting for a route.
+/// A per-flow thread that opens with no flows has a reader parked for each
+/// slot it may take, and the first join lands on the first of them — the
+/// empty wall waiting for a route.
 #[test]
 fn an_empty_per_flow_thread_is_running_and_takes_its_first_join() {
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
@@ -268,14 +275,18 @@ fn an_empty_per_flow_thread_is_running_and_takes_its_first_join() {
     let (mut thread, flows) = lunalux_net::spawn_rx_flows(Vec::new(), pool, timebase, &config)
         .expect("a thread with no flows opens");
     assert!(flows.is_empty());
-    assert_eq!(thread.reader_count(), 0, "no flow, no reader yet");
+    assert_eq!(
+        thread.reader_count(),
+        4,
+        "a reader for each slot of headroom"
+    );
     assert!(thread.is_running(), "an empty wall is open, not finished");
 
     let port = free_port();
     let blast = Blast::start(port);
     let joined = thread.join_flow(&join(port)).expect("the first join");
     assert_eq!(joined.flow(), FlowId(0));
-    assert_eq!(thread.reader_count(), 1);
+    assert_eq!(thread.reader_count(), 4, "the join starts no reader");
 
     let mut seen = Vec::new();
     let until = Instant::now() + Duration::from_secs(2);
@@ -295,13 +306,17 @@ fn an_empty_per_flow_thread_is_running_and_takes_its_first_join() {
 fn shutdown_stops_every_reader() {
     let ports = [free_port(), free_port(), free_port(), free_port()];
     let (thread, _flows) = spawn(&ports, RxReaders::PerFlow, 1);
-    assert_eq!(thread.reader_count(), 4);
+    assert_eq!(
+        thread.reader_count(),
+        5,
+        "four flows and a slot of headroom"
+    );
     let started = Instant::now();
     let stopped = thread.shutdown();
     assert_eq!(stopped.packets, 0, "nothing was sent");
     assert!(
         started.elapsed() < Duration::from_secs(1),
-        "four readers took {:?} to stop",
+        "five readers took {:?} to stop",
         started.elapsed()
     );
 }
@@ -316,5 +331,55 @@ fn a_per_flow_thread_without_headroom_refuses_a_join_by_name() {
         other => panic!("expected FlowJoinUnsupported, got {other:?}"),
     }
     assert_eq!(thread.reader_count(), 1, "a refused join starts no reader");
+    thread.shutdown();
+}
+
+/// Readers that share a small pool each take only their share of it for a
+/// batch. Otherwise one reader can empty the pool mid-batch while another
+/// discards its flow's datagrams for want of a buffer — which the shared
+/// reader, reading one socket at a time, never could (LX-13: caught by
+/// `loopback_rx::each_flow_gets_its_own_queue` on Linux).
+#[test]
+fn readers_sharing_a_small_pool_each_get_their_flows() {
+    let ports = [free_port(), free_port(), free_port()];
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let config = RxConfig::new(64)
+        .with_path(ReceivePathPreference::Socket)
+        .with_readers(RxReaders::PerFlow);
+    let sockets = ports
+        .iter()
+        .map(|port| RxSocket::bind(&socket_config(*port)).expect("binds"))
+        .collect();
+    let pool = BufferPool::new(64, 1500).expect("a small pool");
+    let (thread, flows) =
+        lunalux_net::spawn_rx_flows(sockets, pool, timebase, &config).expect("starts");
+
+    let sender = UdpSocket::bind((HOST, 0)).expect("a sender");
+    let sent = [5u32, 2, 3];
+    for (port, count) in ports.iter().zip(sent) {
+        for seq in 0..count {
+            sender
+                .send_to(&seq.to_be_bytes(), (HOST, *port))
+                .expect("sends");
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while thread.stats_snapshot().received() < 10 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let totals = thread.stats_snapshot();
+    assert_eq!(
+        totals.drops_pool_exhausted, 0,
+        "a reader was starved of buffers by its neighbours: {totals:?}"
+    );
+    let counts: Vec<u32> = flows
+        .iter()
+        .map(|flow| {
+            let mut seen = Vec::new();
+            drain(flow, &mut seen);
+            seen.len() as u32
+        })
+        .collect();
+    assert_eq!(counts, sent);
     thread.shutdown();
 }
