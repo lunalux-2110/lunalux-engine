@@ -1148,9 +1148,12 @@ impl WindowState {
             view.gpu_pacer.update(&sessions[index].rate);
             self.advance_picture(index, stream, view, now, sources.audio());
             // MV-23: judged after this pass's frame, if there was one, so a
-            // frame that has just come is shown at once; and once for the
-            // pass, so the window, the wall's outputs and the words all go
-            // by the same verdict.
+            // frame that has just come is shown at once; on frames that
+            // have *arrived*, so a pass that came late does not black a
+            // stream that is fine; and once for the pass, so the window,
+            // the wall's outputs and the words all go by the same verdict.
+            view.stats
+                .record_arrivals(sessions[index].frames_assembled(), now);
             view.signal = view.stats.signal(now);
             let tile = &mut self.tiles[index];
             tile.live = tile.has_picture && view.signal == SignalState::Live;

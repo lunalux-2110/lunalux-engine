@@ -133,6 +133,12 @@ impl RunLog {
                             }),
                         )
                         .field(
+                            "since_last_arrival_ms",
+                            stats.last_arrival_at().map_or(0, |at| {
+                                now.saturating_duration_since(at).as_millis() as u64
+                            }),
+                        )
+                        .field(
                             "no_picture_after_ms",
                             crate::viewstats::no_picture_after(stats.shown_period()).as_millis()
                                 as u64,
