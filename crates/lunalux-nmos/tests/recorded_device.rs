@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use lunalux_nmos::{
-    Essence, HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource,
+    Activation, Essence, HttpResponse, HttpTransport, Method, NmosClient, NmosError, StreamSource,
     TransportError,
 };
 
@@ -435,6 +435,33 @@ fn patching_a_receiver_from_a_non_nmos_senders_own_sdp_always_carries_the_activa
     // The bench converter rejects a hand-built transport_params (see
     // patch_receiver's doc comment) but accepts the SDP verbatim.
     assert_eq!(body["transport_file"]["type"], "application/sdp");
+    assert_eq!(body["transport_file"]["data"], sdp);
+}
+
+/// N-12: "Patch at hh:mm:ss" stages the same PATCH with a scheduled
+/// absolute activation — the wall-clock moment in TAI, 37 s ahead of UTC.
+#[test]
+fn a_scheduled_patch_carries_its_tai_moment() {
+    let transport = Recorded::device();
+    let device = NmosClient::with_transport(&transport);
+    let receiver = device.find_video_receiver("SDI 1").unwrap();
+    let sdp = include_str!("fixtures/bmd-converter/transportfile-sdi1.sdp");
+
+    // 2026-09-28 12:00:00.250 UTC.
+    let when = Activation::at_unix_ms(1_790_596_800_250);
+    assert_eq!(when, Activation::At("1790596837:250000000".into()));
+    device
+        .patch_receiver_at(&receiver, StreamSource::Sdp(sdp), true, &when)
+        .unwrap();
+
+    let (_, _, body) = transport
+        .requests()
+        .into_iter()
+        .find(|(m, _, _)| *m == Method::Patch)
+        .expect("a PATCH was sent");
+    let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+    assert_eq!(body["activation"]["mode"], "activate_scheduled_absolute");
+    assert_eq!(body["activation"]["requested_time"], "1790596837:250000000");
     assert_eq!(body["transport_file"]["data"], sdp);
 }
 

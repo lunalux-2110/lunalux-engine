@@ -826,15 +826,23 @@ impl App {
         to_node: &str,
         receiver_id: &str,
         follow_audio: bool,
+        at_unix_ms: Option<u64>,
     ) -> Result<String, String> {
         let local_media = self.local_media();
-        self.connections()?.patch(
+        // N-12: "Patch at hh:mm:ss" — the page turns the operator's time
+        // into a wall-clock moment, and the receiver switches then.
+        let when = at_unix_ms.map_or(
+            lunalux_nmos::Activation::Immediate,
+            lunalux_nmos::Activation::at_unix_ms,
+        );
+        self.connections()?.patch_at(
             from_node,
             sender_id,
             to_node,
             receiver_id,
             &local_media,
             follow_audio,
+            &when,
         )
     }
 
@@ -2019,6 +2027,7 @@ impl App {
                 &route.to_node,
                 &route.receiver_id,
                 follow_audio,
+                None,
             );
             if let Some(h) = handle() {
                 h.note(match outcome {

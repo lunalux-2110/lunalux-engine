@@ -64,7 +64,7 @@ pub mod http;
 pub mod model;
 pub mod registration;
 
-pub use client::{NmosClient, StreamSource, DEFAULT_NODE_API, DEFAULT_TIMEOUT};
+pub use client::{Activation, NmosClient, StreamSource, DEFAULT_NODE_API, DEFAULT_TIMEOUT};
 pub use discovery::{
     ApiVersion, DiscoveredNode, NodeBrowser, NodeCounters, NODE_SERVICE, REGISTER_SERVICE,
     REGISTRATION_SERVICE,

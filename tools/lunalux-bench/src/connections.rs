@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use lunalux_nmos::discovery::DiscoveredNode;
 use lunalux_nmos::{
-    Destination, Essence, Explained, NmosClient, NmosError, StreamSource, TcpTransport,
+    Activation, Destination, Essence, Explained, NmosClient, NmosError, StreamSource, TcpTransport,
 };
 
 use crate::discovery::NodeDirectory;
@@ -388,6 +388,35 @@ impl Connections {
         local_media: &LocalMedia,
         follow_audio: bool,
     ) -> Result<String, String> {
+        self.patch_at(
+            from_node,
+            sender_id,
+            to_node,
+            receiver_id,
+            local_media,
+            follow_audio,
+            &Activation::Immediate,
+        )
+    }
+
+    /// [`Connections::patch`], with the receiver's switch taking effect
+    /// `when` — an IS-05 scheduled activation (N-12, "Patch at hh:mm:ss").
+    ///
+    /// The sender is started now, as for any patch: the stream has to be
+    /// on the wire at the moment the receiver takes it. Only the
+    /// receiver's side, and its audio leg, wait for the moment; the device
+    /// carries them out itself (N-09 on LunaLux's own node).
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_at(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+        local_media: &LocalMedia,
+        follow_audio: bool,
+        when: &Activation,
+    ) -> Result<String, String> {
         self.patch_and_remember(
             from_node,
             sender_id,
@@ -396,6 +425,7 @@ impl Connections {
             local_media,
             None,
             follow_audio,
+            when,
         )
     }
 
@@ -416,6 +446,7 @@ impl Connections {
         local_media: &LocalMedia,
         offered: Option<&str>,
         follow_audio: bool,
+        when: &Activation,
     ) -> Result<String, String> {
         let (source_node, source) = self.node(from_node)?;
         let (target_node, target) = self.node(to_node)?;
@@ -439,6 +470,7 @@ impl Connections {
             offered,
             follow_audio,
             &followed,
+            when,
         )?;
         if let Some(dropped) = &patched.dropped_audio {
             self.forget(to_node, dropped);
@@ -502,6 +534,7 @@ impl Connections {
             local_media,
             Some(sdp),
             follow_audio,
+            &Activation::Immediate,
         )
     }
 
@@ -809,6 +842,7 @@ fn patch_between(
         None,
         true,
         &[],
+        &Activation::Immediate,
     )
 }
 
@@ -835,6 +869,7 @@ fn patch_offering(
     offered: Option<&str>,
     follow_audio: bool,
     followed: &[String],
+    when: &Activation,
 ) -> Result<Patched, String> {
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
@@ -986,12 +1021,11 @@ fn patch_offering(
 
     let destination = parsed_destination.map(|destination| destination.to_string());
 
-    if let Err(e) = target_client.patch_receiver(&receiver, StreamSource::Sdp(&sdp), true) {
+    if let Err(e) = target_client.patch_receiver_at(&receiver, StreamSource::Sdp(&sdp), true, when)
+    {
         return Err(undo(explain(target_node, &e)));
     }
 
-    // The device needs a moment before its own answer is true.
-    std::thread::sleep(SETTLE);
     let receiver_name = listing_name(&receiver.label, &receiver.description).0;
     let what = format!("{sender_name} on {source_node} to {receiver_name} on {target_node}");
     let started = if started_sender {
@@ -999,22 +1033,34 @@ fn patch_offering(
     } else {
         String::new()
     };
-    let mut message = match target_client.receiver_active(&receiver) {
-        Ok(state) if state.enabled => match state.listening_to {
-            Some(destination) => format!("{started}Patched {what}. It is receiving {destination}."),
-            None => format!(
+    let scheduled = *when != Activation::Immediate;
+    if !scheduled {
+        // The device needs a moment before its own answer is true.
+        std::thread::sleep(SETTLE);
+    }
+    let mut message = if scheduled {
+        // Nothing to confirm yet: the box carries it out at the moment.
+        format!("{started}Scheduled {what}. The box switches at the time given.")
+    } else {
+        match target_client.receiver_active(&receiver) {
+            Ok(state) if state.enabled => match state.listening_to {
+                Some(destination) => {
+                    format!("{started}Patched {what}. It is receiving {destination}.")
+                }
+                None => format!(
                 "{started}Patched {what}, but {target_node} has not settled on a stream for it \
                  yet — look at the box itself."
             ),
-        },
-        Ok(_) => format!(
+            },
+            Ok(_) => format!(
             "{started}Patched {what}, but {target_node} says it is not receiving — look at the \
              box itself."
         ),
-        Err(e) => format!(
-            "{started}Patched {what}, but that could not be confirmed: {}",
-            Explained(&e)
-        ),
+            Err(e) => format!(
+                "{started}Patched {what}, but that could not be confirmed: {}",
+                Explained(&e)
+            ),
+        }
     };
 
     // Audio follows video (NMOS-FIX-01). Deliberately *after* the picture
@@ -1035,6 +1081,7 @@ fn patch_offering(
             followed,
             &mut message,
             &mut dropped_audio,
+            when,
         )
     } else {
         None
@@ -1081,7 +1128,9 @@ fn follow_audio_of(
     followed: &[String],
     message: &mut String,
     dropped: &mut Option<String>,
+    when: &Activation,
 ) -> Option<AudioLeg> {
+    let scheduled = *when != Activation::Immediate;
     let (source_node, source_client) = source;
     let (target_node, target_client) = target;
 
@@ -1104,7 +1153,24 @@ fn follow_audio_of(
             // was carrying this source's sound, and the source no longer
             // has any. Left patched, it would sit on a silent group looking
             // routed. The sender is not touched — it still feeds the
-            // picture.
+            // picture. A scheduled patch drops it at the same moment.
+            if scheduled {
+                match target_client.disconnect_receiver_at(audio_in, when) {
+                    Ok(()) => {
+                        message.push_str(&format!(
+                            " {source_node} sends no sound on that output, so {audio_name} on \
+                             {target_node} is unpatched at the same moment."
+                        ));
+                        *dropped = Some(audio_in.id.clone());
+                    }
+                    Err(e) => message.push_str(&format!(
+                        " {source_node} sends no sound on that output, but {audio_name} on \
+                         {target_node} could not be scheduled to unpatch: {}",
+                        Explained(&e)
+                    )),
+                }
+                return None;
+            }
             match unpatch_on((target_node, target_client), &audio_in.id) {
                 Ok(_) => {
                     message.push_str(&format!(
@@ -1184,13 +1250,27 @@ fn follow_audio_of(
         .and_then(|audio| audio.destination)
         .map(|destination| destination.to_string());
 
-    if let Err(e) = target_client.patch_receiver(audio_in, StreamSource::Sdp(&audio_sdp), true) {
+    if let Err(e) =
+        target_client.patch_receiver_at(audio_in, StreamSource::Sdp(&audio_sdp), true, when)
+    {
         message.push_str(&format!(
             " The picture is through, but {audio_name} on {target_node} refused the sound: {}",
             Explained(&e)
         ));
         undo(message);
         return None;
+    }
+    if scheduled {
+        message.push_str(&format!(
+            " Its audio follows to {audio_name} on {target_node} at the same moment."
+        ));
+        return Some(AudioLeg {
+            receiver_id: audio_in.id.clone(),
+            sender_id: audio_out.id.clone(),
+            sender_name: audio_name_out,
+            started_sender,
+            destination,
+        });
     }
     std::thread::sleep(SETTLE);
     message.push_str(&match target_client.receiver_active(audio_in) {
@@ -2274,6 +2354,9 @@ mod tests {
         /// slow to read, for R-29's regression test. Zero the rest of the
         /// time.
         delay: Duration,
+        /// Each receiver PATCH's `activation` object, by receiver id, in
+        /// the order they came (N-12's scheduled patch).
+        activations: Vec<(String, serde_json::Value)>,
     }
 
     const DEVICE: &str = "device-0";
@@ -2365,6 +2448,17 @@ mod tests {
                 .find(|(id, _, _)| id == receiver)
                 .map(|(_, on, group)| (*on, group.clone()))
                 .unwrap_or((false, None))
+        }
+
+        /// The `activation` of every receiver PATCH `receiver` was sent.
+        fn activations(&self, receiver: &str) -> Vec<serde_json::Value> {
+            let state = self.state.lock().unwrap();
+            state
+                .activations
+                .iter()
+                .filter(|(id, _)| id == receiver)
+                .map(|(_, activation)| activation.clone())
+                .collect()
         }
 
         /// Switches a sender on or off behind the controller's back — a
@@ -2639,6 +2733,11 @@ mod tests {
                             .map(|destination| destination.to_string())
                     });
                 let mut state = state.lock().unwrap();
+                let activation = parsed
+                    .get("activation")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                state.activations.push((id.clone(), activation));
                 state.routed.retain(|(routed, _, _)| routed != &id);
                 let group = if enable {
                     group
@@ -2798,6 +2897,77 @@ mod tests {
         assert!(!audio.started_sender);
     }
 
+    /// N-12: "Patch at hh:mm:ss". The sender starts now — the stream must
+    /// be on the wire at the moment — and the receiver and its audio leg
+    /// are staged with one scheduled absolute activation, the moment in
+    /// TAI. Nothing is read back as confirmation: the box has not switched
+    /// yet.
+    #[test]
+    fn a_scheduled_patch_starts_the_sender_now_and_stages_both_legs_for_the_moment() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Sync test".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    6000,
+                )],
+                paired_audio: vec![("s1".into(), 6002)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let when = Activation::at_unix_ms(1_790_596_800_000);
+
+        let patched = patch_offering(
+            ("Pattern Mac", &a.client("Pattern Mac")),
+            "s1",
+            ("Converter", &b.client("Converter")),
+            "r1",
+            None,
+            None,
+            true,
+            &[],
+            &when,
+        )
+        .expect("the patch must be staged");
+
+        assert!(a.sending("s1"), "the sender starts now");
+        assert!(patched.started_sender);
+        for receiver in ["r1", "r1a"] {
+            let activations = b.activations(receiver);
+            assert_eq!(activations.len(), 1, "{receiver}: {activations:?}");
+            assert_eq!(activations[0]["mode"], "activate_scheduled_absolute");
+            assert_eq!(activations[0]["requested_time"], "1790596837:0");
+        }
+        assert!(
+            patched
+                .message
+                .contains("Scheduled Sync test on Pattern Mac to SDI 1"),
+            "{}",
+            patched.message
+        );
+        assert!(
+            patched.message.contains("at the same moment"),
+            "{}",
+            patched.message
+        );
+        assert!(patched.audio.is_some(), "the audio leg is remembered");
+    }
+
     /// UI-06: a video engineer's copy of the page routes pictures only.
     /// The same patch as above with `follow_audio: false` moves the picture
     /// and leaves the converter's audio receiver exactly where the audio
@@ -2840,6 +3010,7 @@ mod tests {
             None,
             false,
             &[],
+            &Activation::Immediate,
         )
         .expect("the patch must go through");
 
@@ -2903,6 +3074,7 @@ mod tests {
             Some(offered),
             true,
             &[],
+            &Activation::Immediate,
         )
         .expect("the patch must go through");
 

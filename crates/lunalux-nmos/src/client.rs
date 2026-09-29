@@ -76,6 +76,40 @@ pub enum StreamSource<'a> {
     Sdp(&'a str),
 }
 
+/// When an IS-05 change takes effect, for [`NmosClient::patch_receiver_at`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activation {
+    /// Now — `activate_immediate`, what every other call here sends.
+    Immediate,
+    /// At a TAI moment, written `<seconds>:<nanoseconds>` —
+    /// `activate_scheduled_absolute` (N-09's plumbing on the node side,
+    /// N-12's "Patch at hh:mm:ss" on the controller's).
+    At(String),
+}
+
+/// Seconds TAI runs ahead of UTC — 37 since 2017, the same constant and
+/// the same reasoning as `lunalux-nmos-node`'s resource versions.
+const TAI_MINUS_UTC_SECONDS: u64 = 37;
+
+impl Activation {
+    /// At a wall-clock moment, in milliseconds since the Unix epoch (UTC).
+    pub fn at_unix_ms(unix_ms: u64) -> Activation {
+        let seconds = unix_ms / 1000 + TAI_MINUS_UTC_SECONDS;
+        let nanoseconds = (unix_ms % 1000) * 1_000_000;
+        Activation::At(format!("{seconds}:{nanoseconds}"))
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Activation::Immediate => serde_json::json!({ "mode": "activate_immediate" }),
+            Activation::At(tai) => serde_json::json!({
+                "mode": "activate_scheduled_absolute",
+                "requested_time": tai,
+            }),
+        }
+    }
+}
+
 /// `/x-nmos/node/v1.3` — the versioned root every IS-04 read hangs off.
 fn node_api_root(version: ApiVersion) -> String {
     format!("/x-nmos/node/{version}")
@@ -725,6 +759,19 @@ impl<T: HttpTransport> NmosClient<T> {
         source: StreamSource<'_>,
         enable: bool,
     ) -> Result<(), NmosError> {
+        self.patch_receiver_at(receiver, source, enable, &Activation::Immediate)
+    }
+
+    /// [`NmosClient::patch_receiver`], taking effect `when` — a scheduled
+    /// activation is staged now and carried out by the device at that
+    /// moment. The same checks and the same carving of the transport file.
+    pub fn patch_receiver_at(
+        &self,
+        receiver: &Receiver,
+        source: StreamSource<'_>,
+        enable: bool,
+        when: &Activation,
+    ) -> Result<(), NmosError> {
         // `Sdp` sends the caller's text back out byte for byte (parsed only
         // to check it has video); `Description` has no text of its own, so
         // one gets generated. Either way the box gets to parse it itself.
@@ -796,7 +843,7 @@ impl<T: HttpTransport> NmosClient<T> {
         } else {
             sdp_text
         };
-        match self.patch_receiver_with_sdp(receiver, sdp_text, enable) {
+        match self.patch_receiver_with_sdp(receiver, sdp_text, enable, when) {
             Err(NmosError::Refused {
                 status: 400,
                 path,
@@ -821,6 +868,7 @@ impl<T: HttpTransport> NmosClient<T> {
         receiver: &Receiver,
         sdp_text: &str,
         enable: bool,
+        when: &Activation,
     ) -> Result<(), NmosError> {
         let url = self.connection_api_for(&receiver.device_id)?.single(
             "receivers",
@@ -834,7 +882,7 @@ impl<T: HttpTransport> NmosClient<T> {
                 "type": "application/sdp",
                 "data": sdp_text,
             },
-            "activation": { "mode": "activate_immediate" },
+            "activation": when.to_json(),
         })
         .to_string();
         let response = self
@@ -860,6 +908,15 @@ impl<T: HttpTransport> NmosClient<T> {
     /// left as they are — nothing is listening, so what they say does not
     /// matter until the next [`NmosClient::patch_receiver`] sets them.
     pub fn disconnect_receiver(&self, receiver: &Receiver) -> Result<(), NmosError> {
+        self.disconnect_receiver_at(receiver, &Activation::Immediate)
+    }
+
+    /// [`NmosClient::disconnect_receiver`], taking effect `when`.
+    pub fn disconnect_receiver_at(
+        &self,
+        receiver: &Receiver,
+        when: &Activation,
+    ) -> Result<(), NmosError> {
         let url = self.connection_api_for(&receiver.device_id)?.single(
             "receivers",
             &receiver.id,
@@ -867,7 +924,7 @@ impl<T: HttpTransport> NmosClient<T> {
         );
         let body = serde_json::json!({
             "master_enable": false,
-            "activation": { "mode": "activate_immediate" },
+            "activation": when.to_json(),
         })
         .to_string();
         let response = self

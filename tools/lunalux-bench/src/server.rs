@@ -937,7 +937,30 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .get("follow_audio")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let outcome = app.patch_connection(&from_node, &sender, &to_node, &receiver, follow_audio);
+    // N-12: `at_unix_ms`, when present, is the moment the receiver takes
+    // the stream — an IS-05 scheduled activation. Absent is now. A moment
+    // already past is refused rather than sent: the box would carry it out
+    // at once, which is not what the operator asked for.
+    let at_unix_ms = match body.get("at_unix_ms") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let at = value
+                .as_u64()
+                .ok_or("The patch time is not a time. Write it as hh:mm:ss.")?;
+            if at <= crate::clock::unix_ms() {
+                return Err("That time has already passed. Give a time later today.".to_string());
+            }
+            Some(at)
+        }
+    };
+    let outcome = app.patch_connection(
+        &from_node,
+        &sender,
+        &to_node,
+        &receiver,
+        follow_audio,
+        at_unix_ms,
+    );
     // L-01 asks for "patches made and refused with their reasons". A
     // refusal is the more interesting of the two — it is the one somebody
     // will want explained on another machine — so both go in, told apart
@@ -949,7 +972,11 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .field("sender", sender.as_str())
             .field("to_node", to_node.as_str())
             .field("receiver", receiver.as_str())
-            .field("follow_audio", follow_audio);
+            .field("follow_audio", follow_audio)
+            .field(
+                "at_unix_ms",
+                at_unix_ms.map_or(lunalux_log::Value::Null, lunalux_log::Value::U64),
+            );
         match &outcome {
             Ok(message) => event.field("made", true).message(message.clone()).emit(),
             Err(reason) => event.field("made", false).message(reason.clone()).emit(),
