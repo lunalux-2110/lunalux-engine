@@ -792,7 +792,13 @@ fn ask(machine: &mut Machine, token: &str) {
 /// Every multicast destination a sender on this network advertises, by
 /// node — LunaLux's own and every other device's (IS-04) — with the ones
 /// two senders share marked (N-12, UI-05). `machines` says which nodes are
-/// LunaLux engines.
+/// LunaLux engines; a node whose device is called "LunaLux" is one too (an
+/// engine older than N-12 lists no Settings door).
+///
+/// **Shared** means two senders on one group and port that are, or may be,
+/// sending at once — the broken stream. Every engine declares its idle
+/// pattern rows on the same default range, so counting a sender that says
+/// it is off would mark every such group on a bench of three Macs.
 pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
     struct Row {
         group: String,
@@ -807,7 +813,8 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
         let lunalux = node.is_self
             || machines
                 .iter()
-                .any(|m| m.nmos_name.as_deref() == Some(node.key.as_str()));
+                .any(|m| m.nmos_name.as_deref() == Some(node.key.as_str()))
+            || node.devices.iter().any(|d| d.name == "LunaLux");
         for source in node.devices.iter().flat_map(|d| &d.sources) {
             let Some(group) = &source.destination else {
                 continue;
@@ -859,7 +866,13 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
     });
     rows.iter()
         .map(|row| {
-            let shared = rows.iter().filter(|other| other.group == row.group).count() > 1;
+            let live = |r: &Row| r.sending != Some(false);
+            let shared = live(row)
+                && rows
+                    .iter()
+                    .filter(|other| other.group == row.group && live(other))
+                    .count()
+                    > 1;
             json!({
                 "group": row.group,
                 "node": row.node,
@@ -882,7 +895,9 @@ fn group_order(group: &str) -> (u32, u16) {
 
 /// The groups other senders on the network already use — what a pattern
 /// row checks a typed group against, beside this node's own (UI-05).
-/// `(group:port, "<sender> on <node>")`, this machine's own node left out.
+/// `(group:port, "<sender> on <node>")`, this machine's own node left out,
+/// and a sender that says it is off left out too: it is not on the wire,
+/// and another engine's idle rows sit on the same default range.
 pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
     routing
         .nodes
@@ -892,6 +907,7 @@ pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
             node.devices
                 .iter()
                 .flat_map(|d| &d.sources)
+                .filter(|source| source.sending != Some(false))
                 .filter_map(move |source| {
                     Some((
                         source.destination.clone()?,
@@ -1032,13 +1048,25 @@ mod tests {
     /// nodes told apart, a group two senders share marked.
     #[test]
     fn groups_in_use_lists_every_senders_group_by_node_and_marks_the_shared_ones() {
+        let mut idle = source("Pattern 2", Some("239.21.10.2:5004"));
+        idle.sending = Some(false);
+        // An engine older than N-12 lists no Settings door; its device's
+        // name still says it is LunaLux.
+        let mut older = node(
+            "old-mac",
+            "LunaLux (10.0.0.155)",
+            false,
+            vec![idle.clone(), source("Pattern 3", Some("239.21.10.3:5004"))],
+        );
+        older.devices[0].name = "LunaLux".into();
         let routing = Routing {
             nodes: vec![
+                older,
                 node(
                     "prawnstar",
                     "prawnstar",
                     true,
-                    vec![source("Pattern 1", Some("239.21.10.1:5004"))],
+                    vec![source("Pattern 1", Some("239.21.10.1:5004")), idle],
                 ),
                 node(
                     "lab-brat",
@@ -1091,12 +1119,30 @@ mod tests {
                     true
                 ),
                 ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
+                // Two idle rows on one default group are not a clash.
+                (
+                    "239.21.10.2:5004".into(),
+                    "LunaLux (10.0.0.155)".into(),
+                    true,
+                    false
+                ),
+                ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
+                (
+                    "239.21.10.3:5004".into(),
+                    "LunaLux (10.0.0.155)".into(),
+                    true,
+                    false
+                ),
                 ("239.21.99.1:5004".into(), "lab-brat".into(), true, false),
             ]
         );
         assert_eq!(
             foreign_groups(&routing),
             vec![
+                (
+                    "239.21.10.3:5004".to_string(),
+                    "Pattern 3 on LunaLux (10.0.0.155)".to_string()
+                ),
                 (
                     "239.21.99.1:5004".to_string(),
                     "Wall out on lab-brat".to_string()
@@ -1105,7 +1151,8 @@ mod tests {
                     "239.21.10.1:5004".to_string(),
                     "SDI 1 on BMD Converter".to_string()
                 ),
-            ]
+            ],
+            "this machine's own, and an idle row, are not another sender's group in use"
         );
     }
 }

@@ -1716,6 +1716,20 @@ impl App {
                      group or port."
                 ));
             }
+            // N-12: and on the rest of the network — every sender the
+            // Connections list sees on another node, converters included
+            // (the owner: "to prevent us from patching over something
+            // important").
+            let wanted = destination.to_string();
+            if let Some((_, other)) = crate::network::foreign_groups(&self.routing())
+                .into_iter()
+                .find(|(group, _)| *group == wanted)
+            {
+                return Err(format!(
+                    "{destination} is already in use on this network by {other}.\nPick another \
+                     group or port. Machines lists every group in use."
+                ));
+            }
         }
         let slot = self.demo_slot(&row.name);
         let mut current = slot.lock().unwrap();
