@@ -383,7 +383,8 @@ struct Cli {
     codec: String,
 
     /// Where to look for codec plugins, instead of
-    /// `~/Library/Application Support/LunaLux/codecs`.
+    /// `~/Library/Application Support/LunaLux/codecs` (Mac) or
+    /// `~/.local/share/lunalux/codecs` (Linux).
     #[arg(long, value_name = "DIR")]
     codec_dir: Option<PathBuf>,
 

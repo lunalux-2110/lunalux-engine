@@ -184,7 +184,8 @@ struct Cli {
     iface: Option<String>,
 
     /// Where to look for codec plugins, instead of
-    /// `~/Library/Application Support/LunaLux/codecs`.
+    /// `~/Library/Application Support/LunaLux/codecs` (Mac) or
+    /// `~/.local/share/lunalux/codecs` (Linux).
     ///
     /// Only consulted for a **compressed** stream (MV-02): an SDP whose
     /// encoding needs a codec — `video/pyrowave` — opens a compressed

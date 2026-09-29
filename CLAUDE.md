@@ -68,9 +68,11 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   (LX-01, default host `the-brain`). It rsyncs this worktree over the
   management NIC, runs `scripts/test-gate.sh` there, streams the output
   back and exits with that gate's own status. Cold ~3 min, warm ~110 s.
-  Each worktree gets its own remote directory and `target/`, so parallel
-  sessions do not share a build. `.git` is not copied — commit locally,
-  then sync and gate.
+  Each worktree gets its own remote directory and `target/`
+  (`~/lunalux/gate/<worktree>`), so parallel sessions do not share a
+  build. `.git` is not copied — commit locally, then sync and gate. Each
+  trip prunes the copies: the three most recently used, and any used
+  within a day, are kept (LX-08).
 
   **Green on Linux means the whole default profile minus the `cfg`'d-out
   Darwin tests, with no exclusions.** Run it whenever you touch anything
@@ -81,7 +83,7 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   this gate and nothing else.
 
 - **`scripts/linux-dev-update.sh` is how a Linux box gets a build**, and
-  it runs *on* that box (`ssh the-brain 'bash ~/lunalux-engine/scripts/linux-dev-update.sh'`).
+  it runs *on* that box (`ssh the-brain 'bash ~/lunalux/engine/scripts/linux-dev-update.sh'`).
   It is `dev-update.sh`'s counterpart for a machine with no release
   tarball to fetch: clone or pull, `cargo build --release`, install to
   `~/.local/bin`. No sudo, and `setup` reports what a machine is missing
@@ -89,6 +91,12 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   Linux box — if that script is wrong, fix it. It is distinct from
   `linux-gate.sh`, which rsyncs a *worktree* to test uncommitted work and
   deliberately leaves no installed binaries behind.
+- **A Linux dev box has one layout** (LX-08): `docs/linux-dev-box.md`.
+  Engine checkout `~/lunalux/engine`, gate copies `~/lunalux/gate/`, a
+  check script's remote working folder `~/lunalux/scratch/<name>`, codec
+  plugins `~/.local/share/lunalux/codecs`. A script that leaves files on
+  the box puts them there; `scripts/linux-tidy.sh` reports anything that
+  is not.
 
 - **When the gate is slow, it is the environment, not the suite.**
   T-01 measured the suite at ~20s warm / ~130s cold, and traced every

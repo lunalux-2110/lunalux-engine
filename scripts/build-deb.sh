@@ -77,14 +77,15 @@ export SOURCE_DATE_EPOCH
 if [ "$(uname -s)" = Darwin ]; then
     HOST="${1:-the-brain}"
     NAME="$(basename "$PWD")"
-    REMOTE="lunalux-gate/$NAME"
-    ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" "mkdir -p ~/$REMOTE" || {
+    # The marker keeps linux-gate.sh's prune off a copy in use (LX-08).
+    REMOTE="lunalux/gate/$NAME"
+    ssh -o ConnectTimeout=5 -o BatchMode=yes "$HOST" "mkdir -p ~/$REMOTE && touch ~/$REMOTE/.gate-used" || {
         echo "build-deb: cannot ssh $HOST" >&2
         exit 1
     }
     echo "==> syncing $NAME -> $HOST:$REMOTE"
     rsync -a --delete --exclude '.git' --exclude 'target' --exclude 'spikes' \
-        --exclude 'dist' ./ "$HOST:$REMOTE/"
+        --exclude 'dist' --exclude '.gate-used' ./ "$HOST:$REMOTE/"
     echo "==> building lunalux $LUNALUX_DEB_VERSION on $HOST"
     ssh -o BatchMode=yes "$HOST" "bash -lc 'cd ~/$REMOTE && \
         CARGO_TARGET_DIR=\$HOME/$REMOTE/target \

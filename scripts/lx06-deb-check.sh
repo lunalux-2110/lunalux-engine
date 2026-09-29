@@ -60,7 +60,7 @@ HOST="${1:-the-brain}"
 RIFACE="${2:-ens6}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-06-deb/$STAMP"
-RDIR="lunalux-lx06"
+RDIR="lunalux/scratch/lx06"  # LX-08: the layout's scratch
 ASIDE="$RDIR/dev-launchers-aside"
 UNIT_ASIDE="$RDIR/dev-unit-aside"
 STATE_ASIDE="$RDIR/dev-state-aside"
@@ -333,7 +333,7 @@ elif what == "advertised":
 elif what == "route":
     iface, receiver = args
     addr = address(iface)
-    pyrowave = glob.glob(os.path.expanduser("~/.config/lunalux/codecs/*pyrowave*")) or \
+    pyrowave = glob.glob(os.path.expanduser("~/.local/share/lunalux/codecs/*pyrowave*")) or \
         glob.glob(os.path.expanduser("~/Library/Application Support/LunaLux/codecs/*pyrowave*"))
     encoding, fmtp = (("pyrowave", "sampling=YCbCr-4:4:4;width=1920;height=1080;exactframerate=60;"
                        "depth=10;colorimetry=BT709;SSN=ST2110-22:2019;TP=2110TPW")
@@ -530,7 +530,7 @@ fi
 ssh "$HOST" 'export PATH=$HOME/.cargo/bin:$PATH
     echo "## dev bench:";  ~/.local/bin/lunalux-bench --check
     echo "## dev viewer:"; ~/.local/bin/lunalux-viewer-dev --version
-    echo "## dev build:";  cd ~/lunalux-engine && timeout 45 cargo build --release --bin lunalux-probe 2>&1 | tail -2' \
+    echo "## dev build:";  cd ~/lunalux/engine && timeout 45 cargo build --release --bin lunalux-probe 2>&1 | tail -2' \
     > "$OUT/7-dev-still-works.txt" 2>&1
 sed 's/^/   /' "$OUT/7-dev-still-works.txt"
 cat <<T

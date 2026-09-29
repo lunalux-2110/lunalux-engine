@@ -1,8 +1,11 @@
 //! Finding plugins on disk.
 //!
 //! `~/Library/Application Support/LunaLux/codecs/` is where an installed
-//! plugin lives (`codec-plugin.md`), and `--codec-dir` overrides it, which
-//! is what every test in this crate uses.
+//! plugin lives on a Mac (`codec-plugin.md`), and the XDG data directory's
+//! `lunalux/codecs/` (`~/.local/share/lunalux/codecs/`) everywhere else —
+//! beside the results folder, the same data directory `lunalux-config`
+//! uses (LX-08). `--codec-dir` overrides it, which is what every test in
+//! this crate uses.
 //!
 //! # Three rules, each of which is an acceptance criterion
 //!
@@ -87,13 +90,10 @@ impl CodecRegistry {
     /// The default location an installed plugin lives in, if this user has
     /// a home directory at all.
     pub fn default_directory() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("LunaLux")
-                .join("codecs")
-        })
+        default_directory_from(
+            std::env::var_os("HOME").map(PathBuf::from),
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        )
     }
 
     /// Load every plugin in `directory`.
@@ -232,6 +232,34 @@ pub fn decodable_media_types(override_dir: Option<&Path>) -> Vec<String> {
         .unwrap_or_else(|_| CodecRegistry::empty().decodable_media_types())
 }
 
+/// [`CodecRegistry::default_directory`], with the environment passed in so
+/// both platforms' answers are testable on either.
+///
+/// On Linux this was the Mac path until LX-08, which is how the-brain came
+/// to have a `~/Library/Application Support` of its own. The rule for the
+/// data directory is `lunalux-config`'s: `$XDG_DATA_HOME` when it is set
+/// and absolute (the XDG spec says to ignore a relative one), otherwise
+/// `~/.local/share`.
+fn default_directory_from(
+    home: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.as_os_str().is_empty());
+    if cfg!(target_os = "macos") {
+        return home.map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("LunaLux")
+                .join("codecs")
+        });
+    }
+    let data = match xdg_data_home.filter(|x| x.is_absolute()) {
+        Some(xdg) => xdg,
+        None => home?.join(".local").join("share"),
+    };
+    Some(data.join("lunalux").join("codecs"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,10 +311,50 @@ mod tests {
     #[test]
     fn the_default_directory_is_the_one_the_interface_doc_names() {
         if let Some(dir) = CodecRegistry::default_directory() {
-            assert!(
-                dir.ends_with("Library/Application Support/LunaLux/codecs"),
-                "{dir:?}"
-            );
+            let expected = if cfg!(target_os = "macos") {
+                "Library/Application Support/LunaLux/codecs"
+            } else {
+                "lunalux/codecs"
+            };
+            assert!(dir.ends_with(expected), "{dir:?}");
         }
+    }
+
+    #[test]
+    fn off_the_mac_the_codecs_live_in_the_xdg_data_directory() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let home = Some(PathBuf::from("/home/me"));
+        assert_eq!(
+            default_directory_from(home.clone(), None),
+            Some(PathBuf::from("/home/me/.local/share/lunalux/codecs"))
+        );
+        assert_eq!(
+            default_directory_from(home.clone(), Some(PathBuf::from("/data"))),
+            Some(PathBuf::from("/data/lunalux/codecs"))
+        );
+        // A relative XDG_DATA_HOME is invalid by the spec and ignored.
+        assert_eq!(
+            default_directory_from(home, Some(PathBuf::from("rel"))),
+            Some(PathBuf::from("/home/me/.local/share/lunalux/codecs"))
+        );
+        assert_eq!(default_directory_from(None, None), None);
+    }
+
+    #[test]
+    fn on_the_mac_the_codecs_stay_in_application_support() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        assert_eq!(
+            default_directory_from(
+                Some(PathBuf::from("/Users/me")),
+                Some(PathBuf::from("/data"))
+            ),
+            Some(PathBuf::from(
+                "/Users/me/Library/Application Support/LunaLux/codecs"
+            ))
+        );
     }
 }

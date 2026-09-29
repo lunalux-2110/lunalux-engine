@@ -292,11 +292,14 @@ bash scripts/linux-dev-update.sh setup    # what this machine needs; changes not
 bash scripts/linux-dev-update.sh          # clone or pull, build release, install
 ```
 
-It clones into `~/lunalux-engine` on the first run and installs the
+It clones into `~/lunalux/engine` on the first run (a checkout at the
+older `~/lunalux-engine` is moved there) and installs the
 binaries to `~/.local/bin` — user-space, no sudo, and Ubuntu's own
 `~/.profile` puts that directory on `PATH` once it exists (log in again
 after the first install). Uninstall is `rm` of those files.
 `$LUNALUX_CHECKOUT` and `$LUNALUX_BIN_DIR` override both locations.
+Where everything else lives on a Linux dev box is
+[`docs/linux-dev-box.md`](docs/linux-dev-box.md).
 
 The repository is private, so the first clone needs credentials once:
 either `gh auth login` (the script will clone with `gh` if it is there)
