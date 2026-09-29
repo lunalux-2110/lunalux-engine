@@ -41,6 +41,9 @@ SDP_DIR=""
 PATTERNS=yes
 OUT=""
 ANALYZE=""
+CODEC_DIR=""
+RESEND_SIZE=3840x2160
+RESEND_FPS=60
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -51,6 +54,9 @@ while [ $# -gt 0 ]; do
         --no-patterns) PATTERNS=""; shift ;;
         --out) OUT="$2"; shift 2 ;;
         --analyze) ANALYZE="$2"; shift 2 ;;
+        --codec-dir) CODEC_DIR="$2"; shift 2 ;;
+        --resend-size) RESEND_SIZE="$2"; shift 2 ;;
+        --resend-fps) RESEND_FPS="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -255,6 +261,7 @@ fi
     sysctl debug.bpf_maxbufsize debug.bpf_bufsize_cap
     sysctl hw.model machdep.cpu.brand_string
     echo "duration ${DURATION}s resend ${RESEND:-off} iface $IFACE"
+    [ -z "$RESEND" ] || echo "resend $RESEND_SIZE at $RESEND_FPS fps, codec from ${CODEC_DIR:-$SUPPORT/codecs}"
 } >"$OUT/machine.txt"
 cat "$OUT/machine.txt"
 
@@ -324,8 +331,8 @@ WALL=("$BIN/lunalux-multiview" --layout 2x2 --iface "$IFACE" --no-nmos --stats o
       --duration "$DURATION" --log "$OUT/wall.jsonl")
 for tile in 1 2 3 4; do WALL+=(--sdp "$OUT/tile$tile.sdp"); done
 if [ -n "$RESEND" ]; then
-    WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "$SUPPORT/codecs"
-           --resend-size 3840x2160 --resend-dest 239.20.2.9:20000)
+    WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "${CODEC_DIR:-$SUPPORT/codecs}"
+           --resend-size "$RESEND_SIZE" --resend-fps "$RESEND_FPS" --resend-dest 239.20.2.9:20000)
 fi
 echo "wall_start_unix $(date +%s)" >>"$OUT/machine.txt"
 echo "r44: wall for ${DURATION}s…"

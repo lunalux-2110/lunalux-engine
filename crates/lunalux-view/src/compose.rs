@@ -70,8 +70,9 @@ pub(crate) const WORDS_BLOCK: u32 = 8;
 /// plate — the pictures under it keep all ten of their bits.
 pub const OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// Must match `@workgroup_size(8, 8)` in the shader.
-const WORKGROUP: (u32, u32) = (8, 8);
+/// Must match `compose`'s and `clear`'s `@workgroup_size(64, 1)` in the
+/// shader: a row of a linear plane at a time (MV-19).
+const WORKGROUP: (u32, u32) = (64, 1);
 
 /// Bytes in the shader's `Tile` uniform block: eight `u32`s.
 const TILE_UNIFORM_BYTES: u64 = 32;

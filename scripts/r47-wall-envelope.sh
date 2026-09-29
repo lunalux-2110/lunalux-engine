@@ -29,7 +29,8 @@
 #
 # `--bin DIR` (MV-19) runs DIR's lunalux-multiview as the wall instead of
 # the one installed on --host: it is copied into the run's folder there
-# and removed with it. The codec is still the host's installed one.
+# and removed with it. `--codec FILE` does the same for the PyroWave
+# plugin; `--resend-size` / `--resend-fps` change the output's shape.
 set -u
 
 WALL=r44
@@ -39,6 +40,8 @@ HOST=lab-brat
 HOST_IFACE=en0
 IFACE=en5
 WALL_BIN=""
+CODEC=""
+EXTRA=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --wall) WALL="$2"; shift 2 ;;
@@ -48,6 +51,8 @@ while [ $# -gt 0 ]; do
         --host-iface) HOST_IFACE="$2"; shift 2 ;;
         --iface) IFACE="$2"; shift 2 ;;
         --bin) WALL_BIN="$2"; shift 2 ;;
+        --codec) CODEC="$2"; shift 2 ;;
+        --resend-size|--resend-fps) EXTRA="$EXTRA $1 $2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -111,6 +116,11 @@ if [ -n "$WALL_BIN" ]; then
     "${SSH[@]}" "cat > ~/$REMOTE/VERSION" <"$OUT/wall-build.txt"
     REMOTE_ENV="LUNALUX_BIN=~/$REMOTE/bin"
 fi
+if [ -n "$CODEC" ]; then
+    "${SSH[@]}" "mkdir -p ~/$REMOTE/codecs" || exit 1
+    scp -q "$CODEC" "$HOST:$REMOTE/codecs/lunalux-codec-pyrowave.dylib" || exit 1
+    EXTRA="$EXTRA --codec-dir ~/$REMOTE/codecs"
+fi
 
 # The patterns outlast the wall on both ends, so it never sees them start
 # or stop; this Mac's own send count brackets the run.
@@ -124,6 +134,7 @@ sleep 5
 
 ARGS="--no-patterns --sdp-dir ~/$REMOTE --iface $HOST_IFACE --duration $DURATION --out ~/$REMOTE/run"
 [ -n "$RESEND" ] || ARGS="$ARGS --no-resend"
+ARGS="$ARGS$EXTRA"
 "${SSH[@]}" "$REMOTE_ENV bash ~/$REMOTE/scripts/r44-wall-loss.sh $ARGS" 2>&1 | tee "$OUT/remote.txt"
 
 wait

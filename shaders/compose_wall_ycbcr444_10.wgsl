@@ -89,10 +89,17 @@ struct Tile {
 const LUMA_BLACK: u32 = 64u;
 const CHROMA_ZERO: u32 = 512u;
 
-// One byte of the source frame at `offset`.
-fn load_byte(offset: u32) -> u32 {
-    let word = src[offset >> 2u];
-    return (word >> ((offset & 3u) * 8u)) & 0xFFu;
+// The five bytes of the pixel group at byte `offset`, from the two words
+// they span — two loads where reading them a byte at a time was five
+// (MV-19). `lo` holds bytes 0..3, `hi` byte 4.
+fn load_pgroup(offset: u32) -> vec2<u32> {
+    let word = offset >> 2u;
+    let w0 = src[word];
+    let w1 = src[word + 1u];
+    let shift = (offset & 3u) * 8u;
+    // A shift by 32 is not a shift in WGSL, so the aligned case is its own.
+    let lo = select((w0 >> shift) | (w1 << (32u - shift)), w0, shift == 0u);
+    return vec2<u32>(lo, (w1 >> shift) & 0xFFu);
 }
 
 // `st2110_core::planar::code_to_sample` — ruling 3's bit replication, as
@@ -121,11 +128,12 @@ fn sample_444(px: i32, py: i32) -> vec3<f32> {
     let y = u32(clamp(py, 0, i32(tile.src_h) - 1));
 
     let base = y * tile.src_pgroups * 5u + (x >> 1u) * 5u;
-    let b0 = load_byte(base);
-    let b1 = load_byte(base + 1u);
-    let b2 = load_byte(base + 2u);
-    let b3 = load_byte(base + 3u);
-    let b4 = load_byte(base + 4u);
+    let bytes = load_pgroup(base);
+    let b0 = bytes.x & 0xFFu;
+    let b1 = (bytes.x >> 8u) & 0xFFu;
+    let b2 = (bytes.x >> 16u) & 0xFFu;
+    let b3 = bytes.x >> 24u;
+    let b4 = bytes.y;
 
     // st2110-core::pgroup::unpack_one: 40 bits of cb(10) y0(10) cr(10)
     // y1(10), MSB-first across five octets.
@@ -162,10 +170,29 @@ fn sample_bilinear(sx: f32, sy: f32) -> vec3<f32> {
 
 // One invocation per destination pixel of this tile's rectangle.
 //
-// 8x8 to match the unpack shader's shape; nothing here is tuned.
-@compute @workgroup_size(8, 8)
+// # 64 by 1 (MV-19)
+//
+// The planes are `IOSurface`s, and an `IOSurface` texture is linear: rows
+// of samples, one after another. An 8x8 workgroup wrote each row in
+// 16-byte pieces from four different rows at once, and on lab-brat's M1
+// just *storing* a 4K wall's three planes that way cost 1.8 ms a frame.
+// A row of 64 invocations writes 128 contiguous bytes of each plane — whole
+// cache lines — and reads its pixel groups in order.
+@compute @workgroup_size(64, 1)
 fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= tile.dst_w || gid.y >= tile.dst_h {
+        return;
+    }
+    let at = vec2<i32>(i32(tile.dst_x + gid.x), i32(tile.dst_y + gid.y));
+
+    // A tile shown at its own raster (a 1080p stream in a 1080p cell) is
+    // the bilinear case with every weight 0 or 1: the sample itself, read
+    // once rather than four times.
+    if tile.src_w == tile.dst_w && tile.src_h == tile.dst_h {
+        let codes = sample_444(i32(gid.x), i32(gid.y));
+        textureStore(plane_y, at, vec4<f32>(code_to_unorm(u32(codes.x)), 0.0, 0.0, 1.0));
+        textureStore(plane_cb, at, vec4<f32>(code_to_unorm(u32(codes.y)), 0.0, 0.0, 1.0));
+        textureStore(plane_cr, at, vec4<f32>(code_to_unorm(u32(codes.z)), 0.0, 0.0, 1.0));
         return;
     }
 
@@ -180,7 +207,6 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sy = (f32(gid.y) + 0.5) * scale_y - 0.5;
 
     let codes = sample_bilinear(sx, sy);
-    let at = vec2<i32>(i32(tile.dst_x + gid.x), i32(tile.dst_y + gid.y));
 
     // `round` rather than truncate: a resampled code lands between two
     // integers and the nearest one is the answer. Ties go anywhere, and
@@ -195,8 +221,9 @@ fn compose(@builtin(global_invocation_id) gid: vec3<u32>) {
 // A separate entry point rather than a flag on `compose`, because it is a
 // different shape of work — one invocation per *wall* pixel rather than
 // per tile pixel — and because "an empty wall is a legal picture" is a
-// claim worth being able to point at one function for.
-@compute @workgroup_size(8, 8)
+// claim worth being able to point at one function for. 64x1 for the
+// reason `compose` gives.
+@compute @workgroup_size(64, 1)
 fn clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= tile.dst_w || gid.y >= tile.dst_h {
         return;
