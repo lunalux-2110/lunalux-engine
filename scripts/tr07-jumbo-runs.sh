@@ -5,7 +5,7 @@
 #
 #   bash scripts/tr07-jumbo-runs.sh                 # every phase, full length
 #   bash scripts/tr07-jumbo-runs.sh --smoke         # every phase at 10 s
-#   bash scripts/tr07-jumbo-runs.sh --phase 2       # one phase (1, 2 or 3)
+#   bash scripts/tr07-jumbo-runs.sh --phase 2       # one phase (1, 1b, 2 or 3)
 #   bash scripts/tr07-jumbo-runs.sh --analyze DIR   # every table, from a folder
 #
 # Run on prawnstar (the M2 Air). It drives lab-brat (M1 Mini) and the-brain
@@ -651,7 +651,15 @@ phase1() {
     for b in 1208 8000; do p1_run tb-to-lb-1080p60 the-brain lab-brat 1920x1080 60 "$b" 239.20.29.3:5004; done
     for b in 1208 8000; do p1_run tb-to-lb-2160p30 the-brain lab-brat 3840x2160 30 "$b" 239.20.29.4:5004; done
     for b in 1208 8000; do p1_run pr-loopback-2160p60 prawnstar prawnstar 3840x2160 60 "$b" 127.0.0.1:5040 loopback; done
+    phase1b
     say "=== phase 1 done"
+}
+
+# the-brain as the receiver: the Linux socket path, the one receive path
+# the rows above leave out.
+phase1b() {
+    local b
+    for b in 1208 8000; do p1_run lb-to-tb-1080p60 lab-brat the-brain 1920x1080 60 "$b" 239.20.29.11:5004; done
 }
 
 # ---------------------------------------------------------------------
@@ -785,6 +793,7 @@ say "tr07: first idle probe reading $IDLE_PROBE ms (load $(load1), battery $(bat
 for ph in $PHASES; do
     case "$ph" in
         1) phase1 ;;
+        1b) say "=== phase 1b: the-brain receives (${P1_SECS}s each)"; bench_check p1b; phase1b ;;
         2) phase2 ;;
         3) phase3 ;;
     esac

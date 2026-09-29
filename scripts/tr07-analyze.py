@@ -462,10 +462,12 @@ if p2:
             if k < 0:
                 continue
             lost, sent, seen, known = per[k]
-            # The ticks of different tiles land a few ms apart, so a
-            # bucket can be off by a tick's worth either way: under 0.5 %
-            # of what was sent reads as none.
-            never = (max(sent - seen, 0) if sent - seen > 0.005 * sent else 0) if known else None
+            # en5 is sampled once a second on whole-second clocks and the
+            # tiles' ticks land between, so a bucket can be off by a
+            # second's traffic either way (measured: up to ~1 % on clean
+            # runs whose totals say 0). Under 2 % of what was sent reads as
+            # none; the run's own total (r44's line above) is exact.
+            never = (int(max(sent - seen, 0)) if sent - seen > 0.02 * sent else 0) if known else None
             mean = lambda xs: statistics.mean(xs) if xs else None
             rows.append([f"{k * 30}s", f"{100 * lost / max(sent, 1):.2f} %",
                          "—" if never is None else f"{never:,}",
