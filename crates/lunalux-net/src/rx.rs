@@ -2823,7 +2823,13 @@ fn socket_receive_path() -> ReceivePath {
 /// The fallback is the whole point of ADR 0012's first clause: BPF is
 /// never a hard requirement to run. What it must never be is *silent*, so
 /// the reason travels back with the choice and ends up on
-/// [`RxReceiver::receive_path_note`].
+/// [`RxReceiver::receive_path_note`] — **on Darwin only.** Off Darwin,
+/// [`try_open_bpf`] failing is not a fallback at all: the socket path is
+/// that platform's receive path (ADR 0012, amended), nothing was given up,
+/// and an operator has nothing to act on, so it must never read like one
+/// (R-48). The reason still gets said, once, in the log — never on
+/// [`RxReceiver::receive_path_note`], which every operator-facing surface
+/// (an OBS source's status line, the wall's overlay) reads from.
 fn select_backend(
     sockets: Vec<RxSocket>,
     pool: &BufferPool,
@@ -2845,6 +2851,13 @@ fn select_backend(
         }
         Err(reason) if preference == ReceivePathPreference::Bpf => {
             Err(NetError::BpfUnavailable { reason })
+        }
+        Err(reason) if !cfg!(target_os = "macos") => {
+            // Not a fallback — see this function's doc comment. Say it
+            // once, to whoever is reading the log, and carry nothing on
+            // to an operator-facing surface.
+            eprintln!("receive path: UDP sockets — {reason}");
+            Ok((Backend::Sockets(sockets), socket_receive_path(), None))
         }
         Err(reason) => Ok((
             Backend::Sockets(sockets),
@@ -2881,6 +2894,10 @@ fn try_open_bpf(
 /// stack, `recvmmsg` available, and the dispatch ceiling ADR 0012 works
 /// around has never been measured there. ADR 0012: leave a seam, build
 /// nothing.
+///
+/// The string returned here is a plain fact for [`select_backend`]'s log
+/// line, never an apology — the socket path is this platform's receive
+/// path (ADR 0012, amended), not a consolation prize (R-48, LX-13).
 #[cfg(not(target_os = "macos"))]
 fn try_open_bpf(
     _sockets: &[RxSocket],
@@ -2888,8 +2905,8 @@ fn try_open_bpf(
     _config: &RxConfig,
 ) -> Result<(Backend, Option<String>), String> {
     Err(
-        "the BPF receive path is Darwin-only (ADR 0012); Linux's equivalent would be \
-         AF_PACKET, which is a documented seam and not built"
+        "the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is \
+         Darwin-only and not built here"
             .to_string(),
     )
 }
@@ -4716,6 +4733,34 @@ mod tests {
         assert_eq!(
             rx.receive_path() == ReceivePath::SocketRecvmmsg,
             cfg!(target_os = "linux")
+        );
+    }
+
+    /// R-48 / LX-13's landmine: off Darwin, `Auto` landing on the socket
+    /// path is not a fallback — it is that platform's receive path (ADR
+    /// 0012, amended) — so it must carry no note and no wording that
+    /// reads like an apology. A note here would surface on an operator
+    /// surface (an OBS source's status line, a wall's overlay) for a
+    /// machine that never had anything to fix, which is the exact bug the
+    /// owner found in the wall's opening line on Linux.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_darwin_the_socket_path_is_not_a_fallback() {
+        let pool = BufferPool::new(4, 1500).unwrap();
+        let timebase: Arc<dyn TimeBase> = Arc::new(lunalux_timebase::SystemTimeBase::new());
+        let socket = RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .unwrap();
+        // The default: `Auto`, exactly what every ordinary caller gets.
+        let rx = spawn_rx_with(vec![socket], pool, timebase, &RxConfig::new(4)).unwrap();
+        assert!(!rx.receive_path().is_link_layer());
+        assert_eq!(
+            rx.receive_path_note(),
+            None,
+            "nothing was given up off Darwin — a note here reads as a fallback that never \
+             happened"
         );
     }
 

@@ -868,10 +868,11 @@ pub unsafe extern "C" fn lunalux_receiver_receive_path(receiver: *const LlReceiv
 /// R-40: the socket fallback on Darwin loses most of a 1080p60 (84 % on
 /// the 2026-09-26 bench day), and the reason was only in the log. A host
 /// shows this where the operator looks — the OBS source's status line —
-/// and it carries the fix (`sudo bash …/setup-macos-bpf-capture.sh`).
-/// Structural, not a string match on [`lunalux_receiver_receive_path`]:
-/// a note on a socket path exists only when BPF was preferred and could
-/// not be had; a socket path chosen on purpose (or off Darwin) has none.
+/// and it carries the fix: "Open LunaLux Settings → PTP → Set up
+/// capture…" (R-48; never a terminal command). Structural, not a string
+/// match on [`lunalux_receiver_receive_path`]: a note on a socket path
+/// exists only when BPF was preferred and could not be had; a socket path
+/// chosen on purpose (or off Darwin, where nothing was given up) has none.
 ///
 /// Null with no error set means "not on a fallback", including for a
 /// compressed session, which reports no fallback yet. Otherwise a string

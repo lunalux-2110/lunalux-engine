@@ -697,7 +697,13 @@ fn open_device() -> io::Result<(OwnedFd, String)> {
             scan.record(index, &err);
         }
     }
-    Err(io::Error::other(no_device_message(&scan, &setup_command())))
+    // The command an operator must never be told to run (R-48; the
+    // owner, bench day 2026-09-27: "telling the user to run a terminal
+    // command shouldn't happen") still exists for a developer reading
+    // this process's own log — one line, never folded into the message
+    // below.
+    eprintln!("BPF capture setup (developers only): {}", setup_command());
+    Err(io::Error::other(no_device_message(&scan)))
 }
 
 /// What every `/dev/bpfN` answered, when none could be opened.
@@ -731,37 +737,41 @@ impl DeviceScan {
     }
 }
 
-/// The one sentence a person can act on, for a scan that found nothing.
-///
-/// `fix` is the command to run ([`setup_command`]); a parameter so the
-/// wording can be pinned by a test without depending on what is installed.
-fn no_device_message(scan: &DeviceScan, fix: &str) -> String {
-    let provision = format!(
-        "Run once: {fix} (it provisions {PROVISIONED_BPF_DEVICES} group-accessible devices)."
-    );
-    let relogin =
-        format!("Run once: {fix}, then log out and back in (group membership applies at login).");
+/// The one sentence a person can act on, for a scan that found nothing —
+/// two short lines: what is wrong, then where to fix it. Never a terminal
+/// command (R-48; the owner, bench day 2026-09-27: "telling the user to
+/// run a terminal command shouldn't happen"). It reaches the OBS source
+/// panel's status line and the wall's overlay, so it points at LunaLux
+/// Settings rather than repeating what that page already knows: its PTP
+/// page (R-46) polls the live state and shows *Set up capture…* or "log
+/// out and back in" as the moment calls for, so this message never has to
+/// guess which. [`setup_command`] is for the caller's own debug line, not
+/// for this string.
+fn no_device_message(scan: &DeviceScan) -> String {
+    const OPEN_SETTINGS: &str =
+        "Open LunaLux Settings \u{2192} PTP \u{2192} Set up capture\u{2026}";
     // A provisioned machine with every device held still shows a
     // root-only one past the end: opening the last node makes the kernel
     // create the next, root-only. That one is not the problem, so enough
     // busy devices is "in use" whatever else the scan found.
     let mut said = match (scan.busy, scan.denied) {
-        (0, 0) if scan.other.is_none() => format!("no BPF devices exist. {provision}"),
+        (0, 0) if scan.other.is_none() => format!("no BPF devices exist.\n{OPEN_SETTINGS}"),
         (0, 0) => "no BPF device could be opened.".to_string(),
         (busy, _) if busy >= PROVISIONED_BPF_DEVICES => format!(
             "all {busy} BPF devices are in use. Close another capture (tcpdump, Wireshark, \
              another LunaLux receiver)."
         ),
-        (busy, 0) => format!("all {busy} BPF devices are in use. {provision}"),
-        (0, 1) => {
-            format!("1 BPF device exists but it is not group-accessible to this process. {relogin}")
-        }
+        (busy, 0) => format!("all {busy} BPF devices are in use.\n{OPEN_SETTINGS}"),
+        (0, 1) => format!(
+            "1 BPF device exists but it is not group-accessible to this process.\n{OPEN_SETTINGS}"
+        ),
         (0, denied) => format!(
-            "{denied} BPF devices exist but none is group-accessible to this process. {relogin}"
+            "{denied} BPF devices exist but none is group-accessible to this process.\n\
+             {OPEN_SETTINGS}"
         ),
         (busy, _) => format!(
             "all {busy} group-accessible BPF devices are in use, and /dev/bpf{} is not \
-             group-accessible. {provision}",
+             group-accessible.\n{OPEN_SETTINGS}",
             scan.first_denied.unwrap_or(busy)
         ),
     };
@@ -777,6 +787,10 @@ fn no_device_message(scan: &DeviceScan, fix: &str) -> String {
 /// The setup command, with the path of a copy this machine has: the
 /// .pkg's (inside the Bench app) or the dev install's. Bare when neither
 /// is found, which still names the script.
+///
+/// Never handed to [`no_device_message`] (R-48): this is what
+/// `dev-update.sh` prints and what [`open_device`] logs for a developer,
+/// not something an operator-facing surface may show.
 fn setup_command() -> String {
     const SCRIPT: &str = "setup-macos-bpf-capture.sh";
     let mut candidates = vec![std::path::PathBuf::from(format!(
@@ -1384,12 +1398,15 @@ mod tests {
     use super::*;
     use crate::link::{unwrap_frame, AF_INET};
 
+    const OPEN_SETTINGS: &str =
+        "Open LunaLux Settings \u{2192} PTP \u{2192} Set up capture\u{2026}";
+
     /// R-40's landmine: the bench-day scan — four busy, the fifth
     /// root-only, the rest missing — used to come out as "No such file or
     /// directory", the last error seen. It must name both real problems
-    /// and the fix.
+    /// and where to fix them.
     #[test]
-    fn a_busy_host_with_a_root_only_device_says_both_and_the_fix() {
+    fn a_busy_host_with_a_root_only_device_says_both_and_where_to_fix_it() {
         let mut scan = DeviceScan::default();
         let busy = io::Error::from_raw_os_error(libc::EBUSY);
         let denied = io::Error::from_raw_os_error(libc::EACCES);
@@ -1401,12 +1418,13 @@ mod tests {
         for index in 5..MAX_BPF_DEVICES {
             scan.record(index, &missing);
         }
-        let said = no_device_message(&scan, "sudo bash setup-macos-bpf-capture.sh");
+        let said = no_device_message(&scan);
         assert_eq!(
             said,
-            "all 4 group-accessible BPF devices are in use, and /dev/bpf4 is not \
-             group-accessible. Run once: sudo bash setup-macos-bpf-capture.sh (it provisions 32 \
-             group-accessible devices)."
+            format!(
+                "all 4 group-accessible BPF devices are in use, and /dev/bpf4 is not \
+                 group-accessible.\n{OPEN_SETTINGS}"
+            )
         );
         assert!(!said.contains("No such file"), "{said}");
     }
@@ -1419,7 +1437,7 @@ mod tests {
             scan.record(index, &busy);
         }
         assert_eq!(
-            no_device_message(&scan, "FIX"),
+            no_device_message(&scan),
             "all 32 BPF devices are in use. Close another capture (tcpdump, Wireshark, another \
              LunaLux receiver)."
         );
@@ -1428,9 +1446,8 @@ mod tests {
             few.record(index, &busy);
         }
         assert_eq!(
-            no_device_message(&few, "FIX"),
-            "all 4 BPF devices are in use. Run once: FIX (it provisions 32 group-accessible \
-             devices)."
+            no_device_message(&few),
+            format!("all 4 BPF devices are in use.\n{OPEN_SETTINGS}")
         );
     }
 
@@ -1444,7 +1461,7 @@ mod tests {
         }
         scan.record(33, &io::Error::from_raw_os_error(libc::EACCES));
         assert_eq!(
-            no_device_message(&scan, "FIX"),
+            no_device_message(&scan),
             "all 33 BPF devices are in use. Close another capture (tcpdump, Wireshark, another \
              LunaLux receiver)."
         );
@@ -1457,9 +1474,11 @@ mod tests {
             scan.record(index, &io::Error::from_raw_os_error(libc::EACCES));
         }
         assert_eq!(
-            no_device_message(&scan, "FIX"),
-            "4 BPF devices exist but none is group-accessible to this process. Run once: \
-             FIX, then log out and back in (group membership applies at login)."
+            no_device_message(&scan),
+            format!(
+                "4 BPF devices exist but none is group-accessible to this process.\n\
+                 {OPEN_SETTINGS}"
+            )
         );
     }
 
@@ -1470,9 +1489,75 @@ mod tests {
             scan.record(index, &io::Error::from_raw_os_error(libc::ENOENT));
         }
         assert_eq!(
-            no_device_message(&scan, "FIX"),
-            "no BPF devices exist. Run once: FIX (it provisions 32 group-accessible devices)."
+            no_device_message(&scan),
+            format!("no BPF devices exist.\n{OPEN_SETTINGS}")
         );
+    }
+
+    /// R-48's landmine: an operator-facing capture message must never name
+    /// a terminal command, in any scan shape this module can produce — the
+    /// owner's words were "telling the user to run a terminal command
+    /// shouldn't happen," and a future edit that quietly puts `setup_command`
+    /// back into [`no_device_message`] must fail here, not at a bench day.
+    #[test]
+    fn no_device_message_never_says_sudo() {
+        let eacces = io::Error::from_raw_os_error(libc::EACCES);
+        let ebusy = io::Error::from_raw_os_error(libc::EBUSY);
+        let enoent = io::Error::from_raw_os_error(libc::ENOENT);
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+
+        let mut scans = Vec::new();
+
+        let mut empty = DeviceScan::default();
+        for index in 0..MAX_BPF_DEVICES {
+            empty.record(index, &enoent);
+        }
+        scans.push(empty);
+
+        let mut few_busy = DeviceScan::default();
+        for index in 0..4 {
+            few_busy.record(index, &ebusy);
+        }
+        scans.push(few_busy);
+
+        let mut all_busy = DeviceScan::default();
+        for index in 0..PROVISIONED_BPF_DEVICES {
+            all_busy.record(index, &ebusy);
+        }
+        scans.push(all_busy);
+
+        let mut one_denied = DeviceScan::default();
+        one_denied.record(0, &eacces);
+        scans.push(one_denied);
+
+        let mut many_denied = DeviceScan::default();
+        for index in 0..4 {
+            many_denied.record(index, &eacces);
+        }
+        scans.push(many_denied);
+
+        let mut mixed = DeviceScan::default();
+        for index in 0..4 {
+            mixed.record(index, &ebusy);
+        }
+        mixed.record(4, &eacces);
+        scans.push(mixed);
+
+        let mut other = DeviceScan::default();
+        other.record(0, &eio);
+        scans.push(other);
+
+        for scan in &scans {
+            let said = no_device_message(scan);
+            assert!(
+                !said.to_ascii_lowercase().contains("sudo"),
+                "an operator-facing capture message must never name a terminal command: {said}"
+            );
+            assert!(
+                !said.to_ascii_lowercase().contains("bash"),
+                "an operator-facing capture message must never name a script to run: {said}"
+            );
+        }
     }
 
     /// The one number in this module that cannot be derived at runtime:
