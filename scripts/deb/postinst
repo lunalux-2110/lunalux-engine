@@ -120,6 +120,26 @@ raise_receive_buffer() {
     fi
 }
 
+# R-49: discovery. avahi-daemon is a Depends, and its own package enables
+# it on a fresh install — but LunaLux installed on a box where somebody
+# stopped or disabled it finds nothing and is found by nobody. Settings
+# tells an operator whose discovery service is off to install LunaLux
+# again; this is what makes that true. A masked unit is an admin's choice,
+# and enabling it fails and is said. Nothing to do without systemd running
+# (a chroot, an image build).
+start_discovery() {
+    [ -d /run/systemd/system ] || return 0
+    if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+        return
+    fi
+    if systemctl enable --now avahi-daemon.service >/dev/null 2>&1; then
+        say "Discovery: turned on this machine's discovery service (avahi-daemon)."
+    else
+        say "Discovery: could not turn on avahi-daemon."
+        say "     LunaLux will not find other devices, and they will not find it."
+    fi
+}
+
 # The Mac's login item: enabled for every account, and started (or, on an
 # upgrade, restarted onto the new binary) for everyone at a desktop now,
 # so the Bench icon opens a page straight away rather than after a login.
@@ -149,6 +169,7 @@ case "$1" in
         raise_receive_buffer
         join_clock_group
         apply_udev_rule
+        start_discovery
         start_service
         say "Open LunaLux Bench, LunaLux Viewer or LunaLux Multiview from your apps."
         ;;

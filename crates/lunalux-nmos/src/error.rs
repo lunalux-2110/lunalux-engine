@@ -340,6 +340,10 @@ mod tests {
             "NMOS",
             "PATCH",
             "HTTP",
+            // R-49: nor a command to type.
+            "sudo",
+            "bash ",
+            "systemctl",
         ];
         let errors = [
             NmosError::Unreachable {

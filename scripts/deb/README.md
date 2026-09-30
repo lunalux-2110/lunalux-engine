@@ -17,7 +17,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | The `clock` group | `/dev/ptp*` is `root:clock 0660` (PTP-06). | `postinst` adds whoever installed: `SUDO_USER`, `PKEXEC_UID`, or the person at the desktop for an App Center install. |
 | Access to `/dev/ptp*` **now** | A new group only applies at the next login. | `70-lunalux-ptp.rules` tags the clocks `uaccess`, so the active desktop user gets them at once by ACL. It also sets `root:clock 0660`, which older Ubuntu does not. |
 | `net.core.rmem_max` of 16 MiB | Linux clamps each receive socket's buffer to it, and Ubuntu ships 208 KiB. A busy wall then has ~1 ms of room to ride out a stall; LunaLux asks for 8 MiB a stream (16 MiB granted). LX-13 measured the difference on the-brain. Settings warns on a machine below it. | `60-lunalux.conf`, read at every boot; `postinst` applies it now. Only raises: a larger running value is kept, and an admin's later-sorting file wins. |
-| DNS-SD | `libdns_sd.so.1` from `libavahi-compat-libdnssd1`, which talks to `avahi-daemon` (LX-04). | `Depends` |
+| DNS-SD | `libdns_sd.so.1` from `libavahi-compat-libdnssd1`, which talks to `avahi-daemon` (LX-04). | `Depends`; `postinst` enables and starts `avahi-daemon` when it is off (R-49: Settings says installing LunaLux again turns discovery on). |
 | Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
 | Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
 | Bench at login | The Mac's login item. | `lunalux-bench.service`, a systemd **user** service, enabled for every account. |

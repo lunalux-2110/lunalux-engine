@@ -202,8 +202,12 @@ impl DnsSdError {
                     "The machine's mDNS daemon is not running. On macOS it is mDNSResponder, and \
                      a restart brings it back."
                 } else {
-                    "The machine's mDNS daemon is not answering.\nStart it with:  sudo systemctl \
-                     start avahi-daemon"
+                    // R-49: what is wrong and what the operator does, with no
+                    // command. The .deb's postinst turns avahi-daemon on;
+                    // the command is in the log, for developers
+                    // (`log_daemon_command`).
+                    "This machine's discovery service is off.\nInstalling LunaLux again turns it \
+                     on."
                 }
             }
             DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_NameConflict => {
@@ -218,6 +222,12 @@ impl DnsSdError {
     }
 
     fn from_code(call: &'static str, code: i32) -> Self {
+        if !sys::BONJOUR
+            && (code == sys::kDNSServiceErr_ServiceNotRunning
+                || code == sys::kDNSServiceErr_Unknown)
+        {
+            log_daemon_command();
+        }
         if code == sys::kDNSServiceErr_Unsupported {
             return DnsSdError::Unsupported(
                 "the system's DNS-SD API is not available in this build".to_string(),
@@ -229,6 +239,19 @@ impl DnsSdError {
             detail: describe(code),
         }
     }
+}
+
+/// The command that starts Avahi, in this process's own log and nowhere
+/// an operator reads (R-49, as R-48 did for capture). Once per process:
+/// discovery retries every few seconds, and the log is for reading.
+fn log_daemon_command() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "mDNS (developers only): avahi-daemon is not answering; \
+             `sudo systemctl enable --now avahi-daemon` starts it."
+        );
+    });
 }
 
 /// The daemon's error codes, in words. Only the ones a bench can actually
@@ -1264,6 +1287,46 @@ unsafe extern "C" fn register_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-49's landmine: nothing this module hands an operator names a
+    /// terminal command — every variant, and every error code the daemon
+    /// can return, in both its sentence and its what-to-do. The command
+    /// lives in the log, for developers (`log_daemon_command`).
+    #[test]
+    fn no_operator_message_names_a_terminal_command() {
+        let mut errors = vec![
+            DnsSdError::Unsupported("the system's DNS-SD API is not available".into()),
+            DnsSdError::NoLocalOnly("Avahi has no loopback-only mode".into()),
+            DnsSdError::BadName("a name with a zero byte".into()),
+        ];
+        errors
+            .extend((-65570..=-65537).map(|code| DnsSdError::from_code("DNSServiceBrowse", code)));
+        for error in &errors {
+            for said in [error.to_string(), error.what_to_do().to_string()] {
+                let lower = said.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("sudo")
+                        && !lower.contains("bash ")
+                        && !lower.contains("systemctl"),
+                    "{error:?} tells an operator to type a command: {said:?}"
+                );
+            }
+        }
+        // And the daemon being off still says what to do about it.
+        let off = DnsSdError::from_code("DNSServiceBrowse", sys::kDNSServiceErr_ServiceNotRunning);
+        if sys::BONJOUR {
+            assert!(
+                off.what_to_do().contains("mDNSResponder"),
+                "{}",
+                off.what_to_do()
+            );
+        } else {
+            assert_eq!(
+                off.what_to_do(),
+                "This machine's discovery service is off.\nInstalling LunaLux again turns it on."
+            );
+        }
+    }
 
     #[test]
     fn a_txt_record_reads_back_the_pairs_the_bench_converter_advertises() {
