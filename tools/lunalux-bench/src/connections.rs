@@ -5804,4 +5804,98 @@ mod tests {
         assert_eq!(device_words(r#"{"code":400}"#), None);
         assert_eq!(device_words("  "), None);
     }
+
+    /// One HTTP request to the engine's own server, as a page or a script
+    /// sends it: `(status, body)`.
+    fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the engine listens");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (
+            status,
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// N-21 end to end, through the engine's own HTTP server — the route
+    /// the page and an automation system both call — to a fake converter
+    /// that has just been power-cycled. Everything but DNS-SD is real:
+    /// the server, the App, the controller's worker and its polls.
+    #[test]
+    fn the_api_turns_a_power_cycled_device_on_and_the_view_says_sending() {
+        let a = FakeNode::start("BMD Unit A", power_cycled());
+        let dir = std::env::temp_dir().join(format!("lunalux-n21-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = lunalux_config::Config::default();
+        config.bench.results = dir.join("results");
+        let app = crate::app::App::new(config, dir.join("config.toml"));
+        app.spawn_discovery(NodeDirectory::for_test(vec![(a.discovered("a"), false)]));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let served = Arc::clone(&app);
+        std::thread::spawn(move || {
+            let _ = crate::server::serve(served, ([127, 0, 0, 1], port).into());
+        });
+
+        let sending = || -> Vec<serde_json::Value> {
+            let (_, view) = http(port, "GET", "/api/connections", "");
+            view["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|node| node["key"] == "a")
+                .flat_map(|node| node["devices"].as_array().cloned().unwrap_or_default())
+                .flat_map(|device| device["sources"].as_array().cloned().unwrap_or_default())
+                .map(|source| source["sending"].clone())
+                .collect()
+        };
+        wait_until(
+            || sending() == vec![serde_json::Value::Bool(false); 3],
+            Duration::from_secs(10),
+        );
+
+        let (status, answer) = http(
+            port,
+            "POST",
+            "/api/v1/connections/switch-all",
+            &format!(r#"{{"node":"a","device":"{DEVICE}"}}"#),
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["message"], "Turned on 3 senders on Box.");
+        assert_eq!(a.sender_patches().len(), 3, "one request per sender");
+        wait_until(
+            || sending() == vec![serde_json::Value::Bool(true); 3],
+            Duration::from_secs(10),
+        );
+
+        // And one sender off again, by the same API, nothing receiving it.
+        let (status, answer) = http(
+            port,
+            "POST",
+            "/api/v1/connections/switch",
+            r#"{"node":"a","sender":"s2","on":false}"#,
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["message"], "SDI 2 on BMD Unit A is off.");
+        assert!(!a.sending("s2") && a.sending("s1"));
+    }
 }
