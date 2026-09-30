@@ -122,6 +122,7 @@ use st2110_core::VIDEO_RTP_CLOCK_HZ;
 use crate::audio_source::AudioSource;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
+use crate::handover::FrameHandOver;
 use crate::queue::FrameReceiver;
 use crate::rtcp::{self, SenderReport};
 use crate::sender_config::{AudioConfig, SenderConfig};
@@ -342,6 +343,7 @@ impl SenderSession {
             rtp_packets: 0,
             rtp_octets: 0,
             last_depart: MediaTime(i64::MIN),
+            backpressure_ns: 0,
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -729,6 +731,9 @@ struct Core {
     /// non-decreasing-order contract holds by construction across two
     /// interleaved essences. See [`Core::queue`].
     last_depart: MediaTime,
+    /// Time spent waiting on a full queue or an empty pool since the
+    /// current frame was taken (MV-22).
+    backpressure_ns: u64,
 }
 
 /// The sender thread body.
@@ -894,7 +899,8 @@ impl Core {
         // missing frames rather than a rate change.
         let mut index = self.frame_index;
         let mut at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
-        if at.0 < now.0 {
+        let after_slot = at.0 < now.0;
+        if after_slot {
             let behind = (now.0 - at.0) as u128;
             let period = self.schedule.period_ns.max(1) as u128;
             let skip = (behind.div_ceil(period)) as u64;
@@ -903,6 +909,9 @@ impl Core {
             at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
         }
         self.frame_index = index + 1;
+        self.backpressure_ns = 0;
+        let mut first_behind_ns = None;
+        let mut last_depart = at;
 
         let rtp_time = self.schedule.rtp_time(index);
         // Everything due before this frame's instant goes out first, so
@@ -992,12 +1001,29 @@ impl Core {
                 self.rtp_packets = self.rtp_packets.wrapping_add(1);
                 self.rtp_octets = self.rtp_octets.wrapping_add(built.len as u32);
                 let _ = bytes;
+                if first_behind_ns.is_none() {
+                    first_behind_ns = Some(self.timebase.now().0 - depart.0);
+                }
+                last_depart = depart;
             } else {
                 self.stats.packets_dropped_queue_full(1);
                 return;
             }
         }
         self.stats.frames_sent(1);
+        // MV-22: when this frame reached us against its slot, and whether
+        // its packets were queued before they were due. Two clock reads a
+        // frame beyond the one above.
+        self.stats.handover_record(
+            FrameHandOver {
+                lead_ns: at.0 - now.0,
+                after_slot,
+                first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
+                last_behind_ns: self.timebase.now().0 - last_depart.0,
+                backpressure_ns: self.backpressure_ns,
+            },
+            self.tx.late_threshold_ns(),
+        );
     }
 
     /// The NTP field for a Sender Report taken at `now`.
@@ -1350,16 +1376,23 @@ impl Core {
 
     /// Take a packet buffer, waiting out a briefly empty pool.
     fn acquire_packet(&mut self) -> Option<PoolBuf> {
+        if let Some(buf) = self.tx.acquire() {
+            return Some(buf);
+        }
+        let waited = std::time::Instant::now();
+        let mut got = None;
         for _ in 0..BACKPRESSURE_BUDGET {
-            if let Some(buf) = self.tx.acquire() {
-                return Some(buf);
-            }
             if !self.tx.is_running() {
-                return None;
+                break;
             }
             thread::sleep(BACKPRESSURE_WAIT);
+            if let Some(buf) = self.tx.acquire() {
+                got = Some(buf);
+                break;
+            }
         }
-        None
+        self.backpressure_ns += waited.elapsed().as_nanos() as u64;
+        got
     }
 
     /// Hand one packet to the pacer, waiting out a briefly full queue.
@@ -1382,22 +1415,29 @@ impl Core {
             packet.depart = self.last_depart;
         }
         self.last_depart = packet.depart;
+        let mut waited = None;
+        let mut sent = false;
         for _ in 0..BACKPRESSURE_BUDGET {
             match self.tx.try_send(packet) {
                 Ok(()) => {
                     self.offered += 1;
-                    return true;
+                    sent = true;
+                    break;
                 }
                 Err(returned) => {
                     if !self.tx.is_running() {
-                        return false;
+                        break;
                     }
                     packet = returned;
+                    waited.get_or_insert_with(std::time::Instant::now);
                     thread::sleep(BACKPRESSURE_WAIT);
                 }
             }
         }
-        false
+        if let Some(waited) = waited {
+            self.backpressure_ns += waited.elapsed().as_nanos() as u64;
+        }
+        sent
     }
 
     /// How long the tail of this stream can legitimately take to leave.

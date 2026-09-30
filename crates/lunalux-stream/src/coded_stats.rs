@@ -160,6 +160,10 @@ pub struct CodedSenderStats {
     /// (OBS-10) exactly as the uncompressed sender mirrors its own — see
     /// [`CodedSenderStatsSnapshot::tx`].
     tx: crate::sender_stats::TxMirror,
+    /// The pacer's figures and the hand-over record (MV-22), kept out of
+    /// the snapshot as the uncompressed sender keeps them.
+    pacer: crate::sender_stats::PacerMirror,
+    handover: crate::handover::HandOver,
 }
 
 impl CodedSenderStats {
@@ -212,6 +216,25 @@ impl CodedSenderStats {
     pub(crate) fn set_tx(&self, snapshot: TxStatsSnapshot) {
         self.tx.store(snapshot);
     }
+    /// Refresh the mirrored pacing figures.
+    pub(crate) fn set_pacer(&self, snapshot: lunalux_net::TxPacerSnapshot) {
+        self.pacer.store(snapshot);
+    }
+    pub(crate) fn handover_record(&self, frame: crate::handover::FrameHandOver, burst_ns: u64) {
+        self.handover.record(frame, burst_ns);
+    }
+
+    /// How well the TX thread held its burst boundaries — the uncompressed
+    /// sender's [`SenderStats::pacer`](crate::SenderStats::pacer).
+    pub fn pacer(&self) -> lunalux_net::TxPacerSnapshot {
+        self.pacer.load()
+    }
+
+    /// When frames reached the session thread against their slots (MV-22).
+    pub fn handover(&self) -> crate::HandOverSnapshot {
+        self.handover.snapshot()
+    }
+
     pub(crate) fn encoded(&self, ns: u64) {
         self.encode.record(ns);
         self.encode_interval.record(ns);

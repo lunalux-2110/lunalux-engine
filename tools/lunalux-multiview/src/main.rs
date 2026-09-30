@@ -1087,6 +1087,36 @@ fn report_resend20(resend20: &resend20::ReSend20) {
         stats.slots_skipped,
     );
     lunalux_log::say!("lunalux-multiview: -20 re-send — {}", late_line(&stats.tx));
+    let (pacer, handover) = resend20.timing();
+    lunalux_log::say!("lunalux-multiview: -20 re-send — {}", handover.line());
+    lunalux_log::say!(
+        "lunalux-multiview: -20 re-send — {}",
+        pacer_line(&pacer, &stats.tx)
+    );
+}
+
+/// The pacer's own account (MV-22): whether it held its burst boundaries,
+/// and what a send call cost.
+fn pacer_line(pacer: &lunalux_net::TxPacerSnapshot, tx: &lunalux_net::TxStatsSnapshot) -> String {
+    format!(
+        "pacer: {} of {} boundaries missed, emit {:.3} ms mean / {:.3} worst a burst, {:.1} \
+         packets a send call, {:.2} µs a packet in the send call",
+        pacer.missed_boundaries,
+        pacer.bursts + pacer.missed_boundaries,
+        match pacer.bursts_with_packets {
+            0 => 0.0,
+            n => pacer.emit_ns_total as f64 / n as f64 / 1e6,
+        },
+        pacer.emit_ns_max as f64 / 1e6,
+        match pacer.send_calls {
+            0 => 0.0,
+            n => tx.packets as f64 / n as f64,
+        },
+        match tx.packets {
+            0 => 0.0,
+            n => pacer.emit_ns_total as f64 / n as f64 / 1e3,
+        },
+    )
 }
 
 /// The pacer's word on the wire (LX-11): packets that left after their
@@ -1138,6 +1168,22 @@ fn report_resend(resend: &resend::Resend) {
         stats.frames_dropped_encode,
     );
     lunalux_log::say!("lunalux-multiview: re-send — {}", late_line(&stats.tx));
+    // MV-22 (was MV-21): a frame the sender gave up on part-way through
+    // left without its tail and was never counted as sent. Said, so a run
+    // whose frames-sent figure looks wrong says why.
+    lunalux_log::say!(
+        "lunalux-multiview: re-send — {} packets dropped for want of a buffer, {} for a full \
+         queue, {} slots the producer missed",
+        stats.packets_dropped_no_buffer,
+        stats.packets_dropped_queue_full,
+        stats.slots_skipped,
+    );
+    let (pacer, handover) = resend.timing();
+    lunalux_log::say!("lunalux-multiview: re-send — {}", handover.line());
+    lunalux_log::say!(
+        "lunalux-multiview: re-send — {}",
+        pacer_line(&pacer, &stats.tx)
+    );
 }
 
 /// A preset by name, or a file by path.

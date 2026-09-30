@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use lunalux_net::{TxPacerSnapshot, TxStatsSnapshot};
 
+use crate::handover::{FrameHandOver, HandOver, HandOverSnapshot};
+
 /// Live sender counters, shared between the session thread that writes
 /// most of them, the producer thread that writes the submit ones, and
 /// whoever reads them.
@@ -50,6 +52,10 @@ pub struct SenderStats {
     /// The pacer's quality figures, mirrored the same way and kept out of
     /// the stream snapshot on purpose. See the module docs.
     pacer: PacerMirror,
+    /// When frames reached the session thread against their slots
+    /// (MV-22) — a machine-and-producer figure, kept apart as the pacer's
+    /// are.
+    handover: HandOver,
 }
 
 macro_rules! counter {
@@ -132,6 +138,17 @@ impl SenderStats {
     /// produce identical stream counters and different pacing ones.
     pub fn pacer(&self) -> TxPacerSnapshot {
         self.pacer.load()
+    }
+
+    pub(crate) fn handover_record(&self, frame: FrameHandOver, burst_period_ns: u64) {
+        self.handover.record(frame, burst_period_ns);
+    }
+
+    /// When the producer's frames reached the session thread, against the
+    /// slots they went out in (MV-22). Kept out of
+    /// [`SenderStatsSnapshot`] for [`Self::pacer`]'s reason.
+    pub fn handover(&self) -> HandOverSnapshot {
+        self.handover.snapshot()
     }
 
     /// A consistent-enough view for reporting. Counters are read one at a
@@ -313,7 +330,7 @@ impl TxMirror {
 
 /// The same trick for [`TxPacerSnapshot`].
 #[derive(Debug, Default)]
-struct PacerMirror {
+pub(crate) struct PacerMirror {
     burst_period_ns: AtomicU64,
     spin_margin_ns: AtomicU64,
     bursts: AtomicU64,
@@ -333,7 +350,7 @@ struct PacerMirror {
 }
 
 impl PacerMirror {
-    fn store(&self, s: TxPacerSnapshot) {
+    pub(crate) fn store(&self, s: TxPacerSnapshot) {
         self.burst_period_ns
             .store(s.burst_period_ns, Ordering::Relaxed);
         self.spin_margin_ns
@@ -363,7 +380,7 @@ impl PacerMirror {
         self.spin_ns.store(s.spin_ns, Ordering::Relaxed);
     }
 
-    fn load(&self) -> TxPacerSnapshot {
+    pub(crate) fn load(&self) -> TxPacerSnapshot {
         TxPacerSnapshot {
             burst_period_ns: self.burst_period_ns.load(Ordering::Relaxed),
             spin_margin_ns: self.spin_margin_ns.load(Ordering::Relaxed),
