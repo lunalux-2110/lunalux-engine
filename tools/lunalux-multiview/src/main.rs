@@ -476,6 +476,12 @@ struct Cli {
           action = clap::ArgAction::Set, value_parser = on_or_off)]
     resend20_labels: bool,
 
+    /// "Large packets (LunaLux receivers only)" on the uncompressed
+    /// re-send: an 8000-byte payload budget (ADR 0035). Fewer, larger
+    /// packets; only LunaLux receivers on a jumbo network take them.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set, value_parser = on_or_off)]
+    resend20_large_packets: Option<bool>,
+
     /// Write the uncompressed re-send's SDP here, so a plain -20 receiver
     /// can be pointed at it with nothing typed. `-` writes it to stdout.
     #[arg(long, value_name = "PATH")]
@@ -1126,6 +1132,9 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
     }
     if given("resend20_labels") {
         resend20.insert("labels".into(), json!(cli.resend20_labels));
+    }
+    if let Some(on) = cli.resend20_large_packets {
+        resend20.insert("large_packets".into(), json!(on));
     }
     if !resend20.is_empty() {
         patch["resend20"] = Value::Object(resend20);

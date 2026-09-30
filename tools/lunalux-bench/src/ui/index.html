@@ -946,17 +946,13 @@
           <input data-f="demo-channel" type="text" placeholder="leave blank to patch nothing">
         </div>
       </div>
-      <div class="settings" style="margin-top:14px;">
-        <div class="field">
-          <label>Payload budget (advanced)</label>
-          <input data-f="demo-payload-budget" type="number" min="1" step="1" placeholder="leave blank for 1208">
-          <span class="hint">Bytes of RTP payload per packet. Blank sends the usual 1208, which
-            fits a 1500-byte MTU. Raise it only when both machines <em>and</em> every switch
-            between them are on jumbo frames — 8000 needs an MTU of 9000, and cuts a 1080p60
-            stream's packet rate about six-fold. LunaLux-to-LunaLux only: the Blackmagic box
-            expects standard packets.</span>
-        </div>
+      <div class="row" style="margin-top:14px; margin-bottom:0;">
+        <label data-f="demo-large-label"><input data-f="demo-large-packets" type="checkbox">
+          Large packets (LunaLux receivers only)</label>
       </div>
+      <p class="hint" data-f="demo-large-hint"
+         style="font-size:11px; color:var(--dim); margin:2px 0 8px; white-space:pre-line;">Fewer, larger packets. Less work for both machines.
+Only LunaLux receivers on a jumbo network can take them.</p>
       <div class="row">
         <label><input data-f="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
         <label><input data-f="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
@@ -1199,7 +1195,7 @@
     <p class="advice">Every LunaLux machine on this network.<br>
       Open one to change its settings from here.</p>
     <table id="machines-table">
-      <thead><tr><th>Machine</th><th>Version</th><th>PTP</th><th>Load</th>
+      <thead><tr><th>Machine</th><th>Version</th><th>MTU</th><th>PTP</th><th>Load</th>
         <th>Sending</th><th>Receiving</th><th>Apps</th></tr></thead>
       <tbody id="machines-rows"></tbody>
     </table>
@@ -1884,7 +1880,7 @@ function rejudged(choice) {
       const source = device.sources.find((port) => port.id === choice.id);
       if (source) {
         return {...choice, nodeLabel: node.label, name: source.name,
-                mediaType: source.media_type || null};
+                mediaType: source.media_type || null, maxUdp: source.max_udp || null};
       }
     }
   }
@@ -2041,31 +2037,26 @@ function drawNode(node, which) {
 
 // N-23: a LunaLux sender (this machine's own, or another engine's) is
 // started and stopped on its own tab, never here — its switch only ever
-// reflects its source. Told apart the same way `network.rs`'s
-// `groups_in_use` tells a LunaLux node from a third-party one: this
-// machine's own node, or a device the engine calls "LunaLux" (that list
-// also checks the Machines page, which this panel does not have to hand).
-// A device that owns its on/off over IS-05 — a converter, any third-party
-// node with a connection API — gets a clickable switch instead.
-function isLunaLuxDevice(node, device) {
-  return node.is_self || device.name === 'LunaLux';
+// reflects its source. N-20: the engine says which each source is, as its
+// `kind` (`pattern`, `wall`, `obs`, `viewer`, or `third-party`); nothing
+// here guesses from a device's name. A device that owns its on/off over
+// IS-05 — a converter, any third-party node with a connection API — gets a
+// clickable switch instead.
+function isLunaLux(source) {
+  return !!source.kind && source.kind !== 'third-party';
 }
 
-// N-23: the tab a LunaLux sender is actually started and stopped from, for
-// its switch's hover. The Connections list carries no `kind` for a
-// sender, so this goes by name, the way every fixture and bench box named
-// them so far: a wall's own composited output names itself with "wall",
-// an OBS output with "OBS".
-function lunaluxHome(name) {
-  const n = (name || '').toLowerCase();
-  if (n.includes('wall')) {
-    return {start: "Turn on the wall's output on its page.",
-            stop: "Turn off the wall's output on its page."};
-  }
-  if (n.includes('obs')) {
-    return {start: 'Start it on the OBS tab.', stop: 'Stop it on the OBS tab.'};
-  }
-  return {start: 'Start it on the Sender tab.', stop: 'Stop it on the Sender tab.'};
+// N-20: where a LunaLux sender is started and stopped, for its switch's
+// hover — by its `kind`.
+const LUNALUX_HOME = {
+  pattern: {start: 'Start it on the Sender tab.', stop: 'Stop it on the Sender tab.'},
+  wall: {start: "Turn on the wall's output on its page.",
+         stop: "Turn off the wall's output on its page."},
+  obs: {start: 'Start the output in OBS.', stop: 'Stop the output in OBS.'},
+  viewer: {start: 'Start it in LunaLux Viewer.', stop: 'Stop it in LunaLux Viewer.'},
+};
+function lunaluxHome(kind) {
+  return LUNALUX_HOME[kind] || LUNALUX_HOME.pattern;
 }
 
 // N-23: the device heading's switch, for every sender on it together —
@@ -2090,7 +2081,7 @@ function drawDeviceSwitch(node, device) {
     : summary === 'off' ? `All of ${device.name}'s senders are off. A power cycle does that.`
     : `${onCount} of ${known.length} senders on ${device.name} are on.`;
 
-  if (isLunaLuxDevice(node, device) || summary !== 'off') {
+  if (device.sources.some(isLunaLux) || summary !== 'off') {
     sw.disabled = true;
     sw.title = sentence;
     return line;
@@ -2153,10 +2144,13 @@ function drawSource(node, device, source) {
   // OBS-10: a compressed flow says which codec it is, once, where the
   // format is — it is the one fact that decides who can receive it.
   const codec = compressedSubtype(source.media_type);
+  // N-20: large packets are the other fact that decides who can receive
+  // it (ADR 0035), said once, beside the codec.
+  const large = source.large_packets ? ' · large packets' : '';
   // N-21: a sender that is off and describes nothing is off — the note
   // about its missing description would only restate that.
   const facts = sendable
-    ? `${source.format}${codec ? ' · ' + codec : ''}` +
+    ? `${source.format}${codec ? ' · ' + codec : ''}${large}` +
       `${source.destination ? ' · ' + source.destination : ''}`
     : off ? '' : (source.note || 'not sending a picture');
   // N-23: sending/off/on-with-no-signal-in used to be a word right here;
@@ -2175,7 +2169,7 @@ function drawSource(node, device, source) {
     PATCH_FROM = chosen
       ? null
       : {node: node.key, nodeLabel: node.label, id: source.id, name: source.name,
-         mediaType: source.media_type || null};
+         mediaType: source.media_type || null, maxUdp: source.max_udp || null};
     patchFromMissing = 0;
     renderConnections(CONNECTIONS);
   };
@@ -2185,10 +2179,10 @@ function drawSource(node, device, source) {
     // A device with no connection API cannot say, which is not idle.
     sw.disabled = true;
     sw.title = `${source.name} does not say whether it is on.`;
-  } else if (isLunaLuxDevice(node, device)) {
+  } else if (isLunaLux(source)) {
     // M6-07: started and stopped on its own tab, never clicked here.
     sw.disabled = true;
-    const home = lunaluxHome(source.name);
+    const home = lunaluxHome(source.kind);
     sw.title = on ? home.stop : home.start;
   } else {
     // N-21: off is refused while anything listed here is receiving it —
@@ -2231,6 +2225,19 @@ function cannotDecode(destination, chosen) {
   if (takes.some((type) => type.toLowerCase() === wanted)) return '';
   return `${destination.name} takes ${takes.join(', ')} only.\n` +
     `${chosen.name} is ${chosen.mediaType}, which it cannot decode.`;
+}
+
+// N-20 (ADR 0035 decision 5): why this destination cannot take the chosen
+// source's packets, or '' when it can. A receiver that says nothing takes
+// the standard 1460, so a converter is never offered large packets.
+const STANDARD_UDP_SIZE_LIMIT = 1460;
+function tooLarge(destination, chosen) {
+  if (!chosen || !chosen.maxUdp) return '';
+  const takes = destination.max_udp || STANDARD_UDP_SIZE_LIMIT;
+  if (chosen.maxUdp <= takes) return '';
+  const what = takes > STANDARD_UDP_SIZE_LIMIT
+    ? `takes packets up to ${takes} bytes` : 'takes standard-size packets only';
+  return `${destination.name} ${what}.\n${chosen.name} sends large packets.`;
 }
 
 function drawDestination(node, destination) {
@@ -2325,7 +2332,7 @@ function drawDestination(node, destination) {
       ? 'Pick a source first.'
       : !node.can_be_routed
         ? `${node.label} does not take routing changes yet.`
-        : cannotDecode(destination, PATCH_FROM);
+        : cannotDecode(destination, PATCH_FROM) || tooLarge(destination, PATCH_FROM);
     take.disabled = !!refusal;
     take.title = refusal || (busy
       ? `Patch ${PATCH_FROM.name} to ${destination.name} instead`
@@ -3508,8 +3515,24 @@ function renderDemo(data) {
     if (!card) continue;
     renderDemoGroups(card, data.groups, sender);
     renderDemoSender(card, sender, data.clock_setting);
+    // After the card is filled from a running row's request, so a row
+    // already sending large packets can still untick them.
+    renderDemoLarge(card, data.large_packets_unavailable);
     if (sender.state && !sender.state.finished) DEMO_LIVE = true;
   }
+}
+
+// N-20 (ADR 0035 decision 6): greyed, with the reason, on a machine whose
+// media interface is below a jumbo MTU. A row already sending with large
+// packets keeps its tick readable, so unticking it is still possible.
+const DEMO_LARGE_HINT = 'Fewer, larger packets. Less work for both machines.\n' +
+  'Only LunaLux receivers on a jumbo network can take them.';
+function renderDemoLarge(card, unavailable) {
+  const box = $f(card, 'demo-large-packets');
+  box.disabled = !!unavailable && !box.checked;
+  $f(card, 'demo-large-label').title = unavailable || '';
+  const hint = $f(card, 'demo-large-hint');
+  hint.textContent = unavailable || DEMO_LARGE_HINT;
 }
 
 // N-15: a running row's card shows what that row was started with — by a
@@ -3534,7 +3557,7 @@ function fillDemoCard(card, request) {
   value('demo-height', request.height);
   value('demo-rate', request.rate);
   $f(card, 'demo-moving').checked = !!request.moving;
-  value('demo-payload-budget', request.payload_budget);
+  $f(card, 'demo-large-packets').checked = !!request.large_packets;
   value('demo-channel', request.channel);
   $f(card, 'demo-watch').checked = !!request.watch;
   card.dataset.group = request.group_index || 0;
@@ -3647,10 +3670,8 @@ function demoRequestFromCard(card) {
     height: Number($f(card, 'demo-height').value) || 1080,
     rate: Number($f(card, 'demo-rate').value) || 60,
     moving: $f(card, 'demo-moving').checked,
-    // Blank is the answer "use the default", not a zero: the server
-    // treats a missing or zero budget as "say nothing about it" and
-    // lets lunalux-pattern pick.
-    payload_budget: Number($f(card, 'demo-payload-budget').value) || 0,
+    // N-20 (ADR 0035): one size, off unless the operator ticks it.
+    large_packets: $f(card, 'demo-large-packets').checked,
     // UI-05: where it goes, as typed. Blank is the row's own group.
     group_index: Number(card.dataset.group) || 0,
     destination: $f(card, 'demo-group').value.trim(),
@@ -3939,6 +3960,15 @@ function buildTag(a, engineVersion, always) {
     `${escapeHtml(a.version || linked)}</span>`;
 }
 
+// N-20 (ADR 0035 decision 6): the media interface's MTU, as the engine
+// read it. Large packets need 9000; the hover says so on a machine below
+// it. LunaLux never changes it.
+function mtuCell(mtu) {
+  if (mtu === null || mtu === undefined) return UNKNOWN;
+  const title = mtu < 9000 ? ' title="Standard packets only. Large packets need 9000."' : '';
+  return `<span${title}>${mtu}</span>`;
+}
+
 const APP_OF_KIND = {wall: 'lunalux-multiview', viewer: 'lunalux-viewer'};
 
 // Walls and Viewer are links to their own pages; OBS keeps its own UI and
@@ -3974,10 +4004,11 @@ function renderMachines(data) {
       (m.is_self ? ' <span class="tag">this machine</span>'
                  : (e && !m.problem) ? `<a class="open" href="${base}">Open</a>` : '');
     if (!e || (m.problem && !m.is_self)) {
-      tr.innerHTML = `<td>${name}</td><td colspan="6" class="problem">${escapeHtml(m.problem || 'Asking…')}</td>`;
+      tr.innerHTML = `<td>${name}</td><td colspan="7" class="problem">${escapeHtml(m.problem || 'Asking…')}</td>`;
     } else {
       tr.innerHTML = `<td>${name}</td>` +
         `<td class="version">${escapeHtml(e.version || '')}</td>` +
+        `<td class="mtu">${mtuCell(e.media_interface_mtu)}</td>` +
         `<td>${ptpCell(e.ptp)}</td>` +
         `<td class="list">${loadCell(e.utilization)}</td>` +
         `<td class="list">${sendersCell(e.senders)}</td>` +
@@ -3998,7 +4029,8 @@ function renderMachines(data) {
     const sending = g.sending === null || g.sending === undefined ? UNKNOWN : (g.sending ? 'yes' : 'no');
     tr.innerHTML = `<td class="group">${escapeHtml(g.group)}</td>` +
       `<td>${escapeHtml(g.node)}${g.lunalux ? '' : ' <span class="tag">not LunaLux</span>'}</td>` +
-      `<td>${escapeHtml(g.sender)}</td><td>${sending}</td>`;
+      `<td>${escapeHtml(g.sender)}${g.large_packets ? ' <span class="tag">large packets</span>' : ''}</td>` +
+      `<td>${sending}</td>`;
     groups.appendChild(tr);
   }
   $('groups-empty').classList.toggle('hidden', (data.groups || []).length > 0);

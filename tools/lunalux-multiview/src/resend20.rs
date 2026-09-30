@@ -100,6 +100,9 @@ pub struct ReSend20Options {
     /// Whether the wall carries its tiles' names and no-signal lines
     /// (MV-04). On unless an operator said otherwise.
     pub labels: bool,
+    /// Large packets (ADR 0035): the one 8000-byte payload budget, with
+    /// the packet pool scaled to hold about the same bytes.
+    pub large_packets: bool,
 }
 
 /// The running uncompressed re-send: a sender, the frames the compositor
@@ -823,5 +826,52 @@ fn sender_config(options: &ReSend20Options) -> Result<SenderConfig, String> {
         None => lunalux_net::InterfaceSelector::Default,
     };
     config.multicast_loop = options.destination.ip().is_multicast();
+    if options.large_packets {
+        config = config.with_scaled_payload_budget(lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET);
+    }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunalux_timebase::TimeBase;
+    use std::net::Ipv4Addr;
+
+    fn options(large_packets: bool) -> ReSend20Options {
+        ReSend20Options {
+            destination: SocketAddrV4::new(Ipv4Addr::new(239, 20, 2, 2), 20002),
+            interface: None,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            key: "wall20".into(),
+            label: "multiview.PGM raw".into(),
+            no_nmos: true,
+            node_service_port: 0,
+            start_enabled: true,
+            labels: true,
+            large_packets,
+        }
+    }
+
+    /// N-20: the uncompressed output's large packets are ADR 0035's one
+    /// size — its file says `MAXUDP=8020` — and standard size says
+    /// nothing, exactly as a pattern row's do.
+    #[test]
+    fn large_packets_make_the_walls_file_declare_8020() {
+        let clock = lunalux_timebase::SystemTimeBase::new().quality();
+        let standard = sender_config(&options(false)).unwrap();
+        assert!(!standard
+            .to_sdp_string(Ipv4Addr::LOCALHOST, &clock)
+            .contains("MAXUDP"));
+        let large = sender_config(&options(true)).unwrap();
+        assert_eq!(
+            large.payload_budget,
+            lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET
+        );
+        assert_eq!(large.packet_buffer_bytes, 8000 + 12);
+        let sdp = large.to_sdp_string(Ipv4Addr::LOCALHOST, &clock);
+        assert!(sdp.contains("MAXUDP=8020"), "{sdp}");
+    }
 }

@@ -96,6 +96,7 @@ fn options20(port: u16, dest: u16, enabled: bool) -> resend20::ReSend20Options {
         no_nmos: false,
         node_service_port: port,
         start_enabled: enabled,
+        large_packets: false,
     }
 }
 
