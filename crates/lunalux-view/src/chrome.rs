@@ -45,9 +45,9 @@
 //! `choose` must return at once: this is the thread that owes the mouse an
 //! answer (V-02).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::source::{RunningSource, SourceSpec};
@@ -114,8 +114,24 @@ pub struct ChromeState {
     /// it reads a PSNR in its corner.
     difference_gain: AtomicU32,
     difference_psnr: AtomicBool,
+    /// MV-11: whether a click on a tile, or its number, chooses the tile
+    /// whose sound is heard — on for a tool that monitors its tiles, which
+    /// then hears the choice through [`WallMenu::choose`].
+    monitoring: AtomicBool,
+    /// MV-11: the tile whose sound is heard, by key — the one whose UMD
+    /// carries the speaker mark. Written by the tool, which decides.
+    monitored: Mutex<Option<String>>,
+    /// MV-11: each tile's sound, by key, for its meter.
+    sounds: Mutex<BTreeMap<String, Arc<crate::audio::AudioMonitor>>>,
     generation: AtomicU64,
 }
+
+/// What [`WallMenu::choose`] hears when a click or a number key chooses a
+/// tile's sound (MV-11): this, then the tile's key.
+pub const MONITOR_CHOICE: &str = "monitor:";
+
+/// What it hears for the number key that silences every tile (`0`).
+pub const MONITOR_NONE: &str = "monitor-none";
 
 impl ChromeState {
     /// Settings as the wall was saved.
@@ -129,8 +145,46 @@ impl ChromeState {
             half_rate: AtomicBool::new(false),
             difference_gain: AtomicU32::new(DEFAULT_DIFFERENCE_GAIN),
             difference_psnr: AtomicBool::new(true),
+            monitoring: AtomicBool::new(false),
+            monitored: Mutex::new(None),
+            sounds: Mutex::new(BTreeMap::new()),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// MV-11: let a click on a tile, or its number, choose its sound.
+    pub fn set_monitoring(&self, on: bool) {
+        self.monitoring.store(on, Ordering::Relaxed);
+    }
+
+    pub fn monitoring(&self) -> bool {
+        self.monitoring.load(Ordering::Relaxed)
+    }
+
+    /// MV-11: the tile whose sound is heard, by key, or none.
+    pub fn monitored(&self) -> Option<String> {
+        self.monitored
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_monitored(&self, key: Option<String>) {
+        if let Ok(mut slot) = self.monitored.lock() {
+            *slot = key;
+        }
+    }
+
+    /// MV-11: every tile's sound, by key, replacing what was there.
+    pub fn set_sounds(&self, sounds: BTreeMap<String, Arc<crate::audio::AudioMonitor>>) {
+        if let Ok(mut slot) = self.sounds.lock() {
+            *slot = sounds;
+        }
+    }
+
+    /// MV-11: tile `key`'s sound, when it has one.
+    pub fn sound(&self, key: &str) -> Option<Arc<crate::audio::AudioMonitor>> {
+        self.sounds.lock().ok()?.get(key).cloned()
     }
 
     /// Whether each tile's name is drawn over it (its UMD).
@@ -947,6 +1001,93 @@ pub(crate) fn source_endpoint(spec: &SourceSpec) -> (Option<String>, Option<Stri
     }
 }
 
+/// The bottom of a tile's sound meter, in dBFS: quieter reads as nothing.
+const METER_FLOOR_DB: f32 = -60.0;
+
+/// Where a meter's bar turns amber: EBU R68's alignment level, −18 dBFS.
+const METER_ALIGNMENT_DB: f32 = -18.0;
+
+/// Where it turns red: six decibels from clipping.
+const METER_HOT_DB: f32 = -6.0;
+
+/// How far up its bar a channel's peak reaches, 0 to 1, on a scale from
+/// [`METER_FLOOR_DB`] to full scale. `level` is linear, 1.0 full scale.
+pub(crate) fn meter_fraction(level: f32) -> f32 {
+    if level <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * level.log10();
+    ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+}
+
+/// A channel's bar colour, by its peak.
+pub(crate) fn meter_colour(level: f32) -> egui::Color32 {
+    let db = if level > 0.0 {
+        20.0 * level.log10()
+    } else {
+        f32::NEG_INFINITY
+    };
+    if db >= METER_HOT_DB {
+        egui::Color32::from_rgb(0xE0, 0x4A, 0x3A)
+    } else if db >= METER_ALIGNMENT_DB {
+        egui::Color32::from_rgb(0xE0, 0xB0, 0x3A)
+    } else {
+        egui::Color32::from_rgb(0x5A, 0xC0, 0x6A)
+    }
+}
+
+/// A tile's sound meter (MV-11): one thin bar per channel, top-right of
+/// the tile, in the debug block's style. `levels` are each channel's peak
+/// over the last tenth of a second, 1.0 full scale.
+pub(crate) fn draw_sound_meter(
+    ctx: &egui::Context,
+    index: usize,
+    rect: egui::Rect,
+    levels: &[f32],
+) {
+    if levels.is_empty() {
+        return;
+    }
+    const BAR: f32 = 4.0;
+    const GAP: f32 = 1.0;
+    let height = (rect.height() * 0.25).clamp(24.0, 80.0);
+    let width = levels.len() as f32 * (BAR + GAP) - GAP;
+    egui::Area::new(egui::Id::new(("tile-sound-meter", index)))
+        .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .constrain_to(rect)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(0xC0))
+                .inner_margin(egui::Margin::same(3))
+                .corner_radius(3.0)
+                .show(ui, |ui| {
+                    let (area, _) =
+                        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                    let painter = ui.painter();
+                    for (channel, level) in levels.iter().enumerate() {
+                        let x = area.min.x + channel as f32 * (BAR + GAP);
+                        let track = egui::Rect::from_min_size(
+                            egui::pos2(x, area.min.y),
+                            egui::vec2(BAR, height),
+                        );
+                        painter.rect_filled(track, 0.0, egui::Color32::from_gray(0x30));
+                        let reach = meter_fraction(*level) * height;
+                        if reach > 0.0 {
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x, track.max.y - reach),
+                                    track.max,
+                                ),
+                                0.0,
+                                meter_colour(*level),
+                            );
+                        }
+                    }
+                });
+        });
+}
+
 /// The debug block's lines for one tile. Pure, so the words are testable
 /// without a window.
 pub(crate) fn debug_lines(
@@ -1038,6 +1179,23 @@ pub(crate) fn raster_line(stream: Option<(u32, u32)>, tile: (u32, u32)) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MV-11: a meter's scale — nothing at silence, the whole bar at full
+    /// scale, halfway at −30 dBFS — and its colours: green below EBU
+    /// alignment (−18 dBFS), amber to −6, red above.
+    #[test]
+    fn a_meter_reads_peaks_on_a_decibel_scale() {
+        assert_eq!(meter_fraction(0.0), 0.0);
+        assert_eq!(meter_fraction(1.0), 1.0);
+        assert!((meter_fraction(10f32.powf(-30.0 / 20.0)) - 0.5).abs() < 1e-4);
+        assert_eq!(meter_fraction(1e-6), 0.0, "below the floor is nothing");
+        let green = meter_colour(10f32.powf(-24.0 / 20.0));
+        let amber = meter_colour(10f32.powf(-12.0 / 20.0));
+        let red = meter_colour(10f32.powf(-3.0 / 20.0));
+        assert_ne!(green, amber);
+        assert_ne!(amber, red);
+        assert_eq!(meter_colour(0.0), green, "silence is not a fault");
+    }
 
     /// MV-20: a half-rate tile says so, and what it shows of what is sent.
     #[test]

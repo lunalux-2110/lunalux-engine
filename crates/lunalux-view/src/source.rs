@@ -937,6 +937,99 @@ impl RunningSources {
     }
 }
 
+/// One sound received on a wall's engine beside its pictures, for as long
+/// as this is held (MV-11): each tile's routed sound is one of these.
+///
+/// Held apart from [`RunningSources`] because a tile's sound is routed on
+/// its own — before its picture, after it, or with no picture at all — and
+/// follows the tile, not a stream's position in a snapshot. Dropping it
+/// stops its sessions on the engine the pictures share, which joins a
+/// thread: drop it where [`RunningSources::patch`] may run, never on the
+/// window or render thread.
+pub struct Sound {
+    shared: Arc<Shared>,
+    monitor: Arc<AudioMonitor>,
+    sessions: Vec<SessionId>,
+    /// The description it was opened from, so asking again for the same
+    /// sound can be told apart from a new one.
+    text: String,
+}
+
+impl Sound {
+    /// Its meter, its speakers switch, its pair and its tap.
+    pub fn monitor(&self) -> &Arc<AudioMonitor> {
+        &self.monitor
+    }
+
+    /// The description this sound was opened from.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.monitor.stop();
+        let mut engine = self
+            .shared
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in &self.sessions {
+            engine.stop_audio_session(*id);
+            engine.stop_rtcp_session(*id);
+        }
+    }
+}
+
+impl RunningSources {
+    /// Receive `sound` — a description of an audio flow — on this set's
+    /// engine, as a [`Sound`] of its own (MV-11). `picture`, when there is
+    /// one, is the description of the picture it goes with, read beside it
+    /// so the two can be paired; a sound with no picture is received all
+    /// the same. `audible` is whether it starts on the machine's output.
+    ///
+    /// Never from the window or render thread, for [`Sound`]'s reason.
+    pub fn open_sound(
+        &self,
+        sound: &str,
+        picture: Option<&str>,
+        label: String,
+        audible: bool,
+        iface: Option<&str>,
+    ) -> Result<Sound, String> {
+        let audio = lunalux_sdp::parse(sound)
+            .map_err(|e| format!("parsing the sound routed here: {e}"))?
+            .description;
+        let picture = picture
+            .and_then(|text| lunalux_sdp::parse(text).ok())
+            .map(|parsed| parsed.description)
+            .filter(|description| {
+                description
+                    .media
+                    .iter()
+                    .any(|m| m.media_type == lunalux_sdp::model::MediaType::Video)
+            });
+        let paired = with_audio_of(picture.as_ref(), &audio);
+        let Some(side) = audio_side_of(&paired, iface) else {
+            return Err(
+                "what was routed here as sound describes no audio this machine can receive"
+                    .to_string(),
+            );
+        };
+        let mut engine = self.lock_engine();
+        let Some((monitor, sessions)) = start_audio(&mut engine, 0, label, side, audible) else {
+            return Err("the sound would not start; the log says why".to_string());
+        };
+        Ok(Sound {
+            shared: Arc::clone(&self.shared),
+            monitor,
+            sessions,
+            text: sound.to_string(),
+        })
+    }
+}
+
 /// `picture`'s description with `sound`'s audio in place of any of its
 /// own: one description with both essences, which is what `AvSync` pairs
 /// (V-06). A sound whose connection is stated at its session level keeps
@@ -1757,7 +1850,19 @@ fn audio_side_of(
         config = config.with_interface(InterfaceSelector::Name(name.to_string()));
         rtcp = rtcp.map(|c| c.with_interface(InterfaceSelector::Name(name.to_string())));
     }
-    let sync = AvSync::from_stream_description(sdp)?;
+    // A sound with no picture beside it (MV-11: a tile's sound routed
+    // before its picture, or on its own) has nothing to measure skew
+    // against, and is received all the same: an `AvSync` judged against
+    // nothing, which never sees a video frame and so never gives a verdict.
+    let sync = AvSync::from_stream_description(sdp).unwrap_or_else(|| {
+        AvSync::new(lunalux_stream::AvSyncConfig {
+            video_clock_rate: 90_000,
+            audio_clock_rate: config.format.sample_rate,
+            mediaclk: None,
+            expected_skew_ns: 0,
+            tolerance_ns: lunalux_stream::DEFAULT_TOLERANCE_NS,
+        })
+    });
     Some(AudioSide { config, rtcp, sync })
 }
 

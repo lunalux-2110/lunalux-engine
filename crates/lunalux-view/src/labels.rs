@@ -96,6 +96,10 @@ pub struct Umd {
     /// Where that arrives from: `239.21.10.1:5004 · 10.0.0.2`
     /// ([`source_address`]).
     pub address: Option<String>,
+    /// Whether this is the tile being heard (MV-11): a speaker mark leads
+    /// the plate, on the window and on the wire alike, since the wall's
+    /// sound output carries this tile's sound.
+    pub heard: bool,
 }
 
 impl Umd {
@@ -105,7 +109,14 @@ impl Umd {
             slot: slot.to_string(),
             source: routed.map(source_name),
             address: routed.and_then(source_address),
+            heard: false,
         }
+    }
+
+    /// The same words, with the speaker mark or without (MV-11).
+    pub fn heard(mut self, heard: bool) -> Self {
+        self.heard = heard;
+        self
     }
 
     /// The big line: the source when there is one, the slot when not.
@@ -282,7 +293,12 @@ pub fn paint_umd(
     style: UmdStyle,
     lines: UmdLines,
 ) {
-    let room = (cell.width() - 2.0 * (style.inset + style.pad)).max(1.0);
+    // MV-11: the speaker mark, a square the big line's height, leads the
+    // plate of the tile being heard — even one drawing no words, since
+    // which tile is on the sound output is never a thing to hide.
+    let mark = if umd.heard { style.big } else { 0.0 };
+    let mark_room = if umd.heard { mark + style.pad } else { 0.0 };
+    let room = (cell.width() - 2.0 * (style.inset + style.pad) - mark_room).max(1.0);
     let big = lines
         .name
         .then(|| line(painter, umd.big(), style.big, BIG_INK, room));
@@ -296,7 +312,13 @@ pub fn paint_umd(
         .max(small.as_ref().map_or(0.0, |s| s.size().x));
     let text_h =
         big.as_ref().map_or(0.0, |b| b.size().y) + small.as_ref().map_or(0.0, |s| s.size().y);
-    if text_h <= 0.0 || cell.height() < text_h + 2.0 * (style.inset + style.pad) {
+    let inner_h = text_h.max(mark);
+    let inner_w = if text_w > 0.0 {
+        text_w + mark_room
+    } else {
+        mark
+    };
+    if inner_h <= 0.0 || cell.height() < inner_h + 2.0 * (style.inset + style.pad) {
         // Nothing asked for, or no room for it: an empty tile is its own
         // answer.
         return;
@@ -304,12 +326,20 @@ pub fn paint_umd(
     let plate = egui::Rect::from_min_size(
         egui::pos2(
             cell.min.x + style.inset,
-            cell.max.y - style.inset - text_h - 2.0 * style.pad,
+            cell.max.y - style.inset - inner_h - 2.0 * style.pad,
         ),
-        egui::vec2(text_w + 2.0 * style.pad, text_h + 2.0 * style.pad),
+        egui::vec2(inner_w + 2.0 * style.pad, inner_h + 2.0 * style.pad),
     );
     painter.rect_filled(plate, 0.0, PLATE);
     let mut at = plate.min + egui::vec2(style.pad, style.pad);
+    if umd.heard {
+        paint_speaker(
+            painter,
+            egui::Rect::from_min_size(at, egui::vec2(mark, mark)),
+            BIG_INK,
+        );
+        at.x += mark_room;
+    }
     if let Some(big) = big {
         let height = big.size().y;
         painter.galley(at, big, BIG_INK);
@@ -317,6 +347,44 @@ pub fn paint_umd(
     }
     if let Some(small) = small {
         painter.galley(at, small, SMALL_INK);
+    }
+}
+
+/// A speaker, filling the square `rect` (MV-11): a body, a cone, and two
+/// waves. Drawn as shapes rather than as a glyph so it needs no font that
+/// has one — the window's has no arrow, let alone a speaker (MV-17) — and
+/// comes out the same in points on the window and pixels on the wire.
+pub fn paint_speaker(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x * rect.width(), y * rect.height());
+    painter.rect_filled(
+        egui::Rect::from_min_max(at(0.08, 0.36), at(0.30, 0.64)),
+        0.0,
+        color,
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            at(0.30, 0.36),
+            at(0.55, 0.14),
+            at(0.55, 0.86),
+            at(0.30, 0.64),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    let stroke = egui::Stroke::new((rect.width() * 0.07).max(1.0), color);
+    let centre = at(0.55, 0.5);
+    for radius in [0.17, 0.32] {
+        let points: Vec<egui::Pos2> = (0..=8)
+            .map(|step| {
+                let angle = (-45.0 + 90.0 * step as f32 / 8.0).to_radians();
+                centre
+                    + egui::vec2(
+                        angle.cos() * radius * rect.width(),
+                        angle.sin() * radius * rect.height(),
+                    )
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, stroke));
     }
 }
 
@@ -483,6 +551,11 @@ mod tests {
     /// The painter's output for one routed tile: its plates and how many
     /// lines of text.
     fn painted(lines: UmdLines) -> (egui::Rect, Vec<egui::Rect>, usize) {
+        painted_heard(lines, false)
+    }
+
+    /// The same, for a tile being heard or not (MV-11).
+    fn painted_heard(lines: UmdLines, heard: bool) -> (egui::Rect, Vec<egui::Rect>, usize) {
         let ctx = egui::Context::default();
         let cell = egui::Rect::from_min_size(egui::pos2(960.0, 540.0), egui::vec2(960.0, 540.0));
         ctx.begin_pass(egui::RawInput::default());
@@ -495,6 +568,7 @@ mod tests {
                     slot: "Tile 4".into(),
                     source: Some("the-brain · Pattern 1".into()),
                     address: Some("239.21.10.1:5004 · 10.0.0.155".into()),
+                    heard,
                 },
                 UmdStyle::for_cell(cell.height(), 0.0),
                 lines,
@@ -551,5 +625,39 @@ mod tests {
             address: false,
         });
         assert_eq!((plates.len(), texts), (0, 0));
+    }
+
+    /// MV-11: the tile being heard leads its plate with the speaker mark
+    /// — the plate grows by the mark and keeps its words — and keeps a
+    /// plate with the words switched off, since which tile is on the sound
+    /// output is not hidden with the labels.
+    #[test]
+    fn the_tile_being_heard_leads_its_plate_with_a_speaker() {
+        let (_, quiet, quiet_texts) = painted_heard(UmdLines::ALL, false);
+        let (cell, heard, heard_texts) = painted_heard(UmdLines::ALL, true);
+        assert_eq!(heard_texts, quiet_texts, "the words are unchanged");
+        // The plate, and the speaker's body: two filled rectangles.
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        let style = UmdStyle::for_cell(cell.height(), 0.0);
+        let grew = heard[0].width() - quiet[0].width();
+        assert!(
+            (grew - (style.big + style.pad)).abs() < 1.0,
+            "the plate grew by the mark and its gap: {grew}"
+        );
+        assert!(cell.contains_rect(heard[0]));
+        assert!(heard[0].contains_rect(heard[1]), "the mark is on the plate");
+
+        let (_, bare, texts) = painted_heard(
+            UmdLines {
+                name: false,
+                address: false,
+            },
+            true,
+        );
+        assert_eq!(
+            (bare.len(), texts),
+            (2, 0),
+            "a plate carrying the mark alone"
+        );
     }
 }
