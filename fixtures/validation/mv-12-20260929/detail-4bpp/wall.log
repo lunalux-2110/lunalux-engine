@@ -1,0 +1,13 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+viewer-dev: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [../../lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+lunalux-multiview: prawnstar · Image — live 127.0.0.1:20400 1920x1080
+lunalux-multiview: prawnstar · Image (pyrowave) — live 127.0.0.1:20404 1920x1080 compressed (pyrowave)
+lunalux-multiview: BPF unavailable: the socket set does not name an interface (InterfaceSelector::Default), and a BPF tap must be bound to one. Receiving on the UDP socket path instead.
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: wrote fixtures/validation/mv-12-detail-4bpp/wall.png
+viewer-dev: GPU ms/frame: tiles 5.73 · window 0.68 = 6.41, 37 % of the GPU at 57.0 passes/s (831 of 833 passes timed)
+lunalux-multiview: [prawnstar · Image] 906 frames ok, 1 damaged, 52 dropped (51 consumer, 0 no buffer); 3917367 packets placed, 903 lost in 13 events; rx 3919279 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Image] shown 847 / repeated 5 / skipped 7; upload 0.00 ms copy + 0.13 ms submit (worst 0.07 / 1.32) over 847 frames
+lunalux-multiview: [prawnstar · Image (pyrowave)] 903 frames ok, 0 damaged, 46 dropped (46 consumer, 0 no buffer); 1098693 packets placed, 0 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Image (pyrowave)] shown 847 / repeated 5 / skipped 7; upload 0.00 ms copy + 0.20 ms submit (worst 0.00 / 0.87) over 847 frames

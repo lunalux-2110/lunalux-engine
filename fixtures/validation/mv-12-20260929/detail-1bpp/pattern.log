@@ -1,0 +1,48 @@
+pattern: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [../../lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+pattern: sending 1920x1080@60 to 127.0.0.1:20400 as 'prawnstar · Image'
+pattern: + the same frames compressed, pyrowave at 1 bpp, to 127.0.0.1:20404 as 'prawnstar · Image (pyrowave)' (SDP: fixtures/validation/mv-12-detail-1bpp/coded.sdp)
+[    1.00s] prawnstar · Image: frames 61 sent / 0 dropped / 0 skipped | packets 263930 queued, 318827440 bytes | tx 254813 sent, 0 late, 4516 drops, 53.0/syscall | rtcp 2 sent, 0 dropped [unexplained drops]
+[    1.00s] prawnstar · Image: 4516 send errors (last: errno 61)
+[    1.00s] prawnstar · Image (pyrowave): frames 61 sent / 0 refused / 0 dropped / 0 skipped | 125.9 Mbps, 253 packets/frame | unpack 2.31 ms, encode 7.26 ms (worst 14.07)
+[    2.00s] prawnstar · Image: frames 121 sent / 0 dropped / 0 skipped | packets 523333 queued, 632186264 bytes | tx 514013 sent, 0 late, 4517 drops, 53.5/syscall | rtcp 3 sent, 0 dropped [unexplained drops]
+[    2.00s] prawnstar · Image: 4517 send errors (last: errno 61)
+[    2.00s] prawnstar · Image (pyrowave): frames 121 sent / 0 refused / 0 dropped / 0 skipped | 125.2 Mbps, 253 packets/frame | unpack 2.28 ms, encode 7.44 ms (worst 14.07)
+[    3.02s] prawnstar · Image: frames 182 sent / 0 dropped / 0 skipped | packets 786782 queued, 950432656 bytes | tx 777430 sent, 0 late, 4518 drops, 53.7/syscall | rtcp 4 sent, 0 dropped [unexplained drops]
+[    3.02s] prawnstar · Image: 4518 send errors (last: errno 61)
+[    3.02s] prawnstar · Image (pyrowave): frames 182 sent / 0 refused / 0 dropped / 0 skipped | 124.9 Mbps, 253 packets/frame | unpack 2.26 ms, encode 7.80 ms (worst 14.07)
+[    4.02s] prawnstar · Image: frames 242 sent / 0 dropped / 0 skipped | packets 1046323 queued, 1263958184 bytes | tx 1036631 sent, 0 late, 4518 drops, 53.7/syscall | rtcp 5 sent, 0 dropped [unexplained drops]
+[    4.02s] prawnstar · Image: 4518 send errors (last: errno 61)
+[    4.02s] prawnstar · Image (pyrowave): frames 242 sent / 0 refused / 0 dropped / 0 skipped | 124.8 Mbps, 253 packets/frame | unpack 2.25 ms, encode 7.93 ms (worst 14.07)
+[    5.02s] prawnstar · Image: frames 302 sent / 0 dropped / 0 skipped | packets 1305482 queued, 1577022256 bytes | tx 1295831 sent, 0 late, 4519 drops, 53.8/syscall | rtcp 6 sent, 0 dropped [unexplained drops]
+[    5.02s] prawnstar · Image: 4519 send errors (last: errno 61)
+[    5.02s] prawnstar · Image (pyrowave): frames 302 sent / 0 refused / 0 dropped / 0 skipped | 124.7 Mbps, 253 packets/frame | unpack 2.25 ms, encode 7.84 ms (worst 14.07)
+[    6.04s] prawnstar · Image: frames 363 sent / 0 dropped / 0 skipped | packets 1568250 queued, 1894446000 bytes | tx 1559442 sent, 0 late, 4519 drops, 53.8/syscall | rtcp 7 sent, 0 dropped [unexplained drops]
+[    6.04s] prawnstar · Image: 4519 send errors (last: errno 61)
+[    6.04s] prawnstar · Image (pyrowave): frames 363 sent / 0 refused / 0 dropped / 0 skipped | 124.7 Mbps, 253 packets/frame | unpack 2.25 ms, encode 7.89 ms (worst 14.07)
+[    7.04s] prawnstar · Image: frames 423 sent / 0 dropped / 0 skipped | packets 1828342 queued, 2208637136 bytes | tx 1818642 sent, 0 late, 4520 drops, 53.8/syscall | rtcp 8 sent, 0 dropped [unexplained drops]
+[    7.04s] prawnstar · Image: 4520 send errors (last: errno 61)
+[    7.04s] prawnstar · Image (pyrowave): frames 423 sent / 0 refused / 0 dropped / 0 skipped | 124.6 Mbps, 253 packets/frame | unpack 2.25 ms, encode 7.91 ms (worst 14.07)
+[    8.05s] prawnstar · Image: frames 484 sent / 0 dropped / 0 skipped | packets 2090993 queued, 2525919544 bytes | tx 2082177 sent, 0 late, 4520 drops, 53.9/syscall | rtcp 9 sent, 0 dropped [unexplained drops]
+[    8.05s] prawnstar · Image: 4520 send errors (last: errno 61)
+[    8.05s] prawnstar · Image (pyrowave): frames 484 sent / 0 refused / 0 dropped / 0 skipped | 124.6 Mbps, 253 packets/frame | unpack 2.25 ms, encode 7.95 ms (worst 14.07)
+[    9.05s] prawnstar · Image: frames 544 sent / 0 dropped / 0 skipped | packets 2350445 queued, 2839337560 bytes | tx 2341377 sent, 0 late, 4521 drops, 53.9/syscall | rtcp 10 sent, 0 dropped [unexplained drops]
+[    9.05s] prawnstar · Image: 4521 send errors (last: errno 61)
+[    9.05s] prawnstar · Image (pyrowave): frames 544 sent / 0 refused / 0 dropped / 0 skipped | 124.6 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.87 ms (worst 14.07)
+[   10.07s] prawnstar · Image: frames 605 sent / 0 dropped / 0 skipped | packets 2614537 queued, 3158360696 bytes | tx 2604794 sent, 0 late, 4521 drops, 53.9/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.07s] prawnstar · Image: 4521 send errors (last: errno 61)
+[   10.07s] prawnstar · Image (pyrowave): frames 605 sent / 0 refused / 0 dropped / 0 skipped | 124.6 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.90 ms (worst 14.07)
+[   11.09s] prawnstar · Image: frames 666 sent / 0 dropped / 0 skipped | packets 2877875 queued, 3476473000 bytes | tx 2868404 sent, 0 late, 4522 drops, 53.9/syscall | rtcp 12 sent, 0 dropped [unexplained drops]
+[   11.09s] prawnstar · Image: 4522 send errors (last: errno 61)
+[   11.09s] prawnstar · Image (pyrowave): frames 666 sent / 0 refused / 0 dropped / 0 skipped | 124.5 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.90 ms (worst 14.07)
+[   12.10s] prawnstar · Image: frames 727 sent / 0 dropped / 0 skipped | packets 3141140 queued, 3794497120 bytes | tx 3131939 sent, 0 late, 4522 drops, 53.9/syscall | rtcp 13 sent, 0 dropped [unexplained drops]
+[   12.10s] prawnstar · Image: 4522 send errors (last: errno 61)
+[   12.10s] prawnstar · Image (pyrowave): frames 727 sent / 0 refused / 0 dropped / 0 skipped | 124.5 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.88 ms (worst 14.07)
+[   13.12s] prawnstar · Image: frames 788 sent / 0 dropped / 0 skipped | packets 3404572 queued, 4112722976 bytes | tx 3395355 sent, 0 late, 4523 drops, 53.9/syscall | rtcp 14 sent, 0 dropped [unexplained drops]
+[   13.12s] prawnstar · Image: 4523 send errors (last: errno 61)
+[   13.12s] prawnstar · Image (pyrowave): frames 788 sent / 0 refused / 0 dropped / 0 skipped | 124.5 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.90 ms (worst 14.07)
+[   14.14s] prawnstar · Image: frames 849 sent / 0 dropped / 0 skipped | packets 3667820 queued, 4430726560 bytes | tx 3658966 sent, 0 late, 4523 drops, 53.9/syscall | rtcp 15 sent, 0 dropped [unexplained drops]
+[   14.14s] prawnstar · Image: 4523 send errors (last: errno 61)
+[   14.14s] prawnstar · Image (pyrowave): frames 849 sent / 0 refused / 0 dropped / 0 skipped | 124.5 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.91 ms (worst 14.07)
+[   15.14s] prawnstar · Image: frames 909 sent / 0 dropped / 0 skipped | packets 3927587 queued, 4744525096 bytes | tx 3918166 sent, 0 late, 4524 drops, 53.9/syscall | rtcp 16 sent, 0 dropped [unexplained drops]
+[   15.14s] prawnstar · Image: 4524 send errors (last: errno 61)
+[   15.14s] prawnstar · Image (pyrowave): frames 909 sent / 0 refused / 0 dropped / 0 skipped | 124.5 Mbps, 253 packets/frame | unpack 2.24 ms, encode 7.89 ms (worst 14.07)

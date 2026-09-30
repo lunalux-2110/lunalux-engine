@@ -39,6 +39,20 @@
 //! tile 0.75  0.6666 0.25 0.3334 cam3   Camera 3
 //! ```
 //!
+//! # A difference tile (MV-12)
+//!
+//! `diff <x> <y> <w> <h> <key> <a> <b> [label]` is a tile with no stream
+//! of its own: it shows tile `a`'s picture minus tile `b`'s, mid-grey
+//! where they are the same (see `difference.rs`). `a` and `b` are the
+//! keys of two stream tiles in the same file, written above or below it.
+//! Nothing can be routed to it, so it is not a receiver on the network.
+//!
+//! ```text
+//! tile 0    0   0.5 0.5 raw   Uncompressed
+//! tile 0.5  0   0.5 0.5 coded Compressed
+//! diff 0.25 0.5 0.5 0.5 diff  raw coded Difference
+//! ```
+//!
 //! # Key and label are different things
 //!
 //! Each tile has a **key** — one word, the fifth field — and a **label**,
@@ -66,6 +80,12 @@ use std::path::Path;
 /// declared here.
 pub const MAX_TILES: usize = 64;
 
+/// How much of a `latency-pair` window its two top tiles take (MV-12).
+/// On a 16:9 window a half-width tile this tall letterboxes its 16:9
+/// picture with a bar an eighth of its height beneath, which is where
+/// its UMD goes.
+const PAIR_HEIGHT: f32 = 0.625;
+
 /// How far outside 0..1 a rectangle may stray before it is refused.
 ///
 /// Thirds are the commonest thing a person writes by hand, and
@@ -90,6 +110,9 @@ pub struct LayoutTile {
     key: String,
     label: String,
     rect: FracRect,
+    /// `Some((a, b))` for a difference tile (MV-12): the keys of the two
+    /// tiles it subtracts, `a − b`.
+    difference: Option<(String, String)>,
 }
 
 impl LayoutTile {
@@ -108,6 +131,14 @@ impl LayoutTile {
     /// Where it sits, in fractions of the window.
     pub fn rect(&self) -> FracRect {
         self.rect
+    }
+
+    /// For a difference tile (MV-12), the keys of the two tiles it shows
+    /// `a − b` of. `None` for a tile a stream is routed to.
+    pub fn difference(&self) -> Option<(&str, &str)> {
+        self.difference
+            .as_ref()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
     }
 }
 
@@ -181,6 +212,7 @@ impl Layout {
                         w: fw,
                         h: fh,
                     },
+                    difference: None,
                 }
             })
             .collect();
@@ -214,6 +246,7 @@ impl Layout {
                     format!("Tile {}", index + 1)
                 },
                 rect: FracRect { x, y, w, h },
+                difference: None,
             })
             .collect();
         Self {
@@ -224,7 +257,8 @@ impl Layout {
     }
 
     /// Two tiles side by side: the uncompressed stream on the left, the
-    /// compressed one on the right (LAT-01).
+    /// compressed one on the right (LAT-01) — and, centred beneath them,
+    /// their difference (MV-12).
     ///
     /// Made for `lunalux-pattern latency --codec`, which sends the same
     /// frames both ways: with both tiles the same size and on one row, the
@@ -232,31 +266,54 @@ impl Layout {
     /// delay, read straight across. The tiles are keyed `raw` and `coded`
     /// so a command line can say which stream goes where (`--tile
     /// raw=a.sdp --tile coded=b.sdp`) rather than trust the order.
+    ///
+    /// The third tile, `diff`, is `raw − coded` on the same frames:
+    /// mid-grey where the codec kept the picture, structure where it spent
+    /// or lost its bits.
+    ///
+    /// The pair's tiles are taller than 16:9 on purpose ([`PAIR_HEIGHT`]):
+    /// each picture is letterboxed, and its UMD sits in the black bar
+    /// beneath it rather than over the pattern's ruler and frame strip.
+    /// MV-12's first run had them as 16:9 quarters, and the two-line UMD
+    /// hid the ruler's first steps and the strip's left guard.
     fn latency_pair() -> Self {
-        let tiles = [
-            ("raw", "Uncompressed (2110-20)"),
-            ("coded", "Compressed (2110-22)"),
-        ]
-        .iter()
-        .enumerate()
-        .map(|(index, &(key, label))| LayoutTile {
-            key: key.to_string(),
-            label: label.to_string(),
-            rect: FracRect {
-                x: index as f32 * 0.5,
-                y: 0.0,
-                w: 0.5,
-                h: 1.0,
+        let pair = |x: f32| FracRect {
+            x,
+            y: 0.0,
+            w: 0.5,
+            h: PAIR_HEIGHT,
+        };
+        let tiles = vec![
+            LayoutTile {
+                key: "raw".to_string(),
+                label: "Uncompressed (2110-20)".to_string(),
+                rect: pair(0.0),
+                difference: None,
             },
-        })
-        .collect();
+            LayoutTile {
+                key: "coded".to_string(),
+                label: "Compressed (2110-22)".to_string(),
+                rect: pair(0.5),
+                difference: None,
+            },
+            LayoutTile {
+                key: "diff".to_string(),
+                label: "Difference (raw − coded)".to_string(),
+                // 16:9 in a 16:9 window, centred: the difference fills
+                // its tile, so its readout and UMD sit on the picture.
+                rect: FracRect {
+                    x: (1.0 - (1.0 - PAIR_HEIGHT)) / 2.0,
+                    y: PAIR_HEIGHT,
+                    w: 1.0 - PAIR_HEIGHT,
+                    h: 1.0 - PAIR_HEIGHT,
+                },
+                difference: Some(("raw".to_string(), "coded".to_string())),
+            },
+        ];
         Self {
             name: Some("latency-pair".to_string()),
             tiles,
-            placement: Placement::Grid {
-                columns: 2,
-                rows: 1,
-            },
+            placement: Placement::Free,
         }
     }
 
@@ -320,8 +377,12 @@ impl Layout {
         }
         for tile in &self.tiles {
             let rect = tile.rect;
+            let (keyword, pair) = match &tile.difference {
+                Some((a, b)) => ("diff", format!(" {a} {b}")),
+                None => ("tile", String::new()),
+            };
             text.push_str(&format!(
-                "tile {} {} {} {} {} {}\n",
+                "{keyword} {} {} {} {} {}{pair} {}\n",
                 fraction(rect.x),
                 fraction(rect.y),
                 fraction(rect.w),
@@ -405,6 +466,9 @@ impl Layout {
     pub fn parse(text: &str) -> Result<Self, LayoutError> {
         let mut name: Option<String> = None;
         let mut tiles: Vec<LayoutTile> = Vec::new();
+        // Where each difference tile was written, so a pair that names no
+        // tile is refused at its own line once every tile has been read.
+        let mut difference_lines: Vec<(usize, usize)> = Vec::new();
 
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
@@ -432,8 +496,8 @@ impl Layout {
                     }
                     name = Some(rest.to_string());
                 }
-                "tile" => {
-                    let tile = parse_tile(line, rest)?;
+                "tile" | "diff" => {
+                    let tile = parse_tile(line, rest, keyword == "diff")?;
                     if tiles.iter().any(|existing| existing.key == tile.key) {
                         return Err(LayoutError::at(
                             line,
@@ -452,12 +516,18 @@ impl Layout {
                             ),
                         ));
                     }
+                    if tile.difference.is_some() {
+                        difference_lines.push((line, tiles.len()));
+                    }
                     tiles.push(tile);
                 }
                 other => {
                     return Err(LayoutError::at(
                         line,
-                        format!("`{other}` is not something a layout file says; expected `tile` or `name`"),
+                        format!(
+                            "`{other}` is not something a layout file says; expected `tile`, \
+                             `diff` or `name`"
+                        ),
                     ));
                 }
             }
@@ -468,6 +538,9 @@ impl Layout {
                 0,
                 "no tiles: a layout needs at least one `tile x y w h key [label]` line",
             ));
+        }
+        for (line, index) in difference_lines {
+            check_difference(line, &tiles[index], &tiles)?;
         }
         Ok(Self {
             name,
@@ -489,13 +562,14 @@ fn fraction(value: f32) -> String {
     }
 }
 
-/// `tile <x> <y> <w> <h> <key> [label...]`
+/// `tile <x> <y> <w> <h> <key> [label...]`, or with `difference`,
+/// `diff <x> <y> <w> <h> <key> <a> <b> [label...]` (MV-12).
 ///
 /// Fields are split on runs of whitespace so the columns can be lined up
 /// in the file, and the label is *everything left on the line* rather than
 /// one more field — which is what lets a label be `Camera 1 — wide` with
 /// no quoting for a person to get wrong.
-fn parse_tile(line: usize, rest: &str) -> Result<LayoutTile, LayoutError> {
+fn parse_tile(line: usize, rest: &str, difference: bool) -> Result<LayoutTile, LayoutError> {
     let mut cursor = rest;
     let number = |what: &str, cursor: &mut &str| -> Result<f32, LayoutError> {
         let field = next_field(cursor).ok_or_else(|| {
@@ -525,6 +599,22 @@ fn parse_tile(line: usize, rest: &str) -> Result<LayoutTile, LayoutError> {
             )
         })?
         .to_string();
+    let difference = if difference {
+        let mut side = |which: &str| {
+            next_field(&mut cursor).map(str::to_string).ok_or_else(|| {
+                LayoutError::at(
+                    line,
+                    format!(
+                        "a difference tile needs `x y w h key a b`, and {which} is missing: the \
+                         keys of the two tiles it subtracts"
+                    ),
+                )
+            })
+        };
+        Some((side("a")?, side("b")?))
+    } else {
+        None
+    };
     let label = match cursor.trim() {
         "" => key.clone(),
         rest => rest.to_string(),
@@ -559,7 +649,59 @@ fn parse_tile(line: usize, rest: &str) -> Result<LayoutTile, LayoutError> {
             ),
         ));
     }
-    Ok(LayoutTile { key, label, rect })
+    Ok(LayoutTile {
+        key,
+        label,
+        rect,
+        difference,
+    })
+}
+
+/// A difference tile's pair has to be two different tiles of this layout
+/// that streams can be routed to (MV-12). A difference of a difference is
+/// refused: it would be a picture of nothing an operator routed.
+fn check_difference(
+    line: usize,
+    tile: &LayoutTile,
+    tiles: &[LayoutTile],
+) -> Result<(), LayoutError> {
+    let Some((a, b)) = tile.difference() else {
+        return Ok(());
+    };
+    if a == b {
+        return Err(LayoutError::at(
+            line,
+            format!(
+                "difference tile `{}` subtracts `{a}` from itself; name two different tiles",
+                tile.key
+            ),
+        ));
+    }
+    for side in [a, b] {
+        match tiles.iter().find(|other| other.key == side) {
+            None => {
+                return Err(LayoutError::at(
+                    line,
+                    format!(
+                        "difference tile `{}` names `{side}`, and no tile has that key",
+                        tile.key
+                    ),
+                ))
+            }
+            Some(other) if other.difference.is_some() => {
+                return Err(LayoutError::at(
+                    line,
+                    format!(
+                        "difference tile `{}` names `{side}`, which is a difference tile too; \
+                         name tiles streams are routed to",
+                        tile.key
+                    ),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Take the next whitespace-separated field, leaving the rest of the line
@@ -601,9 +743,13 @@ pub struct Composition {
 
 impl Composition {
     /// Streams fill the layout's tiles in order, which is what a tool that
-    /// was given N sources on a command line wants.
+    /// was given N sources on a command line wants. A difference tile
+    /// (MV-12) is passed over: no stream draws in one.
     pub fn in_order(layout: Layout, streams: usize) -> Self {
-        let tile_of_stream = (0..streams.min(layout.len())).collect();
+        let tile_of_stream = (0..layout.len())
+            .filter(|&tile| layout.tiles[tile].difference.is_none())
+            .take(streams)
+            .collect();
         Self {
             layout,
             tile_of_stream,
@@ -623,6 +769,12 @@ impl Composition {
                 return Err(format!(
                     "stream {stream} was put in tile {tile}, and this layout has {} of them",
                     layout.len()
+                ));
+            }
+            if layout.tiles[tile].difference.is_some() {
+                return Err(format!(
+                    "stream {stream} was put in `{}`, which shows a difference and takes no stream",
+                    layout.tiles()[tile].label()
                 ));
             }
             if std::mem::replace(&mut seen[tile], true) {
@@ -938,15 +1090,88 @@ mod tests {
     #[test]
     fn the_latency_pair_is_raw_beside_coded_at_the_same_size() {
         let layout = Layout::preset("latency-pair").expect("a preset");
-        assert_eq!(layout.len(), 2);
+        assert_eq!(layout.len(), 3);
         assert_eq!(layout.index_of("raw"), Some(0));
         assert_eq!(layout.index_of("coded"), Some(1));
-        let (lx, ly, lw, lh) = layout.cell(0, 1920, 540);
-        let (rx, ry, rw, rh) = layout.cell(1, 1920, 540);
+        let (lx, ly, lw, lh) = layout.cell(0, 1920, 1080);
+        let (rx, ry, rw, rh) = layout.cell(1, 1920, 1080);
         assert_eq!((lw, lh), (rw, rh), "the same size");
         assert_eq!(ly, ry, "on one row");
         assert!(lx < rx, "raw on the left");
         assert_eq!(lx + lw, rx, "and meeting with no seam");
+    }
+
+    /// MV-12: the pair's third tile is their difference, the same size,
+    /// centred beneath them, and nothing a stream can be put in.
+    #[test]
+    fn the_latency_pair_shows_raw_minus_coded_beneath_them() {
+        let layout = Layout::preset("latency-pair").expect("a preset");
+        let diff = layout.index_of("diff").expect("a difference tile");
+        assert_eq!(layout.tiles()[diff].difference(), Some(("raw", "coded")));
+        assert_eq!(layout.tiles()[0].difference(), None);
+        let (dx, dy, dw, dh) = layout.cell(diff, 1920, 1080);
+        let (_, _, pw, ph) = layout.cell(0, 1920, 1080);
+        assert_eq!(dy, ph, "beneath them");
+        assert_eq!(dy + dh, 1080.0, "to the bottom of the window");
+        assert_eq!(dx + dw / 2.0, 960.0, "centred");
+        assert_eq!((dw, dh), (720.0, 405.0), "16:9, so the difference fills it");
+        // The pair's pictures are letterboxed, with a bar beneath each for
+        // its UMD: a 16:9 picture the tile's width is shorter than the tile.
+        assert!(pw * 9.0 / 16.0 + 60.0 <= ph, "{pw}x{ph}");
+        // Two streams fill raw and coded; the difference takes none.
+        let composition = Composition::in_order(layout.clone(), 3);
+        assert_eq!(composition.stream_in_tile(0), Some(0));
+        assert_eq!(composition.stream_in_tile(1), Some(1));
+        assert_eq!(composition.stream_in_tile(diff), None);
+        assert!(Composition::new(layout, vec![0, diff]).is_err());
+    }
+
+    /// MV-12: `diff` in a layout file, read and written back.
+    #[test]
+    fn a_difference_tile_is_written_and_read_back() {
+        let layout = Layout::parse(
+            "diff 0 0.5 1 0.5 d cam2 cam1 Camera 2 minus 1\n\
+             tile 0 0 0.5 0.5 cam1\n\
+             tile 0.5 0 0.5 0.5 cam2\n",
+        )
+        .expect("a pair named below its difference is fine");
+        assert_eq!(layout.tiles()[0].difference(), Some(("cam2", "cam1")));
+        assert_eq!(layout.tiles()[0].label(), "Camera 2 minus 1");
+        let back = Layout::parse(&layout.to_text()).expect("reads back");
+        assert_eq!(back, layout);
+        // With no label, the key is the label, as for any tile.
+        let bare = Layout::parse("tile 0 0 1 0.5 a\ntile 0 0.5 1 0.5 b\ndiff 0 0 1 1 d a b\n")
+            .expect("well-formed");
+        assert_eq!(bare.tiles()[2].label(), "d");
+    }
+
+    #[test]
+    fn a_difference_of_nothing_is_a_named_error() {
+        let pair = "tile 0 0 0.5 1 a\ntile 0.5 0 0.5 1 b\n";
+        let cases = [
+            ("diff 0 0 1 1 d a\n", "b is missing"),
+            ("diff 0 0 1 1 d\n", "a is missing"),
+            ("diff 0 0 1 1 d a a\n", "from itself"),
+            ("diff 0 0 1 1 d a c\n", "no tile has that key"),
+            (
+                "diff 0 0 1 1 d a b\ndiff 0 0 1 1 e d b\n",
+                "difference tile too",
+            ),
+        ];
+        for (extra, expected) in cases {
+            let text = format!("{pair}{extra}");
+            let error = Layout::parse(&text).expect_err(&format!("{text:?} should be refused"));
+            assert!(
+                error.message.contains(expected),
+                "{text:?} said {:?}, which does not mention {expected:?}",
+                error.message
+            );
+            assert!(
+                error.line >= 3,
+                "{text:?}: the diff's own line, not {}",
+                error.line
+            );
+        }
     }
 
     #[test]

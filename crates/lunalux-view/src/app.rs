@@ -1002,6 +1002,8 @@ struct Viewer {
     views: Vec<StreamView>,
     /// What the render thread last published for the overlay to say.
     display: Arc<Mutex<Vec<StreamDisplay>>>,
+    /// The same for each difference tile (MV-12).
+    differences: Arc<Mutex<Vec<crate::difference::DifferenceDisplay>>>,
     /// The render thread's last second of GPU time by stage (MV-19), for
     /// the wall's debug block.
     gpu_budget: Arc<Mutex<Option<crate::gpu_timing::GpuBudget>>>,
@@ -1180,6 +1182,7 @@ impl Viewer {
             retire,
             sources: Some(sources),
             display,
+            differences: Arc::new(Mutex::new(Vec::new())),
             gpu_budget: Arc::new(Mutex::new(None)),
             window: None,
             render: None,
@@ -1370,6 +1373,7 @@ impl Viewer {
             snapshot: self.snapshot.take(),
             deadline: self.deadline,
             display: Arc::clone(&self.display),
+            differences: Arc::clone(&self.differences),
             gpu_budget: Arc::clone(&self.gpu_budget),
             chrome: self
                 .wall
@@ -1424,6 +1428,7 @@ impl Viewer {
             window,
             render,
             display,
+            differences,
             gpu_budget,
             sources,
             who,
@@ -1454,6 +1459,10 @@ impl Viewer {
             Ok(published) => published.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
+        let subtracted: Vec<crate::difference::DifferenceDisplay> = match differences.lock() {
+            Ok(published) => published.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
         let now = Instant::now();
         // Which UMD lines the wall's page asked for (MV-18): the same for
         // the window and every raster the wall is re-sent at.
@@ -1478,6 +1487,11 @@ impl Viewer {
                 Some(wall) => (wall.chrome.state.labels(), wall.chrome.state.stats()),
                 None => (true, false),
             };
+            let difference_gain = wall
+                .as_ref()
+                .map_or(crate::chrome::DEFAULT_DIFFERENCE_GAIN, |wall| {
+                    wall.chrome.state.difference_gain()
+                });
             let meters = match wall.as_mut() {
                 Some(wall) if stats => {
                     record_meters(&mut wall.meters, sources, &shown, now);
@@ -1489,6 +1503,7 @@ impl Viewer {
                 &ui.egui_context,
                 sources,
                 &shown,
+                &subtracted,
                 composition,
                 who.iface.as_deref(),
                 now,
@@ -1496,6 +1511,7 @@ impl Viewer {
                     labels,
                     umd_lines,
                     meters,
+                    difference_gain,
                 },
             );
             // A window's own notes (V-06: a viewer window is a one-tile
@@ -1584,6 +1600,11 @@ impl Viewer {
                     &items,
                     crate::chrome::menu_hint(),
                     wall.button_rect,
+                    composition
+                        .layout()
+                        .tiles()
+                        .iter()
+                        .any(|tile| tile.difference().is_some()),
                 );
                 wall.menu_rect = Some(rect);
                 // A click anywhere else on the wall puts the menu away.
@@ -1649,6 +1670,7 @@ impl Viewer {
                     raster,
                     sources,
                     &shown,
+                    &subtracted,
                     composition,
                     umd_lines,
                 );
@@ -2062,6 +2084,17 @@ impl Viewer {
                     }
                 }
                 MenuChoice::Window(WindowItem::Fullscreen) => self.toggle_fullscreen(),
+                MenuChoice::Window(WindowItem::DifferenceGain(gain)) => {
+                    if let Some(wall) = self.wall.as_ref() {
+                        wall.chrome.state.set_difference_gain(gain);
+                    }
+                }
+                MenuChoice::Window(WindowItem::DifferencePsnr) => {
+                    if let Some(wall) = self.wall.as_ref() {
+                        let state = &wall.chrome.state;
+                        state.set_difference_psnr(!state.difference_psnr());
+                    }
+                }
                 MenuChoice::Window(WindowItem::Quit) => self.request_quit(),
                 MenuChoice::Window(WindowItem::QuitNow) if self.desk => {
                     self.asks.push(Ask::QuitNow);
@@ -2981,10 +3014,12 @@ fn draw_overlay(
 ///   tile with *nothing patched to it* gets a shorter card saying exactly
 ///   that: an unfed tile is an honest empty, never a frozen frame, and
 ///   never the same message as a stream that has failed.
+#[allow(clippy::too_many_arguments)]
 fn draw_tiles(
     ctx: &egui::Context,
     sources: &RunningSources,
     display: &[StreamDisplay],
+    differences: &[crate::difference::DifferenceDisplay],
     composition: &Composition,
     iface: Option<&str>,
     now: Instant,
@@ -3011,6 +3046,33 @@ fn draw_tiles(
             egui::pos2(screen.min.x + x, screen.min.y + y),
             egui::vec2(w, h),
         );
+        // MV-12: a difference tile has no stream; what it says is its
+        // own, and its name is its UMD like any tile's.
+        if tile.difference().is_some() {
+            let shown = differences.iter().find(|shown| shown.tile == index);
+            match difference_lines(layout, index, shown) {
+                Some(lines) => draw_tile_card(ctx, index, rect, w, &lines),
+                None => {
+                    if let Some(shown) = shown {
+                        draw_difference_readout(ctx, index, rect, w, shown, chrome.difference_gain);
+                    }
+                }
+            }
+            if chrome.labels {
+                let umd = crate::labels::Umd::of(tile.label(), None);
+                crate::labels::paint_umd(
+                    &ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Background,
+                        egui::Id::new("tile-umds"),
+                    )),
+                    rect,
+                    &umd,
+                    crate::labels::UmdStyle::for_cell(rect.height(), UMD_FLOOR_POINTS),
+                    chrome.umd_lines,
+                );
+            }
+            continue;
+        }
         let stream = composition
             .stream_in_tile(index)
             .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
@@ -3063,22 +3125,7 @@ fn draw_tiles(
         };
 
         if let Some(lines) = card {
-            egui::Area::new(egui::Id::new(("tile-card", index)))
-                .fixed_pos(rect.center())
-                .pivot(egui::Align2::CENTER_CENTER)
-                .constrain_to(rect)
-                .show(ctx, |ui| {
-                    ui.set_max_width((w - 16.0).max(80.0));
-                    egui::Frame::window(ui.style()).show(ui, |ui| {
-                        let mut lines = lines.iter();
-                        if let Some(head) = lines.next() {
-                            ui.label(egui::RichText::new(head).strong().size(15.0));
-                        }
-                        for line in lines {
-                            ui.label(egui::RichText::new(line.as_str()).small());
-                        }
-                    });
-                });
+            draw_tile_card(ctx, index, rect, w, &lines);
         }
 
         // MV-10's debug block: where the tile's stream comes from, and how
@@ -3146,6 +3193,113 @@ fn draw_tiles(
     }
 }
 
+/// A tile's centred card: its first line strong, the rest small.
+fn draw_tile_card(ctx: &egui::Context, index: usize, rect: egui::Rect, w: f32, lines: &[String]) {
+    egui::Area::new(egui::Id::new(("tile-card", index)))
+        .fixed_pos(rect.center())
+        .pivot(egui::Align2::CENTER_CENTER)
+        .constrain_to(rect)
+        .show(ctx, |ui| {
+            ui.set_max_width((w - 16.0).max(80.0));
+            egui::Frame::window(ui.style()).show(ui, |ui| {
+                let mut lines = lines.iter();
+                if let Some(head) = lines.next() {
+                    ui.label(egui::RichText::new(head).strong().size(15.0));
+                }
+                for line in lines {
+                    ui.label(egui::RichText::new(line.as_str()).small());
+                }
+            });
+        });
+}
+
+/// MV-12: what a difference tile's card says, or `None` when its picture
+/// is up. The render pass's verdict; before its first, both are missing.
+fn difference_lines(
+    layout: &crate::layout::Layout,
+    index: usize,
+    shown: Option<&crate::difference::DifferenceDisplay>,
+) -> Option<Vec<String>> {
+    use crate::difference::DifferenceState;
+    let tile = layout.tiles().get(index)?;
+    let (a, b) = tile.difference()?;
+    let name = |key: &str| {
+        layout
+            .index_of(key)
+            .map_or(key, |at| layout.tiles()[at].label())
+            .to_string()
+    };
+    let (a, b) = (name(a), name(b));
+    let state = shown.map_or(DifferenceState::Missing { a: true, b: true }, |shown| {
+        shown.state
+    });
+    let mut lines = vec![crate::labels::NO_SIGNAL_TEXT.to_string()];
+    match state {
+        DifferenceState::Live(_) => return None,
+        DifferenceState::Missing { a: true, b: true } => {
+            lines.push(format!("{a} and {b} have no signal."));
+        }
+        DifferenceState::Missing { a: true, .. } => lines.push(format!("{a} has no signal.")),
+        DifferenceState::Missing { .. } => lines.push(format!("{b} has no signal.")),
+        DifferenceState::Unmatched => {
+            lines.push(format!("{a} and {b} share no frame."));
+            lines.push(format!(
+                "No RTP timestamp or frame strip in common in the last {} frames.",
+                crate::difference::HELD
+            ));
+        }
+        DifferenceState::Sizes {
+            a: (aw, ah),
+            b: (bw, bh),
+        } => {
+            lines.push(format!("{a} is {aw}x{ah}. {b} is {bw}x{bh}."));
+            lines.push("Only pictures of one size can be subtracted.".to_string());
+        }
+    }
+    Some(lines)
+}
+
+/// MV-12: a live difference tile's corner — the gain, and the PSNR when
+/// there is one.
+fn draw_difference_readout(
+    ctx: &egui::Context,
+    index: usize,
+    rect: egui::Rect,
+    w: f32,
+    shown: &crate::difference::DifferenceDisplay,
+    gain: u32,
+) {
+    let mut line = format!("×{gain}");
+    match shown.psnr {
+        Some(psnr) if psnr.is_infinite() => line.push_str("  PSNR Y ∞ (identical)"),
+        Some(psnr) => line.push_str(&format!("  PSNR Y {psnr:.1} dB")),
+        None => {}
+    }
+    if shown.state == crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Strip)
+    {
+        line.push_str("  by frame strip");
+    }
+    egui::Area::new(egui::Id::new(("tile-difference", index)))
+        .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        .constrain_to(rect)
+        .show(ctx, |ui| {
+            ui.set_max_width((w - 8.0).max(40.0));
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(0xC0))
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .corner_radius(3.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .monospace()
+                            .size(12.0)
+                            .color(egui::Color32::from_gray(0xE0)),
+                    );
+                });
+        });
+}
+
 /// The rasters a set of re-sends is composed at.
 fn rasters_of(walls: &[Box<dyn crate::resend::WallSink>]) -> Vec<(u32, u32)> {
     walls.iter().map(|wall| wall.raster()).collect()
@@ -3164,6 +3318,7 @@ fn wall_words(
     raster: (u32, u32),
     sources: &RunningSources,
     display: &[StreamDisplay],
+    differences: &[crate::difference::DifferenceDisplay],
     composition: &Composition,
     umd_lines: crate::labels::UmdLines,
 ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
@@ -3193,8 +3348,15 @@ fn wall_words(
                 .and_then(|s| Some((sources.streams().get(s)?, display.get(s)?)));
             let style = crate::labels::UmdStyle::for_cell(h, 0.0);
             // MV-23: the render pass's verdict, the one that decided
-            // whether this tile's picture is composed into the output.
-            let fed = stream.is_some_and(|(_, shown)| shown.signal == SignalState::Live);
+            // whether this tile's picture is composed into the output —
+            // for a difference tile (MV-12), its own.
+            let fed = match tile.difference() {
+                Some(_) => differences.iter().any(|shown| {
+                    shown.tile == index
+                        && matches!(shown.state, crate::difference::DifferenceState::Live(_))
+                }),
+                None => stream.is_some_and(|(_, shown)| shown.signal == SignalState::Live),
+            };
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
@@ -3209,6 +3371,8 @@ fn wall_words(
 
 /// The wall's two switches, as the tiles are drawn (MV-10).
 struct TileChrome<'a> {
+    /// A difference tile's gain, for its corner (MV-12).
+    difference_gain: u32,
     /// Whether each tile's UMD strip is drawn.
     labels: bool,
     /// Which of its lines, when it is (MV-18).

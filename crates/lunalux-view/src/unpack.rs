@@ -408,7 +408,11 @@ fn allocate(
     let source = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unpack source pgroups"),
         size: frame_bytes.next_multiple_of(4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // COPY_SRC: a difference tile keeps copies of the frames it
+        // subtracts (MV-12).
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
 

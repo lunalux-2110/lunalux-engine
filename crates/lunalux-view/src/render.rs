@@ -68,6 +68,7 @@ use lunalux_stream::{SessionStatsSnapshot, Tick};
 use crate::app::{letterbox, StreamDisplay, StreamView};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::compose::{TileSource, Words};
+use crate::difference::{DifferenceDisplay, DifferencePass, DifferenceTile};
 use crate::gpu::GpuContext;
 use crate::gpu_timing::{GpuBudget, GpuTimer, Stage};
 use crate::layout::Composition;
@@ -205,6 +206,9 @@ pub struct RenderSetup {
     pub deadline: Option<Instant>,
     /// Where each pass publishes what the overlay should say next.
     pub display: Arc<Mutex<Vec<StreamDisplay>>>,
+    /// The same, for each difference tile (MV-12): one per `diff` line of
+    /// the layout, in layout order.
+    pub differences: Arc<Mutex<Vec<DifferenceDisplay>>>,
     /// The last second's GPU budget (MV-19), for the debug block.
     pub gpu_budget: Arc<Mutex<Option<GpuBudget>>>,
     /// The wall's switches, for the one of them this thread acts on: the
@@ -320,6 +324,7 @@ fn render_thread(
         mut snapshot,
         deadline,
         display,
+        differences,
         gpu_budget,
         chrome,
         notify,
@@ -364,8 +369,16 @@ fn render_thread(
         // byte of them), its pacers and its counters. A patched-in tile
         // takes it on the pass it arrives.
         let stride = chrome.as_ref().map_or(1, |chrome| chrome.frame_stride());
-        state.pass(&sources, &mut views, snapshot.as_mut(), stride);
+        // MV-12: the wall's difference gain and PSNR switch.
+        let subtract = chrome.as_ref().map_or((1, true), |chrome| {
+            (chrome.difference_gain(), chrome.difference_psnr())
+        });
+        state.pass(&sources, &mut views, snapshot.as_mut(), stride, subtract);
         publish(&display, &sources, &views);
+        match differences.lock() {
+            Ok(mut slot) => slot.clone_from(&state.difference_display),
+            Err(poisoned) => poisoned.into_inner().clone_from(&state.difference_display),
+        }
         // MV-19: once a second, what the GPU spent on this window's passes
         // — to the run log and the debug block.
         if let Some(budget) = state.timer.tick(Instant::now()) {
@@ -497,6 +510,49 @@ fn follow<T>(old: Vec<T>, from: &[Option<usize>], fresh: impl IntoIterator<Item 
     from.iter()
         .zip(fresh)
         .map(|(at, fresh)| at.and_then(|i| old.get_mut(i)?.take()).unwrap_or(fresh))
+        .collect()
+}
+
+/// MV-12: the difference tiles of `fresh`'s layout, keeping each one
+/// `old` already had — same tile, same pair — with what it holds, unless
+/// the patch put a different stream in one of its two tiles.
+///
+/// `from` is [`carried`]'s: for each fresh stream, the old stream it is.
+fn carry_differences(
+    old: Vec<DifferenceTile>,
+    was: &Composition,
+    fresh: &Composition,
+    from: &[Option<usize>],
+) -> Vec<DifferenceTile> {
+    let mut old: Vec<Option<DifferenceTile>> = old.into_iter().map(Some).collect();
+    DifferenceTile::all_of(fresh)
+        .into_iter()
+        .map(|new| {
+            let same = |held: &DifferenceTile| {
+                held.tile == new.tile
+                    && held.sources() == new.sources()
+                    && was.layout().tiles().get(held.tile).map(|tile| tile.key())
+                        == fresh.layout().tiles().get(new.tile).map(|tile| tile.key())
+            };
+            let Some(mut kept) = old
+                .iter_mut()
+                .find(|held| held.as_ref().is_some_and(same))
+                .and_then(Option::take)
+            else {
+                return new;
+            };
+            let (a, b) = kept.sources();
+            for tile in [a, b] {
+                // The stream now in that tile is the one that was there.
+                let stayed = fresh.stream_in_tile(tile).is_some_and(|stream| {
+                    from.get(stream).copied().flatten() == was.stream_in_tile(tile)
+                });
+                if !stayed {
+                    kept.forget(tile);
+                }
+            }
+            kept
+        })
         .collect()
 }
 
@@ -682,6 +738,11 @@ struct WindowState {
     words: WallWords,
     /// What each stage of a pass costs the GPU (MV-19).
     timer: GpuTimer,
+    /// MV-12: the layout's difference tiles, in layout order, and what
+    /// each showed on the last pass.
+    differences: Vec<DifferenceTile>,
+    difference_pass: DifferencePass,
+    difference_display: Vec<DifferenceDisplay>,
 }
 
 /// The wall's words on this thread: their own egui renderer — their own
@@ -847,11 +908,12 @@ impl WindowState {
         // device, and refused loudly rather than silently: a tool that
         // asked for a re-send and got a window with no re-send in it would
         // look like it was working.
+        let differences = DifferenceTile::all_of(&composition);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let resends = {
             let mut built = Vec::with_capacity(walls.len());
             for sink in walls {
-                match Resend::new(&gpu.device, sink, streams) {
+                match Resend::new(&gpu.device, sink, streams.max(1) + differences.len()) {
                     Ok(resend) => {
                         let (width, height) = resend.raster();
                         lunalux_log::say!(
@@ -887,6 +949,7 @@ impl WindowState {
         let egui_renderer =
             egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
         let timer = GpuTimer::new(&gpu.device, &gpu.queue);
+        let difference_pass = DifferencePass::new(&gpu.device);
         Ok(Self {
             window,
             gpu,
@@ -907,6 +970,9 @@ impl WindowState {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             resends,
             timer,
+            differences,
+            difference_pass,
+            difference_display: Vec::new(),
         })
     }
 
@@ -977,6 +1043,12 @@ impl WindowState {
                         self.tiles.push(Tile::new());
                     }
                     let fresh_views = follow(std::mem::take(views), &from, fresh_views);
+                    self.differences = carry_differences(
+                        std::mem::take(&mut self.differences),
+                        &self.composition,
+                        &composition,
+                        &from,
+                    );
                     // Every compose bind group is by stream index, and a
                     // kept tile may have moved, so they are all rebuilt on
                     // the next pass from the tiles as they now stand. That
@@ -987,7 +1059,10 @@ impl WindowState {
                     // happens.
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     for resend in self.resends.iter_mut() {
-                        resend.rebind(&self.gpu.device, fresh_views.len().max(1));
+                        resend.rebind(
+                            &self.gpu.device,
+                            fresh_views.len().max(1) + self.differences.len(),
+                        );
                     }
                     self.composition = composition;
                     *views = fresh_views;
@@ -999,7 +1074,10 @@ impl WindowState {
                     *sources = fresh;
                     notify(FromRender::Rebound);
                 }
-                Ok(ToRender::Walls(sinks)) => self.replace_walls(sinks, views.len()),
+                Ok(ToRender::Walls(sinks)) => {
+                    let slots = views.len().max(1) + self.differences.len();
+                    self.replace_walls(sinks, slots);
+                }
                 Ok(ToRender::WallWords {
                     raster,
                     primitives,
@@ -1131,9 +1209,13 @@ impl WindowState {
         views: &mut [StreamView],
         mut snapshot: Option<&mut Snapshot>,
         stride: u32,
+        (gain, psnr): (u32, bool),
     ) {
         let now = Instant::now();
         self.timer.begin_frame();
+        // MV-12: the frames each difference tile's two tiles show this
+        // pass, held once the pass's verdicts are in.
+        let mut shown: Vec<(usize, u32)> = Vec::new();
         // One snapshot of each session per pass, shared by that stream's
         // pacer and by what gets published for the overlay.
         let sessions: Vec<SessionStatsSnapshot> =
@@ -1146,7 +1228,18 @@ impl WindowState {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
             view.gpu_pacer.update(&sessions[index].rate);
-            self.advance_picture(index, stream, view, now, sources.audio());
+            let differenced = self.composition.tile_of_stream(index).is_some_and(|tile| {
+                self.differences
+                    .iter()
+                    .any(|difference| difference.reads(tile))
+            });
+            if let Some(rtp) =
+                self.advance_picture(index, stream, view, now, sources.audio(), differenced)
+            {
+                if differenced {
+                    shown.push((index, rtp));
+                }
+            }
             // MV-23: judged after this pass's frame, if there was one, so a
             // frame that has just come is shown at once; on frames that
             // have *arrived*, so a pass that came late does not black a
@@ -1158,6 +1251,7 @@ impl WindowState {
             let tile = &mut self.tiles[index];
             tile.live = tile.has_picture && view.signal == SignalState::Live;
         }
+        self.subtract(&shown, gain, psnr, now);
 
         // MV-02: the wall goes out before the window's own draw is
         // queued, so the compose sits at the head of the queue rather
@@ -1235,6 +1329,87 @@ impl WindowState {
         self.timer.end_frame(&self.gpu.device, &self.gpu.queue);
     }
 
+    /// MV-12: hold the frames the difference tiles read that were shown
+    /// this pass, then judge and subtract each difference tile.
+    ///
+    /// After the streams' own verdicts, because a difference is live only
+    /// while both its tiles are.
+    fn subtract(&mut self, shown: &[(usize, u32)], gain: u32, psnr: bool, now: Instant) {
+        if self.differences.is_empty() {
+            return;
+        }
+        let Self {
+            gpu,
+            tiles,
+            composition,
+            blit,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            resends,
+            differences,
+            difference_pass,
+            difference_display,
+            ..
+        } = self;
+        for &(index, rtp) in shown {
+            let (Some(tile), Some(unpacker)) = (
+                composition.tile_of_stream(index),
+                tiles[index].unpacker.as_ref(),
+            ) else {
+                continue;
+            };
+            for difference in differences.iter_mut() {
+                if difference.reads(tile) {
+                    difference.hold(
+                        &gpu.device,
+                        &gpu.queue,
+                        difference_pass,
+                        tile,
+                        unpacker,
+                        rtp,
+                    );
+                }
+            }
+        }
+        // Readbacks (strips, squared errors) come back on a poll; this one
+        // never waits.
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let live = |tile: usize| {
+            composition
+                .stream_in_tile(tile)
+                .and_then(|stream| tiles.get(stream))
+                .is_some_and(|tile| tile.live)
+        };
+        difference_display.clear();
+        for (k, difference) in differences.iter_mut().enumerate() {
+            let (a, b) = difference.sources();
+            let shown = difference.update(
+                &gpu.device,
+                &gpu.queue,
+                difference_pass,
+                live(a),
+                live(b),
+                gain,
+                psnr,
+                now,
+            );
+            if std::mem::take(&mut difference.resized) {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                for resend in resends.iter_mut() {
+                    resend.invalidate(tiles.len() + k);
+                }
+            }
+            if difference.bind_group.is_none() {
+                difference.bind_group = difference
+                    .unpacker
+                    .as_ref()
+                    .map(|unpacker| blit.bind_group(&gpu.device, unpacker.texture_view()));
+            }
+            difference_display.push(shown);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = tiles.len();
+    }
+
     /// How long a pass should take at `stride` (MV-20), or `None` to draw
     /// at every vsync as ever.
     ///
@@ -1284,6 +1459,7 @@ impl WindowState {
             resends,
             words: words_state,
             timer,
+            differences,
             ..
         } = self;
 
@@ -1317,6 +1493,31 @@ impl WindowState {
                         dst: (x as u32, y as u32, w as u32, h as u32),
                     })
                 })
+                // MV-12: a difference tile goes out like any other, in the
+                // compose slots after the streams'.
+                .chain(
+                    differences
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, difference)| {
+                            let unpacker = difference.unpacker.as_ref()?;
+                            if !difference.live {
+                                return None;
+                            }
+                            let cell = composition.layout().cell(difference.tile, width, height);
+                            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+                            if w < 1.0 || h < 1.0 {
+                                return None;
+                            }
+                            Some(TileSource {
+                                stream: window_tiles.len() + k,
+                                source: unpacker.source_buffer(),
+                                src_width: unpacker.width(),
+                                src_height: unpacker.height(),
+                                dst: (x as u32, y as u32, w as u32, h as u32),
+                            })
+                        }),
+                )
                 .collect();
 
             // The words: the window laid them out at this raster, with the
@@ -1420,6 +1621,29 @@ impl WindowState {
             pass.draw(0..3, 0..1);
             drew = true;
         }
+        // MV-12: each difference tile, by the same rule: only while live.
+        for difference in &self.differences {
+            let (Some(bind_group), Some(unpacker), true) = (
+                difference.bind_group.as_ref(),
+                difference.unpacker.as_ref(),
+                difference.live,
+            ) else {
+                continue;
+            };
+            let cell = self
+                .composition
+                .layout()
+                .cell(difference.tile, width, height);
+            let (x, y, w, h) = letterbox(unpacker.width(), unpacker.height(), cell);
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            pass.set_pipeline(&self.blit.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            drew = true;
+        }
         if drew {
             // egui draws in window coordinates, so hand the viewport back
             // before it runs.
@@ -1485,6 +1709,10 @@ impl WindowState {
     /// holds the last frame, so the blit above puts the same picture up
     /// again. That is what a repeat *is*, and doing nothing is the honest
     /// implementation of it.
+    ///
+    /// Returns the RTP timestamp of the frame put in the tile, when one
+    /// was. `differenced` says a difference tile reads this one (MV-12), so
+    /// its pgroups are wanted even from GPU planes.
     fn advance_picture(
         &mut self,
         index: usize,
@@ -1492,18 +1720,30 @@ impl WindowState {
         view: &mut StreamView,
         now: Instant,
         audio: Option<&Arc<crate::audio::AudioMonitor>>,
-    ) {
+        differenced: bool,
+    ) -> Option<u32> {
         let media_now = stream.timebase().now();
         // A compressed stream whose frames arrive as GPU planes (LX-09):
         // everything below is the packed path's, so it goes its own way.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(frames) = stream.gpu_frames() {
-            self.advance_gpu_picture(index, stream, frames, view, now, media_now, audio);
-            return;
+            return self.advance_gpu_picture(
+                index,
+                stream,
+                frames,
+                view,
+                now,
+                media_now,
+                audio,
+                differenced,
+            );
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = differenced;
         let Tick::Show(frame) = view.pacer.tick(stream.frames(), media_now) else {
-            return;
+            return None;
         };
+        let rtp = frame.rtp_time;
         view.stats.record_frame(&frame, now);
         // The A/V skew's video half, taken here because this is where a
         // frame is decided on: the measurement pairs the *latest* media of
@@ -1541,7 +1781,7 @@ impl WindowState {
                             frame.width,
                             frame.height
                         );
-                        return;
+                        return None;
                     }
                 }
                 changed
@@ -1558,7 +1798,7 @@ impl WindowState {
                         frame.width,
                         frame.height
                     );
-                    return;
+                    return None;
                 }
             },
         };
@@ -1602,7 +1842,7 @@ impl WindowState {
         if received.is_none() {
             if let Err(e) = unpacker.upload(&gpu.queue, &frame.data) {
                 lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
-                return;
+                return None;
             }
         }
         let uploaded = Instant::now();
@@ -1629,6 +1869,7 @@ impl WindowState {
         view.stats
             .record_upload(uploaded - started, dispatched - uploaded);
         tile.has_picture = true;
+        Some(rtp)
     }
 
     /// [`advance_picture`](Self::advance_picture) for GPU planes (LX-09,
@@ -1647,10 +1888,12 @@ impl WindowState {
         now: Instant,
         media_now: lunalux_timebase::MediaTime,
         audio: Option<&Arc<crate::audio::AudioMonitor>>,
-    ) {
+        differenced: bool,
+    ) -> Option<u32> {
         let Tick::Show(frame) = view.gpu_pacer.tick(frames, media_now) else {
-            return;
+            return None;
         };
+        let rtp = frame.rtp_time;
         view.stats.record_frame(&frame, now);
         if let Some(audio) = audio {
             if audio.stream_index() == index {
@@ -1670,10 +1913,11 @@ impl WindowState {
         } = self;
         // A wall that re-sends composes from each tile's pgroups, which a
         // tile fed GPU planes only has if they are packed for it (V-06).
+        // MV-12: and a difference tile subtracts pgroups too.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let pack = !resends.is_empty();
+        let pack = !resends.is_empty() || differenced;
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let pack = false;
+        let pack = differenced;
         let tile = &mut tiles[index];
         let reallocated = match tile.unpacker.as_mut() {
             Some(unpacker)
@@ -1689,7 +1933,7 @@ impl WindowState {
                         frame.width,
                         frame.height
                     );
-                    return;
+                    return None;
                 }
                 true
             }
@@ -1705,7 +1949,7 @@ impl WindowState {
                         frame.width,
                         frame.height
                     );
-                    return;
+                    return None;
                 }
             },
         };
@@ -1738,7 +1982,7 @@ impl WindowState {
             timer,
         ) {
             lunalux_log::say!("viewer-dev: {}: dropping a frame: {e}", stream.label());
-            return;
+            return None;
         }
         gpu.queue.submit([encoder.finish()]);
         // The planes go back to the decoder when the frame drops, so it is
@@ -1748,6 +1992,7 @@ impl WindowState {
         view.stats
             .record_upload(std::time::Duration::ZERO, started.elapsed());
         tile.has_picture = true;
+        Some(rtp)
     }
 }
 

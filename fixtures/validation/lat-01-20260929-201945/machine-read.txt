@@ -1,0 +1,5 @@
+snapshot: fixtures/validation/lat-01-20260929-201945/wall.png
+raw tile (left):         frame 368  (strip at row 828)
+compressed tile (right): frame 367  (strip at row 828)
+the compressed tile is 1 frame(s) behind the raw one
+frames_behind=1

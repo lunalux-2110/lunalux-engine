@@ -10,7 +10,8 @@
 //!   lunalux-multiview --synthetic 3 --duration 45     loopback, no hardware
 //!   lunalux-multiview --list-layouts                  what the presets are
 //!   lunalux-multiview --layout latency-pair --tile raw=a.sdp --tile coded=b.sdp
-//!                                        raw beside compressed (LAT-01)
+//!                                        raw beside compressed (LAT-01),
+//!                                        raw − compressed beneath (MV-12)
 //! ```
 //!
 //! # What this is
@@ -246,6 +247,12 @@ struct Cli {
     /// freely with `--sdp`, which fills whatever tiles are left.
     #[arg(long, value_name = "KEY=PATH")]
     tile: Vec<String>,
+
+    /// What a difference tile multiplies `a − b` by (MV-12): 1, 4 or 16.
+    /// The wall's MENU changes it while the wall is up; this is where a
+    /// script, which cannot click, starts it.
+    #[arg(long, value_name = "GAIN", value_parser = ["1", "4", "16"])]
+    difference_gain: Option<String>,
 
     /// Generate this many test streams on loopback and receive them — the
     /// live path with no hardware, and how the envelope is measured.
@@ -691,6 +698,9 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     ));
     chrome.set_umd_lines(wall_settings.umd);
     chrome.set_half_rate(wall_settings.rate == Rate::Half);
+    if let Some(gain) = cli.difference_gain.as_deref().and_then(|g| g.parse().ok()) {
+        chrome.set_difference_gain(gain);
+    }
     let fullscreen = wall_settings.fullscreen;
     let page_port = wall_settings.page_port;
     let reopen = reopen_args(&cli, wall_settings.id.as_deref());
@@ -1172,6 +1182,12 @@ fn initial_tiles(
                 wall.tile_keys().join(", ")
             )
         })?;
+        if let Some((a, b)) = wall.layout().tiles()[index].difference() {
+            return Err(format!(
+                "tile `{key}` shows `{a}` minus `{b}` and takes no stream of its own; give \
+                 `{a}` and `{b}` their streams instead"
+            ));
+        }
         if filled[index].is_some() {
             return Err(format!("two streams were given for tile `{key}`"));
         }
@@ -1186,7 +1202,9 @@ fn initial_tiles(
     let mut free = filled
         .iter()
         .enumerate()
-        .filter(|(_, spec)| spec.is_none())
+        .filter(|(index, spec)| {
+            spec.is_none() && wall.layout().tiles()[*index].difference().is_none()
+        })
         .map(|(index, _)| index)
         .collect::<Vec<_>>()
         .into_iter();
@@ -1407,6 +1425,44 @@ mod tests {
     fn saved(args: &[&str]) -> bool {
         let (wall, typed) = launch(args);
         opens_saved(wall.as_deref(), &typed)
+    }
+
+    /// MV-12: a difference tile takes no stream, by `--tile` or in order.
+    #[test]
+    fn a_difference_tile_takes_no_stream_from_the_command_line() {
+        let wall = tiles::Wall::new(
+            Layout::preset("latency-pair").expect("a preset"),
+            None,
+            None,
+        );
+        let settings = WallSettings::new(None);
+        let cli = Cli::try_parse_from([
+            "lunalux-multiview",
+            "--layout",
+            "latency-pair",
+            "--tile",
+            "diff=/nonexistent.sdp",
+        ])
+        .expect("parses");
+        let Err(error) = initial_tiles(&cli, &wall, &settings) else {
+            panic!("a stream for the difference tile should be refused");
+        };
+        assert!(error.contains("takes no stream"), "{error}");
+        assert!(
+            error.contains("`raw`") && error.contains("`coded`"),
+            "{error}"
+        );
+
+        // Streams given in order fill raw and coded, and pass the
+        // difference by: a third has nowhere to go.
+        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "2"]).expect("parses");
+        let filled = initial_tiles(&cli, &wall, &settings).expect("two streams, two tiles");
+        assert_eq!(
+            filled.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![true, true, false]
+        );
+        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "3"]).expect("parses");
+        assert!(initial_tiles(&cli, &wall, &settings).is_err());
     }
 
     /// The icon, a login item, and a test pointed at a machine of its own
