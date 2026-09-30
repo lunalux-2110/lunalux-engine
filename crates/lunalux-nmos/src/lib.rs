@@ -75,8 +75,8 @@ pub use health::{look, NodeCondition};
 pub use http::{HttpResponse, HttpTransport, Method, TcpTransport, TransportError};
 pub use model::{
     AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence, GroupHint,
-    Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG,
-    SUPPORTED_CONNECTION_VERSIONS,
+    Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG, MAX_UDP_CAP,
+    STANDARD_UDP_SIZE_LIMIT, SUPPORTED_CONNECTION_VERSIONS,
 };
 pub use registration::{
     Registrar, RegistrarConfig, RegistrationApi, RegistrationError, RegistrationState,

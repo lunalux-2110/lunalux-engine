@@ -313,9 +313,37 @@ pub struct Receiver {
     /// and which is read as "no opinion" rather than "accepts nothing":
     /// see [`Receiver::accepts`].
     pub media_types: Vec<String>,
+    /// The largest UDP datagram it says it takes — its IS-04
+    /// `caps.constraint_sets`' [`MAX_UDP_CAP`] `maximum` (ADR 0035
+    /// decision 4). `None` when it said nothing, which is the standard's
+    /// [`STANDARD_UDP_SIZE_LIMIT`]: see [`Receiver::takes_datagram`].
+    pub max_udp: Option<u32>,
 }
 
+/// The IS-04 receiver capability a LunaLux receiver advertises the largest
+/// datagram it takes under (ADR 0035 decision 4). The node's own spelling
+/// is `lunalux_nmos_node::MAX_UDP_CONSTRAINT`; this is the reader's.
+pub const MAX_UDP_CAP: &str = "urn:x-lunalux:cap:transport:max_udp";
+
+/// ST 2110-10 §6.3's Standard UDP Size Limit, the UDP header included:
+/// what every receiver takes, and what a receiver that says nothing and a
+/// sender that declares no `MAXUDP` both mean (§8.6).
+pub const STANDARD_UDP_SIZE_LIMIT: u32 = 1460;
+
 impl Receiver {
+    /// Whether this receiver takes a stream whose largest datagram is
+    /// `max_udp` — a sender's declared `MAXUDP`, `None` for one that
+    /// declared nothing (ADR 0035 decision 5).
+    ///
+    /// Unlike [`Receiver::accepts`], silence *is* judged here: the
+    /// standard gives it a meaning. A receiver that says nothing takes
+    /// [`STANDARD_UDP_SIZE_LIMIT`], so a converter is never offered a
+    /// large-packet sender.
+    pub fn takes_datagram(&self, max_udp: Option<u32>) -> bool {
+        max_udp.unwrap_or(STANDARD_UDP_SIZE_LIMIT)
+            <= self.max_udp.unwrap_or(STANDARD_UDP_SIZE_LIMIT)
+    }
+
     /// Whether this receiver says it can take `media_type`.
     ///
     /// A receiver that declared no `caps.media_types` is not judged —
@@ -523,6 +551,11 @@ pub struct StreamFormat {
     /// picture's geometry is the same either way, and a converter that
     /// decodes only `video/raw` handed a PyroWave flow shows nothing.
     pub encoding: String,
+    /// Its `MAXUDP`: the largest UDP datagram it sends, when it declared
+    /// one (ST 2110-10 §8.6). `None` is the standard size. The other thing
+    /// that decides whether a receiver can take it (ADR 0035 decision 5):
+    /// see [`Receiver::takes_datagram`].
+    pub max_udp: Option<u32>,
 }
 
 impl StreamFormat {
@@ -530,6 +563,14 @@ impl StreamFormat {
     /// `caps.media_types` lists it: `video/raw`, `video/pyrowave`.
     pub fn media_type(&self) -> String {
         format!("video/{}", self.encoding)
+    }
+
+    /// Whether it sends datagrams larger than every receiver takes — "large
+    /// packets" (ADR 0035): a declared `MAXUDP` above
+    /// [`STANDARD_UDP_SIZE_LIMIT`].
+    pub fn large_packets(&self) -> bool {
+        self.max_udp
+            .is_some_and(|max| max > STANDARD_UDP_SIZE_LIMIT)
     }
 
     /// Frames per second as a number, for arithmetic and display.
@@ -600,6 +641,7 @@ impl StreamFormat {
             destination: video_destination(parsed),
             sdp: sdp_text.to_string(),
             encoding: fmtp.encoding.encoding_name().to_string(),
+            max_udp: fmtp.max_udp,
         })
     }
 }
@@ -732,6 +774,7 @@ mod tests {
             destination: None,
             sdp: String::new(),
             encoding: "raw".into(),
+            max_udp: None,
         }
     }
 
@@ -910,6 +953,7 @@ mod tests {
             device_id: String::new(),
             group: None,
             media_types: Vec::new(),
+            max_udp: None,
         };
         assert_eq!(receiver.display_name(), "Input 1");
     }
@@ -927,6 +971,7 @@ mod tests {
             device_id: String::new(),
             group: None,
             media_types: vec!["video/raw".into()],
+            max_udp: None,
         };
         assert!(converter.accepts("video/raw"));
         assert!(!converter.accepts("video/pyrowave"));
@@ -940,5 +985,48 @@ mod tests {
             ..converter
         };
         assert!(lunalux.accepts("video/pyrowave"));
+    }
+
+    /// ADR 0035 decisions 4, 5 and 9: a receiver that said nothing takes
+    /// the standard size, so a large-packet sender is never offered to a
+    /// converter; one that advertised the extended limit takes it; and a
+    /// standard sender goes anywhere.
+    #[test]
+    fn a_receiver_takes_the_datagrams_its_cap_says_and_silence_is_1460() {
+        let converter = Receiver {
+            id: "x".into(),
+            description: "SDI 1".into(),
+            label: String::new(),
+            essence: Essence::Video,
+            device_id: String::new(),
+            group: None,
+            media_types: vec!["video/raw".into()],
+            max_udp: None,
+        };
+        let tile = Receiver {
+            max_udp: Some(8960),
+            ..converter.clone()
+        };
+        assert!(converter.takes_datagram(None));
+        assert!(converter.takes_datagram(Some(1460)));
+        assert!(!converter.takes_datagram(Some(8020)));
+        assert!(tile.takes_datagram(Some(8020)));
+        assert!(tile.takes_datagram(None));
+        assert!(!tile.takes_datagram(Some(9000)));
+    }
+
+    #[test]
+    fn a_large_packet_stream_is_one_that_declares_more_than_1460() {
+        assert!(!format_1080p60().large_packets());
+        let standard = StreamFormat {
+            max_udp: Some(1460),
+            ..format_1080p60()
+        };
+        assert!(!standard.large_packets());
+        let jumbo = StreamFormat {
+            max_udp: Some(8020),
+            ..format_1080p60()
+        };
+        assert!(jumbo.large_packets());
     }
 }

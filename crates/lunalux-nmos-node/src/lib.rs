@@ -370,6 +370,21 @@ impl Node {
             .map(|entry| entry.receiver.core.id)
     }
 
+    /// Every sender on the node, as the key its host registered it under
+    /// and the id a controller knows it by.
+    ///
+    /// [`Node::receiver_id`]'s sender-side twin, for a host that has to
+    /// say what kind of thing each listed sender is (N-20): the key says
+    /// who registered it — `pattern:` rows, or an attached app's
+    /// namespace — and the id is what the controller's list shows.
+    pub fn sender_keys(&self) -> Vec<(String, Uuid)> {
+        self.lock()
+            .senders
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.sender.core.id))
+            .collect()
+    }
+
     /// Advertises a sender, or updates the one already registered under
     /// this key. Returns its id — the same id on every launch.
     ///
@@ -512,6 +527,55 @@ mod tests {
         m=video 5004 RTP/AVP 96\r\n\
         c=IN IP4 239.10.10.1/64\r\n\
         a=rtpmap:96 raw/90000\r\n";
+
+    /// N-20: every sender comes back under the key it was registered with
+    /// and the id the node lists it by, so a host can say what each is.
+    #[test]
+    fn every_sender_is_listed_by_its_key_and_its_listed_id() {
+        const SENDER_SDP: &str = "v=0\r\n\
+            o=- 1 1 IN IP4 10.0.0.5\r\n\
+            s=Bars\r\n\
+            t=0 0\r\n\
+            m=video 5004 RTP/AVP 96\r\n\
+            c=IN IP4 239.21.10.1/64\r\n\
+            a=rtpmap:96 raw/90000\r\n\
+            a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+            exactframerate=60; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN;\r\n\
+            a=mediaclk:direct=0\r\n";
+        let node = Node::new(NodeConfig::default(), Identity::in_memory());
+        let mut ids = Vec::new();
+        for key in ["pattern:Bars", "lunalux-multiview:wall20"] {
+            ids.push(
+                node.register_sender(&SenderRegistration {
+                    key: key.into(),
+                    label: key.into(),
+                    description: String::new(),
+                    sdp: SENDER_SDP.to_string(),
+                    interface_bindings: Vec::new(),
+                    controllable: key.starts_with("pattern:"),
+                })
+                .unwrap(),
+            );
+        }
+        let listed: Value =
+            serde_json::from_str(&node.read("/x-nmos/node/v1.3/senders").body).unwrap();
+        let keys = node.sender_keys();
+        assert_eq!(keys.len(), 2);
+        for (key, id) in [
+            ("pattern:Bars", ids[0]),
+            ("lunalux-multiview:wall20", ids[1]),
+        ] {
+            assert!(keys.contains(&(key.to_string(), id)), "{keys:?}");
+            assert!(
+                listed
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["id"] == id.to_string()),
+                "{id} is not the id the node lists"
+            );
+        }
+    }
 
     /// N-09: the host reading its own node leaves a due activation for the
     /// host's timer, which is the caller that acts on it.

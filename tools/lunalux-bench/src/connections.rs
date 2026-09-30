@@ -4022,6 +4022,7 @@ mod tests {
             device_id: "dev".into(),
             group: None,
             media_types: vec!["video/raw".into()],
+            max_udp: None,
         };
         let why = cannot_decode(
             &converter,
@@ -4061,6 +4062,7 @@ mod tests {
                     role: String::new(),
                 }),
                 media_types: Vec::new(),
+                max_udp: None,
             };
         // Two channels on one device, named so that a name-only reading
         // would have a choice to get wrong, and grouped so that the
@@ -4119,6 +4121,7 @@ mod tests {
             device_id: "machine".into(),
             group: None,
             media_types: Vec::new(),
+            max_udp: None,
         };
         let slot = "A viewer window on this machine.";
         let all = vec![
@@ -4150,6 +4153,7 @@ mod tests {
             device_id: "machine".into(),
             group: None,
             media_types: Vec::new(),
+            max_udp: None,
         };
         let tile = |wall: &str, name: &str| {
             format!("A tile of the LunaLux multiviewer on this machine ({wall}): {name}")
