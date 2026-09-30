@@ -1,0 +1,66 @@
+pattern: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
+pattern: sending 1920x1080@60 to 127.0.0.1:20400 as 'prawnstar · Latency'
+pattern: + the same frames compressed, pyrowave at 4 bpp, to 127.0.0.1:20404 as 'prawnstar · Latency (pyrowave)' (SDP: fixtures/validation/lat-01-20260929-201315/coded.sdp)
+pattern: NMOS — routable from Connections as LunaLux (10.0.0.100).Pattern 127.0.0.1:20404 (pyrowave)
+pattern: NMOS — routable from Connections as LunaLux (10.0.0.100).Pattern 127.0.0.1:20400
+[    1.01s] prawnstar · Latency: frames 61 sent / 0 dropped / 0 skipped | packets 263834 queued, 318711472 bytes | tx 252718 sent, 0 late, 6509 drops, 52.6/syscall | rtcp 2 sent, 0 dropped [unexplained drops]
+[    1.01s] prawnstar · Latency: 6509 send errors (last: errno 61)
+[    1.01s] prawnstar · Latency (pyrowave): frames 61 sent / 0 refused / 0 dropped / 0 skipped | 157.4 Mbps, 341 packets/frame | unpack 2.63 ms, encode 7.14 ms (worst 13.04)
+[    2.01s] prawnstar · Latency: frames 121 sent / 0 dropped / 0 skipped | packets 523973 queued, 632959384 bytes | tx 511918 sent, 0 late, 6510 drops, 53.3/syscall | rtcp 3 sent, 0 dropped [unexplained drops]
+[    2.01s] prawnstar · Latency: 6510 send errors (last: errno 61)
+[    2.01s] prawnstar · Latency (pyrowave): frames 121 sent / 0 refused / 0 dropped / 0 skipped | 155.0 Mbps, 337 packets/frame | unpack 2.77 ms, encode 8.12 ms (worst 19.38)
+[    3.03s] prawnstar · Latency: frames 182 sent / 0 dropped / 0 skipped | packets 787018 queued, 950717744 bytes | tx 775529 sent, 0 late, 6511 drops, 53.5/syscall | rtcp 4 sent, 0 dropped [unexplained drops]
+[    3.03s] prawnstar · Latency: 6511 send errors (last: errno 61)
+[    3.03s] prawnstar · Latency (pyrowave): frames 182 sent / 0 refused / 0 dropped / 0 skipped | 153.6 Mbps, 334 packets/frame | unpack 2.84 ms, encode 8.63 ms (worst 19.38)
+[    4.04s] prawnstar · Latency: frames 243 sent / 0 dropped / 0 skipped | packets 1050538 queued, 1269049904 bytes | tx 1038998 sent, 0 late, 6511 drops, 53.7/syscall | rtcp 5 sent, 0 dropped [unexplained drops]
+[    4.04s] prawnstar · Latency: 6511 send errors (last: errno 61)
+[    4.04s] prawnstar · Latency (pyrowave): frames 243 sent / 0 refused / 0 dropped / 0 skipped | 153.9 Mbps, 335 packets/frame | unpack 2.95 ms, encode 8.95 ms (worst 19.38)
+[    5.06s] prawnstar · Latency: frames 304 sent / 0 dropped / 0 skipped | packets 1313715 queued, 1586967720 bytes | tx 1302480 sent, 0 late, 6512 drops, 53.7/syscall | rtcp 6 sent, 0 dropped [unexplained drops]
+[    5.06s] prawnstar · Latency: 6512 send errors (last: errno 61)
+[    5.06s] prawnstar · Latency (pyrowave): frames 304 sent / 0 refused / 0 dropped / 0 skipped | 154.2 Mbps, 336 packets/frame | unpack 3.08 ms, encode 9.12 ms (worst 19.38)
+[    6.08s] prawnstar · Latency: frames 365 sent / 0 dropped / 0 skipped | packets 1576949 queued, 1904954392 bytes | tx 1566091 sent, 0 late, 6512 drops, 53.8/syscall | rtcp 7 sent, 0 dropped [unexplained drops]
+[    6.08s] prawnstar · Latency: 6512 send errors (last: errno 61)
+[    6.08s] prawnstar · Latency (pyrowave): frames 365 sent / 0 refused / 0 dropped / 0 skipped | 154.5 Mbps, 337 packets/frame | unpack 3.21 ms, encode 9.28 ms (worst 19.38)
+[    7.08s] prawnstar · Latency: frames 425 sent / 0 dropped / 0 skipped | packets 1836418 queued, 2218392944 bytes | tx 1825291 sent, 0 late, 6513 drops, 53.8/syscall | rtcp 8 sent, 0 dropped [unexplained drops]
+[    7.08s] prawnstar · Latency: 6513 send errors (last: errno 61)
+[    7.08s] prawnstar · Latency (pyrowave): frames 425 sent / 0 refused / 0 dropped / 0 skipped | 154.5 Mbps, 337 packets/frame | unpack 3.36 ms, encode 9.38 ms (worst 19.38)
+[    8.08s] prawnstar · Latency: frames 486 sent / 0 dropped / 0 skipped | packets 2099520 queued, 2536220160 bytes | tx 2085302 sent, 0 late, 6513 drops, 53.8/syscall | rtcp 9 sent, 0 dropped [unexplained drops]
+[    8.08s] prawnstar · Latency: 6513 send errors (last: errno 61)
+[    8.08s] prawnstar · Latency (pyrowave): frames 485 sent / 0 refused / 0 dropped / 0 skipped | 154.4 Mbps, 337 packets/frame | unpack 3.46 ms, encode 9.49 ms (worst 19.38)
+[    9.09s] prawnstar · Latency: frames 542 sent / 0 dropped / 3 skipped | packets 2341440 queued, 2828459520 bytes | tx 2334164 sent, 9360 late, 6514 drops, 54.0/syscall | rtcp 10 sent, 0 dropped [unexplained drops]
+[    9.09s] prawnstar · Latency: 6514 send errors (last: errno 61)
+pattern: WARNING — this machine missed frame slots (raw 3, compressed 5), so the raw and compressed streams are no longer the same frame in the same slot. A delay read off the wall from now on includes this machine's own slip. Use a smaller --size or --rate and start again.
+[    9.09s] prawnstar · Latency (pyrowave): frames 540 sent / 0 refused / 0 dropped / 5 skipped | 152.9 Mbps, 337 packets/frame | unpack 3.56 ms, encode 9.78 ms (worst 55.49)
+[   10.10s] prawnstar · Latency: frames 602 sent / 0 dropped / 4 skipped | packets 2600640 queued, 3141573120 bytes | tx 2586705 sent, 99822 late, 6514 drops, 54.7/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.10s] prawnstar · Latency: 6514 send errors (last: errno 61)
+[   10.10s] prawnstar · Latency (pyrowave): frames 600 sent / 0 refused / 0 dropped / 6 skipped | 153.1 Mbps, 338 packets/frame | unpack 3.74 ms, encode 9.82 ms (worst 55.49)
+[   11.10s] prawnstar · Latency: frames 661 sent / 0 dropped / 4 skipped | packets 2859649 queued, 3454455992 bytes | tx 2840799 sent, 325652 late, 6515 drops, 55.4/syscall | rtcp 12 sent, 0 dropped [unexplained drops]
+[   11.10s] prawnstar · Latency: 6515 send errors (last: errno 61)
+[   11.10s] prawnstar · Latency (pyrowave): frames 660 sent / 0 refused / 0 dropped / 6 skipped | 153.1 Mbps, 338 packets/frame | unpack 3.94 ms, encode 9.87 ms (worst 55.49)
+[   12.11s] prawnstar · Latency: frames 722 sent / 0 dropped / 5 skipped | packets 3119040 queued, 3767800320 bytes | tx 3105452 sent, 525220 late, 6515 drops, 55.9/syscall | rtcp 13 sent, 0 dropped [unexplained drops]
+[   12.11s] prawnstar · Latency: 6515 send errors (last: errno 61)
+[   12.11s] prawnstar · Latency (pyrowave): frames 720 sent / 0 refused / 0 dropped / 7 skipped | 152.9 Mbps, 337 packets/frame | unpack 4.10 ms, encode 9.90 ms (worst 55.49)
+[   13.12s] prawnstar · Latency: frames 781 sent / 0 dropped / 5 skipped | packets 3377121 queued, 4079562168 bytes | tx 3359162 sent, 754424 late, 6516 drops, 56.5/syscall | rtcp 14 sent, 0 dropped [unexplained drops]
+[   13.12s] prawnstar · Latency: 6516 send errors (last: errno 61)
+[   13.12s] prawnstar · Latency (pyrowave): frames 780 sent / 0 refused / 0 dropped / 7 skipped | 152.8 Mbps, 337 packets/frame | unpack 4.24 ms, encode 9.93 ms (worst 55.49)
+[   14.12s] prawnstar · Latency: frames 839 sent / 0 dropped / 8 skipped | packets 3624480 queued, 4378371840 bytes | tx 3614773 sent, 986873 late, 6516 drops, 56.9/syscall | rtcp 15 sent, 0 dropped [unexplained drops]
+[   14.12s] prawnstar · Latency: 6516 send errors (last: errno 61)
+[   14.12s] prawnstar · Latency (pyrowave): frames 837 sent / 0 refused / 0 dropped / 10 skipped | 152.3 Mbps, 337 packets/frame | unpack 4.36 ms, encode 10.02 ms (worst 55.49)
+[   15.13s] prawnstar · Latency: frames 897 sent / 0 dropped / 11 skipped | packets 3875040 queued, 4681048320 bytes | tx 3861925 sent, 1200339 late, 6517 drops, 57.3/syscall | rtcp 16 sent, 0 dropped [unexplained drops]
+[   15.13s] prawnstar · Latency: 6517 send errors (last: errno 61)
+[   15.13s] prawnstar · Latency (pyrowave): frames 895 sent / 0 refused / 0 dropped / 13 skipped | 152.1 Mbps, 337 packets/frame | unpack 4.48 ms, encode 10.09 ms (worst 55.49)
+[   16.14s] prawnstar · Latency: frames 954 sent / 0 dropped / 14 skipped | packets 4121280 queued, 4978506240 bytes | tx 4110846 sent, 1413080 late, 6517 drops, 57.6/syscall | rtcp 17 sent, 0 dropped [unexplained drops]
+[   16.14s] prawnstar · Latency: 6517 send errors (last: errno 61)
+[   16.14s] prawnstar · Latency (pyrowave): frames 952 sent / 0 refused / 0 dropped / 16 skipped | 151.6 Mbps, 337 packets/frame | unpack 4.61 ms, encode 10.14 ms (worst 55.49)
+[   17.14s] prawnstar · Latency: frames 1004 sent / 0 dropped / 25 skipped | packets 4337280 queued, 5239434240 bytes | tx 4325766 sent, 1568688 late, 6518 drops, 57.9/syscall | rtcp 18 sent, 0 dropped [unexplained drops]
+[   17.14s] prawnstar · Latency: 6518 send errors (last: errno 61)
+[   17.14s] prawnstar · Latency (pyrowave): frames 1002 sent / 0 refused / 0 dropped / 27 skipped | 150.2 Mbps, 337 packets/frame | unpack 4.73 ms, encode 10.28 ms (worst 55.49)
+[   18.15s] prawnstar · Latency: frames 1054 sent / 0 dropped / 35 skipped | packets 4553280 queued, 5500362240 bytes | tx 4543257 sent, 1744340 late, 6518 drops, 58.1/syscall | rtcp 19 sent, 0 dropped [unexplained drops]
+[   18.15s] prawnstar · Latency: 6518 send errors (last: errno 61)
+[   18.15s] prawnstar · Latency (pyrowave): frames 1052 sent / 0 refused / 0 dropped / 37 skipped | 148.7 Mbps, 336 packets/frame | unpack 4.83 ms, encode 10.41 ms (worst 70.99)
+[   19.15s] prawnstar · Latency: frames 1107 sent / 0 dropped / 42 skipped | packets 4782240 queued, 5776945920 bytes | tx 4769213 sent, 1917737 late, 6519 drops, 58.3/syscall | rtcp 20 sent, 0 dropped [unexplained drops]
+[   19.15s] prawnstar · Latency: 6519 send errors (last: errno 61)
+[   19.15s] prawnstar · Latency (pyrowave): frames 1105 sent / 0 refused / 0 dropped / 44 skipped | 147.8 Mbps, 336 packets/frame | unpack 4.93 ms, encode 10.48 ms (worst 70.99)
+[   20.16s] prawnstar · Latency: frames 1159 sent / 0 dropped / 50 skipped | packets 5006880 queued, 6048311040 bytes | tx 4997412 sent, 2097863 late, 6519 drops, 58.5/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   20.16s] prawnstar · Latency: 6519 send errors (last: errno 61)
+[   20.16s] prawnstar · Latency (pyrowave): frames 1157 sent / 0 refused / 0 dropped / 52 skipped | 146.5 Mbps, 334 packets/frame | unpack 5.02 ms, encode 10.56 ms (worst 70.99)
