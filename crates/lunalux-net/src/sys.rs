@@ -388,6 +388,20 @@ mod linux_mmsg {
     /// Set once `sendmmsg` has proved absent.
     pub(super) static SEND_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
+    /// Set once UDP segmentation offload (`UDP_SEGMENT`) has been refused
+    /// (MV-22). Batches then go out one datagram a message, as before.
+    pub(super) static GSO_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    /// Whether this errno is a refusal of `UDP_SEGMENT` itself: `EIO` is
+    /// what a device without checksum offload answers, the others what a
+    /// kernel without the option does.
+    pub(super) fn is_gso_refused(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EIO) | Some(libc::EINVAL) | Some(libc::ENOPROTOOPT) | Some(libc::EOPNOTSUPP)
+        )
+    }
+
     /// Whether the batching call is still the one in use.
     pub(super) fn in_use(flag: &AtomicBool) -> bool {
         !flag.load(Ordering::Relaxed)
@@ -1056,10 +1070,41 @@ pub(crate) struct SendBatch {
     /// wants no name and this crate sends no control data.
     #[cfg(target_os = "linux")]
     msgs: Box<[libc::mmsghdr]>,
+    /// Linux only (MV-22): one `UDP_SEGMENT` control message per slot,
+    /// and how many datagrams each message of the last batch carried.
+    #[cfg(target_os = "linux")]
+    gso: LinuxGso,
 
     #[cfg(target_os = "macos")]
     inner: darwin_send_batch::Batch,
 }
+
+/// The scratch a segmented send needs (MV-22), allocated once with the
+/// batch.
+#[cfg(target_os = "linux")]
+struct LinuxGso {
+    /// A `cmsghdr` carrying one `u16` segment size, per message slot.
+    /// `u64`s for the alignment `cmsghdr` wants.
+    control: Box<[[u64; GSO_CONTROL_WORDS]]>,
+    /// Datagrams in each message of the batch being sent.
+    carried: Box<[usize]>,
+}
+
+/// Room for one `cmsghdr` and a `u16`: `CMSG_SPACE(2)` is 24 bytes on
+/// every 64-bit Linux, 16 on 32-bit.
+#[cfg(target_os = "linux")]
+const GSO_CONTROL_WORDS: usize = 4;
+
+/// Most datagrams one segmented message carries: the kernel's
+/// `UDP_MAX_SEGMENTS` was 64 until 6.x raised it, so 64 is safe on every
+/// kernel that has `UDP_SEGMENT` at all.
+#[cfg(target_os = "linux")]
+const GSO_MAX_SEGMENTS: usize = 64;
+
+/// Most payload bytes one segmented message carries: a UDP datagram's
+/// ceiling (65,507) with room to spare.
+#[cfg(target_os = "linux")]
+const GSO_MAX_BYTES: usize = 65_000;
 
 impl SendBatch {
     /// Scratch for up to `capacity` datagrams, allocated once on the TX
@@ -1088,6 +1133,11 @@ impl SendBatch {
                 #[cfg(target_os = "linux")]
                 msgs: vec![unsafe { std::mem::zeroed::<libc::mmsghdr>() }; capacity]
                     .into_boxed_slice(),
+                #[cfg(target_os = "linux")]
+                gso: LinuxGso {
+                    control: vec![[0u64; GSO_CONTROL_WORDS]; capacity].into_boxed_slice(),
+                    carried: vec![0usize; capacity].into_boxed_slice(),
+                },
             };
 
             // Wire each message to its own iovec. Done after boxing: these
@@ -1146,6 +1196,18 @@ impl SendBatch {
         #[cfg(not(target_os = "macos"))]
         {
             #[cfg(target_os = "linux")]
+            if linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE)
+                && linux_mmsg::in_use(&linux_mmsg::GSO_UNAVAILABLE)
+            {
+                match self.send_segmented(fd, count) {
+                    Ok(taken) => return Ok(taken),
+                    Err(e) if linux_mmsg::is_gso_refused(&e) => {
+                        linux_mmsg::stand_down(&linux_mmsg::GSO_UNAVAILABLE);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            #[cfg(target_os = "linux")]
             if linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE) {
                 match self.send_mmsg(fd, count) {
                     Ok(taken) => return Ok(taken),
@@ -1172,8 +1234,14 @@ impl SendBatch {
     fn send_mmsg(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
         // The kernel writes `msg_len` back with what it sent; clear it so
         // a short batch cannot be read as the previous batch's leftovers.
-        for msg in self.msgs[..count].iter_mut() {
+        // Each message is re-wired to its own slot's iovec as well: a
+        // segmented send (`send_segmented`) points messages elsewhere.
+        for (index, msg) in self.msgs[..count].iter_mut().enumerate() {
             msg.msg_len = 0;
+            msg.msg_hdr.msg_iov = &mut self.iovs[index] as *mut libc::iovec;
+            msg.msg_hdr.msg_iovlen = 1;
+            msg.msg_hdr.msg_control = std::ptr::null_mut();
+            msg.msg_hdr.msg_controllen = 0;
         }
 
         // SAFETY: `msgs[..count]` are `mmsghdr` values with a null name
@@ -1193,6 +1261,102 @@ impl SendBatch {
             return Err(io::Error::last_os_error());
         }
         Ok(n as usize)
+    }
+
+    /// Linux's segmented send (MV-22): one `sendmmsg(2)` whose messages
+    /// each carry a run of equal-sized datagrams as **one** buffer, cut
+    /// back into those datagrams below the socket (`UDP_SEGMENT`, 4.18) —
+    /// by the NIC when it offers UDP segmentation, by the kernel's GSO
+    /// otherwise.
+    ///
+    /// # Why
+    ///
+    /// A 1080p60 -20 flow is ~259,000 datagrams a second, and on Linux the
+    /// stack's cost per datagram is the pacer's budget: the-brain measured
+    /// 2.3–3.5 µs each through `sendmmsg`, so a wall that also receives four
+    /// flows could not get its raw re-send out on time. Segmentation pays
+    /// the stack's cost once per message instead of once per datagram. What
+    /// leaves is unchanged — the same datagrams, in order, back to back on
+    /// the burst's boundary, which is all ADR 0008 asks of a burst.
+    ///
+    /// # The shape of a run
+    ///
+    /// A message's datagrams must all be one size except the last, which
+    /// may be shorter. A -20 frame is exactly that (every packet full, the
+    /// frame's last one short); an RTCP report or an audio packet between
+    /// them simply starts a run of its own. A run of one is sent as an
+    /// ordinary message, with no control data.
+    ///
+    /// Returns how many **datagrams** the kernel took, the contract
+    /// [`SendBatch::send`] states.
+    #[cfg(target_os = "linux")]
+    fn send_segmented(&mut self, fd: RawFd, count: usize) -> io::Result<usize> {
+        let mut messages = 0usize;
+        let mut start = 0usize;
+        while start < count {
+            let size = self.iovs[start].iov_len;
+            let mut end = start + 1;
+            let mut bytes = size;
+            while end < count
+                && end - start < GSO_MAX_SEGMENTS
+                && bytes + self.iovs[end].iov_len <= GSO_MAX_BYTES
+                && self.iovs[end].iov_len <= size
+                && size > 0
+            {
+                bytes += self.iovs[end].iov_len;
+                end += 1;
+                if self.iovs[end - 1].iov_len < size {
+                    // A shorter datagram closes the run.
+                    break;
+                }
+            }
+            let carried = end - start;
+            let msg = &mut self.msgs[messages];
+            msg.msg_len = 0;
+            msg.msg_hdr.msg_iov = &mut self.iovs[start] as *mut libc::iovec;
+            msg.msg_hdr.msg_iovlen = carried as _;
+            if carried > 1 {
+                let control = &mut self.gso.control[messages];
+                // SAFETY: `control` is GSO_CONTROL_WORDS u64s, at least
+                // CMSG_SPACE(2) bytes and aligned for `cmsghdr`; the
+                // header and its u16 are written inside it.
+                unsafe {
+                    let space = libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize;
+                    debug_assert!(space <= std::mem::size_of_val(control));
+                    msg.msg_hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+                    msg.msg_hdr.msg_controllen = space as _;
+                    let cmsg = libc::CMSG_FIRSTHDR(&msg.msg_hdr);
+                    (*cmsg).cmsg_level = libc::SOL_UDP;
+                    (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                    std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut u16, size as u16);
+                }
+            } else {
+                msg.msg_hdr.msg_control = std::ptr::null_mut();
+                msg.msg_hdr.msg_controllen = 0;
+            }
+            self.gso.carried[messages] = carried;
+            messages += 1;
+            start = end;
+        }
+
+        // SAFETY: `msgs[..messages]` each point at a run of this struct's
+        // own boxed iovecs, every one filled by `set_buffer` with a live
+        // caller buffer held across this call, and at control data inside
+        // `gso.control`, which lives as long as `self`. The kernel only
+        // reads them.
+        let n = unsafe {
+            libc::sendmmsg(
+                fd,
+                self.msgs.as_mut_ptr(),
+                messages as libc::c_uint,
+                SEND_FLAGS,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(self.gso.carried[..n as usize].iter().sum())
     }
 
     /// The always-available path: one `send` per datagram, stopping at the
@@ -1221,6 +1385,20 @@ impl SendBatch {
             }
         }
         Ok(count)
+    }
+
+    /// Whether runs of equal-sized datagrams leave as one segmented
+    /// message (MV-22): Linux, until the kernel refuses `UDP_SEGMENT`.
+    pub(crate) fn is_segmented() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE)
+                && linux_mmsg::in_use(&linux_mmsg::GSO_UNAVAILABLE)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     /// Whether datagrams are still leaving in batches, or the platform
@@ -1386,6 +1564,78 @@ mod batch_roundtrip_tests {
             received, payloads,
             "the batch did not come back as it went out"
         );
+    }
+}
+
+/// MV-22: runs of equal-sized datagrams leave as segmented messages and
+/// arrive as the datagrams they were — each one whole, in order.
+#[cfg(all(test, target_os = "linux"))]
+mod segmented_send_tests {
+    use std::net::UdpSocket;
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A -20 burst's shape: full packets, a frame's short last one, more
+    /// full packets, and a small datagram (an RTCP report) between them —
+    /// four runs, one of them longer than a message may carry. Distinct
+    /// fills make a datagram cut at the wrong place impossible to miss.
+    #[test]
+    fn a_burst_is_cut_back_into_its_own_datagrams() {
+        let mut sizes = vec![1200usize; 70];
+        sizes.push(344);
+        sizes.extend([1200; 5]);
+        sizes.push(52);
+        sizes.extend([1200; 3]);
+        let payloads: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &len)| {
+                let mut payload = vec![(index % 251) as u8; len];
+                payload[..4].copy_from_slice(&(index as u32).to_be_bytes());
+                payload
+            })
+            .collect();
+        let count = payloads.len();
+
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind the receiver");
+        rx.set_nonblocking(true).expect("non-blocking");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind the sender");
+        tx.connect(rx.local_addr().expect("its address"))
+            .expect("connect");
+
+        let mut send = SendBatch::new(count);
+        for (index, payload) in payloads.iter().enumerate() {
+            send.set_buffer(index, payload);
+        }
+        assert_eq!(send.send(tx.as_raw_fd(), count).expect("sent"), count);
+        assert!(
+            linux_mmsg::in_use(&linux_mmsg::GSO_UNAVAILABLE),
+            "this kernel refused UDP_SEGMENT, so the segmented path was not tested"
+        );
+
+        let mut received = Vec::with_capacity(count);
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.len() < count && Instant::now() < deadline {
+            match rx.recv(&mut buf) {
+                Ok(len) => received.push(buf[..len].to_vec()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("receive failed: {e}"),
+            }
+        }
+        assert_eq!(received.len(), count, "every datagram arrived");
+        for (index, (got, sent)) in received.iter().zip(&payloads).enumerate() {
+            assert!(
+                got == sent,
+                "datagram {index}: {} bytes back, {} sent",
+                got.len(),
+                sent.len()
+            );
+        }
     }
 }
 

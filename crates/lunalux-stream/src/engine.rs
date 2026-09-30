@@ -378,6 +378,14 @@ impl Sender {
         self.stats.pacer()
     }
 
+    /// When the producer's frames reached the session thread, against the
+    /// slots they went out in (MV-22). Read beside [`pacer`](Self::pacer):
+    /// together they say whether a late packet was handed over late or
+    /// left late.
+    pub fn handover(&self) -> crate::HandOverSnapshot {
+        self.stats.handover()
+    }
+
     /// The SDP describing what this sender is emitting: the description a
     /// receiver needs, and the one NMOS will publish at M6.
     ///
@@ -649,6 +657,19 @@ impl CodedSender {
     /// minute the machine got hot.
     pub fn take_interval(&self) -> crate::CodedSenderInterval {
         self.stats.take_interval()
+    }
+
+    /// How well the TX thread held its burst boundaries — the machine's
+    /// figures, read apart from [`stats`](Self::stats) as
+    /// [`Sender::pacer`] is.
+    pub fn pacer(&self) -> TxPacerSnapshot {
+        self.stats.pacer()
+    }
+
+    /// When the producer's frames reached the session thread, against the
+    /// slots they went out in (MV-22). See [`Sender::handover`].
+    pub fn handover(&self) -> crate::HandOverSnapshot {
+        self.stats.handover()
     }
 
     /// Frames waiting in the submit queue. A producer watches this to

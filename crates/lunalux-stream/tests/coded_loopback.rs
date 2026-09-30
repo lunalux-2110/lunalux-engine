@@ -608,3 +608,98 @@ colorimetry=BT709\r
     assert!(err.to_string().contains("raw"), "{err}");
     assert!(err.to_string().contains("ReceiverConfig"), "{err}");
 }
+
+/// **MV-22 (was MV-21): every frame a slow stream is handed is sent whole
+/// and counted.** A sender waits on the pacer whenever its packet pool is
+/// full — that is its rate limit — and it used to give up after 1.6 ms,
+/// dropping the rest of the frame and never counting it as sent. At 30 fps,
+/// or at 4K where a frame outgrew the pool, the waits are longer than that:
+/// a 45-minute 4K wall read "210 frames sent" over 17,984 submitted.
+///
+/// Here the same wait, made certain: 2 fps, so a frame's packets leave
+/// ~5 ms apart, through a pool of 32 buffers, so every frame waits on the
+/// pacer for most of its packets. Runs past one second, the tick a run log
+/// writes on.
+#[test]
+fn a_slow_stream_through_a_small_pool_sends_every_frame_whole() {
+    const FPS: u32 = 2;
+    const FRAMES: u64 = 4;
+    let plugin = null_codec();
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a listener binds");
+    listener
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("a read timeout");
+    let port = listener.local_addr().expect("its address").port();
+    let heard = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let counting = {
+        let (heard, stop) = (Arc::clone(&heard), Arc::clone(&stop));
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Acquire) {
+                if listener.recv(&mut buf).is_ok() {
+                    heard.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+    };
+
+    let mut config = sender_config(port);
+    config.frame_rate = Rational::new(FPS, 1);
+    config.packet_pool_buffers = 32;
+    config.packet_queue_capacity = 32;
+    // Sized from the configuration alone: the null codec ignores its bit
+    // rate, so the pool stays the 32 asked for.
+    config.bpp_x1000 = 1;
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let sender = engine
+        .add_coded_sender(config, &plugin)
+        .expect("a compressed sender starts");
+
+    let mut submitted = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while submitted < FRAMES && Instant::now() < deadline {
+        let Some(mut buf) = sender.acquire() else {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        };
+        fill_frame(&mut buf, submitted);
+        while sender.queued() >= 1 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        match sender.submit(buf) {
+            Delivery::Queued => submitted += 1,
+            other => panic!("frame {submitted}: {other:?}"),
+        }
+    }
+    assert_eq!(submitted, FRAMES, "the producer kept up");
+    // The last frame's packets leave across its whole period.
+    let settle = Instant::now() + Duration::from_secs(3);
+    while sender.stats().frames_sent < FRAMES && Instant::now() < settle {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(1000 / FPS as u64 + 200));
+    let tx = sender.stats();
+    engine.shutdown();
+    stop.store(true, Ordering::Release);
+    counting.join().expect("the listener finishes");
+
+    assert_eq!(
+        (tx.packets_dropped_no_buffer, tx.packets_dropped_queue_full),
+        (0, 0),
+        "waiting on the pacer is not a reason to drop a packet: {tx:?}"
+    );
+    assert_eq!(tx.frames_sent, FRAMES, "every frame counted: {tx:?}");
+    let per_frame = tx.packets_queued / tx.frames_sent;
+    assert!(
+        per_frame > 32,
+        "the premise: a frame is bigger than the pool ({per_frame} packets)"
+    );
+    assert_eq!(
+        heard.load(Ordering::Relaxed),
+        tx.packets_queued,
+        "every packet queued reached the wire"
+    );
+}

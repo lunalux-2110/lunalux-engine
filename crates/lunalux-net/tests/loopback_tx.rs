@@ -281,7 +281,8 @@ fn the_send_path_and_pacing_in_force_are_reported() {
     let expected = if cfg!(target_os = "macos") {
         SendPath::SendmsgX
     } else if cfg!(target_os = "linux") {
-        SendPath::Sendmmsg
+        // MV-22: segmented on every kernel this project runs (4.18+).
+        SendPath::SendmmsgSegmented
     } else {
         SendPath::SocketSend
     };

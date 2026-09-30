@@ -76,6 +76,7 @@ use crate::coded_config::{CodedSenderConfig, ProducerFrames};
 use crate::coded_stats::{CodedSenderStats, CodedSenderStatsSnapshot};
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
+use crate::handover::FrameHandOver;
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
@@ -88,6 +89,21 @@ const SUBMIT_POLL: Duration = Duration::from_millis(2);
 /// How long to back off when the TX queue is full or the packet pool is
 /// empty. A sleep rather than a spin (ADR 0009 clause 2).
 const BACKOFF: Duration = Duration::from_micros(200);
+
+/// How many backoffs before a packet is given up on: ~50 ms, the
+/// uncompressed sender's budget.
+///
+/// It was eight — 1.6 ms — and that was a bug with a symptom far from its
+/// cause (MV-22, was MV-21). The session thread queues a frame up to one
+/// period ahead of its slot, so it routinely waits for the pacer to send
+/// the previous frame's packets before this one's fit; at 30 fps, or at 4K
+/// where a frame outgrows the pool, that wait is longer than 1.6 ms. The
+/// thread then gave up on the frame part-way through — the rest of it never
+/// left, and the frame was never counted as sent. A 45-minute 4K run read
+/// "210 frames sent" over 17,984 submitted. Waiting on the pacer is this
+/// thread's rate limit, not a fault: only a pacer that has stopped draining
+/// altogether should cost a packet.
+const BACKOFF_BUDGET: usize = 250;
 
 /// How far into the future the first frame's grid is placed, so its own
 /// first packet is not already late.
@@ -171,8 +187,9 @@ impl CodedSenderSession {
         )?;
         let local_addr = socket.local_addr();
 
-        let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
-        let mut tx_config = TxConfig::new(config.packet_queue_capacity);
+        let (pool_buffers, queue_capacity) = packets_in_flight(&config);
+        let pool = BufferPool::new(pool_buffers, config.packet_buffer_bytes)?;
+        let mut tx_config = TxConfig::new(queue_capacity);
         if let Some(ns) = config.burst_period_ns {
             tx_config = tx_config.with_burst_period_ns(ns);
         }
@@ -638,7 +655,8 @@ impl Core {
         // rather than a rate change, which is not.
         let mut index = self.frame_index;
         let mut at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
-        if at.0 < now.0 {
+        let after_slot = at.0 < now.0;
+        if after_slot {
             let behind = (now.0 - at.0) as u128;
             let period = self.schedule.period_ns.max(1) as u128;
             let skip = behind.div_ceil(period) as u64;
@@ -648,6 +666,9 @@ impl Core {
         }
         self.frame_index = index + 1;
         let rtp_time = self.schedule.rtp_time(index);
+        let mut waited_ns = 0u64;
+        let mut first_behind_ns = None;
+        let mut last_depart = at;
 
         if !self.encode(&arrived) {
             self.stats.frame_dropped_encode();
@@ -698,7 +719,7 @@ impl Core {
                 // former is used. Free functions rather than methods for
                 // exactly that reason: `&mut self` here would borrow the
                 // buffer the packetizer is reading.
-                let Some(mut buf) = acquire_packet(&self.tx) else {
+                let Some(mut buf) = acquire_packet(&self.tx, &mut waited_ns) else {
                     self.stats.packet_dropped_no_buffer();
                     return;
                 };
@@ -755,8 +776,13 @@ impl Core {
                         depart,
                         flow: FlowId(0),
                     },
+                    &mut waited_ns,
                 ) {
                     self.stats.packet_queued(coded_len);
+                    if first_behind_ns.is_none() {
+                        first_behind_ns = Some(self.timebase.now().0 - depart.0);
+                    }
+                    last_depart = depart;
                 } else {
                     self.stats.packet_dropped_queue_full();
                     return;
@@ -764,9 +790,23 @@ impl Core {
             }
         }
         self.stats.frame_sent();
+        // MV-22: the raw sender's hand-over record — lead is taken from
+        // before the encode, because the encode is this thread's own
+        // share of the lead.
+        self.stats.handover_record(
+            FrameHandOver {
+                lead_ns: at.0 - now.0,
+                after_slot,
+                first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
+                last_behind_ns: self.timebase.now().0 - last_depart.0,
+                backpressure_ns: waited_ns,
+            },
+            self.tx.late_threshold_ns(),
+        );
         // Once a frame: a dozen relaxed loads and stores against a frame
         // that just cost milliseconds to encode.
         self.stats.set_tx(self.tx.stats_snapshot());
+        self.stats.set_pacer(self.tx.pacer_snapshot());
     }
 
     /// Run the encoder over one frame, filling `coded` and `units`.
@@ -887,33 +927,83 @@ impl Core {
     }
 }
 
+/// The packet pool and TX queue a sender needs: what it was configured
+/// with, or room for two frames at its bit rate if that is more.
+///
+/// Two because the session thread takes a frame up to one period before
+/// its slot, while the previous frame's packets are still leaving (MV-22).
+/// A pool smaller than that makes the thread wait on the pacer for every
+/// frame; a pool smaller than *one* frame — 2,048 buffers against a 4K
+/// frame's ~3,000 packets at 4 bpp — means a frame can never be queued
+/// ahead of its slot at all. A codec left to its own rate
+/// (`bpp_x1000 == 0`) is sized at the working 4 bpp. A quarter over, for a
+/// frame that comes in above its target.
+fn packets_in_flight(config: &CodedSenderConfig) -> (usize, usize) {
+    let bpp_x1000 = match config.bpp_x1000 {
+        0 => 4000,
+        n => n,
+    } as u64;
+    let frame_bytes = u64::from(config.width) * u64::from(config.height) * bpp_x1000 / 8 / 1000;
+    let per_packet = config
+        .payload_budget
+        .saturating_sub(coded::HEADER_LEN)
+        .max(1) as u64;
+    let two_frames = (frame_bytes.div_ceil(per_packet) * 2 * 5 / 4) as usize;
+    (
+        config.packet_pool_buffers.max(two_frames),
+        config.packet_queue_capacity.max(two_frames),
+    )
+}
+
 /// Take a packet buffer, backing off a few times before giving up.
 ///
 /// A free function rather than a method so that it borrows only the TX
 /// sender: the caller is mid-packetization with an immutable borrow of the
 /// session's coded scratch alive, and `&mut self` would collide with it.
-fn acquire_packet(tx: &TxSender) -> Option<PoolBuf> {
-    for _ in 0..8 {
-        if let Some(buf) = tx.acquire() {
-            return Some(buf);
+fn acquire_packet(tx: &TxSender, waited_ns: &mut u64) -> Option<PoolBuf> {
+    if let Some(buf) = tx.acquire() {
+        return Some(buf);
+    }
+    let waited = Instant::now();
+    let mut got = None;
+    for _ in 0..BACKOFF_BUDGET {
+        if !tx.is_running() {
+            break;
         }
         thread::sleep(BACKOFF);
+        if let Some(buf) = tx.acquire() {
+            got = Some(buf);
+            break;
+        }
     }
-    None
+    *waited_ns += waited.elapsed().as_nanos() as u64;
+    got
 }
 
 /// Hand one packet to the pacer, backing off a few times before giving up.
 /// A free function for the reason [`acquire_packet`] is.
-fn queue(tx: &mut TxSender, packet: TxPacket) -> bool {
+fn queue(tx: &mut TxSender, packet: TxPacket, waited_ns: &mut u64) -> bool {
     let mut packet = packet;
-    for _ in 0..8 {
+    let mut waited = None;
+    let mut sent = false;
+    for _ in 0..BACKOFF_BUDGET {
         match tx.try_send(packet) {
-            Ok(()) => return true,
+            Ok(()) => {
+                sent = true;
+                break;
+            }
             Err(returned) => {
+                if !tx.is_running() {
+                    break;
+                }
                 packet = returned;
+                waited.get_or_insert_with(Instant::now);
                 thread::sleep(BACKOFF);
             }
         }
     }
-    false
+    if let Some(waited) = waited {
+        *waited_ns += waited.elapsed().as_nanos() as u64;
+    }
+    sent
 }

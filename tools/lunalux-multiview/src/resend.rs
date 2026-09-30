@@ -297,6 +297,18 @@ impl Resend {
         self.sender.stats()
     }
 
+    /// The pacer's figures and when the window's frames reached the sender
+    /// against their slots (MV-22): together, whether a late packet was
+    /// handed over late or left late.
+    pub fn timing(
+        &self,
+    ) -> (
+        lunalux_stream::TxPacerSnapshot,
+        lunalux_stream::HandOverSnapshot,
+    ) {
+        (self.sender.pacer(), self.sender.handover())
+    }
+
     /// Frames the window handed over.
     pub fn submitted(&self) -> u64 {
         self.submitted.load(Ordering::Relaxed)

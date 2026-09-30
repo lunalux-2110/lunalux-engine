@@ -157,6 +157,7 @@ mod engine;
 mod error;
 mod frame;
 mod gpu_frame;
+mod handover;
 mod latency;
 mod pacing;
 mod planar_frame;
@@ -209,6 +210,7 @@ pub use engine::{
 pub use error::{ConfigError, StreamError};
 pub use frame::{FrameBuf, FrameIntegrity, FramePool, FrameStorageKind, VideoFrame};
 pub use gpu_frame::{DeliveredFrame, GpuVideoFrame};
+pub use handover::HandOverSnapshot;
 pub use latency::LatencySnapshot;
 pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};
