@@ -904,6 +904,16 @@ impl App {
         self.connections()?.unpatch(node, receiver_id)
     }
 
+    /// Turns one sender on or off, from a source row or the API (N-21).
+    pub fn switch_sender(&self, node: &str, sender_id: &str, on: bool) -> Result<String, String> {
+        self.connections()?.switch(node, sender_id, on)
+    }
+
+    /// Turns on every sender of one device that is off (N-21).
+    pub fn switch_all_on(&self, node: &str, device_id: &str) -> Result<String, String> {
+        self.connections()?.switch_all_on(node, device_id)
+    }
+
     /// The controller, or a sentence saying why there is not one. Not
     /// having looked for devices yet is a state a page can reach by being
     /// quick, so it gets an answer rather than a panic.
@@ -2802,6 +2812,7 @@ mod tests {
             note: None,
             media_type: None,
             sending: Some(true),
+            received_by: Vec::new(),
         }
     }
 

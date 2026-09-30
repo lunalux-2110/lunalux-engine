@@ -109,6 +109,12 @@ pub struct SourceView {
     /// page asks ([`crate::app::App::routing`]), so a generator that died
     /// a second ago already reads as idle here.
     pub sending: Option<bool>,
+    /// Every destination on this network receiving it, by name —
+    /// `SDI 1 on BMD Unit B` (N-21). Filled in by [`credit_listeners`]
+    /// from the same attribution a destination row reads. A source with
+    /// anything here is never offered Turn off: the row says who is
+    /// receiving instead.
+    pub received_by: Vec<String>,
 }
 
 /// One receiver, as something an operator can route *to*.
@@ -588,6 +594,81 @@ impl Connections {
     pub fn route_carried_audio(&self, to_node: &str, receiver_id: &str) -> bool {
         self.route_to(to_node, receiver_id)
             .is_none_or(|route| route.audio_receiver.is_some())
+    }
+
+    /// Turns one sender on or off, and nothing else about it (N-21).
+    ///
+    /// The owner's case: a converter power-cycled comes back with every
+    /// sender off and its addresses kept, and a stream received by its
+    /// address (a saved SDP, a wall filled by hand, another vendor's
+    /// receiver) never patches, so nothing else would ever switch it on.
+    /// Only `master_enable` moves — see [`switch_sender`].
+    ///
+    /// Off is refused while anything on this network is receiving it:
+    /// the destinations this view credits to it, and the receiver the
+    /// sender itself names, the same two readings an unpatch takes before
+    /// it stops a sender.
+    pub fn switch(&self, node_key: &str, sender_id: &str, on: bool) -> Result<String, String> {
+        let (label, client) = self.node(node_key)?;
+        let receiving = if on {
+            Vec::new()
+        } else {
+            self.receiving_from(node_key, sender_id, &client)
+        };
+        let outcome = switch_sender((&label, &client), sender_id, on, &receiving);
+        self.refresh_now();
+        outcome
+    }
+
+    /// Turns on every sender of one device that is off — the device
+    /// heading's Turn all on (N-21). See [`switch_device_on`].
+    pub fn switch_all_on(&self, node_key: &str, device_id: &str) -> Result<String, String> {
+        let (label, client) = self.node(node_key)?;
+        let device = self
+            .routing()
+            .nodes
+            .iter()
+            .filter(|node| node.key == node_key)
+            .flat_map(|node| &node.devices)
+            .find(|device| device.id == device_id)
+            .map_or_else(|| label.clone(), |device| device.name.clone());
+        let outcome = switch_device_on((&label, &client), device_id, &device);
+        self.refresh_now();
+        outcome
+    }
+
+    /// Everything receiving `sender_id` on `node_key`, by name: what the
+    /// view credits to it, and the receiver the sender's own `active`
+    /// document names (a unicast route, which no group reveals).
+    fn receiving_from(
+        &self,
+        node_key: &str,
+        sender_id: &str,
+        client: &NmosClient<TcpTransport>,
+    ) -> Vec<String> {
+        let routing = self.routing();
+        let mut receiving: Vec<String> = routing
+            .nodes
+            .iter()
+            .filter(|node| node.key == node_key)
+            .flat_map(|node| node.devices.iter().flat_map(|d| &d.sources))
+            .find(|source| source.id == sender_id)
+            .map(|source| source.received_by.clone())
+            .unwrap_or_default();
+        let named = client
+            .senders()
+            .ok()
+            .and_then(|senders| senders.into_iter().find(|s| s.id == sender_id))
+            .and_then(|sender| client.active(&sender).ok())
+            .and_then(|state| state.receiver_id);
+        if let Some(id) = named {
+            let name = name_of_receiver(&routing, &id)
+                .unwrap_or_else(|| "a receiver this controller cannot see".to_string());
+            if !receiving.contains(&name) {
+                receiving.push(name);
+            }
+        }
+        receiving
     }
 
     /// Switches a receiver off, and the sender that was feeding it when
@@ -1578,6 +1659,191 @@ fn stop_sender(source: Talking<'_>, sender_id: &str, sender_name: &str) -> Strin
     }
 }
 
+/// Turns one sender on or off (N-21), and says what the device then
+/// reported.
+///
+/// **Only `master_enable` moves.** [`NmosClient::set_transmitting`] sends
+/// `master_enable` and its immediate activation and nothing else, so the
+/// sender's addresses and format stay exactly as the box kept them.
+///
+/// **One request, never repeated.** A sender already in the asked-for
+/// state is left alone, and a refusal is reported, not retried: a
+/// converter that has wedged refuses every request, and asking again only
+/// adds noise on the way to a power cycle (`lib-bench-receivers.sh`).
+///
+/// `receiving` names whatever is receiving it; Off is refused while it
+/// names anything.
+fn switch_sender(
+    source: Talking<'_>,
+    sender_id: &str,
+    on: bool,
+    receiving: &[String],
+) -> Result<String, String> {
+    let (node, client) = source;
+    let word = if on { "on" } else { "off" };
+    let sender = client
+        .senders()
+        .map_err(|e| explain(node, &e))?
+        .into_iter()
+        .find(|sender| sender.id == sender_id)
+        .ok_or_else(|| format!("{node} no longer has that output — the list has moved on."))?;
+    let who = format!(
+        "{} on {node}",
+        listing_name(&sender.label, &sender.description).0
+    );
+    if !on && !receiving.is_empty() {
+        return Err(format!(
+            "{who} is left on: {} receiving it.",
+            and_list(receiving)
+        ));
+    }
+    let state = client
+        .active(&sender)
+        .map_err(|e| format!("{who} cannot say whether it is on: {}", Explained(&e)))?;
+    if state.transmitting == on {
+        return Ok(format!("{who} is already {word}."));
+    }
+    client
+        .set_transmitting(&sender, on)
+        .map_err(|e| would_not(&who, on, &e))?;
+    // The device needs a moment before its own answer is true.
+    std::thread::sleep(SETTLE);
+    match client.active(&sender) {
+        Ok(state) if state.transmitting == on => Ok(format!("{who} is {word}.")),
+        Ok(_) => Err(format!(
+            "{who} was told to turn {word}, but it says it has not.\nLook at the box itself."
+        )),
+        Err(e) => Ok(format!(
+            "{who} was told to turn {word}, but that could not be confirmed: {}",
+            Explained(&e)
+        )),
+    }
+}
+
+/// Turns on every sender on one device that is off (N-21) — what a power
+/// cycle switched off, in one action.
+///
+/// One request per sender that is off, none to a sender already on, and
+/// none repeated ([`switch_sender`]'s rules, for each). The device is then
+/// given one moment to settle, not one per sender, and each is read back.
+/// `Err` when any sender is not on afterwards: the sentence says which
+/// did turn on, and why each of the others did not.
+fn switch_device_on(source: Talking<'_>, device_id: &str, device: &str) -> Result<String, String> {
+    let (node, client) = source;
+    let senders: Vec<lunalux_nmos::Sender> = client
+        .senders()
+        .map_err(|e| explain(node, &e))?
+        .into_iter()
+        .filter(|sender| sender.device_id == device_id)
+        .collect();
+    if senders.is_empty() {
+        return Err(format!("{device} lists no senders to turn on."));
+    }
+    let name = |sender: &lunalux_nmos::Sender| listing_name(&sender.label, &sender.description).0;
+    let mut already = 0;
+    let mut asked = Vec::new();
+    let mut problems = Vec::new();
+    for sender in &senders {
+        match client.active(sender) {
+            Ok(state) if state.transmitting => already += 1,
+            Ok(_) => match client.set_transmitting(sender, true) {
+                Ok(()) => asked.push(sender),
+                Err(e) => problems.push(would_not(&name(sender), true, &e)),
+            },
+            Err(e) => problems.push(format!(
+                "{} cannot say whether it is on: {}",
+                name(sender),
+                Explained(&e)
+            )),
+        }
+    }
+    if !asked.is_empty() {
+        std::thread::sleep(SETTLE);
+    }
+    let mut turned = 0;
+    let mut unconfirmed = 0;
+    for sender in asked {
+        match client.active(sender) {
+            Ok(state) if state.transmitting => turned += 1,
+            Ok(_) => problems.push(format!(
+                "{} was told to turn on, but it says it has not.",
+                name(sender)
+            )),
+            Err(_) => unconfirmed += 1,
+        }
+    }
+
+    let total = senders.len();
+    let mut lines = Vec::new();
+    lines.push(match (turned, problems.is_empty()) {
+        (0, true) if unconfirmed == 0 => format!("Every sender on {device} is already on."),
+        (0, false) => format!("No sender on {device} turned on."),
+        (n, true) if n + already == total => format!("Turned on {}.", senders_on(n, device)),
+        (n, _) => format!("Turned on {n} of {total} senders on {device}."),
+    });
+    if already > 0 && (turned > 0 || !problems.is_empty()) {
+        lines.push(match already {
+            1 => "1 was already on.".to_string(),
+            n => format!("{n} were already on."),
+        });
+    }
+    if unconfirmed > 0 {
+        lines.push(format!(
+            "{unconfirmed} did not say whether they turned on. Their rows will."
+        ));
+    }
+    let ok = problems.is_empty();
+    lines.extend(problems);
+    let message = lines.join("\n");
+    if ok {
+        Ok(message)
+    } else {
+        Err(message)
+    }
+}
+
+/// `17 senders on BMD Unit A`, or `the one sender on BMD Unit A`.
+fn senders_on(count: usize, device: &str) -> String {
+    match count {
+        1 => format!("the one sender on {device}"),
+        n => format!("{n} senders on {device}"),
+    }
+}
+
+/// Why a sender would not turn on or off, in a sentence: the device's own
+/// words when it gave any, and otherwise what every refusal here says.
+fn would_not(who: &str, on: bool, error: &NmosError) -> String {
+    let word = if on { "on" } else { "off" };
+    match error {
+        NmosError::Refused { detail, .. } => match device_words(detail) {
+            Some(words) => format!("{who} would not turn {word}. The device said: \"{words}\""),
+            None => format!("{who} would not turn {word}: {}", Explained(error)),
+        },
+        _ => format!("{who} would not turn {word}: {}", Explained(error)),
+    }
+}
+
+/// What a device said when it refused, from the first line of its answer:
+/// the `error` of an IS-05 error document, or the line itself when it is
+/// plain text. `None` when there is nothing a person could read.
+fn device_words(detail: &str) -> Option<String> {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(detail) {
+        Ok(document) => document
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|words| !words.is_empty())
+            .map(str::to_string),
+        // A JSON document cut off at its first line is not words.
+        Err(_) if detail.starts_with(['{', '[']) => None,
+        Err(_) => Some(detail.to_string()),
+    }
+}
+
 /// Everything the routing view says is still listening to `destination`,
 /// by name, other than the receiver named in `except`.
 ///
@@ -1938,6 +2204,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     // than reported as a failure.
                     note: format.err().map(|error| error.to_string()),
                     sending,
+                    received_by: Vec::new(),
                 }
             })
             .collect();
@@ -2148,6 +2415,42 @@ fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
     }
 }
 
+/// Writes onto every source who is receiving it (N-21): each destination
+/// that is receiving and was attributed to it, by name.
+///
+/// The destination rows already say who they are receiving. This is the
+/// same fact read from the other end, so a source row can say it too, and
+/// so Turn off is never offered — or carried out, from the API — on a
+/// stream somebody is watching. Run from [`judge_signal`], which every
+/// rebuild of the view already calls after attribution.
+pub(crate) fn credit_listeners(routing: &mut Routing) {
+    let mut listening: Vec<(String, String, String)> = Vec::new();
+    for node in &routing.nodes {
+        for destination in node.devices.iter().flat_map(|device| &device.destinations) {
+            if let (true, Some(from), Some(id)) = (
+                destination.receiving,
+                &destination.source_node,
+                &destination.source_id,
+            ) {
+                listening.push((
+                    from.clone(),
+                    id.clone(),
+                    format!("{} on {}", destination.name, node.label),
+                ));
+            }
+        }
+    }
+    for node in &mut routing.nodes {
+        for source in node.devices.iter_mut().flat_map(|d| d.sources.iter_mut()) {
+            source.received_by = listening
+                .iter()
+                .filter(|(from, id, _)| *from == node.key && *id == source.id)
+                .map(|(_, _, name)| name.clone())
+                .collect();
+        }
+    }
+}
+
 /// Lays this machine's receivers' own reports over its destinations
 /// (N-13): a patched destination whose receiver has said what it is getting
 /// is judged by that — frames within two seconds or not — and marked
@@ -2208,6 +2511,7 @@ pub(crate) fn judge_from_receivers(
 /// frames are not arriving. Only a destination with no report falls back
 /// to the sender's word, as it did before.
 pub(crate) fn judge_signal(routing: &mut Routing) {
+    credit_listeners(routing);
     let sending: Vec<(String, String, Option<bool>)> = routing
         .nodes
         .iter()
@@ -2365,6 +2669,12 @@ mod tests {
         /// Each receiver PATCH's `activation` object, by receiver id, in
         /// the order they came (N-12's scheduled patch).
         activations: Vec<(String, serde_json::Value)>,
+        /// Every sender PATCH, by sender id, in the order they came
+        /// (N-21: one request per sender, never repeated).
+        sender_patches: Vec<String>,
+        /// Senders that refuse a PATCH, with the body they answer 400 —
+        /// a wedged converter's answer.
+        refusing: Vec<(String, String)>,
     }
 
     const DEVICE: &str = "device-0";
@@ -2478,6 +2788,11 @@ mod tests {
                     *sending = on;
                 }
             }
+        }
+
+        /// Every sender PATCH this node was sent, by sender id.
+        fn sender_patches(&self) -> Vec<String> {
+            self.state.lock().unwrap().sender_patches.clone()
         }
 
         /// Makes every answer this node gives take `delay` — the node
@@ -2676,6 +2991,24 @@ mod tests {
                 // "the architect drove it by hand" refers to.
                 let parsed: serde_json::Value =
                     serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                {
+                    let mut state = state.lock().unwrap();
+                    state.sender_patches.push(id.clone());
+                    // Anything but `master_enable` and the activation is
+                    // a change to the sender nobody asked for (N-21).
+                    let keys: Vec<&String> = parsed
+                        .as_object()
+                        .map(|object| object.keys().collect())
+                        .unwrap_or_default();
+                    assert!(
+                        keys.iter()
+                            .all(|key| *key == "master_enable" || *key == "activation"),
+                        "a sender PATCH touched more than its switch: {keys:?}"
+                    );
+                    if let Some((_, refusal)) = state.refusing.iter().find(|(s, _)| *s == id) {
+                        return (400, json, refusal.clone());
+                    }
+                }
                 if let Some(enable) = parsed
                     .get("master_enable")
                     .and_then(serde_json::Value::as_bool)
@@ -4762,6 +5095,7 @@ mod tests {
                             note: None,
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
+                            received_by: Vec::new(),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -4945,6 +5279,7 @@ mod tests {
                             note: None,
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
+                            received_by: Vec::new(),
                         }],
                         destinations: Vec::new(),
                     }],
@@ -5225,5 +5560,216 @@ mod tests {
             .patch("a", "s1", "b", "r1", &broken, true)
             .expect("a remote node's own media is not this controller's to second-guess");
         assert!(message.starts_with("Patched"), "{message}");
+    }
+
+    /// A converter as a power cycle leaves it (N-21): every sender off,
+    /// its addresses kept.
+    fn power_cycled() -> FakeState {
+        FakeState {
+            senders: vec![
+                ("s1".into(), "SDI 1".into(), false, "239.10.10.1".into(), 5004),
+                ("s1a".into(), "SDI 1/Audio".into(), false, "239.10.10.2".into(), 5006),
+                ("s2".into(), "SDI 2".into(), false, "239.10.10.3".into(), 5004),
+            ],
+            routable: true,
+            ..Default::default()
+        }
+    }
+
+    fn sources_on(connections: &Connections, key: &str) -> Vec<Option<bool>> {
+        connections
+            .routing()
+            .nodes
+            .iter()
+            .filter(|node| node.key == key)
+            .flat_map(|node| node.devices.iter().flat_map(|d| &d.sources))
+            .map(|source| source.sending)
+            .collect()
+    }
+
+    /// N-21's acceptance against a fake node: a device with every sender
+    /// off, Turn all on, one request per sender, and the rows read sending
+    /// on the next poll. A second press finds nothing to do and asks
+    /// nothing of the box.
+    #[test]
+    fn turn_all_on_sends_one_request_per_sender_and_the_rows_read_sending() {
+        let a = FakeNode::start("BMD Unit A", power_cycled());
+        let directory = Arc::new(NodeDirectory::for_test(vec![(a.discovered("a"), false)]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || sources_on(&connections, "a") == vec![Some(false); 3],
+            Duration::from_secs(5),
+        );
+
+        let said = connections
+            .switch_all_on("a", DEVICE)
+            .expect("every sender turns on");
+        assert_eq!(said, "Turned on 3 senders on Box.");
+        let mut asked = a.sender_patches();
+        asked.sort();
+        assert_eq!(asked, ["s1", "s1a", "s2"], "one request per sender");
+        wait_until(
+            || sources_on(&connections, "a") == vec![Some(true); 3],
+            Duration::from_secs(5),
+        );
+
+        let again = connections.switch_all_on("a", DEVICE).unwrap();
+        assert_eq!(again, "Every sender on Box is already on.");
+        assert_eq!(a.sender_patches().len(), 3, "nothing is asked twice");
+    }
+
+    /// A device that refuses one sender says why, in the device's own
+    /// words, names what did turn on, and is not asked again.
+    #[test]
+    fn a_refusal_says_why_and_is_never_repeated() {
+        let a = FakeNode::start(
+            "BMD Unit A",
+            FakeState {
+                refusing: vec![(
+                    "s2".into(),
+                    r#"{"code":400,"error":"Sender is locked","debug":null}"#.into(),
+                )],
+                senders: vec![("s0".into(), "SDI 0".into(), true, "239.10.10.9".into(), 5004)]
+                    .into_iter()
+                    .chain(power_cycled().senders)
+                    .collect(),
+                ..power_cycled()
+            },
+        );
+
+        let error =
+            switch_device_on(("BMD Unit A", &a.client("BMD Unit A")), DEVICE, "BMD Unit A")
+                .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Turned on 2 of 4 senders on BMD Unit A.\n1 was already on.\nSDI 2 would not turn \
+             on. The device said: \"Sender is locked\""
+        );
+        let mut asked = a.sender_patches();
+        asked.sort();
+        assert_eq!(
+            asked,
+            ["s1", "s1a", "s2"],
+            "one request to each sender that was off, the refused one included, and none to \
+             the one already on"
+        );
+        assert!(a.sending("s1") && a.sending("s1a") && !a.sending("s2"));
+    }
+
+    /// Turn on moves the switch and nothing else, and a sender already on
+    /// is not asked at all.
+    #[test]
+    fn turning_one_sender_on_moves_only_its_switch() {
+        let a = FakeNode::start("BMD Unit A", power_cycled());
+        let client = a.client("BMD Unit A");
+
+        let said = switch_sender(("BMD Unit A", &client), "s2", true, &[]).unwrap();
+        assert_eq!(said, "SDI 2 on BMD Unit A is on.");
+        assert!(a.sending("s2") && !a.sending("s1"));
+        // The fake asserts the PATCH carried only `master_enable` and its
+        // activation; the address it kept is what it now describes.
+        let format = client
+            .stream_format(&client.senders().unwrap()[2])
+            .expect("it describes its stream once on");
+        assert_eq!(
+            format.destination.map(|d| d.to_string()).as_deref(),
+            Some("239.10.10.3:5004")
+        );
+
+        let again = switch_sender(("BMD Unit A", &client), "s2", true, &[]).unwrap();
+        assert_eq!(again, "SDI 2 on BMD Unit A is already on.");
+        assert_eq!(a.sender_patches(), ["s2"]);
+    }
+
+    /// Off is refused while something is receiving the sender, and the
+    /// sentence names it. With nothing receiving, off is off.
+    #[test]
+    fn a_sender_something_is_receiving_is_not_turned_off() {
+        let a = FakeNode::start(
+            "BMD Unit A",
+            a_sender("s1", "SDI 1", true, "239.10.10.1", 5004),
+        );
+        let client = a.client("BMD Unit A");
+
+        let error = switch_sender(
+            ("BMD Unit A", &client),
+            "s1",
+            false,
+            &["SDI 1 on BMD Unit B".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "SDI 1 on BMD Unit A is left on: SDI 1 on BMD Unit B is receiving it."
+        );
+        assert!(a.sending("s1") && a.sender_patches().is_empty());
+
+        let said = switch_sender(("BMD Unit A", &client), "s1", false, &[]).unwrap();
+        assert_eq!(said, "SDI 1 on BMD Unit A is off.");
+        assert!(!a.sending("s1"));
+    }
+
+    /// The controller's own Off reads who is receiving from the view: a
+    /// sender patched to a receiver on another node says so on its row,
+    /// and Off through the controller (the page's and the API's path) is
+    /// refused.
+    #[test]
+    fn a_patched_source_says_who_receives_it_and_is_not_turned_off() {
+        let a = FakeNode::start(
+            "Converter",
+            a_sender("s1", "SDI 1", true, "239.10.10.1", 5004),
+        );
+        let b = FakeNode::start(
+            "Bench Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Viewer 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let local = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections.patch("a", "s1", "b", "r1", &local, true).unwrap();
+        let received_by = || {
+            connections
+                .routing()
+                .nodes
+                .iter()
+                .find(|node| node.key == "a")
+                .and_then(|node| node.devices.first())
+                .and_then(|device| device.sources.first())
+                .map(|source| source.received_by.clone())
+                .unwrap_or_default()
+        };
+        wait_until(|| !received_by().is_empty(), Duration::from_secs(5));
+        assert_eq!(received_by(), ["Viewer 1 on Bench Mac"]);
+
+        let error = connections.switch("a", "s1", false).unwrap_err();
+        assert!(error.contains("Viewer 1 on Bench Mac is receiving it"), "{error}");
+        assert!(a.sending("s1"));
+    }
+
+    #[test]
+    fn a_devices_refusal_is_read_as_words_only_when_it_has_some() {
+        assert_eq!(
+            device_words(r#"{"code":400,"error":"Sender is locked","debug":null}"#).as_deref(),
+            Some("Sender is locked")
+        );
+        assert_eq!(device_words("Bad Request").as_deref(), Some("Bad Request"));
+        assert_eq!(device_words("{"), None, "a document cut at its first line");
+        assert_eq!(device_words(r#"{"code":400}"#), None);
+        assert_eq!(device_words("  "), None);
     }
 }
