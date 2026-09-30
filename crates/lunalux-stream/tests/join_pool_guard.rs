@@ -81,11 +81,14 @@ fn a_raw_join_wanting_bigger_buffers_than_the_group_has_is_refused_by_name() {
         "the pool the tiles were sized by"
     );
 
-    // And a jumbo stream routed to it afterwards.
+    // And a jumbo stream routed to it afterwards. `+ 8` on top of the
+    // declared 8012: this receiver always adds the UDP header's own
+    // octets before deciding how big a buffer the datagram needs (TR-08).
     let jumbo = raw_config(free_port(), Some(8012));
     assert_eq!(
-        jumbo.packet_buffer_bytes, 8012,
-        "the description's MAXUDP is what sizes it"
+        jumbo.packet_buffer_bytes,
+        8012 + 8,
+        "the description's MAXUDP, plus the UDP header margin, is what sizes it"
     );
     let refused = engine
         .join_receiver(&group, jumbo)
@@ -93,7 +96,7 @@ fn a_raw_join_wanting_bigger_buffers_than_the_group_has_is_refused_by_name() {
 
     match refused {
         StreamError::PacketBufferTooSmallForGroup { wanted, available } => {
-            assert_eq!(wanted, 8012);
+            assert_eq!(wanted, 8020);
             assert_eq!(available, 1500);
         }
         other => panic!("refused for the wrong reason: {other}"),
@@ -101,7 +104,7 @@ fn a_raw_join_wanting_bigger_buffers_than_the_group_has_is_refused_by_name() {
     // The message is the point: an operator has to be able to tell this
     // apart from a broken stream.
     let said = refused.to_string();
-    assert!(said.contains("8012"), "{said}");
+    assert!(said.contains("8020"), "{said}");
     assert!(said.contains("1500"), "{said}");
 
     // And the guard refuses rather than half-joining: a stream that fits

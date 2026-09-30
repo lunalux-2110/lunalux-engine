@@ -867,18 +867,21 @@ impl SenderConfig {
             tp_mode: Some(TP_MODE),
             troff: None,
             cmax: None,
-            // The largest datagram this sender actually emits, RTP header
-            // included — derived, like everything else here, rather than
-            // configured. It is the one number a receiver cannot recover
-            // from the picture: geometry says how many bytes a frame is,
-            // never how they were cut up, and a receive buffer sized for
-            // 1500 truncates every packet of an 8000-byte-budget stream.
+            // The largest datagram this sender actually emits — the UDP
+            // header included, exactly as ST 2110-10 §6.3/§8.6 mean it —
+            // derived, like everything else here, rather than configured.
+            // It is the one number a receiver cannot recover from the
+            // picture: geometry says how many bytes a frame is, never how
+            // they were cut up, and a receive buffer sized for 1500
+            // truncates every packet of an 8000-byte-budget stream.
             // Declaring it is what makes a jumbo stream readable by
             // someone who was only handed the file (TR-05).
-            max_udp: Some(
-                (self.payload_budget + st2110_core::rtp::FIXED_HEADER_LEN).min(u32::MAX as usize)
-                    as u32,
-            ),
+            //
+            // At or under the standard's own default (1460) it is left out
+            // entirely (ADR 0035 decision 3): the parameter exists to warn
+            // a receiver sized for 1460, and a receiver sized for 1460
+            // needs no warning.
+            max_udp: max_udp_for(self.payload_budget),
             interlace: false,
             segmented: false,
             unrecognized: Vec::new(),
@@ -890,6 +893,20 @@ impl SenderConfig {
     fn ts_refclk(&self, clock: &ClockQuality) -> Option<TsRefClk> {
         ts_refclk_for(clock, self.local_mac)
     }
+}
+
+/// `MAXUDP` as ST 2110-10 §8.6 defines it, for a sender emitting
+/// `payload_budget` bytes a packet: the RTP header and the 8-octet UDP
+/// header on top of the payload — the datagram's own size, header
+/// included. `None` at or under §6.3's Standard UDP Size Limit (1460):
+/// omitted rather than written, per ADR 0035 decision 3, because the
+/// field exists to warn a receiver sized for 1460 and one sized for 1460
+/// needs no warning.
+fn max_udp_for(payload_budget: usize) -> Option<u32> {
+    let datagram =
+        payload_budget + st2110_core::rtp::FIXED_HEADER_LEN + crate::config::UDP_HEADER_LEN;
+    (datagram > crate::config::STANDARD_UDP_SIZE_LIMIT as usize)
+        .then(|| datagram.min(u32::MAX as usize) as u32)
 }
 
 /// What a sender's clock is, in RFC 7273's vocabulary.
@@ -1254,23 +1271,20 @@ mod tests {
 
     /// The datagram size is the one thing about a stream that geometry
     /// cannot imply, and the only way a receiver handed nothing but this
-    /// file can size its buffers. It follows the budget, at the default
-    /// and when raised (TR-05).
+    /// file can size its buffers. At the default budget the datagram
+    /// (1208 + 12-byte RTP header + 8-byte UDP header = 1228) is under
+    /// the standard's own 1460, so ADR 0035 decision 3 leaves it out
+    /// entirely; raised to a jumbo budget it appears, UDP header included
+    /// (TR-05, corrected by TR-07/TR-08).
     #[test]
     fn the_description_declares_the_size_of_the_datagrams_it_sends() {
         let sdp = config().to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
-        assert!(
-            sdp.contains(&format!(
-                "MAXUDP={}",
-                DEFAULT_PAYLOAD_BUDGET + st2110_core::rtp::FIXED_HEADER_LEN
-            )),
-            "{sdp}"
-        );
+        assert!(!sdp.contains("MAXUDP"), "{sdp}");
 
         let jumbo = config()
             .with_payload_budget(8000)
             .to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
-        assert!(jumbo.contains("MAXUDP=8012"), "{jumbo}");
+        assert!(jumbo.contains("MAXUDP=8020"), "{jumbo}");
     }
 
     /// A clock that is disciplined but cannot say to what is still

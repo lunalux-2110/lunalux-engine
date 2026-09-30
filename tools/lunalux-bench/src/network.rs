@@ -397,6 +397,12 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
         })).collect::<Vec<_>>(),
         "utilization": app.node_service().utilization(),
         "site_token_set": !config.bench.site_token.is_empty(),
+        // TR-08 / ADR 0035 decision 6: this machine's media interface's
+        // own link MTU, read fresh on every request — `null` when no
+        // interface is configured or its MTU cannot be read. Machines
+        // (N-12) shows it per row; it is also what decision 4's receiver
+        // cap is derived from.
+        "media_interface_mtu": app.media_interface_mtu(),
     })
 }
 

@@ -400,7 +400,7 @@ impl App {
         // the same string `/api/status` reports.
         node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
-        Arc::new(Self {
+        let app = Arc::new(Self {
             node,
             node_service,
             machine_label,
@@ -425,7 +425,17 @@ impl App {
             demo_arrival_budget,
             loopback_arrival_budget,
             ptp_lock_wait: Mutex::new(demo::PTP_LOCK_WAIT),
-        })
+        });
+        // ADR 0035 decision 4: every receiver registered on this machine's
+        // node advertises the same cap, read fresh (never cached here) so
+        // a link's MTU changing needs nothing further from this app. Weak,
+        // like `spawn_discovery`'s callback: the service must not keep the
+        // app alive.
+        let weak = Arc::downgrade(&app);
+        app.node_service.set_max_udp_provider(move || {
+            weak.upgrade().and_then(|app| app.media_interface_mtu_cap())
+        });
+        app
     }
 
     /// How long a pattern row on PTP waits for this machine's clock to lock
@@ -445,6 +455,30 @@ impl App {
     /// none is set — which the status panel already knows how to report.
     fn interface(&self) -> String {
         interface_of(&self.settings.lock().unwrap().config)
+    }
+
+    /// This machine's media interface's own link MTU, or `None` when no
+    /// interface is configured or its MTU cannot be read (TR-08: "the
+    /// engine reads its media interface's MTU"). Read fresh every call —
+    /// never cached — so a link change is reflected on the very next
+    /// `/api/v1/engine` request or receiver registration, with nothing
+    /// here polling for it.
+    pub(crate) fn media_interface_mtu(&self) -> Option<u32> {
+        let name = self.interface();
+        if name.is_empty() {
+            return None;
+        }
+        lunalux_net::list_interfaces()
+            .ok()?
+            .into_iter()
+            .find(|i| i.name == name)?
+            .mtu
+    }
+
+    /// This machine's own receiver cap (ADR 0035 decision 4), derived from
+    /// [`App::media_interface_mtu`].
+    fn media_interface_mtu_cap(&self) -> Option<u32> {
+        lunalux_net::max_udp_cap(self.media_interface_mtu())
     }
 
     /// This machine's settings as they stand.

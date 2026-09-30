@@ -146,6 +146,56 @@ fn an_app_registers_with_the_node_bench_is_hosting() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// TR-08 / ADR 0035 decision 4, through the real host: every receiver an
+/// app registers — an OBS source here, but the wiring is Bench's, not the
+/// app's, so a tile or a Viewer window gets the same answer — advertises
+/// this machine's own cap, computed from its configured interface's link
+/// MTU, without the app saying anything about it beside `media_types`.
+#[test]
+fn a_registered_receiver_advertises_this_machines_max_udp_cap() {
+    let loopback = lunalux_net::list_interfaces()
+        .expect("this host has interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface");
+    assert!(
+        loopback
+            .mtu
+            .is_some_and(|mtu| mtu >= lunalux_net::JUMBO_MTU),
+        "the loopback interface is jumbo-capable on both platforms this project targets"
+    );
+
+    let dir = scratch("max-udp-cap");
+    let mut config = Config::default();
+    config.bench.results = dir.join("results");
+    config.network.interface = Some(loopback.name.clone());
+    let app = App::new(config, dir.join("config.toml"));
+    let page = serve_for_test(&app);
+
+    let client = Client::attach("lunalux-obs", "1", port_of(&page));
+    client.register_receiver("3f2a", "Camera 4", "An OBS source on this machine", None);
+    until("the source to reach the node", || {
+        labels(&app).contains(&"Camera 4".to_string())
+    });
+
+    let body = app.node().read("/x-nmos/node/v1.3/receivers").body;
+    let receivers: Value = serde_json::from_str(&body).unwrap();
+    let camera = receivers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["label"] == "Camera 4")
+        .expect("registered");
+    assert_eq!(
+        camera["caps"]["constraint_sets"],
+        json!([{ "urn:x-lunalux:cap:transport:max_udp": { "maximum": 8960 } }]),
+        "{camera}"
+    );
+
+    drop(client);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// N-18: the engine document says which build each attached app is — its
 /// own and the library it linked — and `null` for an app that did not say,
 /// which Machines reads as "unknown".

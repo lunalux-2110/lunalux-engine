@@ -113,6 +113,14 @@ fn the_door_lets_in_the_site_token_and_nothing_else() {
         .as_str()
         .is_some_and(|id| !id.is_empty()));
     assert!(right.body["senders"].is_array());
+    // TR-08: read fresh, not assumed — a machine with no interface
+    // configured (as this test's bare `Config::default()` is) says so
+    // rather than guessing an MTU.
+    assert!(
+        right.body["media_interface_mtu"].is_null(),
+        "{}",
+        right.body
+    );
 
     // The node service stays this machine's own, and an engine is never a
     // hop to a third.
@@ -124,6 +132,38 @@ fn the_door_lets_in_the_site_token_and_nothing_else() {
     let ptp = call(&door, "GET", "/api/v1/ptp", Some(TOKEN), None);
     assert_eq!(ptp.status, 200, "{}", ptp.body);
     assert!(ptp.body.get("enabled").is_some(), "{}", ptp.body);
+}
+
+/// TR-08: the loopback interface's own link MTU is large on both
+/// platforms this project targets (16384 on macOS, 65536 on Linux), so
+/// pointing the configured interface at it is a real, hardware-free way
+/// to prove `/api/v1/engine` reads an actual MTU rather than a constant.
+#[test]
+fn engine_json_reports_the_configured_interfaces_own_mtu() {
+    let loopback = lunalux_net::list_interfaces()
+        .expect("this host has interfaces")
+        .into_iter()
+        .find(|i| i.flags.is_loopback)
+        .expect("this host has a loopback interface");
+    let mtu = loopback.mtu.expect("the loopback interface's MTU reads");
+
+    let dir = std::env::temp_dir().join(format!("lunalux-bench-door-mtu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp directory");
+    let mut config = Config::default();
+    config.bench.results = dir.join("results");
+    config.bench.site_token = TOKEN.to_string();
+    config.network.interface = Some(loopback.name.clone());
+    let app = App::new(config, dir.join("config.toml"));
+
+    let door = open_door(&app);
+    let answer = call(&door, "GET", "/api/v1/engine", Some(TOKEN), None);
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        answer.body["media_interface_mtu"],
+        json!(mtu),
+        "{}",
+        answer.body
+    );
 }
 
 #[test]

@@ -57,6 +57,7 @@ fn config() -> ReceiverConfig {
         packet_pool_buffers: 64,
         packet_buffer_bytes: 512,
         packet_queue_capacity: 256,
+        declared_max_udp: None,
     }
 }
 

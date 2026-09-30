@@ -1804,7 +1804,14 @@ fn prepare_live(
                     audio,
                 ));
             }
-            config_from_sdp(sdp)?
+            let config = config_from_sdp(sdp)?;
+            // ADR 0035 decision 5's receiver half: refuse before anything
+            // is joined, rather than let a jumbo stream truncate on a
+            // machine that never said it takes one.
+            config
+                .declined_for_cap(media_interface_cap(iface))
+                .map_err(|e| e.to_string())?;
+            config
         }
         None => {
             // These read as `viewer-dev: <message>` once `main` prefixes
@@ -1914,6 +1921,22 @@ fn config_from_sdp(sdp: &SdpInput) -> Result<ReceiverConfig, String> {
         .map_err(|e| format!("{}: {e}", sdp.what))
 }
 
+/// This machine's own receiver cap (ADR 0035 decision 4): the Extended
+/// UDP Size Limit when `iface`'s link MTU allows it, else the standard
+/// default taken by advertising nothing. `None` when no interface was
+/// named at all — a live session's own kernel default, whose MTU cannot
+/// be read from here, so it is judged by the same standard default any
+/// other unknown case is.
+fn media_interface_cap(iface: Option<&str>) -> Option<u32> {
+    let name = iface?;
+    let mtu = lunalux_net::list_interfaces()
+        .ok()?
+        .into_iter()
+        .find(|i| i.name == name)?
+        .mtu;
+    lunalux_net::max_udp_cap(mtu)
+}
+
 /// The stream that most of the capture's packets went to — the right guess
 /// when a capture holds one essence plus some PTP and ARP chatter.
 fn busiest_stream(data: &[u8], path: &Path) -> Result<(Ipv4Addr, u16), String> {
@@ -1949,5 +1972,78 @@ fn manual_config(addr: Ipv4Addr, port: u16, width: u32, height: u32) -> Receiver
         packet_pool_buffers: DEFAULT_PACKET_POOL_BUFFERS,
         packet_buffer_bytes: DEFAULT_PACKET_BUFFER_BYTES,
         packet_queue_capacity: DEFAULT_PACKET_QUEUE_CAPACITY,
+        declared_max_udp: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jumbo_sdp() -> SdpInput {
+        SdpInput {
+            what: "test".to_string(),
+            text: "v=0\r\n\
+                   o=- 1 1 IN IP4 127.0.0.1\r\n\
+                   s=jumbo\r\n\
+                   t=0 0\r\n\
+                   m=video 6004 RTP/AVP 96\r\n\
+                   c=IN IP4 127.0.0.1\r\n\
+                   a=rtpmap:96 raw/90000\r\n\
+                   a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; \
+                   exactframerate=60; MAXUDP=8020\r\n"
+                .to_string(),
+            name: None,
+        }
+    }
+
+    /// ADR 0035 decision 5's receiver half, exercised through the same
+    /// door every tile and Viewer window opens a live stream by
+    /// (`prepare_live`): a jumbo stream is refused, by name, on an
+    /// interface this machine never said takes one — including "no
+    /// interface named at all", which is judged the same way (the
+    /// standard default) rather than assumed to be jumbo-capable.
+    #[test]
+    fn a_jumbo_stream_is_refused_without_a_jumbo_capable_interface() {
+        let err = match prepare_live(
+            Some(&jumbo_sdp()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("definitely-not-a-real-lunalux-test-interface"),
+            None,
+        ) {
+            Err(err) => err,
+            Ok(_) => {
+                panic!("a machine that named no jumbo-capable interface must refuse a jumbo stream")
+            }
+        };
+        assert!(err.contains("MAXUDP"), "{err}");
+        assert!(err.contains("8020"), "{err}");
+    }
+
+    /// The same gate lets a standard-size stream through regardless — it
+    /// never had anything to refuse.
+    #[test]
+    fn a_standard_stream_is_never_refused_for_its_size() {
+        let standard = SdpInput {
+            what: "test".to_string(),
+            text: jumbo_sdp().text.replace("MAXUDP=8020", "").to_string(),
+            name: None,
+        };
+        let (_, _, description, _) = prepare_live(
+            Some(&standard),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("definitely-not-a-real-lunalux-test-interface"),
+            None,
+        )
+        .expect("a standard-size stream is never refused for its size");
+        assert!(description.contains("1920x1080"), "{description}");
     }
 }

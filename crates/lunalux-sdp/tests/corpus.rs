@@ -85,10 +85,10 @@ fn our_own_sender_description_parses_with_nothing_untyped_and_nothing_to_warn_ab
     );
     assert!(!video.interlace && !video.segmented);
     assert_eq!(
-        video.max_udp,
-        Some(1220),
-        "the default payload budget of 1208 bytes plus a 12-byte RTP header: a sender that does \
-         not declare its datagram size cannot be received from its file alone once it goes jumbo"
+        video.max_udp, None,
+        "at the default payload budget the datagram (1208 + 12-byte RTP header + 8-byte UDP \
+         header = 1228) is under the standard's own 1460, so ADR 0035 decision 3 leaves MAXUDP \
+         out entirely; it appears once a sender declares a jumbo budget"
     );
     assert!(video.unrecognized.is_empty(), "{:?}", video.unrecognized);
 
