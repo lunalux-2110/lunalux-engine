@@ -410,8 +410,31 @@
   .clockstate.settling .word, .clockstate.stepping .word { color: var(--warn); }
   .clockstate.off .word { color: var(--dim); }
   .clockstate.fault .word { color: var(--bad); }
-  /* The live numbers, side by side and each stated once. Tabular figures
-     so a changing digit does not shuffle the row under the eye. */
+  /* UI-08. Hardware or software timestamps, beside the lock word: the
+     owner on the-brain wished it "were more prominent", and it is the
+     second thing a person asks about a clock after "is it locked". A
+     badge with the accuracy that comes with it. Hardware is green;
+     software is neutral, not amber — on a Mac it is the only mechanism
+     there is, and a warning is for something that is wrong. */
+  .clockstate .stamps { align-self: center; font-size: 14px; font-weight: 600;
+                        padding: 3px 11px; border-radius: 999px; white-space: nowrap;
+                        border: 1.5px solid var(--dim); color: var(--ink); }
+  .clockstate .stamps.hardware { border-color: var(--good); color: var(--good); }
+  /* UI-08. Every figure is a labelled row, label left and value right —
+     never a sentence in a value box. The bench day found "one moved a
+     running clock" wrapped inside a tile. Tabular figures so a changing
+     digit does not shuffle the row under the eye. */
+  .readout { display: grid; grid-template-columns: max-content max-content;
+             margin: 14px 0 0; font-size: 15px; }
+  .readout dt, .readout dd { padding: 5px 0; border-bottom: 1px solid var(--edge); }
+  /* Padding rather than a column gap, so each row's rule is unbroken. */
+  .readout dt { color: var(--dim); padding-right: 32px; }
+  .readout dd { margin: 0; text-align: right; white-space: nowrap;
+                font-variant-numeric: tabular-nums; }
+  .readout .stepped { color: var(--warn); }
+  /* UI-08: before PTP is on, one dim line under the switch — nothing is
+     wrong yet, so nothing may look like a warning. */
+  .clock-before { margin: 6px 0 0; font-size: 13px; color: var(--dim); }
   .facts-grid { display: grid; gap: 10px; margin-top: 14px;
                 grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
   .fact { border: 1px solid var(--edge); border-radius: 10px; padding: 9px 12px; }
@@ -956,37 +979,30 @@
            is detail, and no fact on this page is stated twice. -->
       <div class="clockstate off" id="ptp-state">
         <span class="word" id="ptp-state-word">Looking…</span>
+        <span class="stamps hidden" id="ptp-stamps"></span>
         <span class="advice" id="ptp-state-said"></span>
       </div>
 
-      <!-- What the clock is doing, once each. Hidden entirely when nothing
-           is running: a grid of dashes reads as a broken page, not as an
-           off switch (the brief's region-absent state). -->
-      <div class="facts-grid hidden" id="ptp-facts">
-        <div class="fact">
-          <span class="k">Offset from master</span>
-          <span class="v" id="ptp-offset"></span>
-        </div>
+      <!-- What the clock is doing, once each, one labelled row per figure.
+           Hidden entirely when nothing is running: rows of dashes read as
+           a broken page, not as an off switch (the brief's region-absent
+           state). -->
+      <dl class="readout hidden" id="ptp-facts">
+        <dt>Offset from master</dt><dd id="ptp-offset"></dd>
         <!-- Beside the reading, not instead of it: the service publishes a
              max-hold error bound as well, and the two answer different
              questions ("where is it now" / "how bad has it been"). -->
-        <div class="fact">
-          <span class="k">Worst in 5s</span>
-          <span class="v" id="ptp-worst"></span>
-        </div>
-        <div class="fact">
-          <span class="k">Frequency correction</span>
-          <span class="v" id="ptp-freq"></span>
-        </div>
-        <div class="fact">
-          <span class="k">Path delay</span>
-          <span class="v" id="ptp-delay"></span>
-        </div>
-        <div class="fact">
-          <span class="k">Clock steps</span>
-          <span class="v" id="ptp-steps"></span>
-        </div>
-      </div>
+        <dt>Worst in 5s</dt><dd id="ptp-worst"></dd>
+        <dt>Frequency correction</dt><dd id="ptp-freq"></dd>
+        <dt>Path delay</dt><dd id="ptp-delay"></dd>
+        <dt>Clock steps</dt><dd id="ptp-steps"></dd>
+        <!-- PTP-06: a hardware lock is measured in the card's clock, and
+             getting to this host's costs something. Only where they are
+             two clocks, which is never on a Mac. -->
+        <dt class="hidden" id="ptp-reconcile-k"
+            title="Moving from the network card&rsquo;s clock to this machine&rsquo;s. Added to the error senders declare.">Card to host clock</dt>
+        <dd class="hidden" id="ptp-reconcile"></dd>
+      </dl>
 
       <!-- The trend. One number tells you where the clock is; the shape
            tells you whether it is settling, wandering or falling apart,
@@ -1016,6 +1032,9 @@
         <button class="ptp-on" id="ptp-toggle">Follow PTP</button>
         <span class="hint" id="ptp-toggle-hint"></span>
       </div>
+      <!-- UI-08: before PTP is on there is nothing to report, and nothing
+           wrong — one dim line, not an explanation. -->
+      <p class="clock-before hidden" id="ptp-before">Shows hardware or software timestamps once on.</p>
 
       <div class="settings" style="margin-top:12px;">
         <div class="field">
@@ -4437,10 +4456,35 @@ function renderPtp(status) {
       ? waiting : escapeHtml(status.path_delay_us.toFixed(1)) + ' \u00b5s';
     // A step after the first one moved a clock that was already running,
     // which is worth a person noticing rather than a number they have to
-    // interpret.
-    $('ptp-steps').textContent = status.steps > 1
-      ? status.steps + ' (one moved a running clock)' : String(status.steps || 0);
+    // interpret — so it is counted, in amber, in the row's own words
+    // (UI-08: "Clock steps: 2 (one while running)").
+    const running = (status.steps || 0) - 1;
+    $('ptp-steps').innerHTML = running > 0
+      ? escapeHtml(String(status.steps)) + ' <span class="stepped">('
+        + (running === 1 ? 'one' : escapeHtml(String(running))) + ' while running)</span>'
+      : escapeHtml(String(status.steps || 0));
+    // PTP-06: what leaving the card's clock for this host's costs. A row
+    // of its own, only where there are two clocks.
+    const bridged = status.mechanism === 'hardware' && !!status.reconcile_us;
+    $('ptp-reconcile-k').classList.toggle('hidden', !bridged);
+    $('ptp-reconcile').classList.toggle('hidden', !bridged);
+    if (bridged) {
+      $('ptp-reconcile').textContent = '\u00b1' + status.reconcile_us.toFixed(2) + ' \u00b5s';
+    }
   }
+
+  // UI-08: hardware or software, beside the lock word, with the accuracy
+  // that comes with it. Only once a follower has opened its socket: before
+  // that the machine does not know, and says nothing rather than guess.
+  const stamps = $('ptp-stamps');
+  const stamped = live && (status.mechanism === 'hardware' || status.mechanism === 'software');
+  stamps.classList.toggle('hidden', !stamped);
+  stamps.classList.toggle('hardware', status.mechanism === 'hardware');
+  stamps.textContent = !stamped ? ''
+    : status.mechanism === 'hardware' ? 'Hardware \u2014 sub-microsecond'
+    : 'Software \u2014 tens of \u00b5s';
+  // Before PTP is on: one dim line under the switch. Nothing is wrong yet.
+  $('ptp-before').classList.toggle('hidden', !!status.enabled);
 
   drawPtpSpark($('ptp-spark'), status.trend || []);
 
@@ -4465,27 +4509,27 @@ function renderPtp(status) {
   // Three answers, not two. "unknown" is what a machine with no follower
   // running says, and it is the honest one: the mechanism is a property
   // of the socket a follower opened, so before there is one this host
-  // does not know what its own NIC will turn out to be able to do.
-  let mech;
+  // does not know what its own NIC will turn out to be able to do. It
+  // gets no paragraph here (UI-08): the badge is absent and, while PTP is
+  // off, the one dim line under the switch says when it will know. The
+  // bench day read the old explanation as a warning where nothing was
+  // wrong. The accuracy is on the badge; this is the why, after it.
+  let mech = '';
   if (status.mechanism === 'hardware') {
     mech = 'Hardware timestamps, from the network card\u2019s own clock.';
     // PTP-06: the servo measures in the card’s clock and the rest of
     // the machine tells the time by another one. Getting between them
     // costs something, and a hardware claim that hid that cost would be
-    // a claim the machine cannot keep (ADR 0030 §10).
+    // a claim the machine cannot keep (ADR 0030 §10). The figure is the
+    // "Card to host clock" row; this says what is done with it.
     if (status.reconcile_us) {
-      mech += '<br>Reconciled to this host\u2019s clock at \u00b1'
-        + status.reconcile_us.toFixed(2) + ' \u00b5s, which is added to the '
-        + 'error a sender is given.';
+      mech += '<br>The card-to-host figure is added to the error senders declare.';
     }
-  } else if (status.mechanism === 'unknown') {
-    mech = 'Timestamping is decided when the follower opens its socket. '
-      + 'Turn PTP on to see what this machine gets.';
-  } else {
+  } else if (status.mechanism !== 'unknown') {
     mech = 'Software timestamps \u2014 the kernel stamps on the host CPU.<br>'
-      + 'Tens of microseconds is the floor here. Measured at \u00b150 \u00b5s on an '
-      + 'Apple silicon Mac.<br>Good enough for audio on real gear; not tight enough '
-      + 'for hardware-grade video timing.';
+      + 'Measured at \u00b150 \u00b5s on an Apple silicon Mac.<br>'
+      + 'Good enough for audio on real gear.<br>'
+      + 'Not tight enough for hardware-grade video timing.';
   }
   // Why it is software on a machine that might have done better. An
   // operator looking at "software" beside a 10G card has exactly one
@@ -4496,7 +4540,9 @@ function renderPtp(status) {
   // R-40: too few BPF devices, and the follower is one of the captures
   // that runs them out. One line, this machine's.
   if (STATUS && STATUS.bpf && STATUS.bpf.warning) {
-    mech += '<br><span class="bpf-warning">' + escapeHtml(STATUS.bpf.warning) + '</span>';
+    // No leading break when it is the only line (PTP off, UI-08).
+    mech += (mech ? '<br>' : '')
+      + '<span class="bpf-warning">' + escapeHtml(STATUS.bpf.warning) + '</span>';
   }
   $('ptp-mechanism').innerHTML = mech;
   const setUp = STATUS && captureSetupButton(STATUS.bpf);
