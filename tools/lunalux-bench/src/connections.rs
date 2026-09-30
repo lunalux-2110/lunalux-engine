@@ -5855,6 +5855,11 @@ mod tests {
         std::thread::spawn(move || {
             let _ = crate::server::serve(served, ([127, 0, 0, 1], port).into());
         });
+        // The server binds on its own thread: ask only once it listens.
+        wait_until(
+            || TcpStream::connect(("127.0.0.1", port)).is_ok(),
+            Duration::from_secs(5),
+        );
 
         let sending = || -> Vec<serde_json::Value> {
             let (_, view) = http(port, "GET", "/api/connections", "");
