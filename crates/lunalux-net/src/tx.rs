@@ -1269,7 +1269,7 @@ pub fn spawn_tx(
             // wants CPU, unlike the RX thread whose reservation is a floor
             // on CPU share rather than a wakeup timer.
             let reservation = if elevate {
-                sys::reserve_realtime(burst_period_ns, computation_ns)
+                sys::elevate_pacer_thread(burst_period_ns, computation_ns)
             } else {
                 None
             };

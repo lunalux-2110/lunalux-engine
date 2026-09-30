@@ -378,12 +378,36 @@ pub struct FrameCache {
     row_bytes: usize,
     width: u32,
     height: u32,
+    /// The identity overlay's unchanging rows are in `base` (LX-14): only
+    /// its [`changing_span`](Overlay::changing_span) is redrawn per frame.
+    overlay_baked: bool,
 }
 
 impl FrameCache {
     /// Pack `pattern` at `width`x`height` once — or, for a pattern that
-    /// scrolls, pack one full period of it once ([`base_rows`]).
+    /// scrolls, pack one full period of it once ([`base_rows`]). The
+    /// sender always builds [`with_overlay`](Self::with_overlay); this is
+    /// the tests' shorthand for a run with `--overlay off`.
+    #[cfg(test)]
     pub fn new(pattern: &Pattern, width: u32, height: u32) -> Self {
+        Self::with_overlay(pattern, width, height, None)
+    }
+
+    /// [`new`](Self::new), with the parts of `overlay` that never change
+    /// packed into the base as well, so a frame redraws only the clock line
+    /// and the sweep (LX-14). Every frame rendered through this cache must
+    /// carry this same overlay in its [`FrameContext`].
+    ///
+    /// A pattern that scrolls is packed without it: its base is a strip
+    /// the frame's window slides along, and a plate baked into the strip
+    /// would slide with the picture. There the plate is redrawn whole every
+    /// frame, as before.
+    pub fn with_overlay(
+        pattern: &Pattern,
+        width: u32,
+        height: u32,
+        overlay: Option<&Overlay>,
+    ) -> Self {
         let per_row = (width / 2) as usize;
         let row_bytes = per_row * pgroup::PGROUP_BYTES;
         let base_rows = base_rows(pattern, height);
@@ -395,9 +419,19 @@ impl FrameCache {
             row_bytes,
             width,
             height,
+            overlay_baked: false,
         };
+        let scrolls = matches!(pattern, Pattern::Grid { scroll, .. } if *scroll != 0);
+        let bake = overlay.filter(|_| !scrolls);
+        cache.overlay_baked = bake.is_some();
         for row in 0..base_rows {
             copy_template(pattern, &mut cache.groups, row, per_row, 0..per_row);
+            if let Some(overlay) = bake {
+                if overlay.changing_span(row, width, height).is_none() {
+                    // Tick and clock do not reach these rows; zero is any frame's.
+                    overlay.draw(&mut cache.groups, row, width, height, 0, Duration::ZERO);
+                }
+            }
             let at = row as usize * row_bytes;
             pgroup::pack(&cache.groups, &mut cache.base[at..at + row_bytes])
                 .expect("codes are in legal 10-bit range");
@@ -452,6 +486,10 @@ pub fn render_frame(
 ) {
     // Where this frame sits in a scrolling pattern; 0, and so a plain
     // whole-buffer copy, for every pattern that stays still.
+    debug_assert!(
+        !cache.overlay_baked || ctx.overlay.is_some(),
+        "a cache with the overlay baked in renders frames that carry it"
+    );
     let offset = scroll_offset(pattern, ctx.tick, cache.height);
     cache.compose(frame, offset);
 
@@ -521,7 +559,11 @@ fn dirty_span(
         }));
     };
     if let Some(overlay) = ctx.overlay {
-        add_pixels(overlay.plate_span(row, cache.width, cache.height));
+        add_pixels(if cache.overlay_baked {
+            overlay.changing_span(row, cache.width, cache.height)
+        } else {
+            overlay.plate_span(row, cache.width, cache.height)
+        });
     }
     if let Some(ident) = ctx.ident {
         add_pixels(ident.plate_span(row, cache.width, cache.height));
@@ -809,7 +851,7 @@ mod tests {
         overlay: Option<&Overlay>,
     ) -> Vec<u8> {
         let mut frame = frame_buffer(width, height);
-        let mut cache = FrameCache::new(pattern, width, height);
+        let mut cache = FrameCache::with_overlay(pattern, width, height, overlay);
         render_frame(
             pattern,
             &mut frame,
@@ -869,12 +911,13 @@ mod tests {
             ("latency", latency_pattern(640, 360)),
         ];
         for (name, pattern) in &patterns {
-            let mut cache = FrameCache::new(pattern, 640, 360);
-            let mut frame = frame_buffer(640, 360);
-            for moving in [false, true] {
-                for overlay in [None, Some(&overlay)] {
-                    // Consecutive ticks through one cache: frame N must
-                    // not inherit anything frame N-1 drew.
+            for overlay in [None, Some(&overlay)] {
+                // A cache is built for one overlay (LX-14 bakes its still
+                // rows in), and then reused across both motions and every
+                // tick: frame N must not inherit anything frame N-1 drew.
+                let mut cache = FrameCache::with_overlay(pattern, 640, 360, overlay);
+                let mut frame = frame_buffer(640, 360);
+                for moving in [false, true] {
                     for tick in 0..6u64 {
                         let ctx = context(tick, moving, overlay);
                         render_frame(pattern, &mut frame, &ctx, &mut cache);
@@ -925,7 +968,7 @@ mod tests {
             ("grid", Pattern::grid(640, 64, 2)),
         ];
         for (name, pattern) in &patterns {
-            let mut cache = FrameCache::new(pattern, 640, 360);
+            let mut cache = FrameCache::with_overlay(pattern, 640, 360, Some(&overlay));
             let mut frame = frame_buffer(640, 360);
             // Across a blink: at 60 fps half a 300 ms beat is 9 frames,
             // so these ticks straddle the numeral lighting and going
@@ -989,7 +1032,7 @@ mod tests {
     fn the_cache_is_exact_at_1080p_too() {
         let overlay = test_overlay();
         let pattern = Pattern::bars(100, 1920);
-        let mut cache = FrameCache::new(&pattern, 1920, 1080);
+        let mut cache = FrameCache::with_overlay(&pattern, 1920, 1080, Some(&overlay));
         let mut frame = frame_buffer(1920, 1080);
         for tick in 0..3u64 {
             let ctx = context(tick, true, Some(&overlay));
@@ -1000,6 +1043,54 @@ mod tests {
                 "tick {tick}"
             );
         }
+    }
+
+    /// LX-14's baked plate, in every corner: across enough frames that the
+    /// sweep goes all the way round and the clock's millisecond digits all
+    /// change, one reused cache stays byte-identical to the uncached
+    /// renderer — with and without the moving band crossing the plate.
+    #[test]
+    fn a_baked_overlay_is_exact_in_every_corner() {
+        use crate::overlay::OverlayPosition::*;
+        let pattern = Pattern::bars(100, 1280);
+        for position in [TopLeft, TopRight, BottomLeft, BottomRight] {
+            let overlay = Overlay::new(
+                position,
+                ["NAME".into(), "HOST".into(), "TO".into(), "FORMAT".into()],
+            );
+            let mut cache = FrameCache::with_overlay(&pattern, 1280, 720, Some(&overlay));
+            let mut frame = frame_buffer(1280, 720);
+            for tick in 0..20u64 {
+                let moving = tick % 3 == 0;
+                let ctx = FrameContext {
+                    tick,
+                    elapsed: Duration::from_millis(tick * 1_037),
+                    moving,
+                    overlay: Some(&overlay),
+                    ident: None,
+                };
+                render_frame(&pattern, &mut frame, &ctx, &mut cache);
+                let mut reference = frame_buffer(1280, 720);
+                let mut groups = Vec::new();
+                render_frame_uncached(&pattern, &mut reference, 1280, 720, &ctx, &mut groups);
+                assert_eq!(frame, reference, "{position:?}: tick {tick}");
+            }
+        }
+    }
+
+    /// What LX-14 bought: at 1080p a frame redraws the plate's clock line
+    /// and sweep, 40 rows, not its 216. The count is pinned so a change to
+    /// the plate's layout has to say what it costs.
+    #[test]
+    fn a_frame_redraws_only_the_plates_changing_rows() {
+        let overlay = test_overlay();
+        let plate = (0..1080)
+            .filter(|&row| overlay.plate_span(row, 1920, 1080).is_some())
+            .count();
+        let changing = (0..1080)
+            .filter(|&row| overlay.changing_span(row, 1920, 1080).is_some())
+            .count();
+        assert_eq!((plate, changing), (216, 40));
     }
 
     /// A synthetic image whose every row differs, so the `Image` arm's

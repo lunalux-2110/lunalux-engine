@@ -1943,10 +1943,53 @@ pub(crate) const RX_LOOP_FIFO_PRIORITY: i32 = 30;
 #[cfg(target_os = "linux")]
 pub(crate) const RX_SESSION_FIFO_PRIORITY: i32 = 25;
 
+/// A sender's pacer's FIFO priority on Linux (LX-14): below both receive
+/// priorities, so a box that receives and sends at once never lets its
+/// sending cost it packets on the way in (LX-13: a wall on the-brain loses
+/// again the moment a pacer outranks its readers). Above everything
+/// ordinary, which is what keeps the pacer on its 1 ms marks.
+#[cfg(target_os = "linux")]
+pub(crate) const TX_PACER_FIFO_PRIORITY: i32 = 20;
+
+/// The FIFO priority of the threads that feed a pacer on Linux (LX-14):
+/// a sender session, a pattern's frame loop, a view's audio pump — what
+/// asks [`reserve_realtime`]. Below the pacer, for the RX loop's reason:
+/// the queue between them is the pacer's to drain, and a feeder that
+/// preempted it would be making its own packets late.
+#[cfg(target_os = "linux")]
+pub(crate) const TX_FEEDER_FIFO_PRIORITY: i32 = 15;
+
 /// See the Darwin implementation. Linux asks for `SCHED_FIFO` (LX-09).
 #[cfg(target_os = "linux")]
 pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation> {
     request_fifo(RX_LOOP_FIFO_PRIORITY)
+}
+
+/// The real-time treatment for a sender's **pacer** (`lunalux-tx`): the
+/// Mach reservation on Darwin — [`reserve_realtime`], unchanged — and
+/// `SCHED_FIFO` at [`TX_PACER_FIFO_PRIORITY`] on Linux (LX-14).
+///
+/// A pacer sleeps to within its spin margin of every boundary and spins
+/// the rest, so it blocks in every period while it keeps up — ADR 0009's
+/// condition. Until LX-14 Linux gave it nothing, on the worry that a FIFO
+/// thread which spins starves its core: measured on the-brain, the thread
+/// at ordinary priority missed a third of its 1 ms marks and sent 3.4 % of
+/// its packets late. The spin is the last 50 µs of a period; the kernel's
+/// RT throttle (95 %) is the backstop for a pacer that has fallen so far
+/// behind it never sleeps, and `missed_boundaries` says so first.
+pub(crate) fn elevate_pacer_thread(
+    period_ns: u64,
+    computation_ns: u64,
+) -> Option<ThreadReservation> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (period_ns, computation_ns);
+        request_fifo(TX_PACER_FIFO_PRIORITY)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reserve_realtime(period_ns, computation_ns)
+    }
 }
 
 /// See the Darwin implementation. Nowhere else has a reservation to lose.
@@ -1962,14 +2005,23 @@ pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation>
     None
 }
 
-/// See the Darwin implementation. Elsewhere this is a no-op that says so,
-/// so a caller needs no `cfg` of its own.
+/// See the Darwin implementation. On Linux it is `SCHED_FIFO` at
+/// [`TX_FEEDER_FIFO_PRIORITY`] (LX-14): what asks for it is a thread that
+/// feeds a sender — a sender session, a pattern's frame loop, a view's
+/// audio pump — and each blocks on its queue or its frame every period.
+/// The pacer itself asks `elevate_pacer_thread` (one priority higher);
+/// receive threads ask [`reserve_receive_thread`] (higher still). Refused
+/// without `CAP_SYS_NICE` or an `RLIMIT_RTPRIO`, and then `None`.
 ///
-/// **Still a no-op on Linux**, deliberately: this is also what a *sender's*
-/// pacer asks for, and a pacer spin-waits its last microseconds — exactly
-/// the thread `SCHED_FIFO` must not be given. Receive threads, which block,
-/// ask [`reserve_receive_thread`] instead.
-#[cfg(not(target_os = "macos"))]
+/// Until LX-14 this was a no-op on Linux, because the pacer asked for it
+/// too and a pacer spins; the pacer now asks for its own.
+#[cfg(target_os = "linux")]
+pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
+    request_fifo(TX_FEEDER_FIFO_PRIORITY)
+}
+
+/// Elsewhere a no-op that says so, so a caller needs no `cfg` of its own.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
     None
 }
@@ -1988,6 +2040,47 @@ pub fn reserve_receive_thread(period_ns: u64, computation_ns: u64) -> Option<Thr
     #[cfg(not(target_os = "linux"))]
     {
         reserve_realtime(period_ns, computation_ns)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_priority_tests {
+    use super::*;
+
+    /// LX-13's rule, and LX-14's: on a box that receives and sends, the
+    /// receive side outranks the send side, and within each side the
+    /// thread that drains a queue outranks the thread that fills it.
+    #[test]
+    fn senders_rank_below_receivers_and_drainers_above_feeders() {
+        const {
+            assert!(TX_FEEDER_FIFO_PRIORITY < TX_PACER_FIFO_PRIORITY);
+            assert!(TX_PACER_FIFO_PRIORITY < RX_SESSION_FIFO_PRIORITY);
+            assert!(RX_SESSION_FIFO_PRIORITY < RX_LOOP_FIFO_PRIORITY);
+            assert!(TX_FEEDER_FIFO_PRIORITY >= 1);
+        }
+    }
+
+    /// Whatever a thread is granted is read back from the kernel, and it is
+    /// the priority asked for or nothing. Runs with and without
+    /// `CAP_SYS_NICE`: a test binary usually has neither it nor an
+    /// `RLIMIT_RTPRIO`, and then both answers are `None`.
+    #[test]
+    fn the_pacer_and_its_feeders_get_their_priority_or_nothing() {
+        for (ask, want) in [
+            (
+                (|| elevate_pacer_thread(1_000_000, 550_000)) as fn() -> Option<ThreadReservation>,
+                TX_PACER_FIFO_PRIORITY,
+            ),
+            (
+                || reserve_realtime(500_000, 100_000),
+                TX_FEEDER_FIFO_PRIORITY,
+            ),
+        ] {
+            let got = std::thread::spawn(ask).join().unwrap();
+            if let Some(r) = got {
+                assert_eq!(r.fifo_priority, Some(want as u8), "{r:?}");
+            }
+        }
     }
 }
 
