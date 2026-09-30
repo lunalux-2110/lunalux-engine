@@ -272,9 +272,7 @@ impl Stamping {
             }
         };
         if let Err(e) = set_hwtstamp(interface, HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_EVENT) {
-            return software(Some(format!(
-                "{interface} would not turn on hardware timestamping — {e}"
-            )));
+            return software(Some(hardware_refused(interface, &e)));
         }
         Stamping {
             quality: TimestampQuality::Hardware,
@@ -539,6 +537,27 @@ fn monotonic_ns() -> f64 {
     raw_now_ns()
 }
 
+/// What the PTP page says when the NIC's own timestamping would not turn
+/// on, and why (R-49): no command. Refused for want of `CAP_NET_ADMIN` is
+/// an install that did not grant it — the .deb's postinst grants it, and a
+/// `cargo build` erases it — so the operator is told that installing again
+/// grants it. The command goes to this process's log, for developers. Any
+/// other refusal (a NIC that cannot stamp PTP) is said as the kernel said
+/// it.
+fn hardware_refused(interface: &str, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        eprintln!(
+            "PTP (developers only): {error} — SIOCSHWTSTAMP needs CAP_NET_ADMIN; \
+             `sudo setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep <lunalux-bench>` \
+             grants it."
+        );
+        return "This copy of LunaLux may not use hardware timestamps.\nInstalling LunaLux \
+                again allows it."
+            .to_string();
+    }
+    format!("{interface} would not turn on hardware timestamping — {error}")
+}
+
 /// Turns the NIC's own timestamping on or off with `SIOCSHWTSTAMP`.
 fn set_hwtstamp(interface: &str, tx_type: i32, rx_filter: i32) -> io::Result<()> {
     let mut cfg = HwtstampConfig {
@@ -571,9 +590,7 @@ fn set_hwtstamp(interface: &str, tx_type: i32, rx_filter: i32) -> io::Result<()>
             let err = io::Error::last_os_error();
             return Err(io::Error::new(
                 err.kind(),
-                format!(
-                    "SIOCSHWTSTAMP on {interface} (needs CAP_NET_ADMIN — run under sudo): {err}"
-                ),
+                format!("SIOCSHWTSTAMP on {interface}: {err}"),
             ));
         }
     }
@@ -719,5 +736,39 @@ fn interface_mac(name: &str) -> io::Result<[u8; 6]> {
             *m = raw[i] as u8;
         }
         Ok(mac)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-49's landmine: the PTP page is never told to type a command,
+    /// whatever `SIOCSHWTSTAMP` answered.
+    #[test]
+    fn a_refused_hardware_timestamp_names_no_terminal_command() {
+        let denied = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SIOCSHWTSTAMP on enp1s0f0: Operation not permitted (os error 1)",
+        );
+        let said = hardware_refused("enp1s0f0", &denied);
+        assert_eq!(
+            said,
+            "This copy of LunaLux may not use hardware timestamps.\nInstalling LunaLux again \
+             allows it."
+        );
+        let unsupported = io::Error::from_raw_os_error(libc::EOPNOTSUPP);
+        let other = hardware_refused("enp1s0f0", &unsupported);
+        assert!(
+            other.starts_with("enp1s0f0 would not turn on hardware timestamping"),
+            "{other}"
+        );
+        for said in [said, other] {
+            let lower = said.to_ascii_lowercase();
+            assert!(
+                !lower.contains("sudo") && !lower.contains("bash ") && !lower.contains("setcap"),
+                "{said:?}"
+            );
+        }
     }
 }
