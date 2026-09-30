@@ -156,12 +156,20 @@ fn a_row_with_large_packets_sends_the_one_size_and_advertises_it() {
         launched.lock().unwrap().len() == 2
     });
     {
+        // By destination, not launch order: each row starts on its own
+        // thread, and the Linux gate saw row 2's launch land first.
         let launched = launched.lock().unwrap();
+        let to = |dest: &str| {
+            launched
+                .iter()
+                .find(|args| arg(args, "--dest").map(String::as_str) == Some(dest))
+                .unwrap_or_else(|| panic!("nothing launched to {dest}: {launched:?}"))
+        };
         assert_eq!(
-            arg(&launched[0], "--payload-budget").map(String::as_str),
+            arg(to("239.44.7.20:20000"), "--payload-budget").map(String::as_str),
             Some("8000")
         );
-        assert_eq!(arg(&launched[1], "--payload-budget"), None);
+        assert_eq!(arg(to("239.44.7.21:20000"), "--payload-budget"), None);
     }
     until(
         "the node to advertise the large-packet row's MAXUDP",

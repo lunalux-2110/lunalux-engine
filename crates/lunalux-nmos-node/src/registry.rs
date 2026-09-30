@@ -736,6 +736,24 @@ impl NodeRegistry {
         true
     }
 
+    /// The operator stopped this controllable sender on its host (N-22):
+    /// off the wire, and whatever a controller last had it doing forgotten,
+    /// so a restart leaves it off — including a replay of that activation
+    /// already queued by this launch's registration. Returns whether there
+    /// was anything to forget or say.
+    pub(crate) fn sender_stopped(&mut self, key: &str) -> bool {
+        let key = key.trim();
+        if !self.senders.iter().any(|s| s.key == key && s.controllable) {
+            return false;
+        }
+        let queued = self.restored_senders.len();
+        self.restored_senders.retain(|change| change.key != key);
+        let remembered = self.memory.sender(key).is_some();
+        self.memory.sender_removed(key);
+        let said = self.set_sender_transmitting(key, false);
+        said || remembered || queued != self.restored_senders.len()
+    }
+
     /// The transport file for a sender id, as served at its
     /// `manifest_href`.
     pub(crate) fn transport_file(&self, sender_id: &str) -> Option<&str> {

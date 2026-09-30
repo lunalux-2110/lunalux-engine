@@ -281,7 +281,9 @@ pub fn bring_up_nmos(app: &Arc<App>, config: &Config, registry_port: Option<u16>
         crate::node::Actions::receivers(Arc::new(move |change| {
             receiving.apply_receiver_change(change)
         }))
-        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+        .with_senders(Arc::new(move |change, by| {
+            sending.apply_sender_change_from(change, by)
+        }))
     }) {
         Ok(()) => true,
         Err(message) => {
