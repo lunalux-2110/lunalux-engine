@@ -178,6 +178,13 @@ It matters less since segmented sends (one route per ~54 packets, not per
 packet), and a box whose default route already points at the media
 network does not need it.
 
+**The CPU governor does not matter to a sender.** LX-14 measured
+`schedutil` (Ubuntu's default) against `performance` on the-brain: a
+1080p60 pattern missed no 1 ms marks under either, and a 4K50 one missed
+as many under both. Leave it. To try it anyway:
+`sudo cpupower frequency-set -g performance`, and `-g schedutil` to put
+it back.
+
 ## A dedicated core: locking the GPU clocks
 
 The NVIDIA driver lowers the GPU's clocks when it is lightly loaded, and

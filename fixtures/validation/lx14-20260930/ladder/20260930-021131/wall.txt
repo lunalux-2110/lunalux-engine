@@ -1,0 +1,30 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+multiview: logging this run to /home/engineer/lunalux/scratch/lx11/20260930-021131/wall.jsonl
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: SDI 1 — live 239.10.10.1:5004 1920x1080
+lunalux-multiview: SDI 2 — live 239.10.10.2:5005 1920x1080
+lunalux-multiview: SDI 3 — live 239.10.10.3:5006 1920x1080
+lunalux-multiview: the-brain · LX-11 pattern — live 239.21.11.4:5004 1920x1080
+lunalux-multiview: codec loaded: PyroWave (Vulkan) (pyrowave) 0.4.0 — video/pyrowave [/home/engineer/.local/share/lunalux/codecs/lunalux-codec-pyrowave.so]
+lunalux-multiview: re-sending the wall as pyrowave to 239.20.11.1:20000 (1920x1080 60 fps, 4 bpp, 4:4:4 10-bit, surface path), on this machine's PTP clock, locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127
+lunalux-multiview: wrote /home/engineer/lunalux/scratch/lx11/20260930-021131/resend.sdp
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+viewer-dev: GPU ms/frame: tiles 0.81 · clear 0.00 · compose 0.85 · words paint 0.00 · words burn 0.01 · window 0.55 = 2.22, 13 % of the GPU at 60.1 passes/s (2661 of 2663 passes timed)
+lunalux-multiview: [SDI 1] 2777 frames ok, 0 damaged, 96 dropped (94 consumer, 0 no buffer); 12006648 packets placed, 0 lost in 6 events; rx 12009909 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 2510 / repeated 174 / skipped 173; upload 1.15 ms copy + 0.16 ms submit (worst 4.52 / 5.47) over 2510 frames
+lunalux-multiview: [SDI 2] 2778 frames ok, 0 damaged, 97 dropped (95 consumer, 0 no buffer); 12007338 packets placed, 0 lost in 1 events; rx 12010824 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 2] shown 2593 / repeated 91 / skipped 89; upload 1.23 ms copy + 0.16 ms submit (worst 4.81 / 3.32) over 2593 frames
+lunalux-multiview: [SDI 3] 2778 frames ok, 0 damaged, 97 dropped (95 consumer, 0 no buffer); 12007411 packets placed, 0 lost in 1 events; rx 12010992 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 3] shown 2658 / repeated 26 / skipped 24; upload 1.37 ms copy + 0.18 ms submit (worst 5.88 / 5.80) over 2658 frames
+lunalux-multiview: [the-brain · LX-11 pattern] 2780 frames ok, 2 damaged, 99 dropped (98 consumer, 0 no buffer); 12012663 packets placed, 36675 lost in 1 events; rx 12014270 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [the-brain · LX-11 pattern] shown 2673 / repeated 11 / skipped 9; upload 1.33 ms copy + 0.17 ms submit (worst 4.87 / 3.39) over 2673 frames
+lunalux-multiview: re-send — compose cpu 0.210 ms mean / 3.863 worst, ready 16.433 / 36.902 (a pass is the floor) over 2662 frames; 0 skipped for want of a frame, 0 failed, 21 passes left for the output's rate
+lunalux-multiview: re-send — 2662 frames sent, 1569441 packets, 12563853984 coded bits (4719704 bits/frame, 589 packets/frame); encode 2.635 ms mean / 7.588 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 2662 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 4937 of 1569441 packets late (worst 6.581 ms, mean 2.185 ms late)
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 19 slots the producer missed
+lunalux-multiview: re-send — hand-over: 2662 frames, lead to slot 15.680 ms mean / 0.090 min, 16 within a burst of their slot, 19 after their slot; first packet queued late on 78, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue
+lunalux-multiview: re-send — pacer: 0 of 45169 boundaries missed, emit 0.096 ms mean / 0.763 worst a burst, 35.5 packets a send call, 2.71 µs a packet in the send call

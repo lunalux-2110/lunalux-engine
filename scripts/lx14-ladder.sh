@@ -5,19 +5,19 @@
 #
 # Run on the-brain:
 #
-#   bash scripts/lx14-ladder.sh              # pacers at SCHED_FIFO 20, as shipped
-#   bash scripts/lx14-ladder.sh --demote     # every lunalux-tx thread put back to
-#                                            # ordinary priority once the wall is up
+#   bash scripts/lx14-ladder.sh [lx11 options]
 #
-# The demotion needs no privilege: lowering one's own threads' class is
-# allowed to any user. It is the comparison the ladder is judged against —
-# the receive readers (FIFO 30) and sessions (25) are untouched either way.
 # Each run is lx11-linux-resend.sh's own 45 s run; its folder has the
 # per-tile loss and the layers. What this adds is `ladder.txt` there: each
-# sender thread's class before and after, as the kernel reports it.
+# sender thread's class as the kernel reports it, so a run says the pacers
+# really were at SCHED_FIFO 20 while the tiles were received.
+#
+# There is no "pacers demoted" comparison, and it cannot be done from
+# outside: the kernel refuses to change the scheduling of a process whose
+# permitted capabilities exceed the caller's (commoncap's cap_safe_nice),
+# and every capped LunaLux binary holds cap_sys_nice. `chrt` against them
+# is EPERM without root (tried 2026-09-30).
 set -u
-DEMOTE=""
-if [ "${1:-}" = --demote ]; then DEMOTE=yes; shift; fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LOG=$(mktemp)
 bash "$HERE/lx11-linux-resend.sh" --pattern-rows --no-raw "$@" >"$LOG" 2>&1 &
@@ -42,13 +42,7 @@ senders() {
     done
 }
 {
-    echo "# $([ -n "$DEMOTE" ] && echo demoted || echo as shipped), $(date +%T)"
-    echo "## before"
-    for t in $(senders); do echo "$t $(chrt -p "$t" | tr '\n' ' ')"; done
-    if [ -n "$DEMOTE" ]; then
-        for t in $(senders); do chrt -o -p 0 "$t" || echo "could not demote $t"; done
-    fi
-    echo "## after"
+    echo "# the senders' pacers, $(date +%T)"
     for t in $(senders); do echo "$t $(chrt -p "$t" | tr '\n' ' ')"; done
 } >"$OUT/ladder.txt" 2>&1
 
