@@ -148,6 +148,7 @@ mod audio_source;
 mod audio_stats;
 mod avsync;
 mod coded_config;
+mod coded_decode;
 mod coded_sender;
 mod coded_session;
 mod coded_stats;

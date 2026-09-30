@@ -423,6 +423,10 @@ fn has_audio(text: &str) -> bool {
 /// - `frames_dropped_decode`: a frame the decoder refused outright. Not a
 ///   degraded picture but no picture at all, which is the one thing the
 ///   exclusion below is emphatically not about.
+/// - `frames_dropped_decoder_behind` (LX-10): a frame received whole and
+///   never decoded, because this machine's decoder was still busy with
+///   earlier ones. The network did nothing wrong, but a picture is gone
+///   and the machine is why.
 /// - `frames_dropped_no_buffer`, `parse_errors_rtp`,
 ///   `parse_errors_payload`: the receiver failing to keep up, and
 ///   unreadable packets. `has_unexplained_drops` on the -20 path fails on
@@ -464,6 +468,7 @@ pub fn has_unexplained_drops(s: &CodedSessionStatsSnapshot) -> bool {
         || s.units_lost > 0
         || s.units_refused > 0
         || s.frames_dropped_decode > 0
+        || s.frames_dropped_decoder_behind > 0
         || s.frames_dropped_no_buffer > 0
         || s.parse_errors_rtp > 0
         || s.parse_errors_payload > 0
@@ -488,6 +493,10 @@ fn print_stats(
             .field("frames_delivered", s.frames_delivered)
             .field("frames_damaged", s.frames_damaged)
             .field("frames_dropped_decode", s.frames_dropped_decode)
+            .field(
+                "frames_dropped_decoder_behind",
+                s.frames_dropped_decoder_behind,
+            )
             .field("frames_dropped_no_buffer", s.frames_dropped_no_buffer)
             .field("frames_dropped_consumer", s.frames_dropped_consumer)
             .field(
@@ -506,6 +515,8 @@ fn print_stats(
             .field("coded_bytes", s.coded_bytes)
             .field("decode_mean_ns", s.decode.mean_ns)
             .field("decode_worst_ns", s.decode.worst_ns)
+            .field("decode_wait_mean_ns", s.decode_wait.mean_ns)
+            .field("decode_wait_worst_ns", s.decode_wait.worst_ns)
             .field("pack_mean_ns", s.pack.mean_ns)
             .field("pack_worst_ns", s.pack.worst_ns)
             .emit();
@@ -530,11 +541,12 @@ fn render_text(
     format!(
         "[{:>8.2}s] {name} (video/{media_subtype}): frames {} delivered / {} damaged \
          ({} at_teardown) / {} decode-refused / {} dropped (consumer {}, no_buffer {}, \
-         partial_start {}) | \
+         decoder_behind {}, partial_start {}) | \
          packets {} placed / {} lost ({} at_join) | \
          units {} decoded / {} lost ({} at_join, {} at_teardown) / {} refused | \
          {:.1} Mbps coded | \
-         decode mean {:.2}ms worst {:.2}ms | pack mean {:.2}ms worst {:.2}ms | \
+         decode mean {:.2}ms worst {:.2}ms, waited mean {:.2}ms worst {:.2}ms | \
+         pack mean {:.2}ms worst {:.2}ms | \
          rx {} pkts, {} drops, {} kernel-tap drops | \
          parse-errors rtp {} payload {}\n",
         elapsed.as_secs_f64(),
@@ -542,9 +554,13 @@ fn render_text(
         s.frames_damaged,
         s.frames_damaged_at_teardown,
         s.frames_dropped_decode,
-        s.frames_dropped_no_buffer + s.frames_dropped_consumer + s.frames_dropped_partial_start,
+        s.frames_dropped_no_buffer
+            + s.frames_dropped_consumer
+            + s.frames_dropped_partial_start
+            + s.frames_dropped_decoder_behind,
         s.frames_dropped_consumer,
         s.frames_dropped_no_buffer,
+        s.frames_dropped_decoder_behind,
         s.frames_dropped_partial_start,
         s.packets_placed,
         s.packets_lost,
@@ -557,6 +573,8 @@ fn render_text(
         (s.coded_bytes as f64 * 8.0) / seconds / 1e6,
         s.decode.mean_ms(),
         s.decode.worst_ms(),
+        s.decode_wait.mean_ms(),
+        s.decode_wait.worst_ms(),
         s.pack.mean_ms(),
         s.pack.worst_ms(),
         // The half of the loss story a compressed run could not tell
@@ -597,6 +615,9 @@ fn render_text(
 /// answer. The join figure in particular stops being a bounded guess and
 /// becomes exact.
 ///
+/// **And across LX-10**: `frames_dropped_decoder_behind` and
+/// `decode_wait` are new fields, nothing old changed meaning.
+///
 /// **`coded_schema` stays 1 across C-08 too**, by the same rule: `rx` is
 /// a *new* field and every existing one means exactly what it meant, so
 /// a consumer that does not know about it skips it and reads the rest
@@ -626,7 +647,8 @@ fn render_json(
          \"units_lost\":{},\"units_refused\":{},\"coded_bytes\":{},\
          \"packets_lost_at_join\":{},\"units_lost_at_join\":{},\
          \"units_lost_at_teardown\":{},\"frames_damaged_at_teardown\":{},\
-         \"frames_dropped_partial_start\":{},\"rx\":{},\"decode\":{},\"pack\":{}}}}}\n",
+         \"frames_dropped_partial_start\":{},\"frames_dropped_decoder_behind\":{},\
+         \"rx\":{},\"decode\":{},\"decode_wait\":{},\"pack\":{}}}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
         json::escape(media_subtype),
@@ -650,8 +672,10 @@ fn render_json(
         s.units_lost_at_teardown,
         s.frames_damaged_at_teardown,
         s.frames_dropped_partial_start,
+        s.frames_dropped_decoder_behind,
         rx_json(&s.rx),
         duration_json(&s.decode),
+        duration_json(&s.decode_wait),
         duration_json(&s.pack),
     )
 }
@@ -723,6 +747,26 @@ mod tests {
             ..snapshot()
         };
         assert!(!has_unexplained_drops(&s));
+    }
+
+    /// LX-10: a frame this machine's decoder was too busy to decode is not
+    /// the network's fault, but it is a picture gone, and it fails the run
+    /// under its own name — and says so on the line and in the JSON.
+    #[test]
+    fn a_decoder_that_fell_behind_fails_the_run_by_name() {
+        let s = CodedSessionStatsSnapshot {
+            frames_dropped_decoder_behind: 3,
+            ..snapshot()
+        };
+        assert!(has_unexplained_drops(&s));
+        let line = render_json(Duration::from_secs(1), "cam", "pyrowave", &s);
+        assert!(
+            line.contains("\"frames_dropped_decoder_behind\":3"),
+            "{line}"
+        );
+        assert!(line.contains("\"decode_wait\":{"), "{line}");
+        let text = render_text(Duration::from_secs(1), "cam", "pyrowave", &s);
+        assert!(text.contains("decoder_behind 3"), "{text}");
     }
 
     /// The other half of the ruling: transport loss and units dropped

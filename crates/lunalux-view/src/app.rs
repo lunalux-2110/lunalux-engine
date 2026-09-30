@@ -132,6 +132,10 @@ pub struct StreamReport {
     /// The short name of the stream these numbers are about.
     pub label: String,
     pub session: SessionStatsSnapshot,
+    /// A compressed stream's own counters, final as `session` is — the
+    /// numbers only a -22 stream has (decode time, frames its decoder was
+    /// too busy for; LX-10). `None` for a raw stream.
+    pub coded: Option<lunalux_stream::CodedSessionStatsSnapshot>,
     pub pacing: PacingStats,
     /// What this stream's frames cost to put on the GPU (research 06
     /// item 3, measured at last).
@@ -1928,18 +1932,25 @@ impl Viewer {
         // the same engine. This window's streams leave it instead — on the
         // retirement thread, since leaving joins session threads — and the
         // report reads each stream's counters as they stand.
-        let sessions = match self.sources.take() {
+        let (sessions, coded) = match self.sources.take() {
             Some(sources) if self.desk => {
                 let finals = sources.streams().iter().map(|s| s.stats()).collect();
+                let coded = sources.streams().iter().map(|s| s.coded_stats()).collect();
                 let _ = self.retire.send(Retired {
                     sources,
                     orphaned: false,
                     leave: true,
                 });
-                finals
+                (finals, coded)
             }
-            Some(sources) => sources.shutdown(),
-            None => Vec::new(),
+            Some(sources) => {
+                let finals = sources.shutdown();
+                // Read after the stop, so these are final too: the counters
+                // outlive the session that kept them.
+                let coded = sources.streams().iter().map(|s| s.coded_stats()).collect();
+                (finals, coded)
+            }
+            None => (Vec::new(), Vec::new()),
         };
         if let Some(pending) = self.pending_patch.take() {
             self.discard(*pending);
@@ -1955,10 +1966,12 @@ impl Viewer {
             streams: labels
                 .into_iter()
                 .zip(sessions)
+                .zip(coded)
                 .zip(&self.views)
-                .map(|((label, session), view)| StreamReport {
+                .map(|(((label, session), coded), view)| StreamReport {
                     label,
                     session,
+                    coded,
                     pacing: view.pacing(),
                     upload: view.stats.upload(),
                 })

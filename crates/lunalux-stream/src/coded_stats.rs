@@ -408,6 +408,7 @@ pub struct CodedSessionStats {
     frames_dropped_no_buffer: AtomicU64,
     frames_dropped_consumer: AtomicU64,
     frames_dropped_decode: AtomicU64,
+    frames_dropped_decoder_behind: AtomicU64,
     frames_dropped_partial_start: AtomicU64,
     frames_skipped_rate: AtomicU64,
     packets_skipped_rate: AtomicU64,
@@ -433,6 +434,7 @@ pub struct CodedSessionStats {
     /// copied.
     rx: crate::stats::RxMirror,
     decode: Durations,
+    decode_wait: Durations,
     pack: Durations,
 }
 
@@ -454,6 +456,9 @@ impl CodedSessionStats {
     }
     pub(crate) fn frame_dropped_decode(&self) {
         add(&self.frames_dropped_decode, 1);
+    }
+    pub(crate) fn frame_dropped_decoder_behind(&self) {
+        add(&self.frames_dropped_decoder_behind, 1);
     }
     pub(crate) fn frame_dropped_partial_start(&self) {
         add(&self.frames_dropped_partial_start, 1);
@@ -529,6 +534,9 @@ impl CodedSessionStats {
     pub(crate) fn decoded(&self, ns: u64) {
         self.decode.record(ns);
     }
+    pub(crate) fn decode_waited(&self, ns: u64) {
+        self.decode_wait.record(ns);
+    }
 
     /// Every counter, as of now.
     pub fn snapshot(&self) -> CodedSessionStatsSnapshot {
@@ -539,6 +547,7 @@ impl CodedSessionStats {
             frames_dropped_no_buffer: get(&self.frames_dropped_no_buffer),
             frames_dropped_consumer: get(&self.frames_dropped_consumer),
             frames_dropped_decode: get(&self.frames_dropped_decode),
+            frames_dropped_decoder_behind: get(&self.frames_dropped_decoder_behind),
             frames_dropped_partial_start: get(&self.frames_dropped_partial_start),
             frames_skipped_rate: get(&self.frames_skipped_rate),
             packets_skipped_rate: get(&self.packets_skipped_rate),
@@ -559,6 +568,7 @@ impl CodedSessionStats {
             sequence_resyncs: get(&self.sequence_resyncs),
             rx: self.rx.load(),
             decode: self.decode.snapshot(),
+            decode_wait: self.decode_wait.snapshot(),
             pack: self.pack.snapshot(),
         }
     }
@@ -588,6 +598,19 @@ pub struct CodedSessionStatsSnapshot {
     /// frame: damage is the contracted outcome of loss, and this is the
     /// codec saying it could not produce a picture at all.
     pub frames_dropped_decode: u64,
+    /// Frames received whole and never decoded because the decoder was
+    /// still busy with earlier ones (LX-10): the hand-off between the
+    /// session thread and the decode thread was full, and the oldest frame
+    /// waiting in it was dropped so the newest could wait instead.
+    ///
+    /// The cost of a decoder that falls behind — a GPU busy with other
+    /// work, or more streams than it can decode — is paid here, in whole
+    /// frames, and never in packets: the thread draining the packet queue
+    /// no longer waits on a decoder. Read by
+    /// [`has_unexplained_drops`](Self::has_unexplained_drops), because a
+    /// frame this machine could not decode in time is this machine's
+    /// problem, not a lifecycle artifact.
+    pub frames_dropped_decoder_behind: u64,
     /// Frames abandoned because the session started mid-frame and could
     /// not know what it had missed — the raw session's counter, with the
     /// same meaning (TEST-03, ratified on TEST-02's review): while still
@@ -686,6 +709,11 @@ pub struct CodedSessionStatsSnapshot {
     pub rx: RxStatsSnapshot,
     /// **Decode milliseconds**: mean and worst.
     pub decode: DurationSnapshot,
+    /// How long a closed frame waited for the decode thread (LX-10): from
+    /// the session thread handing it over to the decoder starting on it.
+    /// The latency the hand-off adds — a thread wake-up when the decoder
+    /// is idle, and the previous frame's decode when it is not.
+    pub decode_wait: DurationSnapshot,
     /// **Pack milliseconds**: the mirror of the sender's unpack — turning
     /// the planar samples a decoder produced back into the -20 wire bytes
     /// every consumer of this engine speaks. Separate from `decode` for
@@ -715,6 +743,7 @@ impl CodedSessionStatsSnapshot {
             || self.frames_damaged > 0
             || self.frames_dropped_no_buffer > 0
             || self.frames_dropped_decode > 0
+            || self.frames_dropped_decoder_behind > 0
             || self.parse_errors_rtp > 0
             || self.parse_errors_payload > 0
             || self.units_lost > 0
