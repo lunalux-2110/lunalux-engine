@@ -170,46 +170,57 @@ impl Drop for Running {
     }
 }
 
-/// The wall could not be reached at all — a machine with no display (a
-/// bare SSH session, the shape `linux-gate.sh` runs in), which
-/// `lunalux_view::app`'s `event_loop()` reports as "creating the event
-/// loop: …" and this test treats as a skip, exactly as `viewer_app.rs`'s
-/// `launch()` does for the same machine shape.
-struct NoDisplay(String);
+/// The words `lunalux_view::app`'s `event_loop()` says when this machine
+/// has no display to open a window on (a bare SSH session, the shape
+/// `linux-gate.sh` runs in) — the one failure this test treats as a skip
+/// rather than a failure, exactly as `viewer_app.rs`'s `launch()` does for
+/// the same machine shape. It can arrive on the wall's stderr **at any
+/// point**, including after a `SIGTERM` this test sent for an unrelated
+/// reason: registering the wall's output and tiles happens before
+/// `app::run` ever tries to open a window, so a headless box can look
+/// alive — long enough for this test to reach the signal — and only then
+/// fail to create the window it was never going to get.
+const NO_DISPLAY: &str = "creating the event loop";
 
-/// Wait for `ready`, or notice the wall has already gone — in which case
-/// `said` (its stderr so far) says whether that is this machine having no
-/// display (a skip) or a real failure (a panic, with the words to show it).
+/// Drain whatever `said` has queued into `transcript`.
+fn drain(said: &mpsc::Receiver<String>, transcript: &mut Vec<String>) {
+    while let Ok(line) = said.try_recv() {
+        transcript.push(line);
+    }
+}
+
+/// `true` once [`NO_DISPLAY`] has shown up anywhere in `transcript`.
+fn no_display(transcript: &[String]) -> bool {
+    transcript.iter().any(|line| line.contains(NO_DISPLAY))
+}
+
+/// Wait for `ready`, or notice the wall has already gone: `false` for
+/// [`NO_DISPLAY`] (the caller's cue to skip the rest of the test), a panic
+/// with `transcript` for anything else.
 fn until_ready_or_gone(
     what: &str,
     running: &mut Running,
     said: &mpsc::Receiver<String>,
+    transcript: &mut Vec<String>,
     mut ready: impl FnMut() -> bool,
-) -> Result<(), NoDisplay> {
+) -> bool {
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut lines = Vec::new();
     while Instant::now() < deadline {
-        while let Ok(line) = said.try_recv() {
-            lines.push(line);
-        }
+        drain(said, transcript);
         if ready() {
-            return Ok(());
+            return true;
         }
         if let Some(status) = running.0.try_wait().expect("waitable") {
-            while let Ok(line) = said.recv_timeout(Duration::from_millis(200)) {
-                lines.push(line);
+            std::thread::sleep(Duration::from_millis(200));
+            drain(said, transcript);
+            if no_display(transcript) {
+                return false;
             }
-            if lines
-                .iter()
-                .any(|line| line.contains("creating the event loop"))
-            {
-                return Err(NoDisplay(lines.join(" | ")));
-            }
-            panic!("the wall exited ({status}) before {what}: {lines:?}");
+            panic!("the wall exited ({status}) before {what}: {transcript:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("waited eight seconds for {what}: {lines:?}");
+    panic!("waited eight seconds for {what}: {transcript:?}");
 }
 
 /// **MV-24's acceptance**: a wall with an output on, `SIGTERM`, exit 0
@@ -263,23 +274,22 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
         }
     });
     let mut running = Running(child);
+    let mut transcript = Vec::new();
 
-    if let Err(NoDisplay(said)) = until_ready_or_gone(
+    if !until_ready_or_gone(
         "the wall's output to appear in the node's IS-04",
         &mut running,
         &said,
+        &mut transcript,
         || hosted.advertised_sender(SENDER_LABEL).is_some(),
-    ) {
-        eprintln!("SKIPPED: this machine cannot open a wall window ({said})");
-        return;
-    }
-    if let Err(NoDisplay(said)) = until_ready_or_gone(
+    ) || !until_ready_or_gone(
         "the wall's four tiles to appear in the node's IS-04",
         &mut running,
         &said,
+        &mut transcript,
         || hosted.tiles().len() == 4,
     ) {
-        eprintln!("SKIPPED: this machine cannot open a wall window ({said})");
+        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
         return;
     }
 
@@ -288,17 +298,30 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
     unsafe { libc::kill(running.0.id() as libc::pid_t, libc::SIGTERM) };
 
     let status = loop {
+        drain(&said, &mut transcript);
         if let Some(status) = running.0.try_wait().expect("waitable") {
             break status;
         }
         assert!(
             asked.elapsed() < Duration::from_secs(5),
-            "the wall did not exit within 5 s of SIGTERM"
+            "the wall did not exit within 5 s of SIGTERM: {transcript:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
     let took = asked.elapsed();
-    assert!(status.success(), "the wall exited with {status}, not 0");
+    std::thread::sleep(Duration::from_millis(200));
+    drain(&said, &mut transcript);
+    if no_display(&transcript) {
+        // The event loop failed on its own, in the same window as the
+        // signal — this machine was never going to prove the window half
+        // of this test either way (see `NO_DISPLAY`'s doc comment).
+        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
+        return;
+    }
+    assert!(
+        status.success(),
+        "the wall exited with {status}, not 0: {transcript:?}"
+    );
     assert!(
         took <= Duration::from_secs(2),
         "the wall took {took:?} to exit after SIGTERM, past the 2 s the acceptance asks for"
