@@ -407,8 +407,8 @@ fn open_raw(
     description: &StreamDescription,
     interface: InterfaceSelector,
 ) -> Result<LlReceiver, (i32, String)> {
-    let config = lunalux_stream::ReceiverConfig::from_stream_description(description)
-        .map_err(|e| match e {
+    let config = lunalux_stream::ReceiverConfig::from_stream_description(description).map_err(
+        |e| match e {
             // The engine's refusal names the encoding and why reading it
             // as pixels would be wrong; this adds the door to use instead.
             ConfigError::NeedsCodec { .. } => (
@@ -419,8 +419,13 @@ fn open_raw(
                 ),
             ),
             _ => (LL_ERR_CONFIG, e.to_string()),
-        })?
-        .with_interface(interface);
+        },
+    )?;
+    // ADR 0035 decision 5's receiver half: refuse before a socket opens.
+    config
+        .declined_for_cap(media_interface_cap(&interface))
+        .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+    let config = config.with_interface(interface);
 
     let info = LlStreamInfo {
         width: config.width,
@@ -1076,16 +1081,7 @@ pub extern "C" fn lunalux_interface_list() -> *mut c_char {
 /// `lunalux_last_error()`).
 #[no_mangle]
 pub extern "C" fn lunalux_media_interface() -> *mut c_char {
-    let chosen = guard::catch(|| {
-        let configured = lunalux_config::Config::open(None)
-            .ok()
-            .and_then(|loaded| loaded.config.interface(None));
-        configured.or_else(|| {
-            lunalux_net::list_interfaces()
-                .ok()
-                .and_then(|interfaces| lunalux_config::discover_interface(&interfaces))
-        })
-    });
+    let chosen = guard::catch(resolve_media_interface);
     match chosen {
         Ok(Some(name)) => {
             clear_error();
@@ -1104,6 +1100,40 @@ pub extern "C" fn lunalux_media_interface() -> *mut c_char {
             std::ptr::null_mut()
         }
     }
+}
+
+/// [`lunalux_media_interface`]'s resolution, shared with
+/// [`media_interface_cap`] so a receiver's own cap is read from the same
+/// interface its defaults would join on.
+fn resolve_media_interface() -> Option<String> {
+    let configured = lunalux_config::Config::open(None)
+        .ok()
+        .and_then(|loaded| loaded.config.interface(None));
+    configured.or_else(|| {
+        lunalux_net::list_interfaces()
+            .ok()
+            .and_then(|interfaces| lunalux_config::discover_interface(&interfaces))
+    })
+}
+
+/// This machine's own receiver cap (ADR 0035 decision 4), for `interface`
+/// as `lunalux_receiver_open_sdp` and `_with_codecs` were asked to join
+/// on. A named interface is read directly; an address is matched to the
+/// interface that carries it; naming nothing falls back to
+/// [`resolve_media_interface`] — the same interface a fresh source's
+/// defaults would use. `None` is the standard default (1460), taken when
+/// the interface cannot be found or its MTU cannot be read.
+fn media_interface_cap(interface: &InterfaceSelector) -> Option<u32> {
+    let interfaces = lunalux_net::list_interfaces().ok()?;
+    let found = match interface {
+        InterfaceSelector::Name(name) => interfaces.into_iter().find(|i| &i.name == name),
+        InterfaceSelector::Address(addr) => interfaces.into_iter().find(|i| i.ipv4.contains(addr)),
+        InterfaceSelector::Default | InterfaceSelector::Index(_) => {
+            let name = resolve_media_interface()?;
+            interfaces.into_iter().find(|i| i.name == name)
+        }
+    }?;
+    lunalux_net::max_udp_cap(found.mtu)
 }
 
 /// Whether `name` is the interface this machine's default route leaves by.

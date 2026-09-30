@@ -98,6 +98,18 @@ pub enum ConfigError {
     ExclusiveSourceFilter,
     #[error("SDP media section {index} declares port 0 (an inactive stream)")]
     InactivePort { index: usize },
+    /// ADR 0035 decision 5's receiver half: a stream declaring a bigger
+    /// datagram than this machine advertises over NMOS
+    /// (`urn:x-lunalux:cap:transport:max_udp`). Named down to both numbers,
+    /// the way the standard's own wording suggests: a large-packet route
+    /// with nothing arriving is diagnosed from the switch, not the engine
+    /// (ADR 0035 decision 7), but a mismatch caught here never gets that
+    /// far — nothing is joined.
+    #[error(
+        "SDP declares `MAXUDP={declared}`; this machine's receiver takes at most {cap} octets — \
+         check that the switch passes jumbo frames, or send at standard size"
+    )]
+    MaxUdpAboveCap { declared: u32, cap: u32 },
 
     // --- audio, 2110-30 (M5-01a) --------------------------------------
     // The same statement as the video variants above, about the handful

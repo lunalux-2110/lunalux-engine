@@ -106,6 +106,7 @@ impl Hosted {
                 description: "A LunaLux Viewer window on this machine.".into(),
                 interface_bindings: Vec::new(),
                 media_types: vec!["video/raw".into()],
+                max_udp: None,
             })
             .expect("a window's receiver registers");
     }

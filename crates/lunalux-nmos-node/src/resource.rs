@@ -63,6 +63,11 @@ pub const TRANSPORT: &str = "urn:x-nmos:transport:rtp.mcast";
 /// keeps the pair honest.
 pub const TRANSPORT_BASE: &str = "urn:x-nmos:transport:rtp";
 
+/// A receiver's `caps.constraint_sets` key for the largest UDP datagram it
+/// takes (ADR 0035 decision 4) — a LunaLux extension, no such capability
+/// being standard NMOS at the time this was written.
+pub const MAX_UDP_CONSTRAINT: &str = "urn:x-lunalux:cap:transport:max_udp";
+
 /// The IS-04 API version this crate implements.
 ///
 /// One entry, and it is the truth: v1.3 is what the code below builds, so
@@ -1014,6 +1019,18 @@ pub struct ReceiverRegistration {
     /// source's sound is its own destination, as a converter's
     /// `SDI 1/Audio` is.
     pub media_types: Vec<String>,
+    /// The largest UDP datagram this receiver takes, advertised as IS-04
+    /// `caps.constraint_sets`' `urn:x-lunalux:cap:transport:max_udp`
+    /// (ADR 0035 decision 4) — `Some(8960)` on a machine whose media
+    /// interface has the MTU for it, `None` to advertise nothing at all.
+    ///
+    /// **Nothing advertised means the standard default (1460)**, the same
+    /// omission rule `MAXUDP` itself follows (ADR 0035 decision 3): a
+    /// receiver that has not measured its own interface says nothing
+    /// rather than guessing a number a jumbo-incapable link could not
+    /// carry. The host computes this from the machine's MTU, not this
+    /// crate — see `interfaces/machine-node-service.md`.
+    pub max_udp: Option<u32>,
 }
 
 impl ReceiverRegistration {
@@ -1075,6 +1092,8 @@ pub struct ReceiverResource {
     pub active: bool,
     /// What it can be given; see [`ReceiverRegistration::media_types`].
     pub media_types: Vec<String>,
+    /// What it takes; see [`ReceiverRegistration::max_udp`].
+    pub max_udp: Option<u32>,
 }
 
 impl ReceiverResource {
@@ -1099,10 +1118,19 @@ impl ReceiverResource {
         // only where the host said it will decode one. Claiming anything
         // else would be a capability a controller could route to and get
         // nothing from.
-        object.insert(
-            "caps".into(),
-            json!({ "media_types": advertised(&self.media_types) }),
-        );
+        let mut caps = Map::new();
+        caps.insert("media_types".into(), json!(advertised(&self.media_types)));
+        // ADR 0035 decision 4: the largest datagram this receiver takes.
+        // Absent entirely when `max_udp` is `None` — the same "a device
+        // that says nothing takes 1460" rule `MAXUDP` itself follows —
+        // rather than a `constraint_sets` entry naming 1460 explicitly.
+        if let Some(max_udp) = self.max_udp {
+            caps.insert(
+                "constraint_sets".into(),
+                json!([{ MAX_UDP_CONSTRAINT: { "maximum": max_udp } }]),
+            );
+        }
+        object.insert("caps".into(), Value::Object(caps));
         object.insert(
             "interface_bindings".into(),
             Value::Array(

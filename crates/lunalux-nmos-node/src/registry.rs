@@ -495,6 +495,7 @@ impl NodeRegistry {
                     || current.core.description != registration.description
                     || current.interface_bindings != registration.interface_bindings
                     || current.media_types != registration.advertised_media_types()
+                    || current.max_udp != registration.max_udp
             }
         };
         let version = match (existing, changed) {
@@ -532,6 +533,7 @@ impl NodeRegistry {
                 subscription_sender_id: subscription,
                 active: is_active,
                 media_types: registration.advertised_media_types(),
+                max_udp: registration.max_udp,
             },
             staged,
             active,
@@ -978,6 +980,40 @@ mod tests {
         );
     }
 
+    /// ADR 0035 decision 4: a receiver's `caps.constraint_sets` names the
+    /// largest datagram it takes only when it takes more than the
+    /// standard — nothing declared means nothing advertised, the same
+    /// omission rule `MAXUDP` itself follows — and a change to it is a
+    /// change a controller must hear about, exactly like `media_types`.
+    #[test]
+    fn a_receiver_advertises_the_largest_datagram_it_takes() {
+        let mut registry = registry();
+        registry.register_receiver(&viewer("viewer:Left")).unwrap();
+        let caps =
+            |registry: &NodeRegistry| registry.receivers[0].receiver.to_json()["caps"].clone();
+        assert_eq!(
+            caps(&registry).get("constraint_sets"),
+            None,
+            "nothing declared is nothing advertised"
+        );
+
+        let before = registry.counters().receiver;
+        let jumbo_capable = ReceiverRegistration {
+            max_udp: Some(8960),
+            ..viewer("viewer:Left")
+        };
+        registry.register_receiver(&jumbo_capable).unwrap();
+        assert_eq!(
+            caps(&registry)["constraint_sets"],
+            json!([{ "urn:x-lunalux:cap:transport:max_udp": { "maximum": 8960 } }])
+        );
+        assert_ne!(
+            registry.counters().receiver,
+            before,
+            "a new cap is a change a controller must hear about"
+        );
+    }
+
     #[test]
     fn every_resource_on_the_node_has_a_different_id() {
         let mut registry = registry();
@@ -1004,6 +1040,7 @@ mod tests {
             interface_bindings: vec!["en7".into()],
 
             media_types: Vec::new(),
+            max_udp: None,
         }
     }
 

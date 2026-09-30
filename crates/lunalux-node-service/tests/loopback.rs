@@ -376,6 +376,37 @@ fn a_receiver_that_can_decode_pyrowave_advertises_it() {
     );
 }
 
+/// ADR 0035 decision 4: every receiver an app registers through the
+/// service gets this machine's own cap — computed once, told to the
+/// service by its host — without the app saying anything about it, beside
+/// `media_types`. Nothing set is nothing advertised.
+#[test]
+fn every_receiver_advertises_the_hosts_max_udp_cap() {
+    let hosted = Hosted::start();
+    let client = obs(hosted.port);
+    client.register_receiver("plain", "Camera 4", "", None);
+    until("the source to reach the node", || {
+        hosted.advertised_receiver("Camera 4").is_some()
+    });
+    let before = hosted.advertised_receiver("Camera 4").expect("registered");
+    assert_eq!(
+        before["caps"].get("constraint_sets"),
+        None,
+        "nothing told the service yet is nothing advertised"
+    );
+
+    hosted.service.set_max_udp_provider(|| Some(8960));
+    client.register_receiver("second", "Camera 5", "", None);
+    until("the second source to reach the node", || {
+        hosted.advertised_receiver("Camera 5").is_some()
+    });
+    let second = hosted.advertised_receiver("Camera 5").expect("registered");
+    assert_eq!(
+        second["caps"]["constraint_sets"],
+        serde_json::json!([{ "urn:x-lunalux:cap:transport:max_udp": { "maximum": 8960 } }])
+    );
+}
+
 /// The owner's requirement, end to end: *"the name of the source in OBS
 /// should enumerate in NMOS even if the user changes the source name after
 /// creation."*

@@ -469,6 +469,41 @@ fn an_unknown_interface_fails_by_name() {
     unsafe { lunalux_engine_free(engine) };
 }
 
+/// ADR 0035 decision 5's receiver half, at the C ABI: a jumbo stream is
+/// refused before a socket is even attempted, on a named interface this
+/// machine cannot know the MTU of — judged by the standard default, 1460,
+/// exactly as a machine that has said nothing itself is.
+#[test]
+fn a_jumbo_stream_is_refused_without_a_jumbo_capable_interface() {
+    let engine = lunalux_engine_new();
+    let jumbo = CString::new(concat!(
+        "v=0\r\n",
+        "o=- 1 1 IN IP4 127.0.0.1\r\n",
+        "s=jumbo\r\n",
+        "t=0 0\r\n",
+        "m=video 6004 RTP/AVP 96\r\n",
+        "c=IN IP4 127.0.0.1\r\n",
+        "a=rtpmap:96 raw/90000\r\n",
+        "a=fmtp:96 sampling=YCbCr-4:2:2; depth=10; width=1920; height=1080; ",
+        "exactframerate=60; MAXUDP=8020\r\n",
+    ))
+    .unwrap();
+    let iface = CString::new("definitely-not-a-real-lunalux-test-interface").unwrap();
+
+    let (code, receiver) = open(engine, &jumbo, Some(&iface));
+    assert_eq!(
+        code, LL_ERR_CONFIG,
+        "a jumbo stream this machine cannot take is a configuration refusal, not an open one"
+    );
+    assert!(receiver.is_null());
+    let message = last_error();
+    assert!(message.contains("MAXUDP"), "{message}");
+    assert!(message.contains("8020"), "{message}");
+
+    // SAFETY: freed exactly once.
+    unsafe { lunalux_engine_free(engine) };
+}
+
 /// The picker's list: every interface on the machine, each with enough
 /// beside its name for a person to tell which network it is (N-02).
 #[test]

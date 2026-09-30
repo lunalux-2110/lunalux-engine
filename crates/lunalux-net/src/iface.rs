@@ -263,6 +263,31 @@ pub fn find_interface(name: &str) -> Result<Option<Interface>, NetError> {
     Ok(list_interfaces()?.into_iter().find(|i| i.name == name))
 }
 
+/// ST 2110-10 §6.4's Extended UDP Size Limit: the largest datagram a
+/// LunaLux receiver may advertise it takes (ADR 0035 decision 4) — a
+/// 9000-byte jumbo frame's payload less 40 bytes of IPv6 headroom.
+pub const EXTENDED_UDP_SIZE_LIMIT: u32 = 8960;
+
+/// The link MTU a media interface needs before this machine advertises
+/// [`EXTENDED_UDP_SIZE_LIMIT`] instead of saying nothing (ADR 0035
+/// decision 4): the standard jumbo-frame size.
+pub const JUMBO_MTU: u32 = 9000;
+
+/// What this machine's own receiver cap is (ADR 0035 decision 4), for an
+/// interface whose link MTU is `mtu` — `None` if it could not be read, or
+/// belongs to no interface at all.
+///
+/// `None` here is the standard default: ST 2110-10 §6.3's 1460 octets,
+/// taken by advertising nothing at all, exactly as an SDP that says
+/// nothing about `MAXUDP` means the same thing to a receiver reading it.
+/// `Some(`[`EXTENDED_UDP_SIZE_LIMIT`]`)` is what a jumbo-capable interface
+/// advertises instead. Never negotiated automatically (ADR 0035 "Not
+/// decided here") — this is only ever the largest a machine *could* take.
+pub fn max_udp_cap(mtu: Option<u32>) -> Option<u32> {
+    mtu.filter(|&mtu| mtu >= JUMBO_MTU)
+        .map(|_| EXTENDED_UDP_SIZE_LIMIT)
+}
+
 /// The names worth suggesting when someone asks for an interface that is
 /// not here: the ones that could actually carry a 2110 flow.
 ///
@@ -946,6 +971,26 @@ eno1\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
         assert!(
             matches!(err, NetError::InterfaceAddressNotFound { .. }),
             "{err:?}"
+        );
+    }
+
+    /// ADR 0035 decision 4: a machine advertises the Extended UDP Size
+    /// Limit only when its media interface actually has room for a jumbo
+    /// frame, and says nothing — never a smaller number — otherwise.
+    #[test]
+    fn max_udp_cap_needs_a_full_jumbo_mtu() {
+        assert_eq!(max_udp_cap(None), None, "an unreadable MTU takes 1460");
+        assert_eq!(max_udp_cap(Some(1500)), None, "the standard MTU takes 1460");
+        assert_eq!(
+            max_udp_cap(Some(JUMBO_MTU - 1)),
+            None,
+            "just short of jumbo is still 1460"
+        );
+        assert_eq!(max_udp_cap(Some(JUMBO_MTU)), Some(EXTENDED_UDP_SIZE_LIMIT));
+        assert_eq!(
+            max_udp_cap(Some(JUMBO_MTU + 198)),
+            Some(EXTENDED_UDP_SIZE_LIMIT),
+            "a bigger jumbo MTU still advertises the one size ADR 0035 offers"
         );
     }
 }

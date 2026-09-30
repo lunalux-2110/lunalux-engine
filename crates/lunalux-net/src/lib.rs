@@ -124,8 +124,8 @@ pub use describe::LinkState;
 pub use duty::RxLoopSnapshot;
 #[cfg(unix)]
 pub use iface::{
-    default_route_interfaces, find_interface, list_interfaces, Interface, InterfaceFlags,
-    InterfaceSelector,
+    default_route_interfaces, find_interface, list_interfaces, max_udp_cap, Interface,
+    InterfaceFlags, InterfaceSelector, EXTENDED_UDP_SIZE_LIMIT, JUMBO_MTU,
 };
 #[cfg(unix)]
 pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};

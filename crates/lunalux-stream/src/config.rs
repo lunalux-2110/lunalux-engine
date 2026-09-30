@@ -44,6 +44,26 @@ pub const MAX_DECLARED_PACKET_BUFFER_BYTES: usize = 9216;
 /// the sizing packet-model.md rule 1 asks for.
 pub const DEFAULT_PACKET_POOL_BUFFERS: usize = 8192;
 
+/// The floor under the *scaled* receive pool ([`scaled_packet_pool_buffers`]),
+/// so a very large `MAXUDP` cannot scale it down to nothing — mirrors
+/// `lunalux-pattern`'s `MIN_TX_PACKETS` on the sender side (TR-05).
+pub(crate) const MIN_PACKET_POOL_BUFFERS: usize = 256;
+
+/// ST 2110-10 §6.3's Standard UDP Size Limit: the largest datagram every
+/// receiver must take, UDP header included. A description that says
+/// nothing about `MAXUDP` is exactly this (§8.6), and it is also the
+/// default a machine that has said nothing itself advertises (ADR 0035
+/// decision 4).
+pub(crate) const STANDARD_UDP_SIZE_LIMIT: u32 = 1460;
+
+/// The UDP header's own octets — not the RTP header's, and not the
+/// payload's. ADR 0035 decision 3: `MAXUDP` means the *datagram's* size,
+/// so this is added on top of the RTP header and the payload budget, and
+/// it is also the safety margin [`declared_packet_buffer_bytes`] adds for
+/// an older LunaLux sender that left it out (TR-07 measured our own SDP 8
+/// short of what the standard means).
+pub(crate) const UDP_HEADER_LEN: usize = 8;
+
 /// Default RX → session queue depth.
 pub const DEFAULT_PACKET_QUEUE_CAPACITY: usize = 4096;
 
@@ -91,6 +111,15 @@ pub struct ReceiverConfig {
     pub packet_buffer_bytes: usize,
     /// RX → session queue depth (live path only).
     pub packet_queue_capacity: usize,
+    /// The sender's own `MAXUDP`, exactly as declared — before
+    /// [`declared_packet_buffer_bytes`]'s `+8` margin and ceiling are
+    /// applied to [`ReceiverConfig::packet_buffer_bytes`]. `None` when the
+    /// description said nothing, which ST 2110-10 §8.6 makes the standard
+    /// 1460. Kept so [`ReceiverConfig::declined_for_cap`] can compare what
+    /// the sender actually claimed against this machine's own advertised
+    /// limit, without re-parsing the SDP (ADR 0035 decision 5's receiver
+    /// half).
+    pub declared_max_udp: Option<u32>,
 }
 
 impl ReceiverConfig {
@@ -200,6 +229,7 @@ impl ReceiverConfig {
             }
         }
 
+        let packet_buffer_bytes = declared_packet_buffer_bytes(fmtp);
         Ok(Self {
             name: format!("{}:{}", address, media.port),
             bind: SocketAddrV4::new(address, media.port),
@@ -212,9 +242,10 @@ impl ReceiverConfig {
             frame_rate: fmtp.exactframerate,
             frame_pool_frames: DEFAULT_FRAME_POOL_FRAMES,
             frame_queue_capacity: DEFAULT_FRAME_QUEUE_CAPACITY,
-            packet_pool_buffers: DEFAULT_PACKET_POOL_BUFFERS,
-            packet_buffer_bytes: declared_packet_buffer_bytes(fmtp),
+            packet_pool_buffers: scaled_packet_pool_buffers(packet_buffer_bytes),
+            packet_buffer_bytes,
             packet_queue_capacity: DEFAULT_PACKET_QUEUE_CAPACITY,
+            declared_max_udp: fmtp.max_udp,
         })
     }
 
@@ -265,15 +296,43 @@ impl ReceiverConfig {
         self.payload_type = payload_type;
         self
     }
+
+    /// Refuse this description if its sender declares a bigger datagram
+    /// than `cap` — this machine's own advertised limit over NMOS
+    /// (`urn:x-lunalux:cap:transport:max_udp`), `None` meaning the
+    /// standard default (ADR 0035 decision 5's receiver half).
+    ///
+    /// A sender that declared nothing is the standard's own 1460 (§8.6),
+    /// so it is never refused by a machine that has said nothing either —
+    /// the same "a device that says nothing takes 1460" rule applied to
+    /// both ends of the comparison. Call this before opening a socket or
+    /// joining a group; on `Err`, nothing should be.
+    pub fn declined_for_cap(&self, cap: Option<u32>) -> Result<(), ConfigError> {
+        let declared = self.declared_max_udp.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
+        let cap = cap.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
+        if declared > cap {
+            return Err(ConfigError::MaxUdpAboveCap { declared, cap });
+        }
+        Ok(())
+    }
 }
 
 /// How large this stream's datagrams say they are, as a receive buffer
 /// size.
 ///
-/// `MAXUDP` is the sender's own statement of its largest UDP payload, RTP
-/// header included, and it is the only thing in a description that says
-/// how the pixels were cut up. Honouring it is what lets a jumbo stream be
-/// received from its SDP alone rather than from an SDP plus a phone call.
+/// `MAXUDP` is the sender's own statement of its largest UDP *datagram*
+/// (ADR 0035 decision 3: the UDP header is part of what it means), and it
+/// is the only thing in a description that says how the pixels were cut
+/// up. Honouring it is what lets a jumbo stream be received from its SDP
+/// alone rather than from an SDP plus a phone call.
+///
+/// **`+ 8`, always** (TR-08): an older LunaLux sender's `MAXUDP` left the
+/// UDP header out and is 8 short of its real datagram size (TR-07 measured
+/// exactly this — `MAXUDP=8012` for an 8020-byte datagram). A receiver
+/// cannot tell an old sender's declaration from a new one's, so it sizes
+/// for the larger reading unconditionally; the 8 bytes this costs a
+/// correctly-declaring sender are nothing against the buffer they already
+/// share.
 ///
 /// It only ever raises: a sender that declares small datagrams has said
 /// nothing about what *else* might arrive on that group, and shrinking the
@@ -285,10 +344,23 @@ impl ReceiverConfig {
 /// rather than the engine pre-allocating for a stream that cannot exist.
 fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
     let declared = fmtp.max_udp.unwrap_or(0) as usize;
-    declared.clamp(
+    declared.saturating_add(UDP_HEADER_LEN).clamp(
         DEFAULT_PACKET_BUFFER_BYTES,
         MAX_DECLARED_PACKET_BUFFER_BYTES,
     )
+}
+
+/// Size the receive pool so it holds about the same *bytes* whatever the
+/// datagram size, the way TR-05 scaled the sender's TX pool from its
+/// payload budget — [`DEFAULT_PACKET_POOL_BUFFERS`] at
+/// [`DEFAULT_PACKET_BUFFER_BYTES`], fewer and bigger buffers for a jumbo
+/// stream (TR-08). Without this, a jumbo wall held **1.5 GB** of receive
+/// buffers against a standard one's 468 MB (TR-07) — the buffer grew with
+/// `MAXUDP` but the count never came back down. [`MIN_PACKET_POOL_BUFFERS`]
+/// is the floor a very large declaration cannot scale below.
+fn scaled_packet_pool_buffers(buffer_bytes: usize) -> usize {
+    (DEFAULT_PACKET_POOL_BUFFERS * DEFAULT_PACKET_BUFFER_BYTES / buffer_bytes.max(1))
+        .max(MIN_PACKET_POOL_BUFFERS)
 }
 
 /// Map a declared ST 2110-20 format onto the engine's format.
@@ -399,11 +471,19 @@ a=mediaclk:direct=0\r
     /// that is the whole reason `MAXUDP` is written into it. A receiver
     /// that kept the 1500-byte default would hand every packet to
     /// reassembly with its tail missing.
+    ///
+    /// `8012` here is deliberately an *older* LunaLux sender's declaration
+    /// (TR-07: it left out the UDP header, so an 8020-byte datagram was
+    /// declared as 8012). The `+ 8` this receiver always adds is what
+    /// keeps such a stream whole (TR-08) — see
+    /// [`a_small_declared_datagram_size_does_not_shrink_the_receive_buffer`]
+    /// for the `+ 8` applying uniformly, not just to jumbo sizes.
     #[test]
     fn a_declared_jumbo_datagram_size_sizes_the_receive_buffer() {
         let config =
             config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=8012;")).expect("receivable");
-        assert_eq!(config.packet_buffer_bytes, 8012);
+        assert_eq!(config.packet_buffer_bytes, 8012 + 8);
+        assert_eq!(config.declared_max_udp, Some(8012));
     }
 
     /// Only ever upward. A sender declaring small datagrams has said
@@ -420,6 +500,7 @@ a=mediaclk:direct=0\r
             oracle_config().packet_buffer_bytes,
             DEFAULT_PACKET_BUFFER_BYTES
         );
+        assert_eq!(oracle_config().declared_max_udp, None);
     }
 
     /// A description is not a wire. A claim no Ethernet frame could carry
@@ -429,6 +510,79 @@ a=mediaclk:direct=0\r
         let config =
             config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=65535;")).expect("receivable");
         assert_eq!(config.packet_buffer_bytes, MAX_DECLARED_PACKET_BUFFER_BYTES);
+    }
+
+    /// TR-07's finding, fixed: a jumbo wall held 1.5 GB against a standard
+    /// one's 468 MB because the pool never scaled down. The pool now holds
+    /// about the same bytes at any declared size — checked against the
+    /// worked example TR-07's own follow-up proposed (1.5 GB → ~250 MB).
+    #[test]
+    fn the_receive_pool_scales_down_for_a_jumbo_datagram_size() {
+        let standard = oracle_config();
+        assert_eq!(standard.packet_pool_buffers, DEFAULT_PACKET_POOL_BUFFERS);
+        let standard_bytes = standard.packet_pool_buffers * standard.packet_buffer_bytes;
+
+        let jumbo =
+            config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=8020;")).expect("receivable");
+        assert_eq!(jumbo.packet_buffer_bytes, 8020 + 8);
+        let jumbo_bytes = jumbo.packet_pool_buffers * jumbo.packet_buffer_bytes;
+
+        // Within a few buffers' worth of the same total, not scaled by
+        // count alone (which would leave the *bytes* six times bigger).
+        let ratio = jumbo_bytes as f64 / standard_bytes as f64;
+        assert!(
+            (0.9..=1.3).contains(&ratio),
+            "pool bytes should track each other: standard {standard_bytes}, jumbo {jumbo_bytes}"
+        );
+        assert!(
+            jumbo.packet_pool_buffers < standard.packet_pool_buffers,
+            "a bigger buffer must mean fewer of them: {} vs {}",
+            jumbo.packet_pool_buffers,
+            standard.packet_pool_buffers
+        );
+    }
+
+    /// The floor holds even for a buffer size so large the ratio would
+    /// otherwise scale the pool down to a handful of buffers.
+    /// [`MAX_DECLARED_PACKET_BUFFER_BYTES`] keeps a *declaration* from
+    /// reaching this on its own (65535 clamps to 9216 well above the
+    /// floor), so the scaling function is exercised directly, the way a
+    /// future, larger ceiling might reach it through `from_media` too.
+    #[test]
+    fn the_receive_pool_never_scales_below_its_floor() {
+        assert_eq!(
+            scaled_packet_pool_buffers(1_000_000),
+            MIN_PACKET_POOL_BUFFERS
+        );
+    }
+
+    /// ADR 0035 decision 5's receiver half: a stream that asks for more
+    /// than this machine advertises is refused, by name, with both
+    /// numbers — and a machine that has said nothing itself (`None`) is
+    /// exactly as strict as one that explicitly said 1460.
+    #[test]
+    fn declined_for_cap_refuses_what_this_machine_does_not_take() {
+        let standard = oracle_config();
+        assert_eq!(standard.declined_for_cap(None), Ok(()));
+        assert_eq!(standard.declined_for_cap(Some(8960)), Ok(()));
+
+        let jumbo =
+            config_from_fmtp_line(&format!("{ORACLE_FMTP} MAXUDP=8020;")).expect("receivable");
+        assert_eq!(jumbo.declined_for_cap(Some(8960)), Ok(()));
+        assert_eq!(
+            jumbo.declined_for_cap(None),
+            Err(ConfigError::MaxUdpAboveCap {
+                declared: 8020,
+                cap: 1460
+            })
+        );
+        assert_eq!(
+            jumbo.declined_for_cap(Some(1460)),
+            Err(ConfigError::MaxUdpAboveCap {
+                declared: 8020,
+                cap: 1460
+            })
+        );
     }
 
     #[test]

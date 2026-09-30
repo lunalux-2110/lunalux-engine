@@ -717,6 +717,7 @@ mod tests {
                     description: "A window on this machine".into(),
                     interface_bindings: vec!["en7".into()],
                     media_types: Vec::new(),
+                    max_udp: None,
                 })
                 .unwrap();
         }
@@ -809,6 +810,7 @@ mod tests {
                 description: "Cam 1/Audio".into(),
                 interface_bindings: vec!["en7".into()],
                 media_types: vec!["audio/L24".into(), "audio/L16".into()],
+                max_udp: None,
             })
             .unwrap();
         let entry = registry.receivers.last().unwrap();

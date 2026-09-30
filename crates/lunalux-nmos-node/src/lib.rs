@@ -95,6 +95,7 @@
 //!     description: "A window on this machine".to_string(),
 //!     interface_bindings: vec!["en7".to_string()],
 //!     media_types: Vec::new(),
+//!     max_udp: None,
 //! })?;
 //!
 //! // Every HTTP request the host receives comes here. An IS-05 activation
@@ -523,6 +524,7 @@ mod tests {
             description: String::new(),
             interface_bindings: Vec::new(),
             media_types: Vec::new(),
+            max_udp: None,
         })
         .unwrap();
         let receivers: Value =

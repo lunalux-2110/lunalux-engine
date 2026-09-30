@@ -413,11 +413,12 @@ fn a_jumbo_payload_budget_round_trips_through_our_own_receiver() {
 
     // The description has to carry the datagram size, or a receiver that
     // was handed only this file sizes its buffers for 1500 and truncates
-    // every packet.
+    // every packet. The UDP header is part of what `MAXUDP` means (ADR
+    // 0035 decision 3), on top of the RTP header and the payload budget.
     assert!(
         run.sdp.contains(&format!(
             "MAXUDP={}",
-            BUDGET + st2110_core::rtp::FIXED_HEADER_LEN
+            BUDGET + st2110_core::rtp::FIXED_HEADER_LEN + 8
         )),
         "the sender did not declare the size of what it sends:\n{}",
         run.sdp

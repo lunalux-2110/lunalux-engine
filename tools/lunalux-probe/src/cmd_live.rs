@@ -542,6 +542,7 @@ fn manual_config(addr: Ipv4Addr, port: u16, width: u32, height: u32) -> Receiver
         packet_pool_buffers: DEFAULT_PACKET_POOL_BUFFERS,
         packet_buffer_bytes: DEFAULT_PACKET_BUFFER_BYTES,
         packet_queue_capacity: DEFAULT_PACKET_QUEUE_CAPACITY,
+        declared_max_udp: None,
     }
 }
 

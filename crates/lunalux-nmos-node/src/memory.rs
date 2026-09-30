@@ -467,6 +467,7 @@ mod tests {
             interface_bindings: vec!["en7".into()],
 
             media_types: Vec::new(),
+            max_udp: None,
         }
     }
 

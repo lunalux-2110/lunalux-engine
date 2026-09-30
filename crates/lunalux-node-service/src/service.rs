@@ -118,6 +118,22 @@ impl std::fmt::Debug for SenderNames {
     }
 }
 
+/// A host's answer to "what does this machine's own receiver cap say?"
+/// (ADR 0035 decision 4) — asked fresh on every registration rather than
+/// cached, so a link's MTU changing is reflected the next time anything
+/// registers, with nothing here polling for it.
+type MaxUdpProvider = dyn Fn() -> Option<u32> + Send + Sync;
+
+/// [`Service::set_max_udp_provider`]'s lookup, boxed so the service can
+/// hold it.
+struct MaxUdpCap(Box<MaxUdpProvider>);
+
+impl std::fmt::Debug for MaxUdpCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MaxUdpCap(..)")
+    }
+}
+
 /// A change waiting to be collected by the client that owns the resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
@@ -225,6 +241,10 @@ pub struct Service {
     /// The host's routing view, asked what a patched-in sender is called
     /// (MV-18). Absent, a change crosses with no name, as it always did.
     sender_names: Mutex<Option<SenderNames>>,
+    /// The host's own receiver cap (ADR 0035 decision 4), asked fresh for
+    /// every `register_receiver`. Absent, a receiver advertises nothing —
+    /// the standard default — exactly as it did before this existed.
+    max_udp_cap: Mutex<Option<MaxUdpCap>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -245,6 +265,7 @@ impl Service {
             host_version: Mutex::new(None),
             reports: Mutex::new(HashMap::new()),
             sender_names: Mutex::new(None),
+            max_udp_cap: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -315,6 +336,28 @@ impl Service {
         if let Ok(mut slot) = self.sender_names.lock() {
             *slot = Some(SenderNames(Box::new(names)));
         }
+    }
+
+    /// This machine's own receiver cap (ADR 0035 decision 4), told once by
+    /// the host — the service knows nothing about its host's interfaces
+    /// (ADR 0022's reason [`Service::set_media_interface`] gives). Called
+    /// fresh on every `register_receiver`, not cached here, so a link's
+    /// MTU changing needs nothing from this crate to be reflected: every
+    /// LunaLux receiver on this machine (a tile, a Viewer window, an OBS
+    /// source) advertises the same answer, computed once, in one place.
+    pub fn set_max_udp_provider(&self, cap: impl Fn() -> Option<u32> + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.max_udp_cap.lock() {
+            *slot = Some(MaxUdpCap(Box::new(cap)));
+        }
+    }
+
+    /// What [`Service::set_max_udp_provider`]'s host says right now, or
+    /// `None` when nothing was ever told.
+    fn current_max_udp_cap(&self) -> Option<u32> {
+        self.max_udp_cap
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|cap| (cap.0)()))
     }
 
     /// `change` with its sender named, when the host can name it.
@@ -577,6 +620,10 @@ impl Service {
                 // OBS-10: what the app says it can decode. Absent is the
                 // node's own default, `video/raw` alone.
                 media_types: wire::texts(body, "media_types"),
+                // ADR 0035 decision 4: what this *machine* takes, not what
+                // the app says — every receiver an app registers gets the
+                // same answer, computed once by the host.
+                max_udp: service.current_max_udp_cap(),
             };
             match service.node.register_receiver(&registration) {
                 Ok(uuid) => {
