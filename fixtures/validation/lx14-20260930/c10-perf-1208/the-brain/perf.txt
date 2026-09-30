@@ -1,0 +1,194 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 50K of event 'cpu/cycles/P'
+# Event count (approx.): 36245640015
+#
+# Overhead  Command          Shared Object      Symbol                                                                                                                  
+# ........  ...............  .................  ........................................................................................................................
+#
+    15.01%  lunalux-sender-  libc.so.6          [.] __memmove_avx_unaligned_erms
+            |          
+             --14.91%--__memmove_avx_unaligned_erms
+
+    14.60%  lunalux-tx       [kernel.kallsyms]  [k] rep_movs_alternative
+            |          
+             --14.53%--rep_movs_alternative
+                       |          
+                        --14.46%--ip_generic_getfrag
+                                  __ip_append_data
+                                  ip_make_skb
+                                  udp_sendmsg
+                                  inet_sendmsg
+                                  ____sys_sendmsg
+                                  ___sys_sendmsg
+                                  __sys_sendmmsg
+                                  __x64_sys_sendmmsg
+                                  x64_sys_call
+                                  do_syscall_64
+                                  entry_SYSCALL_64_after_hwframe
+                                  __syscall_cancel_arch (inlined)
+                                  __sendmmsg
+                                  <lunalux_net::tx::BurstBatch>::flush
+
+    10.07%  lunalux-pattern  libc.so.6          [.] __memmove_avx_unaligned_erms
+            |          
+             --10.05%--__memmove_avx_unaligned_erms
+                       |          
+                        --9.98%--0x80ac03c83a80ac03
+
+     7.60%  lunalux-sender-  lunalux-pattern    [.] std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::sender::SenderSession>::spawn::{closure#1}, ()>
+            |          
+             --7.31%--std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::sender::SenderSession>::spawn::{closure#1}, ()>
+
+     5.59%  lunalux-pattern  lunalux-pattern    [.] <lunalux_pattern::overlay::Overlay>::draw
+            |          
+             --5.42%--<lunalux_pattern::overlay::Overlay>::draw
+
+     4.36%  lunalux-tx       [kernel.kallsyms]  [k] kernel_init_pages
+            |          
+             --4.33%--kernel_init_pages
+                       |          
+                        --4.31%--post_alloc_hook
+                                  get_page_from_freelist
+                                  __alloc_frozen_pages_noprof
+                                  alloc_pages_mpol
+                                  alloc_pages_noprof
+                                  skb_page_frag_refill
+                                  sk_page_frag_refill
+                                  __ip_append_data
+                                  ip_make_skb
+                                  udp_sendmsg
+                                  inet_sendmsg
+                                  ____sys_sendmsg
+                                  ___sys_sendmsg
+                                  __sys_sendmmsg
+                                  __x64_sys_sendmmsg
+                                  x64_sys_call
+                                  do_syscall_64
+                                  entry_SYSCALL_64_after_hwframe
+                                  __syscall_cancel_arch (inlined)
+                                  __sendmmsg
+                                  <lunalux_net::tx::BurstBatch>::flush
+
+     3.06%  lunalux-tx       lunalux-pattern    [.] std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+            |          
+             --3.03%--std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+
+     2.99%  lunalux-tx       lunalux-pattern    [.] core::ptr::drop_glue::<[lunalux_net::packet::TxPacket]>
+            |          
+             --2.99%--core::ptr::drop_glue::<[lunalux_net::packet::TxPacket]>
+
+     2.40%  lunalux-sender-  lunalux-pattern    [.] st2110_core::rtp::build_into
+            |          
+             --2.33%--st2110_core::rtp::build_into
+
+     1.93%  lunalux-pattern  lunalux-pattern    [.] st2110_core::font::glyph
+            |
+            ---st2110_core::font::glyph
+
+     1.84%  lunalux-sender-  lunalux-pattern    [.] <st2110_core::scanline::Packetizer>::next_into
+            |          
+             --1.81%--<st2110_core::scanline::Packetizer>::next_into
+
+     1.42%  lunalux-sender-  lunalux-pattern    [.] st2110_core::srd::build_into
+            |          
+             --1.40%--st2110_core::srd::build_into
+
+     1.42%  lunalux-sender-  lunalux-pattern    [.] <lunalux_stream::sender::Core>::queue
+            |
+            ---<lunalux_stream::sender::Core>::queue
+               |          
+                --0.79%--0xfffab802ff835537
+
+     1.29%  lunalux-tx       lunalux-pattern    [.] <lunalux_net::tx::BurstBatch>::flush
+            |          
+             --1.28%--<lunalux_net::tx::BurstBatch>::flush
+                       |          
+                        --1.08%--0x2
+                                  0x5bdd9e45b390
+
+     1.21%  lunalux-sender-  lunalux-pattern    [.] <lunalux_stream::sender::Core>::acquire_packet
+            |          
+             --1.21%--<lunalux_stream::sender::Core>::acquire_packet
+                       |          
+                        --1.11%--0
+
+     0.89%  lunalux-pattern  lunalux-pattern    [.] st2110_core::pgroup::pack
+            |
+            ---st2110_core::pgroup::pack
+
+     0.83%  lunalux-tx       libc.so.6          [.] clock_gettime@@GLIBC_2.17
+            |          
+             --0.56%--__clock_gettime (inlined)
+
+     0.68%  lunalux-tx       [vdso]             [.] 0x0000000000000a06
+            |
+            ---0x740c24ea1a09
+               __clock_gettime (inlined)
+               |          
+                --0.68%--std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+
+     0.46%  lunalux-tx       [kernel.kallsyms]  [k] __ip_append_data
+            |          
+             --0.45%--__ip_append_data
+                       |          
+                        --0.45%--ip_make_skb
+                                  udp_sendmsg
+                                  inet_sendmsg
+                                  ____sys_sendmsg
+                                  ___sys_sendmsg
+                                  __sys_sendmmsg
+                                  __x64_sys_sendmmsg
+                                  x64_sys_call
+                                  do_syscall_64
+                                  entry_SYSCALL_64_after_hwframe
+                                  __syscall_cancel_arch (inlined)
+                                  __sendmmsg
+                                  <lunalux_net::tx::BurstBatch>::flush
+
+     0.40%  lunalux-tx       [kernel.kallsyms]  [k] entry_SYSRETQ_unsafe_stack
+            |          
+             --0.38%--entry_SYSRETQ_unsafe_stack
+                       __syscall_cancel_arch (inlined)
+                       |          
+                        --0.33%--__sendmmsg
+                                  <lunalux_net::tx::BurstBatch>::flush
+
+     0.40%  lunalux-tx       [kernel.kallsyms]  [k] memset_orig
+            |          
+             --0.39%--memset_orig
+
+     0.35%  lunalux-tx       [vdso]             [.] 0x0000000000000a3b
+            |
+            ---0x740c24ea1a3f
+               __clock_gettime (inlined)
+               std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+
+     0.32%  lunalux-pattern  [kernel.kallsyms]  [k] entry_SYSRETQ_unsafe_stack
+            |          
+             --0.31%--entry_SYSRETQ_unsafe_stack
+                       |          
+                        --0.30%--__syscall_cancel_arch (inlined)
+                                  __clock_nanosleep (inlined)
+                                  std::thread::functions::sleep
+                                  lunalux_pattern::run_send
+
+     0.32%  lunalux-tx       [vdso]             [.] 0x0000000000000a7f
+            |
+            ---0x740c24ea1a81
+               |          
+                --0.32%--std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+
+     0.31%  lunalux-sender-  lunalux-pattern    [.] <lunalux_stream::sender::Core>::emit_audio_until
+     0.30%  lunalux-sender-  lunalux-pattern    [.] __udivti3
+            |
+            ---__udivti3
+
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

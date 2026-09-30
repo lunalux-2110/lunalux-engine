@@ -1,0 +1,15 @@
+gate_lock_wait_s 0
+run a1-installed-1208
+start 2026-09-29T19:58:07-04:00
+bin /home/engineer/.local/bin
+caps 
+rtprio_limit 0
+governor_before  16 schedutil
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 0.96 0.37 0.54
+engine_pid 2331788
+pattern_pid 2338215
+pattern_exit 0
+end 2026-09-29T19:58:53-04:00
+leftover 0

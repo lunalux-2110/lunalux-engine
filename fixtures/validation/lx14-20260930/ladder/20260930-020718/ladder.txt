@@ -1,0 +1,11 @@
+# as shipped, 02:07:29
+## before
+2911528 pid 2911528's current scheduling policy: SCHED_FIFO pid 2911528's current scheduling priority: 20 
+2911405 pid 2911405's current scheduling policy: SCHED_FIFO pid 2911405's current scheduling priority: 20 
+2911412 pid 2911412's current scheduling policy: SCHED_FIFO pid 2911412's current scheduling priority: 20 
+2911414 pid 2911414's current scheduling policy: SCHED_FIFO pid 2911414's current scheduling priority: 20 
+## after
+2911528 pid 2911528's current scheduling policy: SCHED_FIFO pid 2911528's current scheduling priority: 20 
+2911405 pid 2911405's current scheduling policy: SCHED_FIFO pid 2911405's current scheduling priority: 20 
+2911412 pid 2911412's current scheduling policy: SCHED_FIFO pid 2911412's current scheduling priority: 20 
+2911414 pid 2911414's current scheduling policy: SCHED_FIFO pid 2911414's current scheduling priority: 20 

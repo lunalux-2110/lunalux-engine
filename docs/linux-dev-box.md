@@ -155,6 +155,36 @@ Capping `obs` itself (`setcap cap_sys_nice=ep /usr/bin/obs`) also works,
 but puts OBS in secure-execution mode (above), which changes how it finds
 its own plugins and libraries.
 
+## Sending: segmented, and the multicast route
+
+A Linux sender hands the kernel each run of equal-sized packets as one
+segmented message (`UDP_SEGMENT`, MV-22); the NIC cuts it back into
+packets. `ethtool -k ens6 | grep udp-segmentation` says whether the card
+does that in hardware (the-brain's X540 does); without it the kernel does
+it, still far cheaper than one packet at a time. A run says which path it
+took: `sendmmsg-segmented`, or `sendmmsg` on a kernel that refused it.
+
+**An operator's option, not something LunaLux sets:** with no route for
+the multicast range, Linux sends every multicast packet by the default
+route and builds a fresh route for it each time. A route for the range on
+the media NIC lets the kernel keep one:
+
+```sh
+sudo ip route add 224.0.0.0/4 dev ens6       # until the next boot
+# for every boot, add it to the NIC's netplan / NetworkManager profile
+```
+
+It matters less since segmented sends (one route per ~54 packets, not per
+packet), and a box whose default route already points at the media
+network does not need it.
+
+**The CPU governor does not matter to a sender.** LX-14 measured
+`schedutil` (Ubuntu's default) against `performance` on the-brain: a
+1080p60 pattern missed no 1 ms marks under either, and a 4K50 one missed
+as many under both. Leave it. To try it anyway:
+`sudo cpupower frequency-set -g performance`, and `-g schedutil` to put
+it back.
+
 ## A dedicated core: locking the GPU clocks
 
 The NVIDIA driver lowers the GPU's clocks when it is lightly loaded, and

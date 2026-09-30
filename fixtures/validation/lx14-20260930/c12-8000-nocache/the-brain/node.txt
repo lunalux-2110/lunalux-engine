@@ -1,0 +1,15 @@
+gate_lock_wait_s 62
+run c12-8000-nocache
+start 2026-09-30T02:23:22-04:00
+bin /home/engineer/.local/bin
+caps cap_sys_nice=ep
+rtprio_limit 0
+governor_before  16 schedutil
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 9.70 10.37 6.42
+engine_pid 2735935
+pattern_pid 2960354
+pattern_exit 0
+end 2026-09-30T02:24:08-04:00
+leftover 0

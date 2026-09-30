@@ -1,0 +1,12 @@
+# +3 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2857585  FF     15  55   -   1 lunalux-pattern
+2857595  TS      -  19   0   8 lunalux-log
+2857596  FF     20  60   -   9 lunalux-tx
+2857597  FF     15  55   -   6 lunalux-sender-
+# +30 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2857585  FF     15  55   -   9 lunalux-pattern
+2857595  TS      -  19   0   7 lunalux-log
+2857596  FF     20  60   -   1 lunalux-tx
+2857597  FF     15  55   -  13 lunalux-sender-

@@ -19,13 +19,15 @@
 #   Both need sudo on the-brain that does not prompt; without it the run
 #   refuses to start rather than ask for a password.
 #   --perf-args "…"    extra `perf record` arguments (e.g. "-g --call-graph lbr")
+#   --perf-callers     record call graphs and add perf-children.txt (who
+#                      the time is spent under, not only where)
 #   --local-rx         a probe on the-brain too, listening to the stream
 #                      (what the multicast loop costs the sender)
 #   --no-remote-rx     no probe on lab-brat
 #   --pattern-args "…" appended to the pattern's command line
 #   --env "K=V …"      the pattern's environment
 #
-# What a run leaves, under the main checkout's
+# What a run leaves, under this checkout's
 # fixtures/validation/lx14-<day>/<RUN>/:
 #   the-brain/  tx.jsonl tx.out (the pattern's --json closing line),
 #               threads.txt (per-thread CPU ticks, once a second),
@@ -64,12 +66,17 @@ node_main() {
     # need sudo the-brain grants without asking (see the driver's check).
     as_root() { sudo -n "$@"; }
 
-    local gov_saved=""
+    # Global, not local: the EXIT trap runs after node_main has returned,
+    # and a local would be gone by then (it was — 2026-09-30, the governor
+    # stayed on `performance` after the run that set it).
+    gov_saved=""
     restore() {
         if [ -n "$gov_saved" ]; then
+            # Core by core, with cpupower: sudo-rs on the-brain allows it
+            # without a password and allows `tee` into /sys only with one.
             local c g
             while read -r c g; do
-                echo "$g" | as_root tee "/sys/devices/system/cpu/$c/cpufreq/scaling_governor" >/dev/null
+                as_root cpupower -c "${c#cpu}" frequency-set -g "$g" >/dev/null
             done <"$gov_saved"
             echo "governor restored: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | sort | uniq -c | tr -s ' ')" >>node.txt
             gov_saved=""
@@ -97,9 +104,7 @@ node_main() {
         for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
             echo "$(basename "$(dirname "$(dirname "$f")")") $(cat "$f")"
         done >"$gov_saved"
-        for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
-            echo "$LX14_GOVERNOR" | as_root tee "$f" >/dev/null
-        done
+        as_root cpupower -c all frequency-set -g "$LX14_GOVERNOR" >/dev/null
         echo "governor_run $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | sort | uniq -c | tr -s ' ')" >>node.txt
         sleep 2
     fi
@@ -155,11 +160,16 @@ node_main() {
             # shellcheck disable=SC2086
             as_root perf record -F 1999 ${LX14_PERF_ARGS:-} -p "$pid" -o "$dir/perf.data" -- sleep "$LX14_PERF" \
                 >perf-record.out 2>&1
-            as_root chown "$(id -u)" "$dir/perf.data"
-            perf report -i "$dir/perf.data" --stdio --no-children --sort comm,dso,sym \
+            # root's file stays root's (no chown without a password), so
+            # it is read as root too.
+            as_root perf report -i "$dir/perf.data" --stdio --no-children --sort comm,dso,sym \
                 --percent-limit 0.3 >perf.txt 2>perf-report.err
-            perf report -i "$dir/perf.data" --stdio --no-children --sort comm \
+            as_root perf report -i "$dir/perf.data" --stdio --no-children --sort comm \
                 >perf-threads.txt 2>/dev/null
+            if [ -n "${LX14_PERF_CALLERS:-}" ]; then
+                as_root perf report -i "$dir/perf.data" --stdio --children --sort sym \
+                    --percent-limit 2 -g none >perf-children.txt 2>/dev/null
+            fi
         ) &
         samplers="$samplers $!"
     fi
@@ -194,7 +204,7 @@ RUN=${1:?usage: lx14-sender-runs.sh RUN [options]}
 shift
 BIN='$HOME/.local/bin'
 SIZE=1920x1080 RATE=60 BUDGET=1208 SECS=45 DEST=239.20.31.1:5004
-GOVERNOR="" PERF="" PERF_ARGS="" LOCAL_RX="" REMOTE_RX=yes PATTERN_ARGS="" PENV=""
+GOVERNOR="" PERF="" PERF_ARGS="" PERF_CALLERS="" LOCAL_RX="" REMOTE_RX=yes PATTERN_ARGS="" PENV=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --bin) BIN=$2; shift 2 ;;
@@ -207,6 +217,7 @@ while [ $# -gt 0 ]; do
         --governor) GOVERNOR=$2; shift 2 ;;
         --perf) PERF=$2; shift 2 ;;
         --perf-args) PERF_ARGS=$2; shift 2 ;;
+        --perf-callers) PERF_CALLERS=yes; PERF_ARGS="$PERF_ARGS -g"; shift ;;
         --local-rx) LOCAL_RX=yes; shift ;;
         --no-remote-rx) REMOTE_RX=""; shift ;;
         --pattern-args) PATTERN_ARGS="$PATTERN_ARGS $2"; shift 2 ;;
@@ -218,8 +229,7 @@ done
 case "$DEST" in 239.20.31.*) ;; *) echo "lx14: LX-14's groups are 239.20.31.x" >&2; exit 2 ;; esac
 
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
-MAIN_CHECKOUT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
-OUT="$MAIN_CHECKOUT/fixtures/validation/lx14-$(date +%Y%m%d)/$RUN"
+OUT="$ROOT/fixtures/validation/lx14-$(date +%Y%m%d)/$RUN"
 [ -e "$OUT" ] && { echo "lx14: $OUT exists; name the run differently" >&2; exit 2; }
 mkdir -p "$OUT/the-brain" "$OUT/lab-brat"
 REMOTE="lunalux/scratch/lx14/$RUN"
@@ -255,7 +265,7 @@ fi
 # shellcheck disable=SC2029
 "${SSH[@]}" "$BRAIN" "LX14_RUN='$RUN' LX14_BIN=\"$BIN\" LX14_SIZE='$SIZE' LX14_RATE='$RATE' LX14_BUDGET='$BUDGET' \
     LX14_SECS='$SECS' LX14_DEST='$DEST' LX14_GOVERNOR='$GOVERNOR' LX14_PERF='$PERF' \
-    LX14_PERF_ARGS='$PERF_ARGS' LX14_LOCAL_RX='$LOCAL_RX' LX14_PATTERN_ARGS='$PATTERN_ARGS' LX14_ENV='$PENV' \
+    LX14_PERF_ARGS='$PERF_ARGS' LX14_PERF_CALLERS='$PERF_CALLERS' LX14_LOCAL_RX='$LOCAL_RX' LX14_PATTERN_ARGS='$PATTERN_ARGS' LX14_ENV='$PENV' \
     bash ~/lunalux/scratch/lx14/lx14-sender-runs.sh --node ~/$REMOTE" </dev/null >"$OUT/the-brain.ssh.log" 2>&1
 say "the-brain done $(date "+%F %T")"
 [ -n "$RXPID" ] && wait "$RXPID"

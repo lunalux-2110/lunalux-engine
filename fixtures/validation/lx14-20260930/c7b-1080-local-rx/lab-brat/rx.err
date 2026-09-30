@@ -1,0 +1,5 @@
+probe: logging this run to /Users/engineer/lx14-scratch/c7b-1080-local-rx/rx.jsonl
+probe live: joined "lx14-c7b-1080-local-rx" (session session-0)
+probe live: receive path: BPF tap (/dev/bpf*, Darwin link-layer capture)
+probe live: BPF receive path: /dev/bpf0 on en0 (Ethernet frames, 2560 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)
+probe live: session thread: 100 µs reserved per 500 µs period (constraint 200 µs)

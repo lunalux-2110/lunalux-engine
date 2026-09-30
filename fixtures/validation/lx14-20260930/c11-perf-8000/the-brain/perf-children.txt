@@ -1,0 +1,67 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 40K of event 'cpu/cycles/P'
+# Event count (approx.): 27965846309
+#
+# Children      Self  Symbol                                                                                                                  
+# ........  ........  ........................................................................................................................
+#
+    38.02%     0.00%  [.] __syscall_cancel_arch (inlined)
+    37.24%     0.07%  [.] entry_SYSCALL_64_after_hwframe
+    37.13%     0.13%  [.] do_syscall_64
+    36.78%     0.08%  [.] x64_sys_call
+    35.56%    35.25%  [.] __memmove_avx_unaligned_erms
+    32.48%     0.38%  [.] <lunalux_net::tx::BurstBatch>::flush
+    32.08%     0.02%  [.] __sendmmsg
+    31.70%     0.01%  [.] __x64_sys_sendmmsg
+    31.60%     0.11%  [.] __sys_sendmmsg
+    31.43%     0.18%  [.] ___sys_sendmsg
+    30.67%     0.25%  [.] ____sys_sendmsg
+    29.97%     0.10%  [.] inet_sendmsg
+    29.79%     0.41%  [.] udp_sendmsg
+    22.43%     0.08%  [.] ip_make_skb
+    21.83%     0.72%  [.] __ip_append_data
+    13.42%     0.00%  [.] 0x80ac03c83a80ac03
+    13.35%     0.05%  [.] ip_generic_getfrag
+    12.97%    12.43%  [k] rep_movs_alternative
+    11.02%     2.01%  [.] std::sys::backtrace::__rust_begin_short_backtrace::<lunalux_net::tx::spawn_tx::{closure#0}, ()>
+     7.14%     7.06%  [.] <lunalux_pattern::overlay::Overlay>::draw
+     6.60%     0.00%  [.] __clock_nanosleep (inlined)
+     6.12%     0.00%  [.] __clock_gettime (inlined)
+     6.10%     0.06%  [.] alloc_pages_mpol
+     6.01%     0.14%  [.] __alloc_frozen_pages_noprof
+     5.93%     0.05%  [.] sk_page_frag_refill
+     5.88%     0.10%  [.] skb_page_frag_refill
+     5.81%     0.14%  [.] get_page_from_freelist
+     5.78%     0.05%  [.] alloc_pages_noprof
+     5.00%     4.75%  [k] kernel_init_pages
+     5.00%     0.07%  [.] post_alloc_hook
+     4.96%     0.10%  [.] __x64_sys_clock_nanosleep
+     4.83%     0.11%  [k] udp_send_skb
+     4.75%     0.07%  [.] hrtimer_nanosleep
+     4.67%     0.03%  [.] ip_send_skb
+     4.55%     0.08%  [.] do_nanosleep
+     4.28%     0.07%  [.] ip_output
+     4.08%     0.16%  [.] lunalux_pattern::run_send
+     4.07%     0.07%  [.] ip_finish_output
+     3.99%     0.05%  [.] __ip_finish_output
+     3.83%     0.04%  [.] std::thread::functions::sleep
+     3.77%     0.26%  [.] ip_finish_output2
+     3.73%     0.07%  [.] schedule
+     3.63%     0.08%  [.] __schedule
+     3.49%     0.06%  [.] neigh_hh_output
+     3.38%     0.14%  [.] __dev_queue_xmit
+     3.19%     0.02%  [.] common_nsleep_timens
+     2.60%     2.40%  [.] st2110_core::font::glyph
+     2.49%     0.17%  [.] __dev_xmit_skb
+     2.45%     1.62%  [.] std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::sender::SenderSession>::spawn::{closure#1}, ()>
+     2.00%     0.06%  [.] ip_route_output_flow
+     2.00%     0.01%  [.] __nanosleep
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

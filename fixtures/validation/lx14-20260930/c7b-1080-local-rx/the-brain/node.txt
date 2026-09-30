@@ -1,0 +1,16 @@
+gate_lock_wait_s 0
+run c7b-1080-local-rx
+start 2026-09-30T02:01:41-04:00
+bin /home/engineer/.local/bin
+caps cap_sys_nice=ep
+rtprio_limit 0
+governor_before  16 schedutil
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 1.43 1.87 1.75
+engine_pid 2735935
+pattern_pid 2874627
+pattern_exit 0
+local_rx_exit 0
+end 2026-09-30T02:02:32-04:00
+leftover 0

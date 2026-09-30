@@ -12,13 +12,15 @@
 # so nobody hand-rolls the update loop on a dev machine ever again. It keeps
 # every one of that script's promises and changes only the mechanism.
 #
-#  - **No sudo, except to grant capabilities, and only when asked for at a
-#    terminal.** Binaries go to ~/.local/bin, which Ubuntu's own
+#  - **No sudo, except to grant capabilities: without a password where
+#    sudoers allows it, and otherwise only when asked for at a terminal.** Binaries go to ~/.local/bin, which Ubuntu's own
 #    ~/.profile already puts on PATH. The one exception is LX-09's: the
 #    receiving binaries need `cap_sys_nice` for SCHED_FIFO (and Bench its
 #    PTP capabilities), exactly as the .deb's postinst grants them, and a
 #    file capability needs root. Every install replaces the files, which
 #    erases their capabilities, so the grant runs after every install —
+#    through `sudo -n` first (LX-14: a box whose sudoers allows `setcap`
+#    and `sysctl` without a password is granted over ssh too), then
 #    through `sudo` when this runs in a terminal a person can answer, and
 #    as a printed line for them to run when it does not (an ssh one-shot).
 #    `--no-caps` skips it. Without the capabilities everything still runs,
@@ -413,24 +415,42 @@ fi
 if [ "$CAPS" = 1 ]; then
     if ! command -v setcap >/dev/null 2>&1 && [ ! -x /usr/sbin/setcap ]; then
         say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving and sending at ordinary priority"
-    elif [ -t 0 ] && [ -t 1 ]; then
-        say "==> granting real-time receive and send priority (sudo will ask for your password)"
+    else
+        # LX-14: each command is tried with `sudo -n` first, which a box
+        # whose sudoers lets it run without a password (the-brain's
+        # /etc/sudoers.d/lunalux-bench) grants over ssh too. Only what that
+        # refuses is asked for — with a password at a terminal, and as a
+        # printed line to run where there is none.
+        say "==> granting real-time receive and send priority"
+        refused=()
         for command in "${CAP_COMMANDS[@]}"; do
             # shellcheck disable=SC2086
             case "$command" in
-                setcap*) sudo /usr/sbin/setcap ${command#setcap } || say "    could not: $command" ;;
-                *) sudo $command || say "    could not: $command" ;;
-            esac
+                setcap*) sudo -n /usr/sbin/setcap ${command#setcap } 2>/dev/null ;;
+                *) sudo -n $command 2>/dev/null ;;
+            esac || refused+=("$command")
         done
-    else
-        say "==> capabilities: not granted (no terminal to ask for a password). To grant them:"
-        for command in "${CAP_COMMANDS[@]}"; do
-            case "$command" in
-                setcap*) say "      sudo /usr/sbin/$command" ;;
-                *) say "      sudo $command" ;;
-            esac
-        done
-        say "    Until then the receive threads and the patterns' pacers run at ordinary priority."
+        if [ ${#refused[@]} -eq 0 ]; then
+            say "    granted without a password"
+        elif [ -t 0 ] && [ -t 1 ]; then
+            say "    ${#refused[@]} need a password (sudo will ask)"
+            for command in "${refused[@]}"; do
+                # shellcheck disable=SC2086
+                case "$command" in
+                    setcap*) sudo /usr/sbin/setcap ${command#setcap } || say "    could not: $command" ;;
+                    *) sudo $command || say "    could not: $command" ;;
+                esac
+            done
+        else
+            say "    not granted (no terminal to ask for a password). To grant them:"
+            for command in "${refused[@]}"; do
+                case "$command" in
+                    setcap*) say "      sudo /usr/sbin/$command" ;;
+                    *) say "      sudo $command" ;;
+                esac
+            done
+            say "    Until then the receive threads and the patterns' pacers run at ordinary priority."
+        fi
     fi
 fi
 

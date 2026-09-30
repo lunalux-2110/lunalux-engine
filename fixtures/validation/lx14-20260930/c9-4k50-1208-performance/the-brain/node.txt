@@ -1,0 +1,17 @@
+gate_lock_wait_s 0
+run c9-4k50-1208-performance
+start 2026-09-30T02:02:42-04:00
+bin /home/engineer/.local/bin
+caps cap_sys_nice=ep
+rtprio_limit 0
+governor_before  16 schedutil
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 1.30 1.74 1.71
+engine_pid 2735935
+governor_run  16 performance
+pattern_pid 2883772
+pattern_exit 0
+end 2026-09-30T02:03:30-04:00
+leftover 0
+governor restored:  16 schedutil

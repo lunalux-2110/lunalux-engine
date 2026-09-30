@@ -1,0 +1,12 @@
+# +3 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2346931  TS      -  19   0   8 lunalux-pattern
+2346940  TS      -  19   0   4 lunalux-log
+2346941  TS      -  19   0  15 lunalux-tx
+2346942  TS      -  19   0  10 lunalux-sender-
+# +30 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2346931  TS      -  19   0  14 lunalux-pattern
+2346940  TS      -  19   0  15 lunalux-log
+2346941  TS      -  19   0   2 lunalux-tx
+2346942  TS      -  19   0   9 lunalux-sender-

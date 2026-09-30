@@ -1,0 +1,40 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+multiview: logging this run to /home/engineer/lunalux/scratch/lx11/20260930-021342/wall.jsonl
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: SDI 1 — live 239.10.10.1:5004 1920x1080
+lunalux-multiview: SDI 2 — live 239.10.10.2:5005 1920x1080
+lunalux-multiview: SDI 3 — live 239.10.10.3:5006 1920x1080
+lunalux-multiview: the-brain · LX-11 pattern — live 239.21.11.4:5004 1920x1080
+lunalux-multiview: codec loaded: PyroWave (Vulkan) (pyrowave) 0.4.0 — video/pyrowave [/home/engineer/.local/share/lunalux/codecs/lunalux-codec-pyrowave.so]
+lunalux-multiview: re-sending the wall as pyrowave to 239.20.11.1:20000 (1920x1080 60 fps, 4 bpp, 4:4:4 10-bit, surface path), on this machine's PTP clock, locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127
+lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to 239.20.11.2:20002 (1920x1080 60 fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere), on this machine's PTP clock, locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127
+lunalux-multiview: wrote /home/engineer/lunalux/scratch/lx11/20260930-021342/resend.sdp
+lunalux-multiview: wrote /home/engineer/lunalux/scratch/lx11/20260930-021342/resend20.sdp
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+viewer-dev: GPU ms/frame: tiles 0.33 · clear 0.00 · compose 0.67 · words paint 0.00 · words burn 0.02 · pack 0.29 · window 0.22 = 1.52, 9 % of the GPU at 60.0 passes/s (17961 of 17963 passes timed)
+lunalux-multiview: [SDI 1] 18062 frames ok, 0 damaged, 78 dropped (76 consumer, 0 no buffer); 78032427 packets placed, 0 lost in 1 events; rx 78036144 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 17694 / repeated 293 / skipped 291; upload 0.89 ms copy + 0.14 ms submit (worst 6.40 / 5.15) over 17694 frames
+lunalux-multiview: [SDI 2] 18062 frames ok, 0 damaged, 78 dropped (76 consumer, 0 no buffer); 78032526 packets placed, 0 lost in 2 events; rx 78035603 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 2] shown 17615 / repeated 372 / skipped 370; upload 0.84 ms copy + 0.09 ms submit (worst 6.99 / 3.42) over 17615 frames
+lunalux-multiview: [SDI 3] 18062 frames ok, 0 damaged, 78 dropped (76 consumer, 0 no buffer); 78032897 packets placed, 0 lost in 1 events; rx 78035963 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 3] shown 17644 / repeated 343 / skipped 341; upload 0.82 ms copy + 0.09 ms submit (worst 5.73 / 4.35) over 17644 frames
+lunalux-multiview: [the-brain · LX-11 pattern] 18062 frames ok, 3 damaged, 78 dropped (78 consumer, 0 no buffer); 78038906 packets placed, 24566 lost in 90 events; rx 78039098 packets, 488 drops, 0 kernel-tap drops
+lunalux-multiview: [the-brain · LX-11 pattern] shown 17431 / repeated 556 / skipped 554; upload 0.80 ms copy + 0.08 ms submit (worst 5.13 / 4.33) over 17431 frames
+lunalux-multiview: re-send — compose cpu 0.160 ms mean / 5.258 worst, ready 16.455 / 39.009 (a pass is the floor) over 17926 frames; 0 skipped for want of a frame, 0 failed, 60 passes left for the output's rate
+lunalux-multiview: re-send — 17926 frames sent, 10502319 packets, 84017881952 coded bits (4686928 bits/frame, 585 packets/frame); encode 2.271 ms mean / 7.965 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 17926 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 31310 of 10502319 packets late (worst 7.023 ms, mean 2.262 ms late)
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 57 slots the producer missed
+lunalux-multiview: re-send — hand-over: 17926 frames, lead to slot 12.481 ms mean / 0.021 min, 131 within a burst of their slot, 56 after their slot; first packet queued late on 683, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue
+lunalux-multiview: re-send — pacer: 1 of 300144 boundaries missed, emit 0.089 ms mean / 1.009 worst a burst, 35.2 packets a send call, 2.53 µs a packet in the send call
+lunalux-multiview: -20 re-send — compose cpu 0.233 ms mean / 5.770 worst, ready 16.428 / 39.009 (a pass is the floor) over 17925 frames; 0 skipped for want of a frame, 0 failed, 61 passes left for the output's rate
+lunalux-multiview: -20 re-send — readback 1.164 ms mean / 5.769 worst, 4:4:4→4:2:2 0.000, pack 0.000 — 1.164 ms per frame total (5.769 worst) over 17925 frames; 0 dropped for want of a send buffer, 0 unreadable
+lunalux-multiview: -20 re-send — 17925 frames sent, 77436000 packets, 17925 frames submitted by the window, 0 dropped by the queue, 58 slots the producer missed
+lunalux-multiview: -20 re-send — 1423 of 77436300 packets late (worst 1.950 ms, mean 1.339 ms late)
+lunalux-multiview: -20 re-send — hand-over: 17925 frames, lead to slot 12.805 ms mean / 0.008 min, 23 within a burst of their slot, 56 after their slot; first packet queued late on 0, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue
+lunalux-multiview: -20 re-send — pacer: 165 of 300097 boundaries missed, emit 0.234 ms mean / 2.095 worst a burst, 54.0 packets a send call, 0.90 µs a packet in the send call
