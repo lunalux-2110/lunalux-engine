@@ -386,7 +386,10 @@ done
 # LX-09: what the .deb's postinst grants, granted to the dev install too, so
 # a dev box measures the receive path an operator's box runs. cap_sys_nice
 # lets the RX loop and receive sessions take SCHED_FIFO; Bench also keeps
-# PTP-06's hardware-timestamp capabilities.
+# PTP-06's hardware-timestamp capabilities. LX-14: and lunalux-pattern, so
+# a pattern row's pacer holds its 1 ms marks (the engine's own capability
+# does not pass to the patterns it starts; without it the-brain sent 1.8 %
+# of a 1080p60 pattern's packets late).
 # One file per command: setcap takes a capability set per file, so a list
 # of files after one set is refused.
 CAP_COMMANDS=(
@@ -394,6 +397,7 @@ CAP_COMMANDS=(
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-viewer-dev"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-multiview"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-probe"
+    "setcap cap_sys_nice=ep $BIN_DIR/lunalux-pattern"
 )
 # LX-13: the .deb's 60-lunalux.conf, as /etc/sysctl.d's copy (the .deb owns
 # /usr/lib/sysctl.d's; the two never share a file). It holds
@@ -408,9 +412,9 @@ if [ "$CAPS" = 1 ]; then
 fi
 if [ "$CAPS" = 1 ]; then
     if ! command -v setcap >/dev/null 2>&1 && [ ! -x /usr/sbin/setcap ]; then
-        say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving at ordinary priority"
+        say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving and sending at ordinary priority"
     elif [ -t 0 ] && [ -t 1 ]; then
-        say "==> granting real-time receive priority (sudo will ask for your password)"
+        say "==> granting real-time receive and send priority (sudo will ask for your password)"
         for command in "${CAP_COMMANDS[@]}"; do
             # shellcheck disable=SC2086
             case "$command" in
@@ -426,7 +430,7 @@ if [ "$CAPS" = 1 ]; then
                 *) say "      sudo $command" ;;
             esac
         done
-        say "    Until then the receive threads run at ordinary priority."
+        say "    Until then the receive threads and the patterns' pacers run at ordinary priority."
     fi
 fi
 

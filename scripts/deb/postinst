@@ -42,7 +42,8 @@ installing_user() {
 # with an install step.
 #
 # LX-09: CAP_SYS_NICE on everything that receives, so the RX loop and the
-# receive sessions can take SCHED_FIFO — the Linux counterpart of the Mac's
+# receive sessions can take SCHED_FIFO (and, LX-14, on lunalux-pattern, so
+# its pacer can) — the Linux counterpart of the Mac's
 # time-constraint reservation, which the Mac grants unprivileged. Without
 # it a busy machine starves the thread that drains the socket, and packets
 # die in the receiver's own queue (the-brain, 2026-09-26). Bench keeps its
@@ -60,6 +61,14 @@ grant_capabilities() {
             say "     It receives at ordinary priority, which a busy machine can starve."
         fi
     done
+    # LX-14: a pattern row's pacer. The engine starts lunalux-pattern, and a
+    # file capability does not pass to what a process starts, so the
+    # pattern needs its own. At ordinary priority the-brain's pacer missed a
+    # quarter of its 1 ms marks and sent 1.8 % of its packets late.
+    if ! setcap cap_sys_nice=ep /usr/bin/lunalux-pattern 2>/dev/null; then
+        say "Send: could not let lunalux-pattern pace its packets at real-time priority."
+        say "     Its packets leave late when the machine is busy."
+    fi
 }
 
 # PTP-06: /dev/ptp* belongs to the `clock` group.

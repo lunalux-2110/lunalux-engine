@@ -112,6 +112,26 @@ impl Overlay {
         Some(x0..(x0 + plate_w_px).min(width))
     }
 
+    /// [`plate_span`](Self::plate_span), but only on the rows whose pixels
+    /// can differ from one frame to the next: the clock line's glyph rows
+    /// and the sweep's. Every other row of the plate — the four static
+    /// lines, the margins, the gaps — is the same in every frame, so a
+    /// renderer that has baked it into its cache need not redraw it
+    /// (LX-14: redrawing the whole plate was ~34 % of a core on the-brain
+    /// at 1080p60, and five rows in six of it never change).
+    pub fn changing_span(&self, row: u32, width: u32, height: u32) -> Option<Range<u32>> {
+        let span = self.plate_span(row, width, height)?;
+        let scale = overlay_scale(width, height);
+        let offset = PLATE_OFFSET * scale;
+        let plate_w_px = (self.content_cols * CHAR_PITCH + 2 * PLATE_MARGIN) * scale;
+        let plate_h_px = (CONTENT_HEIGHT + 2 * PLATE_MARGIN) * scale;
+        let (_, y0) = self.origin(width, height, plate_w_px, plate_h_px, offset);
+        let content_y = (row - y0) as i64 / scale as i64 - PLATE_MARGIN as i64;
+        let clock = (4 * LINE_PITCH) as i64..(4 * LINE_PITCH + GLYPH_ROWS) as i64;
+        let sweep = (TEXT_HEIGHT + SWEEP_GAP) as i64..CONTENT_HEIGHT as i64;
+        (clock.contains(&content_y) || sweep.contains(&content_y)).then_some(span)
+    }
+
     /// Draws this overlay's plate into one row of `groups`, if `row` falls
     /// inside it — a no-op otherwise, including on a frame too small to
     /// hold the plate, so a caller never has to check geometry itself.

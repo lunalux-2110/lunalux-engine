@@ -1375,8 +1375,8 @@ fn run_send(
     // The sender session thread's reservation, for the sender's reason
     // (`lunalux-stream`'s `sender.rs`): a floor on CPU share, not a wakeup
     // timer; it blocks every period, waiting on the queue. Read back from
-    // the kernel, never assumed (ADR 0011). No-op on Linux (see
-    // `reserve_realtime`).
+    // the kernel, never assumed (ADR 0011). On Linux, `SCHED_FIFO` below
+    // the pacer (LX-14), which needs `cap_sys_nice` on this binary.
     let producer_reservation = lunalux_net::reserve_realtime(
         PRODUCER_RESERVATION_PERIOD.as_nanos() as u64,
         PRODUCER_RESERVATION_COMPUTATION.as_nanos() as u64,
@@ -1396,8 +1396,17 @@ fn run_send(
                     .map(|r| r.to_string())
                     .unwrap_or_else(|| "none".to_string()),
             )
+            .field(
+                "session_reservation",
+                reservation_text(sender.thread_policy()),
+            )
+            .field(
+                "pacer_reservation",
+                reservation_text(sender.tx_thread_policy()),
+            )
             .emit();
     }
+    let realtime = say_if_ordinary_priority(sender.tx_thread_policy());
     timing.mark("sdp");
 
     let stats_interval = Duration::from_secs_f64(send.interval.max(0.01));
@@ -1408,8 +1417,9 @@ fn run_send(
     let mut last_print = start;
     let mut tick: u64 = 0;
     // The bare pattern, packed once for the whole run. Everything a frame
-    // costs after this is the part of it that moves (P-01).
-    let mut cache = patterns::FrameCache::new(&pattern, width, height);
+    // costs after this is the part of it that moves (P-01) — and, with the
+    // overlay's still rows packed in too, its clock line and sweep (LX-14).
+    let mut cache = patterns::FrameCache::with_overlay(&pattern, width, height, overlay.as_ref());
     timing.mark("frame_cache");
     let mut first_frame_marked = false;
     let mut slots_warned = false;
@@ -1512,6 +1522,7 @@ fn run_send(
                 sender.name(),
                 &stats,
                 &sender.pacer(),
+                realtime,
             );
             if let Some(compressed) = &compressed {
                 let coded = compressed.sender.stats();
@@ -1725,8 +1736,13 @@ fn run_tone(
             .field("tone_hz", u64::from(freq))
             .field("sample_rate", u64::from(format.sample_rate))
             .field("channels", u64::from(format.channels))
+            .field(
+                "pacer_reservation",
+                reservation_text(sender.tx_thread_policy()),
+            )
             .emit();
     }
+    let realtime = say_if_ordinary_priority(sender.tx_thread_policy());
     timing.mark("sdp");
     // An audio-only session has no first frame, so the moment it could
     // send is the moment it exists. Marked all the same, so a `tone` run's
@@ -1757,6 +1773,7 @@ fn run_tone(
                 sender.name(),
                 &sender.stats(),
                 &sender.pacer(),
+                realtime,
             );
             last_print = now;
         }
@@ -1950,6 +1967,37 @@ fn hostname() -> String {
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 
+/// A readback for the run log: the reservation in force, or `none`.
+fn reservation_text(reservation: Option<lunalux_net::ThreadReservation>) -> String {
+    reservation.map_or_else(|| "none".to_string(), |r| r.to_string())
+}
+
+/// LX-14: whether the pacer — the thread that holds the sender's 1 ms
+/// marks — runs at real-time priority, as the kernel reports it. When it
+/// does not, say so once, with what to do: on the-brain a pacer at
+/// ordinary priority missed a quarter of its marks and sent 1.8 % of its
+/// packets late while every counter beside it looked healthy. The answer
+/// also rides on every `--json` line as `realtime`, which is how the
+/// engine puts it on the row in Settings.
+fn say_if_ordinary_priority(pacer: Option<lunalux_net::ThreadReservation>) -> bool {
+    if pacer.is_some() {
+        return true;
+    }
+    let grant = if cfg!(target_os = "linux") {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "lunalux-pattern".to_string());
+        format!(" Installing LunaLux again grants it, or: sudo setcap cap_sys_nice=ep {exe}")
+    } else {
+        String::new()
+    };
+    lunalux_log::say!(
+        "pattern: WARNING — this sender runs at ordinary priority: the system refused its pacer \
+         real-time priority, so on a busy machine its packets leave late.{grant}"
+    );
+    false
+}
+
 /// One stats line. `pacer` is reported alongside the stream counters
 /// because P-01 made the sender's *cost* part of what a run has to show:
 /// `tx_send_calls` is what proves the datagrams are leaving in batches
@@ -1962,6 +2010,7 @@ fn print_stats(
     name: &str,
     stats: &SenderStatsSnapshot,
     pacer: &TxPacerSnapshot,
+    realtime: bool,
 ) {
     // The gate first, and nothing built behind it when it is closed: with
     // `--log` off this is one relaxed atomic load, which is all L-01 lets
@@ -1983,7 +2032,7 @@ fn print_stats(
              \"tx_drops\":{},\"tx_packets_late\":{},\"tx_send_calls\":{},\
              \"tx_datagrams_per_syscall\":{:.2},\"rtcp_reports\":{},\"rtcp_dropped\":{},\
              \"tx_send_errors\":{},\"tx_last_send_errno\":{},\
-             \"unexplained_drops\":{}}}",
+             \"unexplained_drops\":{},\"realtime\":{realtime}}}",
             elapsed.as_secs_f64(),
             stats.frames_sent,
             stats.frames_dropped(),
