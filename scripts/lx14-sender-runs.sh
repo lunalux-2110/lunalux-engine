@@ -14,8 +14,10 @@
 #   --secs N           the sender's --duration (45; nothing longer)
 #   --dest G:P         (239.20.31.1:5004 — LX-14's own groups)
 #   --governor G       set every core's cpufreq governor to G for the run,
-#                      and put back what was there after (sudo)
-#   --perf SECS        perf record the sender for SECS from +5 s (sudo)
+#                      and put back what was there after (sudo -n)
+#   --perf SECS        perf record the sender for SECS from +5 s (sudo -n)
+#   Both need sudo on the-brain that does not prompt; without it the run
+#   refuses to start rather than ask for a password.
 #   --perf-args "…"    extra `perf record` arguments (e.g. "-g --call-graph lbr")
 #   --local-rx         a probe on the-brain too, listening to the stream
 #                      (what the multicast loop costs the sender)
@@ -58,8 +60,9 @@ node_main() {
     echo "lx14 $LX14_RUN on $(hostname) (LX-14 measuring)" >"$GATE_LOCK_INFO" 2>/dev/null
     echo "gate_lock_wait_s $(($(date +%s) - t0))" >node.txt
 
-    local sudo_pw=${LX14_SUDO_PW:-}
-    as_root() { echo "$sudo_pw" | sudo -S -p '' "$@"; }
+    # Root steps never prompt and never take a password from a pipe: they
+    # need sudo the-brain grants without asking (see the driver's check).
+    as_root() { sudo -n "$@"; }
 
     local gov_saved=""
     restore() {
@@ -222,6 +225,10 @@ mkdir -p "$OUT/the-brain" "$OUT/lab-brat"
 REMOTE="lunalux/scratch/lx14/$RUN"
 say() { echo "lx14 $RUN: $*" | tee -a "$OUT/driver.log"; }
 
+if { [ -n "$GOVERNOR" ] || [ -n "$PERF" ]; } && ! "${SSH[@]}" "$BRAIN" "sudo -n true" </dev/null 2>/dev/null; then
+    echo "lx14: --governor and --perf need sudo on $BRAIN without a password prompt (sudo -n); it has none"
+    rm -rf "$OUT"; exit 2
+fi
 say "start $(date "+%F %T")"
 "${SSH[@]}" "$BRAIN" "mkdir -p ~/$REMOTE" </dev/null || exit 1
 scp -q "$SELF" "$BRAIN:lunalux/scratch/lx14/lx14-sender-runs.sh" || exit 1
@@ -245,16 +252,11 @@ if [ -n "$REMOTE_RX" ]; then
     sleep 3
 fi
 
-PW=${LX14_SUDO_PW:-}
-if [ -z "$PW" ] && { [ -n "$GOVERNOR" ] || [ -n "$PERF" ]; }; then
-    say "--governor and --perf need LX14_SUDO_PW (the-brain's sudo)"; exit 2
-fi
 # shellcheck disable=SC2029
-printf '%s\n' "$PW" | "${SSH[@]}" "$BRAIN" "read -r LX14_SUDO_PW; export LX14_SUDO_PW; \
-    LX14_RUN='$RUN' LX14_BIN=\"$BIN\" LX14_SIZE='$SIZE' LX14_RATE='$RATE' LX14_BUDGET='$BUDGET' \
+"${SSH[@]}" "$BRAIN" "LX14_RUN='$RUN' LX14_BIN=\"$BIN\" LX14_SIZE='$SIZE' LX14_RATE='$RATE' LX14_BUDGET='$BUDGET' \
     LX14_SECS='$SECS' LX14_DEST='$DEST' LX14_GOVERNOR='$GOVERNOR' LX14_PERF='$PERF' \
     LX14_PERF_ARGS='$PERF_ARGS' LX14_LOCAL_RX='$LOCAL_RX' LX14_PATTERN_ARGS='$PATTERN_ARGS' LX14_ENV='$PENV' \
-    bash ~/lunalux/scratch/lx14/lx14-sender-runs.sh --node ~/$REMOTE" >"$OUT/the-brain.ssh.log" 2>&1
+    bash ~/lunalux/scratch/lx14/lx14-sender-runs.sh --node ~/$REMOTE" </dev/null >"$OUT/the-brain.ssh.log" 2>&1
 say "the-brain done $(date "+%F %T")"
 [ -n "$RXPID" ] && wait "$RXPID"
 
