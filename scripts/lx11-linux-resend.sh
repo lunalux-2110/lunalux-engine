@@ -9,6 +9,7 @@
 #   bash scripts/lx11-linux-resend.sh --tile-sdps DIR        # tiles 1-3 from tile1-3.sdp in DIR, not NMOS
 #   bash scripts/lx11-linux-resend.sh --pattern-rows         # this box also sends two 1080p60 patterns
 #   bash scripts/lx11-linux-resend.sh --fps 30               # both outputs at 30 fps (MV-22)
+#   bash scripts/lx11-linux-resend.sh --rate half            # the wall at half rate (MV-20), outputs on auto
 #   bash scripts/lx11-linux-resend.sh --analyze DIR          # the numbers again, from a run's folder
 #
 # The wall is four 1080p60 tiles: converter A's SDI 1-3 (read off its NMOS
@@ -49,6 +50,7 @@ TILE4=""
 TILE_SDPS=""
 PATTERN_ROWS=""
 FPS=""
+RATE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -63,6 +65,7 @@ while [ $# -gt 0 ]; do
         --tile-sdps) TILE_SDPS="$2"; shift 2 ;;
         --pattern-rows) PATTERN_ROWS=yes; shift ;;
         --fps) FPS="$2"; shift 2 ;;
+        --rate) RATE="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -223,11 +226,12 @@ if [ -n "$RAW" ]; then
     [ -n "$FPS" ] && ARGS+=(--resend20-fps "$FPS")
 fi
 [ -n "$FPS" ] && ARGS+=(--resend-fps "$FPS")
+[ -n "$RATE" ] && ARGS+=(--rate "$RATE")
 
 {
     echo "machine: $(hostname), $(uname -r)"
     echo "gpu: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null)"
-    echo "outputs' rate: ${FPS:-the default}"
+    echo "outputs' rate: ${FPS:-the default}; the wall's rate: ${RATE:-full}"
     echo "wall: 2x2 1080p60 tiles; PyroWave $RESEND_SIZE; raw $([ -n "$RAW" ] && echo 1920x1080 || echo off); $DURATION s"
     echo "this box's own pattern rows: $([ -n "$PATTERN_ROWS" ] && echo "two, 1080p60" || echo off)"
     echo "command: $BIN/lunalux-multiview ${ARGS[*]}"

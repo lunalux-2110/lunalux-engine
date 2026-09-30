@@ -226,6 +226,12 @@ pub enum SendPath {
     /// [`SendPath::is_batched`] where the question is "many per syscall
     /// or one".
     Sendmmsg,
+    /// [`SendPath::Sendmmsg`] with UDP segmentation offload (MV-22): each
+    /// run of equal-sized datagrams in a batch is one message, cut back
+    /// into its datagrams by the NIC or the kernel's GSO (`UDP_SEGMENT`).
+    /// The same datagrams on the same boundaries; the stack's cost is paid
+    /// once per run instead of once per datagram.
+    SendmmsgSegmented,
 }
 
 impl SendPath {
@@ -249,6 +255,13 @@ impl SendPath {
                  (Linux's own analogue of sendmsg_x, and a documented \
                  syscall rather than a semi-private one)"
             }
+            SendPath::SendmmsgSegmented => {
+                "one sendmmsg(2) per batch of up to 64 datagrams on a \
+                 connected UDP socket, each run of equal-sized datagrams \
+                 one segmented message (UDP_SEGMENT), never spanning a burst \
+                 boundary (MV-22: the stack's per-datagram cost was the \
+                 raw wall's pacer on Linux)"
+            }
         }
     }
 
@@ -258,7 +271,10 @@ impl SendPath {
     /// The question [`TxPacerSnapshot::datagrams_per_syscall`] has to be
     /// read against — see the "What one syscall means" note at the top of this crate's `sys` module.
     pub fn is_batched(self) -> bool {
-        matches!(self, SendPath::SendmsgX | SendPath::Sendmmsg)
+        matches!(
+            self,
+            SendPath::SendmsgX | SendPath::Sendmmsg | SendPath::SendmmsgSegmented
+        )
     }
 }
 
@@ -268,6 +284,7 @@ impl fmt::Display for SendPath {
             SendPath::SocketSend => f.write_str("socket-send"),
             SendPath::SendmsgX => f.write_str("sendmsg-x"),
             SendPath::Sendmmsg => f.write_str("sendmmsg"),
+            SendPath::SendmmsgSegmented => f.write_str("sendmmsg-segmented"),
         }
     }
 }
@@ -1309,6 +1326,8 @@ pub fn spawn_tx(
         // be is a build-time fact.
         path: if !sys::SendBatch::is_batched() {
             SendPath::SocketSend
+        } else if cfg!(target_os = "linux") && sys::SendBatch::is_segmented() {
+            SendPath::SendmmsgSegmented
         } else if cfg!(target_os = "linux") {
             SendPath::Sendmmsg
         } else {

@@ -1387,6 +1387,20 @@ impl SendBatch {
         Ok(count)
     }
 
+    /// Whether runs of equal-sized datagrams leave as one segmented
+    /// message (MV-22): Linux, until the kernel refuses `UDP_SEGMENT`.
+    pub(crate) fn is_segmented() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux_mmsg::in_use(&linux_mmsg::SEND_UNAVAILABLE)
+                && linux_mmsg::in_use(&linux_mmsg::GSO_UNAVAILABLE)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Whether datagrams are still leaving in batches, or the platform
     /// fell back to one syscall each.
     ///
