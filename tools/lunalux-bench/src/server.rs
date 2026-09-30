@@ -255,7 +255,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // what it is receiving — it already knows what to show.
         "/api/watch/report" => report_watch(app, &body),
         "/api/demo" => Ok(demo_json(app)),
-        "/api/demo/start" => start_demo(app, &body),
+        "/api/demo/start" => start_demo(app, &body, &asker(&request)),
         "/api/demo/stop" => stop_demo(app, &body),
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
@@ -904,15 +904,26 @@ fn stop_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
 /// sender row, which pattern (with the one extra field that pattern
 /// needs), geometry, rate, whether to move, which configured send group,
 /// and which of the box's receivers to patch onto it.
-fn start_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
+fn start_demo(app: &Arc<App>, body: &str, by: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
     let row = sender_row(app, &body)?;
     let request = DemoRequest::from_page_on(&body, row, app.config().send.groups.port)?;
     // On a row that is already sending, this is the page's Apply: a new
     // format is a new stream, and its routes are put back (UI-04).
-    let message = app.apply_demo(row, request)?;
+    let message = app.apply_demo_by(row, request, by)?;
     Ok(json!({ "ok": true, "message": message }))
+}
+
+/// Who is asking, as a row's start is logged (N-22): the page and the API
+/// are one route, so it names the route and the address it came from — a
+/// loopback address is this machine's own page or a script on it; another
+/// engine's address is its Settings page driving this one (N-12).
+fn asker(request: &Request) -> String {
+    match request.remote_addr() {
+        Some(from) => format!("the Settings page or the API, from {}", from.ip()),
+        None => "the Settings page or the API".to_string(),
+    }
 }
 
 /// Below this many usable BPF devices, a busy bench runs out (R-40). One

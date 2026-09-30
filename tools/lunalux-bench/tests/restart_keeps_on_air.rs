@@ -350,6 +350,110 @@ fn a_row_stopped_on_purpose_stays_stopped_after_bench_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// N-22, the-brain's bench (2026-09-29): a controller started the row —
+/// a patch from Connections does — and the operator stopped it from the
+/// page. The node kept the controller's start through that Stop (N-07
+/// keeps a controller's activations through a host's own reports), so
+/// every restart started the row again, with nothing in Bench's own list
+/// and no line saying why. The operator's Stop is the one report a
+/// remembered start does not outlive.
+#[test]
+fn a_row_a_controller_started_and_the_operator_stopped_stays_stopped_after_bench_restarts() {
+    let dir = scratch("controller-started-page-stopped");
+
+    let (first, launched) = start(&dir);
+    let sender = listed(&first, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+    patch(
+        &first,
+        "senders",
+        &sender,
+        json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
+    );
+    until_launched("the controller to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    first.stop_demo(0);
+    drop(first);
+
+    for restart in 1..=3 {
+        let (again, launched) = start(&dir);
+        again.reconcile_receivers();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        again.reconcile_receivers();
+        assert_eq!(
+            launched.lock().unwrap().patterns,
+            0,
+            "restart {restart}: a row the operator stopped was started again by a \
+             controller's remembered start"
+        );
+        assert!(!again.demo_sending(0));
+        drop(again);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("pattern-rows.started.json"))
+            .unwrap()
+            .trim(),
+        "{}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N-22's upgrade: the node's memory, written by an engine before N-22,
+/// still holds a controller's start of a row that Bench's own list says is
+/// stopped — the-brain's state on 2026-09-30. The first launch forgets it
+/// before the first tick carries it out, and says so.
+#[test]
+fn a_remembered_start_of_a_row_bench_says_is_stopped_is_forgotten_at_launch() {
+    let dir = scratch("stale-node-memory");
+
+    let (first, launched) = start(&dir);
+    let sender = listed(&first, "senders")
+        .into_iter()
+        .next()
+        .expect("a pattern row is a source");
+    patch(
+        &first,
+        "senders",
+        &sender,
+        json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }),
+    );
+    until_launched("the controller to start the row", &launched, |l| {
+        l.patterns == 1
+    });
+    drop(first);
+    // What an older engine's Stop left: its own list empty, the node's
+    // memory untouched.
+    std::fs::write(dir.join("pattern-rows.started.json"), "{}").unwrap();
+
+    let (second, launched) = start(&dir);
+    second.reconcile_receivers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    second.reconcile_receivers();
+    assert_eq!(
+        launched.lock().unwrap().patterns,
+        0,
+        "a start the node remembered outlived the Stop Bench's list records"
+    );
+    let transmitting = second
+        .node()
+        .sender_states()
+        .iter()
+        .any(|state| state.key == "pattern:Pattern 1" && state.transmitting);
+    assert!(!transmitting, "the node still says the row is sending");
+    drop(second);
+
+    // And it is gone for good: the next launch has nothing to forget.
+    let (third, launched) = start(&dir);
+    third.reconcile_receivers();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(launched.lock().unwrap().patterns, 0);
+    drop(third);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A controller switching a row off is a deliberate stop too.
 #[test]
 fn a_row_a_controller_switched_off_stays_off_after_bench_restarts() {

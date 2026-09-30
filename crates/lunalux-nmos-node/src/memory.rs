@@ -779,6 +779,67 @@ mod tests {
         assert!(node.sender_states()[0].transmitting);
     }
 
+    /// N-22: the operator's Stop is the one host report a controller's
+    /// remembered start does not outlive. A controller turned it on, the
+    /// operator turned it off, the host restarted: it stays off. And a
+    /// replay already queued by a launch's registration is dropped too —
+    /// the engine stops a row that is not in its own list before the first
+    /// tick carries anything out.
+    #[test]
+    fn a_sender_the_operator_stopped_is_not_started_again_by_a_remembered_controller() {
+        let dir = scratch("sender-stopped");
+        let enable = |node: &Node| {
+            let answer = node.respond("GET", "/x-nmos/connection/v1.1/single/senders", None);
+            let listed: Value = serde_json::from_str(&answer.response.body).unwrap();
+            let id = listed[0]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('/')
+                .to_string();
+            let answer = node.respond(
+                "PATCH",
+                &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+                Some(&json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } }).to_string()),
+            );
+            assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+        };
+        {
+            let node = start(&dir);
+            node.register_sender(&standing_sender()).unwrap();
+            enable(&node);
+            assert!(node.sender_stopped("obs-studio:output"));
+            assert!(!node.sender_states()[0].transmitting, "off the wire now");
+        }
+        let node = start(&dir);
+        node.register_sender(&standing_sender()).unwrap();
+        assert!(
+            node.due_sender_activations().is_empty(),
+            "and after a restart"
+        );
+        assert!(!node.sender_states()[0].transmitting);
+
+        // A controller that says so now still starts it.
+        enable(&node);
+        assert!(node.sender_states()[0].transmitting);
+        drop(node);
+
+        // Remembered again: a restart queues its replay, and a Stop before
+        // the first tick drops the queued replay with the memory.
+        let node = start(&dir);
+        node.register_sender(&standing_sender()).unwrap();
+        assert!(node.sender_stopped("obs-studio:output"));
+        assert!(
+            node.due_sender_activations().is_empty(),
+            "the queued replay went too"
+        );
+        assert!(!node.sender_states()[0].transmitting);
+        assert!(
+            !node.sender_stopped("obs-studio:output"),
+            "nothing left to do"
+        );
+        assert!(!node.sender_stopped("not-a-sender"));
+    }
+
     #[test]
     fn a_route_whose_resource_never_comes_back_is_let_go_after_a_week() {
         let dir = scratch("aged");

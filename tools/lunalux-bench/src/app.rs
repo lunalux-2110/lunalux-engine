@@ -1069,6 +1069,15 @@ impl App {
     /// `active` a moment later sees the truth rather than an activation
     /// that claimed to work.
     pub fn apply_sender_change(&self, change: &SenderChange) {
+        self.apply_sender_change_from(change, "an IS-05 activation");
+    }
+
+    /// [`App::apply_sender_change`], saying who asked (N-22): `by` is the
+    /// phrase a row's start is logged with — "an IS-05 activation from
+    /// 10.0.0.99", or a controller's activation carried out by this node
+    /// on its own (a scheduled one coming due, or one from before a
+    /// restart).
+    pub fn apply_sender_change_from(&self, change: &SenderChange, by: &str) {
         if self.node_service.claim_sender_change(change) {
             return;
         }
@@ -1098,7 +1107,7 @@ impl App {
             .destination
             .as_ref()
             .and_then(|(group, port)| Some(SocketAddrV4::new(group.parse().ok()?, *port)));
-        if let Err(problem) = self.start_demo(row.index, request) {
+        if let Err(problem) = self.start_demo_by(row.index, request, by) {
             self.node().sender_transmitting(&change.key, false);
             eprintln!(
                 "lunalux-bench: a controller asked for {}: {problem}",
@@ -1131,7 +1140,11 @@ impl App {
             self.apply_receiver_change(&change);
         }
         for change in self.node().due_sender_activations() {
-            self.apply_sender_change(&change);
+            self.apply_sender_change_from(
+                &change,
+                "this node carrying out a controller's activation on its own (one \
+                 scheduled for now, or one from before LunaLux restarted)",
+            );
         }
         // Only ever corrected *downwards*. Saying "it is sending" belongs
         // to the thing that started it (`crate::demo` says so the moment
@@ -1795,9 +1808,22 @@ impl App {
     /// fanless M2 is past what P-06 certified for one. The page says so;
     /// it does not decide for the operator.
     pub fn start_demo(&self, row: usize, request: DemoRequest) -> Result<(), String> {
+        self.start_demo_by(row, request, "this engine's own code")
+    }
+
+    /// [`App::start_demo`], saying who asked (N-22). Every start of a row
+    /// is logged with `by` — the page or the API and from where, an IS-05
+    /// activation and from which controller, the restore, the clock
+    /// locking — because a row that starts with nobody named is the bug
+    /// this line exists to catch.
+    pub fn start_demo_by(&self, row: usize, request: DemoRequest, by: &str) -> Result<(), String> {
         let row = self
             .sender_row(row)
             .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
+        lunalux_log::say!(
+            "lunalux-bench: {} is starting, asked for by {by}.",
+            row.label
+        );
         // ADR 0035 decision 6: every door — the page, a restart, Apply —
         // meets the MTU here. LunaLux never changes it.
         if request.large_packets {
@@ -1911,6 +1937,17 @@ impl App {
         row: usize,
         request: DemoRequest,
     ) -> Result<String, String> {
+        self.apply_demo_by(row, request, "this engine's own code")
+    }
+
+    /// [`App::apply_demo`], saying who asked (N-22): see
+    /// [`App::start_demo_by`].
+    pub fn apply_demo_by(
+        self: &Arc<Self>,
+        row: usize,
+        request: DemoRequest,
+        by: &str,
+    ) -> Result<String, String> {
         let Some(this) = self.sender_row(row) else {
             return Err(format!("This machine has no sender {}.", row + 1));
         };
@@ -1936,14 +1973,14 @@ impl App {
             if live {
                 self.stop_demo_named(&this.name);
             }
-            self.start_demo(row, request)?;
+            self.start_demo_by(row, request, by)?;
             return Ok(format!("{} {restarted} with these settings.", this.name));
         }
         // Described before the stop: `--sdp-only` sends nothing, and the
         // old stream keeps the picture up while it runs.
         let predicted = match demo::predict_sdp(&self.demo_context(this.clone()), &request) {
             Ok(sdp) => sdp,
-            Err(problem) => return self.apply_patching_after(&this, request, routes, &problem),
+            Err(problem) => return self.apply_patching_after(&this, request, routes, &problem, by),
         };
         let began = Instant::now();
         if live {
@@ -1952,7 +1989,7 @@ impl App {
         let stopped = began.elapsed();
         let outcomes = self.repatch_all(&routes, &predicted);
         let patched = began.elapsed() - stopped;
-        self.start_demo(row, request)?;
+        self.start_demo_by(row, request, by)?;
         let ok = outcomes.iter().filter(|o| o.is_ok()).count();
         if let Some(handle) = self.demo_handle_named(&this.name) {
             let took = if live {
@@ -1999,11 +2036,12 @@ impl App {
         request: DemoRequest,
         routes: Vec<RouteBack>,
         problem: &str,
+        by: &str,
     ) -> Result<String, String> {
         if self.demo_sending_named(&this.name) {
             self.stop_demo_named(&this.name);
         }
-        self.start_demo(this.index, request)?;
+        self.start_demo_by(this.index, request, by)?;
         if let Some(handle) = self.demo_handle_named(&this.name) {
             handle.note(format!(
                 "The new description could not be had before starting ({problem}), so the \
@@ -2145,7 +2183,11 @@ impl App {
                 "lunalux-bench: this machine's PTP clock has locked, so {} is restarting on it.",
                 row.label
             );
-            if let Err(problem) = self.apply_demo(row.index, state.request) {
+            if let Err(problem) = self.apply_demo_by(
+                row.index,
+                state.request,
+                "this machine's PTP clock locking (a row that started free-running moves onto it)",
+            ) {
                 lunalux_log::say!(
                     "lunalux-bench: {} could not restart on PTP: {problem}",
                     row.label
@@ -2222,8 +2264,16 @@ impl App {
             return;
         };
         self.stop_demo_named(&row.name);
-        // The operator's Stop is deliberate, so a restart leaves it off.
+        // The operator's Stop is deliberate, so a restart leaves it off —
+        // this engine's list, and the node's memory of a controller having
+        // started it (N-22: the-brain's rows came back on every restart
+        // from exactly that memory, with nothing in this list at all).
         self.started.forget(&row.name);
+        self.node().sender_stopped(&row.key);
+        lunalux_log::say!(
+            "lunalux-bench: {} stopped by the operator; it stays stopped across a restart.",
+            row.label
+        );
     }
 
     /// Starts again every row that was sending when this machine's last
@@ -2238,7 +2288,25 @@ impl App {
             return;
         }
         let rows = self.sender_rows();
-        for (name, page) in self.started.rows() {
+        let started = self.started.rows();
+        // N-22: a row not in this list was stopped — by the operator, or a
+        // controller — or never started. Whatever a controller once started
+        // it with and this node still remembers is older than that Stop,
+        // so it is forgotten here, before the first tick carries it out.
+        // (A node file written by an engine before N-22 holds exactly such
+        // starts: the page's Stop did not reach it.)
+        for row in &rows {
+            if started.iter().all(|(name, _)| *name != row.name)
+                && self.node().sender_stopped(&row.key)
+            {
+                lunalux_log::say!(
+                    "lunalux-bench: {} was stopped when LunaLux last stopped, so it stays \
+                     stopped. A controller's earlier start of it is forgotten.",
+                    row.label
+                );
+            }
+        }
+        for (name, page) in started {
             let Some(row) = rows.iter().find(|row| row.name == name) else {
                 // Deleted from the settings file while Bench was not
                 // running. The reshape would have forgotten it; so does this.
@@ -2248,8 +2316,13 @@ impl App {
             if self.demo_sending_named(&row.name) {
                 continue;
             }
-            let started = DemoRequest::from_page(&page, row.index)
-                .and_then(|request| self.start_demo(row.index, request));
+            let started = DemoRequest::from_page(&page, row.index).and_then(|request| {
+                self.start_demo_by(
+                    row.index,
+                    request,
+                    "the restore (it was sending when LunaLux last stopped)",
+                )
+            });
             match started {
                 Ok(()) => lunalux_log::say!(
                     "lunalux-bench: {} was sending when LunaLux last stopped, so it is sending again.",

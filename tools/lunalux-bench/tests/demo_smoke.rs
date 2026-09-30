@@ -1052,7 +1052,9 @@ fn a_controller_enabling_our_pattern_sender_starts_and_stops_real_packets() {
         lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
             receiving.apply_receiver_change(change)
         }))
-        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+        .with_senders(Arc::new(move |change, by| {
+            sending.apply_sender_change_from(change, by)
+        }))
     });
 
     // Found the way a controller finds it: every sender is listed under
@@ -1289,7 +1291,9 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
         lunalux_bench::node::Actions::receivers(Arc::new(move |change| {
             receiving.apply_receiver_change(change)
         }))
-        .with_senders(Arc::new(move |change| sending.apply_sender_change(change)))
+        .with_senders(Arc::new(move |change, by| {
+            sending.apply_sender_change_from(change, by)
+        }))
     });
 
     // --- what this machine's own page shows -------------------------------

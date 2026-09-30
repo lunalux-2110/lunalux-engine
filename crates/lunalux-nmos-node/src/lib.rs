@@ -432,6 +432,23 @@ impl Node {
         self.lock().set_sender_transmitting(key, on)
     }
 
+    /// The operator stopped this sender on its host — a deliberate Stop,
+    /// not a generator dying or a host shutting down (N-22).
+    ///
+    /// [`Node::sender_transmitting`]`(key, false)` says the same thing about
+    /// the wire, and is what a host reports on its own; this node keeps a
+    /// controller's last activation through such reports, because a host
+    /// shutting down makes exactly them (N-07). A deliberate Stop is the
+    /// one report that must not be outlived: it also forgets that
+    /// activation, and any replay of it this launch has queued, so a
+    /// restart leaves the sender off. A controller that wants it on says so
+    /// again.
+    ///
+    /// `false` if there is no such controllable sender, or nothing to do.
+    pub fn sender_stopped(&self, key: &str) -> bool {
+        self.lock().sender_stopped(key)
+    }
+
     /// What every sender a controller can start is doing, for a host that
     /// wants to show it.
     pub fn sender_states(&self) -> Vec<SenderChange> {

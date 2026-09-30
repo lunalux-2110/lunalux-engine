@@ -337,7 +337,9 @@ pub type ReceiverAction = Arc<dyn Fn(&ReceiverChange) + Send + Sync>;
 /// (M6-07). The sender-side twin of [`ReceiverAction`], and handed in for
 /// exactly the same reason: starting a pattern generator is the App's job,
 /// not this file's and not the crate's.
-pub type SenderAction = Arc<dyn Fn(&SenderChange) + Send + Sync>;
+/// What a host does about one of its senders changing, and who asked — a
+/// phrase for the log, "an IS-05 activation from 10.0.0.99" (N-22).
+pub type SenderAction = Arc<dyn Fn(&SenderChange, &str) + Send + Sync>;
 
 /// Everything a host does about its own resources changing.
 ///
@@ -373,7 +375,7 @@ impl Actions {
 pub fn ignore_changes() -> Actions {
     Actions {
         on_receiver: Arc::new(|_| {}),
-        on_sender: Arc::new(|_| {}),
+        on_sender: Arc::new(|_, _| {}),
     }
 }
 
@@ -418,8 +420,12 @@ fn answer(node: &Arc<Node>, on_change: &Actions, mut request: tiny_http::Request
     for change in &answer.changes {
         (on_change.on_receiver)(change);
     }
+    let by = match request.remote_addr() {
+        Some(from) => format!("an IS-05 activation from {}", from.ip()),
+        None => "an IS-05 activation".to_string(),
+    };
     for change in &answer.sender_changes {
-        (on_change.on_sender)(change);
+        (on_change.on_sender)(change, &by);
     }
 
     let answer = answer.response;
