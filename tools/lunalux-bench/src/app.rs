@@ -475,6 +475,14 @@ impl App {
             .mtu
     }
 
+    /// Why this machine cannot send large packets, when it cannot (ADR
+    /// 0035 decision 6): its media interface is below a jumbo MTU. `None`
+    /// when it can — or when its MTU cannot be read, which is not refused:
+    /// `lunalux-pattern` checks the datagram against the interface itself.
+    pub(crate) fn large_packets_unavailable(&self) -> Option<String> {
+        large_packets_unavailable(self.media_interface_mtu())
+    }
+
     /// This machine's own receiver cap (ADR 0035 decision 4), derived from
     /// [`App::media_interface_mtu`].
     fn media_interface_mtu_cap(&self) -> Option<u32> {
@@ -794,8 +802,50 @@ impl App {
             .filter_map(|(key, report)| Some((self.node().receiver_id(&key)?.to_string(), report)))
             .collect();
         crate::connections::judge_from_receivers(&mut routing, &reports);
+        self.classify_sources(&mut routing);
         crate::connections::judge_signal(&mut routing);
         routing
+    }
+
+    /// Says what kind of sender each source is (N-20): this machine's own
+    /// from the keys its node registered them under, every other engine's
+    /// from that engine's own `/api/v1/engine` document, as the Machines
+    /// list last read it. Nothing here asks the network.
+    fn classify_sources(&self, routing: &mut Routing) {
+        use crate::connections::SourceKind;
+        let mut known: HashMap<(String, String), SourceKind> = HashMap::new();
+        if let Some(own) = routing.nodes.iter().find(|node| node.is_self) {
+            for (key, id) in self.node().sender_keys() {
+                let kind = SourceKind::of_key(&key).unwrap_or(SourceKind::Pattern);
+                known.insert((own.key.clone(), id.to_string()), kind);
+            }
+        }
+        let machines = self
+            .machines()
+            .map(|machines| machines.machines())
+            .unwrap_or_default();
+        let mut engines = Vec::new();
+        for machine in machines.iter().filter(|m| !m.is_self) {
+            let Some(name) = &machine.nmos_name else {
+                continue;
+            };
+            engines.push(name.clone());
+            let senders = machine
+                .engine
+                .as_ref()
+                .and_then(|engine| engine["senders"].as_array().cloned())
+                .unwrap_or_default();
+            for sender in senders {
+                let (Some(id), Some(kind)) = (
+                    sender["id"].as_str(),
+                    sender["kind"].as_str().and_then(SourceKind::parse),
+                ) else {
+                    continue;
+                };
+                known.insert((name.clone(), id.to_string()), kind);
+            }
+        }
+        crate::connections::classify(routing, &known, &engines);
     }
 
     /// Whether this machine's own sender `id` says it is sending, off its
@@ -1748,6 +1798,13 @@ impl App {
         let row = self
             .sender_row(row)
             .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
+        // ADR 0035 decision 6: every door — the page, a restart, Apply —
+        // meets the MTU here. LunaLux never changes it.
+        if request.large_packets {
+            if let Some(why) = self.large_packets_unavailable() {
+                return Err(why);
+            }
+        }
         // UI-05: a group the operator typed is refused when another sender
         // on this node already advertises it — two generators on one group
         // and port are one broken stream. The range's own groups are one
@@ -1863,7 +1920,17 @@ impl App {
         // to, and the group does not change with the picture. An idle row
         // is still listened to: a receiver keeps its route when the sender
         // stops.
-        let routes = routes_to_restore(&self.routing(), &this.label);
+        let routing = self.routing();
+        let routes = routes_to_restore(&routing, &this.label);
+        // ADR 0035 decision 5: large packets are refused while anything
+        // routed to this row has not said it takes them — a converter
+        // would be handed a description it drops every packet of. Before
+        // the stop, so the row keeps sending as it was.
+        if request.large_packets {
+            if let Some(why) = large_packets_refused_by(&routing, &routes) {
+                return Err(why);
+            }
+        }
         let restarted = if live { "restarted" } else { "is starting" };
         if routes.is_empty() {
             if live {
@@ -2779,6 +2846,57 @@ struct RouteBack {
     receiver_name: String,
 }
 
+/// The largest datagram a large-packet sender declares (ADR 0035): its
+/// budget, the RTP header and the UDP header — `MAXUDP=8020`.
+const LARGE_PACKET_MAX_UDP: u32 =
+    (lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET + st2110_core::rtp::FIXED_HEADER_LEN + 8) as u32;
+
+/// The sentence a machine whose media interface is below a jumbo MTU gives
+/// for not sending large packets (ADR 0035 decision 6), or `None` when it
+/// can. An MTU nobody could read is not refused on.
+pub(crate) fn large_packets_unavailable(mtu: Option<u32>) -> Option<String> {
+    let mtu = mtu?;
+    (mtu < lunalux_net::JUMBO_MTU).then(|| {
+        format!(
+            "This machine's network card is set to {mtu}.\nSet it to {} in the system's \
+             network settings.",
+            lunalux_net::JUMBO_MTU
+        )
+    })
+}
+
+/// Why a row's large packets cannot go to the receivers routed to it, when
+/// one of them has not said it takes them (ADR 0035 decision 5) — every
+/// one named.
+fn large_packets_refused_by(routing: &Routing, routes: &[RouteBack]) -> Option<String> {
+    let refused: Vec<&str> = routes
+        .iter()
+        .filter(|route| {
+            let cap = routing
+                .nodes
+                .iter()
+                .filter(|node| node.key == route.to_node)
+                .flat_map(|node| node.devices.iter().flat_map(|d| &d.destinations))
+                .find(|destination| destination.id == route.receiver_id)
+                .and_then(|destination| destination.max_udp);
+            cap.unwrap_or(lunalux_nmos::STANDARD_UDP_SIZE_LIMIT) < LARGE_PACKET_MAX_UDP
+        })
+        .map(|route| route.receiver_name.as_str())
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let (names, takes, them) = match refused.as_slice() {
+        [one] => (one.to_string(), "takes", "it"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "take", "them"),
+        [] => unreachable!(),
+    };
+    Some(format!(
+        "{names} {takes} standard-size packets only.\nUnpatch {them} first, or leave large \
+         packets off."
+    ))
+}
+
 /// Every receiver on the network listening to this machine's source
 /// labelled `label`, as the routing view sees it now.
 ///
@@ -2847,6 +2965,8 @@ mod tests {
             media_type: None,
             sending: Some(true),
             received_by: Vec::new(),
+            kind: crate::connections::SourceKind::ThirdParty,
+            max_udp: None,
         }
     }
 
@@ -2872,6 +2992,7 @@ mod tests {
             signal_by: None,
             signal_reason: None,
             broken: None,
+            max_udp: None,
         }
     }
 
@@ -2897,6 +3018,58 @@ mod tests {
                 destinations,
             }],
         }
+    }
+
+    // --- N-20: large packets --------------------------------------------
+
+    /// ADR 0035 decision 6: a media interface at 1500 greys the setting
+    /// with the sentence the brief gives; a jumbo one, or one whose MTU
+    /// could not be read, does not.
+    #[test]
+    fn large_packets_are_unavailable_below_a_jumbo_mtu_and_say_why() {
+        assert_eq!(
+            large_packets_unavailable(Some(1500)).as_deref(),
+            Some(
+                "This machine's network card is set to 1500.\nSet it to 9000 in the system's \
+                 network settings."
+            )
+        );
+        assert!(large_packets_unavailable(Some(8999)).is_some());
+        assert_eq!(large_packets_unavailable(Some(9000)), None);
+        assert_eq!(large_packets_unavailable(None), None);
+    }
+
+    /// ADR 0035 decision 5 at Apply: a row routed to a converter (which
+    /// says nothing, so takes 1460) cannot turn large packets on; routed
+    /// only to a tile that advertised the extended limit, it can.
+    #[test]
+    fn large_packets_are_refused_while_a_receiver_that_cannot_take_them_is_routed() {
+        let mut tile = destination("t1", "Tile 1", "video", Some(("me", "s1")));
+        tile.max_udp = Some(8960);
+        let routing = Routing {
+            nodes: vec![
+                node("me", true, vec![source("s1", "Mac.Bars")], vec![]),
+                node(
+                    "box",
+                    false,
+                    vec![],
+                    vec![destination("v1", "SDI 1", "video", Some(("me", "s1")))],
+                ),
+                node("wall", false, vec![], vec![tile]),
+            ],
+            ..Routing::default()
+        };
+        let routes = routes_to_restore(&routing, "Mac.Bars");
+        assert_eq!(routes.len(), 2);
+        let why = large_packets_refused_by(&routing, &routes).expect("the converter refuses");
+        assert_eq!(
+            why,
+            "SDI 1 on box takes standard-size packets only.\nUnpatch it first, or leave large \
+             packets off."
+        );
+        let to_tile: Vec<RouteBack> = routes.into_iter().filter(|r| r.to_node == "wall").collect();
+        assert_eq!(large_packets_refused_by(&routing, &to_tile), None);
+        assert_eq!(LARGE_PACKET_MAX_UDP, 8020);
     }
 
     /// Every receiver listening to the restarted row comes back, on any

@@ -428,6 +428,11 @@ fn senders_json(node: &NodeView) -> Vec<Value> {
                 "destination": source.destination,
                 "sending": source.sending,
                 "media_type": source.media_type,
+                // N-20: what it is — the other engines' Connections read
+                // this rather than guessing from a name.
+                "kind": source.kind.as_str(),
+                // ADR 0035: whether it sends large packets.
+                "large_packets": crate::connections::is_large(source.max_udp),
             })
         })
         .collect()
@@ -826,6 +831,7 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
         essence: String,
         sending: Option<bool>,
         lunalux: bool,
+        large_packets: bool,
     }
     let mut rows: Vec<Row> = Vec::new();
     for node in &routing.nodes {
@@ -845,6 +851,7 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
                 essence: source.essence.clone(),
                 sending: source.sending,
                 lunalux,
+                large_packets: crate::connections::is_large(source.max_udp),
             });
         }
     }
@@ -874,6 +881,7 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
                 essence: sender["essence"].as_str().unwrap_or_default().to_string(),
                 sending: sender["sending"].as_bool(),
                 lunalux: true,
+                large_packets: sender["large_packets"].as_bool().unwrap_or(false),
             });
         }
     }
@@ -899,6 +907,8 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
                 "essence": row.essence,
                 "sending": row.sending,
                 "lunalux": row.lunalux,
+                // N-20: a large-packet sender, marked in Groups in use.
+                "large_packets": row.large_packets,
                 "shared": shared,
             })
         })
@@ -1040,6 +1050,8 @@ mod tests {
             media_type: None,
             sending: Some(true),
             received_by: Vec::new(),
+            kind: crate::connections::SourceKind::ThirdParty,
+            max_udp: None,
         }
     }
 

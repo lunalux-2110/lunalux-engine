@@ -132,7 +132,7 @@ fn bars_to(destination: &str) -> DemoRequest {
         destination: Some(destination.parse().unwrap()),
         channel: String::new(),
         watch: false,
-        payload_budget: None,
+        large_packets: false,
         tone: None,
     }
 }

@@ -66,6 +66,16 @@ pub const SMPTE_STANDARD_NUMBER: &str = "ST2110-20:2017";
 /// a 1500-byte MTU with room for the IP and UDP headers.
 pub const DEFAULT_PAYLOAD_BUDGET: usize = 1208;
 
+/// ADR 0035's one large-packet size: "Large packets (LunaLux receivers
+/// only)" is this payload budget, a `MAXUDP` of 8020, and nothing else.
+/// Sizes other than this are not decided (ADR 0035, "Not decided here").
+pub const LARGE_PACKET_PAYLOAD_BUDGET: usize = 8000;
+
+/// The fewest TX packet buffers (and queue slots) a scaled budget leaves a
+/// sender, however large its packets: a floor under
+/// [`SenderConfig::with_scaled_payload_budget`], which is TR-05's.
+const MIN_SCALED_TX_PACKETS: usize = 256;
+
 /// Default frame pool for a sender: one frame the producer is filling, up
 /// to [`DEFAULT_SEND_QUEUE_CAPACITY`] queued, one being packetized, one of
 /// slack.
@@ -579,6 +589,30 @@ impl SenderConfig {
     }
 
     /// Size the packet pool and the session → TX queue.
+    /// Send `budget` bytes of RTP payload per datagram, with the packet
+    /// pool made to hold them (TR-05).
+    ///
+    /// The buffer size follows the budget — a packet buffer holds exactly
+    /// one datagram, or [`SenderConfig::validate`] refuses the session —
+    /// and the *counts* move the other way: both defaults are a span of
+    /// time at [`DEFAULT_PAYLOAD_BUDGET`] (about 32 ms of lookahead, twice
+    /// that in buffers), and a budget six times larger is six times fewer
+    /// packets across that same span. So a large-packet sender (ADR 0035,
+    /// [`LARGE_PACKET_PAYLOAD_BUDGET`]) holds about the bytes a standard
+    /// one does rather than 130 MB of buffers.
+    pub fn with_scaled_payload_budget(self, budget: usize) -> Self {
+        let scale = |count: usize| {
+            (count * DEFAULT_PAYLOAD_BUDGET / budget.max(1)).max(MIN_SCALED_TX_PACKETS)
+        };
+        let pool = scale(self.packet_pool_buffers);
+        let queue = scale(self.packet_queue_capacity);
+        self.with_payload_budget(budget).with_packet_buffers(
+            pool,
+            budget + st2110_core::rtp::FIXED_HEADER_LEN,
+            queue,
+        )
+    }
+
     pub fn with_packet_buffers(
         mut self,
         buffers: usize,
@@ -1285,6 +1319,22 @@ mod tests {
             .with_payload_budget(8000)
             .to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
         assert!(jumbo.contains("MAXUDP=8020"), "{jumbo}");
+    }
+
+    /// ADR 0035's one size, applied with the pool scaled: the file says
+    /// 8020, every packet buffer holds one whole datagram, and the pool
+    /// holds about the bytes the standard one does (TR-05's rule).
+    #[test]
+    fn large_packets_declare_8020_and_keep_the_pools_bytes() {
+        let standard = config();
+        let large = config().with_scaled_payload_budget(LARGE_PACKET_PAYLOAD_BUDGET);
+        assert!(large.validate().is_ok());
+        let sdp = large.to_sdp_string(Ipv4Addr::new(10, 0, 0, 100), &free_running());
+        assert!(sdp.contains("MAXUDP=8020"), "{sdp}");
+        assert_eq!(large.packet_buffer_bytes, 8000 + 12);
+        let bytes = |c: &SenderConfig| c.packet_pool_buffers * c.packet_buffer_bytes;
+        let ratio = bytes(&large) as f64 / bytes(&standard) as f64;
+        assert!((0.5..=1.5).contains(&ratio), "pool bytes ratio {ratio}");
     }
 
     /// A clock that is disciplined but cannot say to what is still
