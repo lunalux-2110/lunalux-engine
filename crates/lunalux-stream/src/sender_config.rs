@@ -74,7 +74,7 @@ pub const LARGE_PACKET_PAYLOAD_BUDGET: usize = 8000;
 /// The fewest TX packet buffers (and queue slots) a scaled budget leaves a
 /// sender, however large its packets: a floor under
 /// [`SenderConfig::with_scaled_payload_budget`], which is TR-05's.
-const MIN_SCALED_TX_PACKETS: usize = 256;
+pub(crate) const MIN_SCALED_TX_PACKETS: usize = 256;
 
 /// Default frame pool for a sender: one frame the producer is filling, up
 /// to [`DEFAULT_SEND_QUEUE_CAPACITY`] queued, one being packetized, one of
@@ -936,7 +936,7 @@ impl SenderConfig {
 /// omitted rather than written, per ADR 0035 decision 3, because the
 /// field exists to warn a receiver sized for 1460 and one sized for 1460
 /// needs no warning.
-fn max_udp_for(payload_budget: usize) -> Option<u32> {
+pub(crate) fn max_udp_for(payload_budget: usize) -> Option<u32> {
     let datagram =
         payload_budget + st2110_core::rtp::FIXED_HEADER_LEN + crate::config::UDP_HEADER_LEN;
     (datagram > crate::config::STANDARD_UDP_SIZE_LIMIT as usize)

@@ -273,6 +273,31 @@ impl CodedSenderConfig {
         Ok(this)
     }
 
+    /// Send `budget` bytes of RTP payload per datagram, the -22 payload
+    /// header included, with the packet pool made to hold them — the
+    /// compressed twin of
+    /// [`SenderConfig::with_scaled_payload_budget`](crate::SenderConfig::with_scaled_payload_budget),
+    /// and the same arithmetic (TR-10).
+    ///
+    /// A packet buffer holds one datagram, so it follows the budget; the
+    /// configured pool and queue scale the other way, so a large-packet
+    /// sender ([`LARGE_PACKET_PAYLOAD_BUDGET`](crate::LARGE_PACKET_PAYLOAD_BUDGET))
+    /// holds about the bytes a standard one does. The session still
+    /// raises both to two frames at its bit rate (MV-22), which a larger
+    /// budget makes fewer packets too. The encoder is told the new
+    /// boundary through [`Self::codec_packet_boundary`].
+    pub fn with_scaled_payload_budget(mut self, budget: usize) -> Self {
+        let scale = |count: usize| {
+            (count * DEFAULT_PAYLOAD_BUDGET / budget.max(1))
+                .max(crate::sender_config::MIN_SCALED_TX_PACKETS)
+        };
+        self.packet_pool_buffers = scale(self.packet_pool_buffers);
+        self.packet_queue_capacity = scale(self.packet_queue_capacity);
+        self.payload_budget = budget;
+        self.packet_buffer_bytes = budget + st2110_core::rtp::FIXED_HEADER_LEN;
+        self
+    }
+
     /// Everything that can be refused before a thread is spawned.
     pub fn validate(&self) -> Result<(), StreamError> {
         if self.width == 0 || self.height == 0 {
@@ -509,7 +534,13 @@ impl CodedSenderConfig {
             tp_mode: Some(TpMode::Wide),
             troff: None,
             cmax: None,
-            max_udp: None,
+            // The datagram's size, as the uncompressed sender declares it
+            // (TR-08's `max_udp_for`, ADR 0035 decision 3), and for the
+            // same reason: a -22 packet is cut to this sender's payload
+            // budget exactly as a -20 one is, and a receiver sized for
+            // 1460 truncates every packet of a large one. Left out at
+            // standard size (TR-10).
+            max_udp: crate::sender_config::max_udp_for(self.payload_budget),
             interlace: false,
             segmented: false,
             unrecognized: Vec::new(),
@@ -559,6 +590,11 @@ pub struct CodedReceiverConfig {
     /// How decoded frames are handed over. [`ConsumerFrames::Packed`]
     /// unless a consumer that can take GPU planes asks (LX-09).
     pub consumer: ConsumerFrames,
+    /// The sender's own `MAXUDP`, exactly as declared — the compressed
+    /// twin of [`ReceiverConfig::declared_max_udp`](crate::ReceiverConfig::declared_max_udp),
+    /// kept for [`Self::declined_for_cap`] (TR-10). `None` is the standard
+    /// 1460.
+    pub declared_max_udp: Option<u32>,
 }
 
 impl CodedReceiverConfig {
@@ -610,6 +646,7 @@ impl CodedReceiverConfig {
             value => return Err(ConfigError::UnsupportedDepth { value }),
         };
 
+        let packet_buffer_bytes = crate::config::declared_packet_buffer_bytes(fmtp.max_udp);
         let group = SocketAddrV4::new(
             media
                 .connection
@@ -661,11 +698,27 @@ impl CodedReceiverConfig {
             max_coded_unit_bytes: DEFAULT_MAX_CODED_UNIT_BYTES,
             frame_pool_frames: crate::DEFAULT_FRAME_POOL_FRAMES,
             frame_queue_capacity: crate::DEFAULT_FRAME_QUEUE_CAPACITY,
-            packet_pool_buffers: crate::DEFAULT_PACKET_POOL_BUFFERS,
-            packet_buffer_bytes: crate::DEFAULT_PACKET_BUFFER_BYTES,
+            // Sized from what the sender declared, as the uncompressed
+            // receiver is (TR-08): `MAXUDP` + 8, never below the standard
+            // buffer, never above the ceiling; the pool scaled to hold
+            // about the same bytes (ADR 0035 decisions 3 and 8, TR-10).
+            // These used to be the fixed 1500, which truncated every
+            // packet of a large-packet -22 stream.
+            packet_pool_buffers: crate::config::scaled_packet_pool_buffers(packet_buffer_bytes),
+            packet_buffer_bytes,
             packet_queue_capacity: crate::DEFAULT_PACKET_QUEUE_CAPACITY,
             consumer: ConsumerFrames::Packed,
+            declared_max_udp: fmtp.max_udp,
         })
+    }
+
+    /// Refuse this description if its sender declares a bigger datagram
+    /// than `cap`, this machine's advertised limit (`None` is 1460) —
+    /// [`ReceiverConfig::declined_for_cap`](crate::ReceiverConfig::declined_for_cap),
+    /// for a compressed stream (ADR 0035 decision 5, TR-10). Call it
+    /// before anything is joined.
+    pub fn declined_for_cap(&self, cap: Option<u32>) -> Result<(), ConfigError> {
+        crate::config::declined_for_cap(self.declared_max_udp, cap)
     }
 
     /// What the decoder instance is configured with.
@@ -795,5 +848,102 @@ mod tests {
     fn a_padded_name_is_still_a_name() {
         assert_eq!(coded_name("  Camera 3  "), "Camera 3");
         assert_eq!(raw_name("  Camera 3  "), "Camera 3");
+    }
+
+    /// A 4K PyroWave sender, at standard size or ADR 0035's one large one.
+    fn sender(large: bool) -> CodedSenderConfig {
+        let config = CodedSenderConfig::new(
+            SocketAddrV4::new(std::net::Ipv4Addr::new(239, 10, 10, 7), 5004),
+            "pyrowave",
+            VideoFormat::ycbcr422_10(st2110_core::format::Colorimetry::Bt709),
+            3840,
+            2160,
+            Rational::new(60, 1),
+        )
+        .expect("a 4K compressed sender");
+        match large {
+            true => config.with_scaled_payload_budget(crate::LARGE_PACKET_PAYLOAD_BUDGET),
+            false => config,
+        }
+    }
+
+    /// The receiver a machine would build from `sender`'s own file.
+    fn received(sender: &CodedSenderConfig) -> (String, CodedReceiverConfig) {
+        use lunalux_timebase::TimeBase;
+        let clock = lunalux_timebase::SystemTimeBase::new().quality();
+        let text = sender
+            .to_stream_description(std::net::Ipv4Addr::LOCALHOST, &clock)
+            .to_sdp_string();
+        let parsed = lunalux_sdp::parse(&text).expect("our own file parses");
+        let config = CodedReceiverConfig::from_stream_description(&parsed.description)
+            .expect("our own compressed file is receivable");
+        (text, config)
+    }
+
+    /// TR-10: a large-packet compressed sender says `MAXUDP=8020` — the
+    /// datagram, UDP header included, exactly as the uncompressed one does
+    /// — and a standard one says nothing.
+    #[test]
+    fn a_large_packet_compressed_sender_declares_its_datagram() {
+        let (standard, _) = received(&sender(false));
+        assert!(!standard.contains("MAXUDP"), "{standard}");
+
+        let large = sender(true);
+        assert_eq!(large.payload_budget, 8000);
+        assert_eq!(large.packet_buffer_bytes, 8000 + 12);
+        assert_eq!(
+            large.codec_packet_boundary(),
+            8000 - coded::HEADER_LEN as u32
+        );
+        assert!(large.validate().is_ok());
+        let (text, _) = received(&large);
+        assert!(text.contains("MAXUDP=8020"), "{text}");
+    }
+
+    /// TR-10: the compressed receiver sizes its buffers from the
+    /// declaration (+8, TR-08's margin for an older sender), and holds
+    /// about the same bytes as a standard one in fewer, bigger buffers.
+    #[test]
+    fn a_compressed_receiver_is_sized_from_the_senders_maxudp() {
+        let (_, standard) = received(&sender(false));
+        assert_eq!(standard.declared_max_udp, None);
+        assert_eq!(
+            standard.packet_buffer_bytes,
+            crate::DEFAULT_PACKET_BUFFER_BYTES
+        );
+        assert_eq!(
+            standard.packet_pool_buffers,
+            crate::DEFAULT_PACKET_POOL_BUFFERS
+        );
+
+        let (_, large) = received(&sender(true));
+        assert_eq!(large.declared_max_udp, Some(8020));
+        assert_eq!(large.packet_buffer_bytes, 8028);
+        let bytes = |c: &CodedReceiverConfig| c.packet_pool_buffers * c.packet_buffer_bytes;
+        assert!(large.packet_pool_buffers < standard.packet_pool_buffers);
+        assert!(
+            bytes(&large) <= bytes(&standard) * 11 / 10,
+            "{} bytes against {}",
+            bytes(&large),
+            bytes(&standard)
+        );
+    }
+
+    /// TR-10: a machine that has not said it takes large packets refuses
+    /// a large compressed stream before anything is joined; one that has,
+    /// takes it; a standard stream is never refused.
+    #[test]
+    fn a_large_compressed_stream_is_refused_above_this_machines_cap() {
+        let (_, standard) = received(&sender(false));
+        let (_, large) = received(&sender(true));
+        assert_eq!(standard.declined_for_cap(None), Ok(()));
+        assert_eq!(large.declined_for_cap(Some(8960)), Ok(()));
+        assert_eq!(
+            large.declined_for_cap(None),
+            Err(ConfigError::MaxUdpAboveCap {
+                declared: 8020,
+                cap: 1460
+            })
+        );
     }
 }

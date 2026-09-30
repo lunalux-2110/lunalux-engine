@@ -398,6 +398,12 @@ struct Cli {
           action = clap::ArgAction::Set, value_parser = on_or_off)]
     resend_labels: bool,
 
+    /// "Large packets (LunaLux receivers only)" on the compressed re-send:
+    /// an 8000-byte payload budget (ADR 0035, TR-10). Fewer, larger
+    /// packets; only LunaLux receivers on a jumbo network take them.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set, value_parser = on_or_off)]
+    resend_large_packets: Option<bool>,
+
     /// Which codec to compress the wall with, by id or media subtype.
     #[arg(long, value_name = "ID", default_value = "pyrowave")]
     codec: String,
@@ -1100,6 +1106,9 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
     }
     if given("resend_labels") {
         resend.insert("labels".into(), json!(cli.resend_labels));
+    }
+    if let Some(on) = cli.resend_large_packets {
+        resend.insert("large_packets".into(), json!(on));
     }
     if !resend.is_empty() {
         patch["resend"] = Value::Object(resend);

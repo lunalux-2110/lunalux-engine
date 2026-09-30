@@ -1027,6 +1027,45 @@ impl Engine {
         headroom: usize,
         tap_interface: Option<&str>,
     ) -> Result<(RxGroup, Vec<Receiver>), StreamError> {
+        self.add_receivers_growable_sized(configs, headroom, tap_interface, None)
+    }
+
+    /// An **empty** growable group whose packet buffers are
+    /// `buffer_bytes` — for flows too large for the group a wall opened
+    /// with (TR-10).
+    ///
+    /// A wall or a Viewer opens its group before it knows what will be
+    /// routed to it, at the standard size, and
+    /// [`join_receiver`](Self::join_receiver) refuses a flow whose
+    /// datagrams would not fit rather than truncate them. A large-packet
+    /// stream (ADR 0035) routed there later needs a group of its own
+    /// size; this is it. Each slot's share of the pool is scaled to the
+    /// buffer size, so the group holds about the bytes a standard one
+    /// does in fewer, bigger buffers (decision 8) — and the standard group
+    /// beside it is untouched, where sizing *it* for the largest datagram
+    /// would have multiplied every standard tile's memory by six.
+    pub fn add_rx_group_sized(
+        &mut self,
+        buffer_bytes: usize,
+        headroom: usize,
+        tap_interface: &str,
+    ) -> Result<RxGroup, StreamError> {
+        let (group, _) = self.add_receivers_growable_sized(
+            Vec::new(),
+            headroom,
+            Some(tap_interface),
+            Some(buffer_bytes),
+        )?;
+        Ok(group)
+    }
+
+    fn add_receivers_growable_sized(
+        &mut self,
+        configs: Vec<ReceiverConfig>,
+        headroom: usize,
+        tap_interface: Option<&str>,
+        buffer_bytes_at_least: Option<usize>,
+    ) -> Result<(RxGroup, Vec<Receiver>), StreamError> {
         if configs.is_empty() && headroom == 0 {
             return Err(StreamError::NoReceivers);
         }
@@ -1073,18 +1112,24 @@ impl Engine {
         // at startup would starve the wall as it was routed. `defaults`
         // stands in when the set is empty — an all-empty wall still needs
         // a thread with somewhere to put the first packet.
+        let buffer_bytes = configs
+            .iter()
+            .map(|c| c.packet_buffer_bytes)
+            .chain(buffer_bytes_at_least)
+            .max()
+            .unwrap_or(crate::config::DEFAULT_PACKET_BUFFER_BYTES);
         let per_flow_buffers = configs
             .iter()
             .map(|c| c.packet_pool_buffers)
             .max()
-            .unwrap_or(crate::config::DEFAULT_PACKET_POOL_BUFFERS);
+            .unwrap_or(match buffer_bytes_at_least {
+                // An empty group sized for large flows: each slot's share
+                // holds what a standard one does, in fewer buffers (TR-10).
+                Some(_) => crate::config::scaled_packet_pool_buffers(buffer_bytes),
+                None => crate::config::DEFAULT_PACKET_POOL_BUFFERS,
+            });
         let pool_buffers: usize = configs.iter().map(|c| c.packet_pool_buffers).sum::<usize>()
             + per_flow_buffers * headroom;
-        let buffer_bytes = configs
-            .iter()
-            .map(|c| c.packet_buffer_bytes)
-            .max()
-            .unwrap_or(crate::config::DEFAULT_PACKET_BUFFER_BYTES);
         let queue_capacity = configs
             .iter()
             .map(|c| c.packet_queue_capacity)

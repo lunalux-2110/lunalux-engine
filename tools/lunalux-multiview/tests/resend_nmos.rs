@@ -94,6 +94,7 @@ fn options(port: u16, dest: u16, enabled: bool) -> resend::ReSendOptions {
         no_nmos: false,
         node_service_port: port,
         start_enabled: enabled,
+        large_packets: false,
     }
 }
 
@@ -332,6 +333,28 @@ fn with_no_node_service_the_wall_still_sends_where_it_was_told() {
     );
     pump(sink.as_ref(), 40);
     until("frames to reach the wire with no node in sight", || {
+        resend.stats().frames_sent > 0
+    });
+}
+
+/// TR-10: the compressed output takes large packets. Its file declares
+/// the datagram — `MAXUDP=8020`, ADR 0035's one size, as the uncompressed
+/// output's does — and a standard one says nothing; both still send.
+#[test]
+fn the_compressed_output_declares_its_large_packets() {
+    let dead = free_port();
+    let standard = resend::Resend::start(&options(dead, free_port(), true))
+        .expect("a standard compressed output starts");
+    assert!(!standard.sdp().contains("MAXUDP"), "{}", standard.sdp());
+    drop(standard);
+
+    let mut large = options(dead, free_port(), true);
+    large.large_packets = true;
+    let resend = resend::Resend::start(&large).expect("a large-packet compressed output starts");
+    let sdp = resend.sdp();
+    assert!(sdp.contains("MAXUDP=8020"), "{sdp}");
+    pump(resend.sink().as_ref(), 40);
+    until("a large-packet compressed output to send", || {
         resend.stats().frames_sent > 0
     });
 }

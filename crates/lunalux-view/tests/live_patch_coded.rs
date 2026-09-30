@@ -90,6 +90,16 @@ struct CodedSource {
 impl CodedSource {
     /// Start one, aimed at a free loopback port nothing has bound.
     fn start(codec_dir: &Path, plugin: &CodecPlugin, name: &str) -> Self {
+        Self::start_sized(codec_dir, plugin, name, false)
+    }
+
+    /// Start one sending ADR 0035's large packets, whose file declares
+    /// `MAXUDP=8020` (TR-10).
+    fn start_large(codec_dir: &Path, plugin: &CodecPlugin, name: &str) -> Self {
+        Self::start_sized(codec_dir, plugin, name, true)
+    }
+
+    fn start_sized(codec_dir: &Path, plugin: &CodecPlugin, name: &str, large: bool) -> Self {
         let port = free_port();
         let mut config = CodedSenderConfig::new(
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
@@ -112,6 +122,9 @@ impl CodedSource {
         // only in a unit test.
         config.payload_budget = 1200;
         config.packet_buffer_bytes = 1500;
+        if large {
+            config = config.with_scaled_payload_budget(lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET);
+        }
 
         let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
         let mut engine = Engine::new(timebase);
@@ -619,6 +632,58 @@ fn ten_alternating_patches_of_a_compressed_tile_leak_nothing() {
 const LOOPBACK: &str = "lo0";
 #[cfg(not(target_os = "macos"))]
 const LOOPBACK: &str = "lo";
+
+/// **TR-10: a large-packet stream routed to a wall that opened at the
+/// standard size lands.** The wall's capture was sized for standard
+/// packets before anything was routed, and the engine refuses a flow
+/// whose datagrams would not fit rather than truncate them — so this
+/// patch used to be refused. It joins a second capture, opened for it,
+/// beside a standard tile that stays on the first; and ten routes of it
+/// leak no slot of that second capture (it has four).
+#[test]
+fn a_large_packet_stream_routed_to_a_standard_wall_lands_beside_a_standard_one() {
+    let (dir, plugin) = codecs();
+    let standard = CodedSource::start(dir.path(), &plugin, "tr10-standard");
+    let large = CodedSource::start_large(dir.path(), &plugin, "tr10-large");
+    match large.spec() {
+        SourceSpec::Live { sdp: Some(sdp), .. } => {
+            assert!(sdp.text.contains("MAXUDP=8020"), "{}", sdp.text)
+        }
+        other => panic!("a live spec: {other:?}"),
+    }
+
+    let wall = source::start_growable(&[], 4, Some(LOOPBACK)).expect("an empty wall opens");
+    assert_eq!(wall.rx_thread_count(), 1, "an empty wall opens one capture");
+
+    let mut showing = wall
+        .patch(&[standard.spec_on(LOOPBACK), large.spec_on(LOOPBACK)])
+        .expect("a large-packet stream routed to a standard wall lands");
+    wait_until_running(&showing, "a standard tile beside a large-packet one");
+    assert_eq!(
+        showing.rx_thread_count(),
+        2,
+        "the large stream has a capture of its own size, and only one"
+    );
+    assert_eq!(showing.session_count(), 2);
+
+    for round in 0..10 {
+        showing = showing
+            .patch(&[standard.spec_on(LOOPBACK)])
+            .unwrap_or_else(|e| panic!("round {round}: unrouting the large stream: {e}"));
+        showing = showing
+            .patch(&[standard.spec_on(LOOPBACK), large.spec_on(LOOPBACK)])
+            .unwrap_or_else(|e| panic!("round {round}: routing the large stream again: {e}"));
+    }
+    wait_until_running(&showing, "after ten routes of the large stream");
+    assert_eq!(showing.rx_thread_count(), 2, "no capture per route");
+    assert_eq!(showing.session_count(), 2, "no session left behind");
+    assert_eq!(
+        showing.join_headroom(),
+        Some(3),
+        "the standard capture's slots are untouched by the large stream"
+    );
+    showing.shutdown();
+}
 
 #[test]
 fn a_set_of_only_compressed_streams_shares_one_tap() {

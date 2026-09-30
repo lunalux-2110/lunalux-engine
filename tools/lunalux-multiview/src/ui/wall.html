@@ -159,6 +159,10 @@
       <label>NMOS name</label>
       <div><input type="text" class="mid" data-field="label" data-form="resend">
            <label class="check"><input type="checkbox" data-field="labels" data-form="resend"> Burn in labels</label></div>
+      <label>Packets</label>
+      <div><label class="check" id="resend-large-label"><input type="checkbox" data-field="large_packets" data-form="resend"> Large packets (LunaLux receivers only)</label>
+           <div class="small dim" id="resend-large-hint" style="white-space:pre-line">Fewer, larger packets. Less work for both machines.
+Only LunaLux receivers on a jumbo network can take them.</div></div>
     </div>
     <div class="row"><button id="resend-apply">Apply</button></div>
     <div class="problem" id="resend-problem"></div>
@@ -459,17 +463,16 @@ function renderOutput(key) {
   options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
   get("label").value = o.label;
   get("labels").checked = o.labels;
-  if (key === "resend20") {
-    // N-20 (ADR 0035 decision 6): greyed, with the reason, on an
-    // interface below a jumbo MTU. A setting already on stays readable.
-    const large = get("large_packets");
-    const why = s.large_packets_unavailable;
-    large.checked = !!o.large_packets;
-    large.disabled = !!why && !o.large_packets;
-    $("resend20-large-label").title = why || "";
-    $("resend20-large-hint").textContent = why ||
-      "Fewer, larger packets. Less work for both machines.\nOnly LunaLux receivers on a jumbo network can take them.";
-  }
+  // N-20 (ADR 0035 decision 6), on both outputs since TR-10: greyed,
+  // with the reason, on an interface below a jumbo MTU. A setting
+  // already on stays readable.
+  const large = get("large_packets");
+  const why = s.large_packets_unavailable;
+  large.checked = !!o.large_packets;
+  large.disabled = !!why && !o.large_packets;
+  $(`${key}-large-label`).title = why || "";
+  $(`${key}-large-hint`).textContent = why ||
+    "Fewer, larger packets. Less work for both machines.\nOnly LunaLux receivers on a jumbo network can take them.";
 }
 
 // MV-11: the sound output's panel.
@@ -528,7 +531,7 @@ function outputPatch(key) {
     out.codec = get("codec").value;
     out.bpp = Number(get("bpp").value);
   }
-  if (key === "resend20") out.large_packets = get("large_packets").checked;
+  out.large_packets = get("large_packets").checked;
   return out;
 }
 
