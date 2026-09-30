@@ -364,6 +364,8 @@
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* R-40: too few BPF devices on this machine — one amber line. */
   .bpf-warning { color: var(--warn); }
+  /* LX-14: a sender row whose pacer runs at ordinary priority. */
+  .priority-warning { color: var(--warn); margin: 8px 0 0; white-space: pre-line; }
   /* R-46: its one action, beside it. */
   button.capture-setup { margin-left: 8px; padding: 2px 10px; }
   /* R-34: the persistent reminder of what is about to be patched, so the
@@ -909,6 +911,7 @@
       <div data-f="demo-running" class="hidden">
         <p class="headline" data-f="demo-message"></p>
         <p class="advice hidden" data-f="demo-advice"></p>
+        <p class="priority-warning hidden" data-f="demo-priority"></p>
         <p class="facts" data-f="demo-facts"></p>
         <table data-f="demo-stats-table" class="hidden">
           <tr><th>frames</th><th class="num">sent</th><th class="num">dropped</th><th class="num">skipped</th></tr>
@@ -3387,6 +3390,8 @@ function renderDemoSender(card, sender, clockSetting) {
     : (DEMO_PHASE_WORDS[state.phase] || state.phase) + ' — ' + state.message;
   message.classList.toggle('not-sending', !!(live && state.not_sending));
   show($f(card, 'demo-advice'), state.advice);
+  // LX-14: a pacer refused real-time priority sends late on a busy box.
+  show($f(card, 'demo-priority'), live ? state.priority_warning : null);
   $f(card, 'demo-facts').textContent = [
     state.pattern, state.destination ? `to ${state.destination}` : null,
     state.channel ? `patched onto ${state.channel}` : null,

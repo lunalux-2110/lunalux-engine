@@ -543,6 +543,9 @@ DRIVER = r"""
       where: f('demo-where').textContent,
       message: {text: f('demo-message').textContent,
                 color: getComputedStyle(f('demo-message')).color},
+      // LX-14: the pacer refused real-time priority.
+      priority: {shown: visible(f('demo-priority')), text: f('demo-priority').textContent,
+                 color: getComputedStyle(f('demo-priority')).color},
       blocks: c.querySelectorAll('.audio-block').length,
       picker: visible(f('demo-color-pick')),
       // UI-05: where it sends — a box anything can be typed in, and the
@@ -912,7 +915,8 @@ def demo_on_base(advertised=None):
     return base
 
 
-def demo(default_shape="embed", live=False, request=None, not_sending=None):
+def demo(default_shape="embed", live=False, request=None, not_sending=None,
+         priority_warning=None):
     """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
     (embed) or not (standard); `live` puts a stream on the row, started
@@ -925,12 +929,19 @@ def demo(default_shape="embed", live=False, request=None, not_sending=None):
                  "channel": "", "destination": "239.21.10.1:5004", "sdp": "v=0\n",
                  "clock": "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127",
                  "watch": False, "stats": None, "log": [], "started_at": 1,
-                 "request": request, "not_sending": not_sending}
+                 "request": request, "not_sending": not_sending,
+                 "priority_warning": priority_warning}
     return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar.Pattern 1",
                          "group_index": 0, "destination": "239.21.10.1:5004",
                          "state": state}],
             "groups": [{"index": 0, "address": "239.21.10.1:5004"}],
             "default_shape": default_shape, "clock_setting": "PTP"}
+
+
+# LX-14: demo.rs's ORDINARY_PRIORITY_WARNING, as the server sends it.
+ORDINARY_PRIORITY = ("Sending at ordinary priority.\n"
+                     "This machine refused LunaLux real-time priority, so packets leave late "
+                     "when it is busy.\nInstalling LunaLux again grants it.")
 
 
 PICTURES = ["bars", "grid", "sync-test", "gradient", "latency", "solid", "image"]
@@ -982,6 +993,10 @@ SCENARIOS = [
     {"name": "sender-not-sending", "panel": "sender",
      "demo": demo(live=True, request=GRID_720P,
                   not_sending="lunalux-pattern is running but nothing has left it for 2 s."),
+     "steps": []},
+    # LX-14: a pattern whose pacer the kernel refused real-time priority.
+    {"name": "sender-ordinary-priority", "panel": "sender",
+     "demo": demo(live=True, request=GRID_720P, priority_warning=ORDINARY_PRIORITY),
      "steps": []},
     {"name": "sender-destination-typed", "panel": "sender", "demo": demo_on_base(),
      "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.44.7.19:20000"}},
@@ -1387,6 +1402,17 @@ def check(results, tokens):
             fail(s, f"'not sending' is {c['message']['color']}, not red")
         if not c["where"].startswith("Not sending on"):
             fail(s, f"the row's line says {c['where']!r}")
+    # LX-14: one amber line, the server's words, under the headline.
+    s = "sender-ordinary-priority"
+    if s in ran:
+        p = results[s]["cards"][0]["priority"]
+        if not p["shown"] or not p["text"].startswith("Sending at ordinary priority."):
+            fail(s, f"the row does not say its pacer runs at ordinary priority: {p}")
+        if p["color"] != tokens["warn"]:
+            fail(s, f"the priority line is {p['color']}, not amber {tokens['warn']}")
+    s = "sender-live"
+    if s in ran and results[s]["cards"][0]["priority"]["shown"]:
+        fail(s, "a row with real-time priority shows the priority line")
     # UI-05: the multicast group is mine to choose.
     s = "sender-destination-typed"
     if s in ran:

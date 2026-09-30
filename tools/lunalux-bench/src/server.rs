@@ -1609,6 +1609,12 @@ fn demo_state_json(state: &DemoState) -> Value {
         // Why a running generator is not sending, judged from its bytes
         // (N-15); null while it is.
         "not_sending": state.not_sending,
+        // LX-14: the sender's pacer was refused real-time priority, and
+        // what to do about it; null while it has it (or cannot say).
+        "priority_warning": state
+            .stats
+            .filter(|s| s.realtime == Some(false))
+            .map(|_| crate::demo::ORDINARY_PRIORITY_WARNING),
         "stats": state.stats.map(|s| json!({
             "elapsed_s": s.elapsed_s,
             "frames_sent": s.frames_sent,
@@ -1622,6 +1628,7 @@ fn demo_state_json(state: &DemoState) -> Value {
             "rtcp_reports": s.rtcp_reports,
             "rtcp_dropped": s.rtcp_dropped,
             "unexplained_drops": s.unexplained_drops,
+            "realtime": s.realtime,
         })),
         "log": state.log,
     })

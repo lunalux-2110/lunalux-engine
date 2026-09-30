@@ -583,7 +583,18 @@ pub struct DemoStats {
     pub rtcp_reports: u64,
     pub rtcp_dropped: u64,
     pub unexplained_drops: bool,
+    /// Whether the sender's pacer runs at real-time priority, as the
+    /// kernel reports it (LX-14). `None` from a pattern too old to say.
+    pub realtime: Option<bool>,
 }
+
+/// The row's line when a sender's pacer runs at ordinary priority (LX-14):
+/// what happened, what it costs, and the one thing that fixes it. The
+/// installers grant `cap_sys_nice` to `lunalux-pattern`; nothing else an
+/// operator can do from Settings grants it.
+pub const ORDINARY_PRIORITY_WARNING: &str = "Sending at ordinary priority.\n\
+     This machine refused LunaLux real-time priority, so packets leave late when it is busy.\n\
+     Installing LunaLux again grants it.";
 
 /// Everything the UI shows about the one Demo session there can be.
 #[derive(Debug, Clone)]
@@ -1760,6 +1771,7 @@ fn parse_stats(line: &str) -> Option<DemoStats> {
             .get("unexplained_drops")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        realtime: value.get("realtime").and_then(serde_json::Value::as_bool),
     })
 }
 
@@ -2199,6 +2211,30 @@ mod tests {
         assert_eq!(stats.frames_sent, 300);
         assert_eq!(stats.tx_packets_late, 2);
         assert!(!stats.unexplained_drops);
+        assert_eq!(
+            stats.realtime, None,
+            "a pattern from before LX-14 says nothing"
+        );
+    }
+
+    /// LX-14: the pacer's priority rides on every stats line, and a
+    /// refusal becomes the row's amber line with what to do about it.
+    #[test]
+    fn a_sender_refused_real_time_priority_says_so_on_its_row() {
+        let line = |realtime: bool| {
+            format!(
+                r#"{{"elapsed_s":1.0,"frames_sent":60,"frames_dropped":0,"slots_skipped":0,
+                "packets_queued":1,"payload_bytes":1,"tx_packets":1,"tx_drops":0,
+                "tx_packets_late":0,"rtcp_reports":1,"rtcp_dropped":0,"realtime":{realtime}}}"#
+            )
+        };
+        assert_eq!(parse_stats(&line(true)).unwrap().realtime, Some(true));
+        assert_eq!(parse_stats(&line(false)).unwrap().realtime, Some(false));
+        assert!(ORDINARY_PRIORITY_WARNING.contains("Installing LunaLux again"));
+        assert!(
+            !ORDINARY_PRIORITY_WARNING.contains("sudo"),
+            "no terminal command on an operator's screen"
+        );
     }
 
     #[test]
