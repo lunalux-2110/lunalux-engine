@@ -26,6 +26,7 @@
 //!   is what makes "a slot exists before anything is routed to it" true of
 //!   a layout file as well.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -34,8 +35,10 @@ use std::time::Duration;
 
 use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::Patcher;
+use lunalux_view::audio::SoundTap;
+use lunalux_view::chrome::ChromeState;
 use lunalux_view::layout::{Composition, Layout};
-use lunalux_view::source::{self, RunningSource, SdpInput, SourceSpec};
+use lunalux_view::source::{self, RunningSource, SdpInput, Sound, SourceSpec};
 
 /// How often the patch thread asks the node service what it has been told.
 ///
@@ -49,6 +52,42 @@ const POLL: Duration = Duration::from_millis(250);
 /// service derives the namespace a tile's key lives in from it — so it
 /// must not change between releases.
 const APP: &str = "lunalux-multiview";
+
+/// What a tile's sound receiver takes (MV-11): AES67 / ST 2110-30's two
+/// sample formats, as Viewer's and the OBS source's audio receivers do.
+const AUDIO_MEDIA_TYPES: [&str; 2] = ["audio/L24", "audio/L16"];
+
+/// What is heard (MV-11): decided by the control thread — the operator's
+/// click, key, menu or page — and put into effect by whichever thread next
+/// touches the tiles' sounds ([`listen`]).
+#[derive(Debug, Default)]
+pub struct Listening {
+    /// The tile whose sound is on the speakers and the sound output, by
+    /// key.
+    pub heard: Option<String>,
+    /// Which pair of it the speakers play, 0 for 1–2.
+    pub pair: u32,
+    /// Where the sound output takes the heard sound from, while there is a
+    /// sound output.
+    pub tap: Option<Arc<SoundTap>>,
+}
+
+/// [`Listening`], shared by the control thread and the tiles' patch
+/// thread.
+pub type Ears = Arc<Mutex<Listening>>;
+
+/// Put `listening` into effect on every tile's sound: the heard one on the
+/// speakers at its pair and into the sound output's tap, every other one
+/// received, metered and silent; and the speaker mark on the heard tile.
+pub fn listen(chrome: &ChromeState, listening: &Listening) {
+    chrome.set_monitored(listening.heard.clone());
+    for (key, monitor) in chrome.sounds() {
+        let heard = listening.heard.as_deref() == Some(key.as_str());
+        monitor.set_pair(listening.pair);
+        monitor.set_audible(heard);
+        monitor.set_tap(if heard { listening.tap.clone() } else { None });
+    }
+}
 
 /// What is in one tile, and which door it came through.
 ///
@@ -74,6 +113,16 @@ impl Tenant {
     /// Something an operator put in this tile from the command line.
     pub fn by_hand(spec: SourceSpec) -> Self {
         Self::of(spec, false)
+    }
+
+    /// The description this tile's picture was given, when it was given
+    /// one — whose `m=audio`, if it has one, is the tile's sound when none
+    /// is routed separately (MV-11).
+    fn sdp_text(&self) -> Option<&str> {
+        match &self.spec {
+            SourceSpec::Live { sdp: Some(sdp), .. } => Some(&sdp.text),
+            _ => None,
+        }
     }
 
     fn of(spec: SourceSpec, routed: bool) -> Self {
@@ -182,6 +231,26 @@ impl Wall {
         format!("{}.{label}", self.label_prefix)
     }
 
+    /// A tile's sound receiver's key: its picture's, `/audio` after it —
+    /// the shape Viewer's windows and the OBS source use (V-06, N-10).
+    fn audio_key(&self, key: &str) -> String {
+        format!("{}/audio", self.node_key(key))
+    }
+
+    /// What a tile's picture receiver says it is (MV-11: one sentence per
+    /// tile). Bench's audio-follow pairs a picture receiver with its sound
+    /// by the channel's name — the description up to any `/` — so each
+    /// tile's has to be its own, and its sound's is the same with `/Audio`
+    /// after it. A `/` inside a name would cut that short, so it is not
+    /// written as one.
+    fn description(&self, label: &str) -> String {
+        format!(
+            "A tile of the LunaLux multiviewer on this machine ({}): {}",
+            self.title().replace('/', "-"),
+            label.replace('/', "-")
+        )
+    }
+
     /// Turn "what is in each tile" into the sources to start and the
     /// composition that says where each one draws.
     ///
@@ -239,6 +308,13 @@ pub struct TileStatus {
     /// For a difference tile (MV-12), the keys of the two tiles it shows
     /// `a − b` of. Such a tile is not on the network and takes no route.
     pub difference: Option<(String, String)>,
+    /// MV-11: its sound's channels — none when it has no sound — and its
+    /// packets received and lost.
+    pub sound_channels: u16,
+    pub sound_packets: u64,
+    pub sound_lost: u64,
+    /// MV-11: whether it is the tile being heard.
+    pub heard: bool,
 }
 
 /// Every tile's [`TileStatus`], published by the patch thread for anyone
@@ -268,7 +344,14 @@ impl Node {
     /// a wall with no NMOS presence and a sentence saying so — and the
     /// manual door still works, which is the whole of ADR 0022's "with no
     /// host present, an app has no NMOS presence but still works".
-    pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>, board: Board) -> Self {
+    pub fn attach(
+        wall: Wall,
+        port: u16,
+        filled: Vec<Option<Tenant>>,
+        board: Board,
+        chrome: Arc<ChromeState>,
+        ears: Ears,
+    ) -> Self {
         // Saying its build (N-18), so the engine's Machines page can show
         // a wall left running from an older install.
         let client = Arc::new(Client::attach_as(
@@ -295,7 +378,7 @@ impl Node {
         let stop = Arc::new(AtomicBool::new(false));
         let (patcher_tx, patcher_rx) = mpsc::channel::<Patcher>();
         let (changes_tx, changes_rx) = mpsc::channel::<Change>();
-        publish(&board, &wall, &filled, None);
+        publish(&board, &wall, &filled, None, &BTreeMap::new(), None);
         let thread = {
             let client = Arc::clone(&client);
             let stop = Arc::clone(&stop);
@@ -312,8 +395,17 @@ impl Node {
                         media_types,
                         filled,
                         board,
+                        chrome,
+                        ears,
+                        sound_routes: BTreeMap::new(),
+                        sounds: BTreeMap::new(),
+                        refused: BTreeMap::new(),
                     };
                     patch_loop(&mut tiles, &client, &stop, &patcher, &changes_rx);
+                    // The sounds go with the thread that owns them — off
+                    // the engine before the window's teardown takes it.
+                    tiles.chrome.set_sounds(BTreeMap::new());
+                    tiles.sounds.clear();
                 })
                 .ok()
         };
@@ -386,15 +478,23 @@ fn register(client: &Client, wall: &Wall, media_types: &[String]) {
         if tile.difference().is_some() {
             continue;
         }
+        let description = wall.description(tile.label());
         client.register_receiver_accepting(
             &wall.node_key(tile.key()),
             &wall.node_label(tile.label()),
-            &format!(
-                "A tile of the LunaLux multiviewer on this machine ({})",
-                wall.title()
-            ),
+            &description,
             wall.iface.as_deref(),
             &accepted,
+        );
+        // MV-11: its sound, beside it — `<tile>/Audio`, the converter's own
+        // spelling, so Bench's audio-follow routes a converter's sound
+        // with its picture.
+        client.register_receiver_accepting(
+            &wall.audio_key(tile.key()),
+            &format!("{}/Audio", wall.node_label(tile.label())),
+            &format!("{description}/Audio"),
+            wall.iface.as_deref(),
+            &AUDIO_MEDIA_TYPES,
         );
     }
 }
@@ -406,6 +506,18 @@ struct Tiles {
     /// One entry per tile of `wall`, in layout order.
     filled: Vec<Option<Tenant>>,
     board: Board,
+    /// MV-11: the window's chrome, which draws each tile's meter and the
+    /// speaker mark, and what is heard.
+    chrome: Arc<ChromeState>,
+    ears: Ears,
+    /// MV-11: the sound a controller routed to each tile's sound receiver,
+    /// by tile key — kept across a layout change like the picture's.
+    sound_routes: BTreeMap<String, String>,
+    /// MV-11: each tile's sound, received, by key.
+    sounds: BTreeMap<String, Sound>,
+    /// MV-11: a sound this machine would not receive, by tile key, so it
+    /// is said once rather than every turn.
+    refused: BTreeMap<String, String>,
 }
 
 /// A controller's activations, reconciled onto the wall until the window
@@ -510,24 +622,139 @@ fn patch_loop(
                 }
             }
         }
-        if !changed {
-            continue;
-        }
+        take_sound_routes(tiles, client);
 
-        match rebuild(&tiles.wall, patcher.showing().as_ref(), &tiles.filled) {
-            Ok((sources, composition)) => {
-                if !patcher.patch(sources, composition) {
-                    // The window has gone. Nothing left to patch.
-                    return;
+        if changed {
+            match rebuild(&tiles.wall, patcher.showing().as_ref(), &tiles.filled) {
+                Ok((sources, composition)) => {
+                    if !patcher.patch(sources, composition) {
+                        // The window has gone. Nothing left to patch.
+                        return;
+                    }
+                }
+                Err(problem) => {
+                    // A stream a controller described that this machine
+                    // cannot actually receive. Say which, and leave the
+                    // wall alone rather than tearing down the tiles that
+                    // are working.
+                    lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
                 }
             }
-            Err(problem) => {
-                // A stream a controller described that this machine cannot
-                // actually receive. Say which, and leave the wall alone
-                // rather than tearing down the tiles that are working.
-                lunalux_log::say!("lunalux-multiview: cannot show that — {problem}");
+        }
+        reconcile_sounds(tiles, patcher);
+    }
+}
+
+/// MV-11: what controllers have asked of each tile's sound receiver.
+fn take_sound_routes(tiles: &mut Tiles, client: &Client) {
+    for tile in tiles.wall.layout().tiles() {
+        if tile.difference().is_some() {
+            continue;
+        }
+        let key = tiles.wall.audio_key(tile.key());
+        let Some(change) = client.take_change(&key) else {
+            continue;
+        };
+        match (change.receiving, change.sdp) {
+            (true, Some(sdp)) => {
+                lunalux_log::say!(
+                    "lunalux-multiview: tile {} hears a routed sound",
+                    tile.label()
+                );
+                tiles.sound_routes.insert(tile.key().to_string(), sdp);
+            }
+            (true, None) | (false, _) => {
+                if tiles.sound_routes.remove(tile.key()).is_some() {
+                    lunalux_log::say!("lunalux-multiview: tile {} has no sound now", tile.label());
+                }
+                client.receiver_closed(&key);
             }
         }
+    }
+}
+
+/// MV-11: open each tile's sound, keep it, or close it, as what is routed
+/// says — a sound routed to its sound receiver, or failing that its
+/// picture's own `m=audio` — and hear the one chosen.
+///
+/// Opened on the engine the pictures share, never made audible here: what
+/// is heard is [`listen`]'s to say, and it is said once the set of sounds
+/// has changed.
+fn reconcile_sounds(tiles: &mut Tiles, patcher: &Patcher) {
+    let mut wanted: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
+    for (index, tile) in tiles.wall.layout().tiles().iter().enumerate() {
+        if tile.difference().is_some() {
+            continue;
+        }
+        let picture = tiles
+            .filled
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(Tenant::sdp_text)
+            .map(str::to_string);
+        let sound = tiles.sound_routes.get(tile.key()).cloned().or_else(|| {
+            picture
+                .as_ref()
+                .filter(|text| text.contains("m=audio"))
+                .cloned()
+        });
+        if let Some(sound) = sound {
+            wanted.insert(
+                tile.key().to_string(),
+                (sound, picture, tile.label().to_string()),
+            );
+        }
+    }
+
+    let had = tiles.sounds.len();
+    tiles.sounds.retain(|key, sound| {
+        wanted
+            .get(key)
+            .is_some_and(|(text, _, _)| text == sound.text())
+    });
+    tiles
+        .refused
+        .retain(|key, text| wanted.get(key).is_some_and(|(wanted, _, _)| wanted == text));
+    let mut changed = tiles.sounds.len() != had;
+
+    let showing = patcher.showing();
+    for (key, (text, picture, label)) in wanted {
+        if tiles.sounds.contains_key(&key) || tiles.refused.get(&key) == Some(&text) {
+            continue;
+        }
+        match showing.open_sound(
+            &text,
+            picture.as_deref(),
+            label.clone(),
+            false,
+            tiles.wall.iface.as_deref(),
+        ) {
+            Ok(sound) => {
+                lunalux_log::say!(
+                    "lunalux-multiview: tile {label} — sound, {} channels",
+                    sound.monitor().essence_channels()
+                );
+                tiles.sounds.insert(key, sound);
+                changed = true;
+            }
+            Err(problem) => {
+                lunalux_log::say!("lunalux-multiview: tile {label}: {problem}");
+                tiles.refused.insert(key, text);
+            }
+        }
+    }
+    if changed {
+        tiles.chrome.set_sounds(
+            tiles
+                .sounds
+                .iter()
+                .map(|(key, sound)| (key.clone(), Arc::clone(sound.monitor())))
+                .collect(),
+        );
+        listen(
+            &tiles.chrome,
+            &tiles.ears.lock().unwrap_or_else(|p| p.into_inner()),
+        );
     }
 }
 
@@ -553,7 +780,10 @@ fn relayout(tiles: &mut Tiles, client: &Client, wall: Wall) {
         match to {
             Some(to) => filled[to] = tiles.filled.get_mut(index).and_then(Option::take),
             None if tile.difference().is_some() => {}
-            None => client.leave(&old.node_key(tile.key())),
+            None => {
+                client.leave(&old.node_key(tile.key()));
+                client.leave(&old.audio_key(tile.key()));
+            }
         }
     }
     tiles.filled = filled;
@@ -578,6 +808,8 @@ fn publish(
     wall: &Wall,
     filled: &[Option<Tenant>],
     counters: Option<&[Option<Counters>]>,
+    sounds: &BTreeMap<String, Sound>,
+    heard: Option<&str>,
 ) {
     let statuses = wall
         .layout()
@@ -599,6 +831,16 @@ fn publish(
                 difference: tile
                     .difference()
                     .map(|(a, b)| (a.to_string(), b.to_string())),
+                sound_channels: sounds
+                    .get(tile.key())
+                    .map_or(0, |sound| sound.monitor().essence_channels()),
+                sound_packets: sounds
+                    .get(tile.key())
+                    .map_or(0, |sound| sound.monitor().snapshot().session.rx.packets),
+                sound_lost: sounds
+                    .get(tile.key())
+                    .map_or(0, |sound| sound.monitor().snapshot().session.packets_lost),
+                heard: heard == Some(tile.key()),
             }
         })
         .collect();
@@ -633,8 +875,30 @@ fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
         });
         client.receiver_counters(&tiles.wall.node_key(tile.key()), counters);
         all.push(counters);
+        // MV-11: its sound's, for N-14's audio report — packets for
+        // frames, the meter's unit for a sound.
+        let sound = tiles.sounds.get(tile.key()).map(|sound| {
+            let session = sound.monitor().snapshot().session;
+            Counters {
+                payload_bytes: session.rx.bytes,
+                packets: session.rx.packets,
+                frames: session.packets_delivered,
+                packets_lost: session.packets_lost,
+                frames_damaged: 0,
+                raster_mismatch: None,
+            }
+        });
+        client.receiver_counters(&tiles.wall.audio_key(tile.key()), sound);
     }
-    publish(&tiles.board, &tiles.wall, &tiles.filled, Some(&all));
+    let heard = tiles.chrome.monitored();
+    publish(
+        &tiles.board,
+        &tiles.wall,
+        &tiles.filled,
+        Some(&all),
+        &tiles.sounds,
+        heard.as_deref(),
+    );
 }
 
 /// One stream's running totals. A compressed stream's own counters where

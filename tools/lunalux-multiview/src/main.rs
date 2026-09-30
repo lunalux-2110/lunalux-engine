@@ -167,6 +167,7 @@ mod nmos_sender;
 mod page;
 mod resend;
 mod resend20;
+mod resend30;
 mod saved;
 mod tiles;
 
@@ -479,6 +480,61 @@ struct Cli {
     /// can be pointed at it with nothing typed. `-` writes it to stdout.
     #[arg(long, value_name = "PATH")]
     resend20_sdp: Option<PathBuf>,
+
+    // ---------------------------------------------------------------
+    // MV-11: the wall's sound.
+    // ---------------------------------------------------------------
+    /// Hear this tile — its sound on the speakers and on the sound output
+    /// — by key: `--sound 1`, `--sound pgm`. A click on a tile, or its
+    /// number, chooses while the wall is up.
+    #[arg(long, value_name = "KEY")]
+    sound: Option<String>,
+
+    /// Which pair of the heard tile's channels the speakers and a standard
+    /// sound output carry: 0 is 1–2, 1 is 3–4.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..32))]
+    pair: Option<u32>,
+
+    /// Also send the heard tile's sound as its own ST 2110-30 flow, cut
+    /// from the uncompressed wall's session so Bench's audio-follow routes
+    /// the two together.
+    #[arg(long)]
+    resend30: bool,
+
+    /// Where the sound goes: `group:port` or `address:port`.
+    #[arg(long, value_name = "ADDR:PORT", default_value = "239.20.3.1:20004")]
+    resend30_dest: String,
+
+    /// `standard` (2 channels, 1 ms — any 2110 receiver) or `sdi-embed`
+    /// (16 channels, 125 µs — what a Blackmagic converter embeds on SDI).
+    #[arg(long, value_name = "SHAPE", value_parser = ["standard", "sdi-embed"])]
+    resend30_shape: Option<String>,
+
+    /// Interface to send the sound from, overriding `--iface` and the
+    /// settings file.
+    #[arg(long, value_name = "NAME")]
+    resend30_iface: Option<String>,
+
+    /// The key the node remembers the sound sender by.
+    #[arg(long, value_name = "KEY", default_value = "wall30")]
+    resend30_key: String,
+
+    /// What a controller calls the sound.
+    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM sound")]
+    resend30_label: String,
+
+    /// Do not advertise the sound over NMOS. It still goes where
+    /// `--resend30-dest` says.
+    #[arg(long)]
+    no_resend30_nmos: bool,
+
+    /// Start with the sound off, waiting for a controller to enable it.
+    #[arg(long)]
+    resend30_idle: bool,
+
+    /// Write the sound's SDP here. `-` writes it to stdout.
+    #[arg(long, value_name = "PATH")]
+    resend30_sdp: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -661,7 +717,15 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // such a wall opened no tap at all and refused the first stream
     // routed to it, which is the one thing it exists to accept.
     let room = wall.layout().len().max(ROOM_FOR_RELAYOUT);
-    let sources = source::start_growable(&specs, room, iface.as_deref())?;
+    // MV-11: with its tiles on the node, every tile's sound is its own — a
+    // receiver beside each picture, one heard at a time — so the one sound
+    // a set of streams plays of itself (the first stream's own `m=audio`,
+    // M5-01b's rule for a window of several) is not started. A wall opened
+    // with `--no-nmos` has no tile sounds and keeps that rule.
+    let sources = match cli.no_nmos {
+        true => source::start_growable(&specs, room, iface.as_deref())?,
+        false => source::start_growable_without_sound(&specs, room, iface.as_deref())?,
+    };
     for stream in sources.streams() {
         lunalux_log::say!("lunalux-multiview: {}", stream.description());
     }
@@ -681,12 +745,27 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // finding nothing there for the first second of its life.
     let node_service_port = settings.config.bench_port(cli.node_service_port);
     let board: tiles::Board = Arc::default();
+    let chrome = Arc::new(ChromeState::new(
+        wall_settings.labels,
+        wall_settings.stats,
+        wall_settings.fullscreen,
+    ));
+    // MV-11: what is heard, as the wall was saved — decided by the control
+    // thread from here on, and put into effect on the tiles' sounds by the
+    // patch thread as they open.
+    let ears: tiles::Ears = Arc::new(std::sync::Mutex::new(tiles::Listening {
+        heard: wall_settings.sound.clone(),
+        pair: wall_settings.pair,
+        tap: None,
+    }));
     let node = (!cli.no_nmos).then(|| {
         tiles::Node::attach(
             wall.clone(),
             node_service_port,
             filled.clone(),
             Arc::clone(&board),
+            Arc::clone(&chrome),
+            Arc::clone(&ears),
         )
     });
 
@@ -702,11 +781,6 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // missing or a socket that will not open is a sentence before anything
     // opens — fatal for a wall opened with `--resend` on the command line,
     // said on the page for a saved wall, which opens whatever happens.
-    let chrome = Arc::new(ChromeState::new(
-        wall_settings.labels,
-        wall_settings.stats,
-        wall_settings.fullscreen,
-    ));
     chrome.set_umd_lines(wall_settings.umd);
     chrome.set_half_rate(wall_settings.rate == Rate::Half);
     if let Some(gain) = cli.difference_gain.as_deref().and_then(|g| g.parse().ok()) {
@@ -722,6 +796,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         tiles: node.as_ref().map(tiles::Node::changer),
         board,
         chrome: Arc::clone(&chrome),
+        ears,
         context: control::Context {
             node_service_port,
             codec_dir: cli.codec_dir.clone(),
@@ -732,6 +807,9 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             no_resend20_nmos: cli.no_resend20_nmos,
             resend_idle: cli.resend_idle,
             resend20_idle: cli.resend20_idle,
+            resend30_key: cli.resend30_key.clone(),
+            no_resend30_nmos: cli.no_resend30_nmos,
+            resend30_idle: cli.resend30_idle,
             config_path: settings.path.clone(),
             reopen,
         },
@@ -802,7 +880,11 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // is coming down; then the outputs' numbers are said and they are
     // taken off the node; the tiles last, once the window has gone.
     drop(page);
-    let (resend, resend20) = control.stop();
+    let control::Outputs {
+        resend,
+        resend20,
+        resend30,
+    } = control.stop();
     let report = report?;
     drop(node);
     report_run(&report);
@@ -812,12 +894,37 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     if let Some(resend20) = &resend20 {
         report_resend20(resend20);
     }
+    if let Some(resend30) = &resend30 {
+        report_resend30(resend30);
+    }
     // Dropped after their numbers are printed, and before the process
     // ends, so the senders come off the node rather than waiting for their
     // leases.
     drop(resend);
     drop(resend20);
+    drop(resend30);
     Ok(())
+}
+
+/// What the sound output did (MV-11): packets on the wire, and what its
+/// tap filled with silence or dropped — the honest count of a sound
+/// carried between two clocks.
+fn report_resend30(sound: &resend30::ReSend30) {
+    let stats = sound.stats();
+    let tap = sound.tap_stats();
+    lunalux_log::say!(
+        "lunalux-multiview: sound — {} packets to {} ({}), {} gaps ({} samples of silence), {} \
+         samples dropped to keep up{}",
+        stats.packets_queued,
+        sound.destination(),
+        sound.shape().as_str(),
+        tap.gaps,
+        tap.underrun_samples,
+        tap.late_samples,
+        tap.refused_rate
+            .map(|rate| format!("; refused a {rate} Hz sound, since nothing is resampled"))
+            .unwrap_or_default(),
+    );
 }
 
 /// How many tiles' worth of receive room a wall opens with, whatever its
@@ -1023,6 +1130,43 @@ fn overrides(cli: &Cli, given: &dyn Fn(&str) -> bool, saved: bool) -> Result<Val
     if !resend20.is_empty() {
         patch["resend20"] = Value::Object(resend20);
     }
+
+    // MV-11.
+    if given("sound") {
+        if let Some(key) = &cli.sound {
+            patch["sound"] = json!(key);
+        }
+    }
+    if given("pair") {
+        if let Some(pair) = cli.pair {
+            patch["pair"] = json!(pair);
+        }
+    }
+    let mut resend30 = serde_json::Map::new();
+    if given("resend30") && (cli.resend30 || !saved) {
+        resend30.insert("enabled".into(), json!(cli.resend30));
+    }
+    if given("resend30_dest") {
+        let (group, port) = destination(&cli.resend30_dest, "239.20.3.1:20004")?;
+        resend30.insert("group".into(), json!(group));
+        resend30.insert("port".into(), json!(port));
+    }
+    if given("resend30_shape") {
+        if let Some(shape) = &cli.resend30_shape {
+            resend30.insert("shape".into(), json!(shape));
+        }
+    }
+    if given("resend30_iface") {
+        if let Some(iface) = &cli.resend30_iface {
+            resend30.insert("interface".into(), json!(iface));
+        }
+    }
+    if given("resend30_label") {
+        resend30.insert("label".into(), json!(cli.resend30_label));
+    }
+    if !resend30.is_empty() {
+        patch["resend30"] = Value::Object(resend30);
+    }
     Ok(patch)
 }
 
@@ -1068,7 +1212,11 @@ fn reopen_args(cli: &Cli, id: Option<&str>) -> Vec<String> {
 /// `--resend-sdp` and `--resend20-sdp`: each running output's SDP, where
 /// the command line asked for it.
 fn write_sdps(cli: &Cli, control: &control::Handle) -> Result<(), String> {
-    for (asked, which) in [(&cli.resend_sdp, "resend"), (&cli.resend20_sdp, "resend20")] {
+    for (asked, which) in [
+        (&cli.resend_sdp, "resend"),
+        (&cli.resend20_sdp, "resend20"),
+        (&cli.resend30_sdp, "resend30"),
+    ] {
         let (Some(path), Some(sdp)) = (asked, control.sdp(which)) else {
             continue;
         };

@@ -1469,6 +1469,9 @@ impl Viewer {
         let umd_lines = wall.as_ref().map_or(crate::labels::UmdLines::ALL, |wall| {
             wall.chrome.state.umd_lines()
         });
+        // MV-11: the tile being heard, whose UMD carries the speaker mark
+        // on the window and on the wire.
+        let heard = wall.as_ref().and_then(|wall| wall.chrome.state.monitored());
         if *show_overlay {
             draw_overlay(&ui.egui_context, sources, &shown, now);
         }
@@ -1492,6 +1495,12 @@ impl Viewer {
                 .map_or(crate::chrome::DEFAULT_DIFFERENCE_GAIN, |wall| {
                     wall.chrome.state.difference_gain()
                 });
+            // MV-11: where the tiles' sounds are found, taken before the
+            // counters' borrow below.
+            let state = wall
+                .as_ref()
+                .filter(|_| stats)
+                .map(|wall| Arc::clone(&wall.chrome.state));
             let meters = match wall.as_mut() {
                 Some(wall) if stats => {
                     record_meters(&mut wall.meters, sources, &shown, now);
@@ -1512,6 +1521,8 @@ impl Viewer {
                     umd_lines,
                     meters,
                     difference_gain,
+                    heard: heard.as_deref(),
+                    sounds: state.as_deref(),
                 },
             );
             // A window's own notes (V-06: a viewer window is a one-tile
@@ -1623,6 +1634,28 @@ impl Viewer {
                     None if elsewhere => wall.pending.push(MenuChoice::Window(WindowItem::Menu)),
                     None => {}
                 }
+            } else if !wall.confirm_quit && wall.chrome.state.monitoring() {
+                // MV-11: with no menu open, a click on a tile chooses its
+                // sound — the tool decides what that means (a second click
+                // on the tile being heard silences it). A click that opens
+                // the menu is the button's, not a tile's.
+                let click = ui.egui_context.input(|input| {
+                    input
+                        .pointer
+                        .primary_clicked()
+                        .then(|| input.pointer.interact_pos())
+                        .flatten()
+                });
+                let on_button = |at: egui::Pos2| wall.button_rect.is_some_and(|b| b.contains(at));
+                if let Some(key) = click
+                    .filter(|at| !on_button(*at))
+                    .and_then(|at| tile_at(composition, ui.egui_context.viewport_rect(), at))
+                {
+                    wall.pending.push(MenuChoice::Tool(format!(
+                        "{}{key}",
+                        crate::chrome::MONITOR_CHOICE
+                    )));
+                }
             }
             if wall.confirm_quit {
                 let name = title.as_deref().unwrap_or("this wall");
@@ -1673,6 +1706,7 @@ impl Viewer {
                     &subtracted,
                     composition,
                     umd_lines,
+                    heard.as_deref(),
                 );
                 render.send(ToRender::WallWords {
                     raster,
@@ -2022,6 +2056,27 @@ impl Viewer {
                     // does nothing, because nothing short of the command
                     // key should take a wall off the air.
                     Key::Character("q" | "Q") => {}
+                    // MV-11: a tile's number chooses its sound, `0` hears
+                    // none — on a wall whose tool monitors its tiles.
+                    Key::Character(key)
+                        if !command
+                            && self
+                                .wall
+                                .as_ref()
+                                .is_some_and(|wall| wall.chrome.state.monitoring())
+                            && number_key(key).is_some() =>
+                    {
+                        let choice = match number_key(key) {
+                            Some(0) => Some(crate::chrome::MONITOR_NONE.to_string()),
+                            Some(n) => self.composition.layout().tiles().get(n - 1).map(|tile| {
+                                format!("{}{}", crate::chrome::MONITOR_CHOICE, tile.key())
+                            }),
+                            None => None,
+                        };
+                        if let (Some(choice), Some(wall)) = (choice, self.wall.as_mut()) {
+                            wall.pending.push(crate::chrome::MenuChoice::Tool(choice));
+                        }
+                    }
                     Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
                     Key::Character("f" | "F")
                         if cfg!(target_os = "macos")
@@ -3173,13 +3228,31 @@ fn draw_tiles(
                 });
         }
 
-        if !chrome.labels {
+        // MV-11: the tile's sound, metered, top-right — with the debug
+        // block, and whether or not it has a picture.
+        if let Some(sound) = chrome.sounds.and_then(|state| state.sound(tile.key())) {
+            crate::chrome::draw_sound_meter(ctx, index, rect, &sound.levels());
+        }
+
+        // MV-11: the tile being heard keeps its speaker mark with the
+        // words switched off — which tile is on the sound output is not a
+        // thing an operator turns off with the labels.
+        let heard = chrome.heard == Some(tile.key());
+        if !chrome.labels && !heard {
             continue;
         }
+        let lines = match chrome.labels {
+            true => chrome.umd_lines,
+            false => crate::labels::UmdLines {
+                name: false,
+                address: false,
+            },
+        };
         // The UMD: the same painter, the same style and the same words the
         // wire's are drawn with (MV-09) — sized from the tile, with a floor
         // so a window dragged small keeps text it can read.
-        let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()));
+        let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()))
+            .heard(heard);
         crate::labels::paint_umd(
             &ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Background,
@@ -3188,7 +3261,7 @@ fn draw_tiles(
             rect,
             &umd,
             crate::labels::UmdStyle::for_cell(rect.height(), UMD_FLOOR_POINTS),
-            chrome.umd_lines,
+            lines,
         );
     }
 }
@@ -3313,6 +3386,7 @@ const UMD_FLOOR_POINTS: f32 = 11.0;
 /// where a tile has no picture, laid out by the same painter the window's
 /// UMDs are, in the wall's own pixels, for the render thread to paint and
 /// burn into that raster's re-send.
+#[allow(clippy::too_many_arguments)]
 fn wall_words(
     ctx: &egui::Context,
     raster: (u32, u32),
@@ -3321,6 +3395,7 @@ fn wall_words(
     differences: &[crate::difference::DifferenceDisplay],
     composition: &Composition,
     umd_lines: crate::labels::UmdLines,
+    heard: Option<&str>,
 ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
     use crate::viewstats::SignalState;
     let (width, height) = raster;
@@ -3360,7 +3435,10 @@ fn wall_words(
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
-            let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()));
+            // MV-11: the speaker mark goes on the wire too — the output's
+            // sound is this tile's, and a monitor downstream should say so.
+            let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()))
+                .heard(tile.difference().is_none() && heard == Some(tile.key()));
             crate::labels::paint_umd(&painter, cell, &umd, style, umd_lines);
         }
     }
@@ -3379,6 +3457,42 @@ struct TileChrome<'a> {
     umd_lines: crate::labels::UmdLines,
     /// Each tile's recent counters, when the debug block is on.
     meters: Option<&'a crate::chrome::TileMeters>,
+    /// MV-11: the key of the tile being heard, whose UMD carries the
+    /// speaker mark.
+    heard: Option<&'a str>,
+    /// MV-11: where each tile's sound is found for its meter, when the
+    /// debug block is on.
+    sounds: Option<&'a crate::chrome::ChromeState>,
+}
+
+/// A number key's number, `0` to `9` (MV-11).
+fn number_key(key: &str) -> Option<usize> {
+    match key.as_bytes() {
+        [digit @ b'0'..=b'9'] => Some(usize::from(digit - b'0')),
+        _ => None,
+    }
+}
+
+/// The key of the tile under `at`, in a window whose tiles fill `screen`
+/// — as the tiles are drawn — or `None` over no tile, or over a difference
+/// tile (MV-12), which has no sound of its own to choose.
+fn tile_at(composition: &Composition, screen: egui::Rect, at: egui::Pos2) -> Option<String> {
+    let layout = composition.layout();
+    let (width, height) = (screen.width().max(1.0), screen.height().max(1.0));
+    layout
+        .tiles()
+        .iter()
+        .enumerate()
+        .find(|(index, _)| {
+            let (x, y, w, h) = layout.cell(*index, width as u32, height as u32);
+            egui::Rect::from_min_size(
+                egui::pos2(screen.min.x + x, screen.min.y + y),
+                egui::vec2(w, h),
+            )
+            .contains(at)
+        })
+        .filter(|(_, tile)| tile.difference().is_none())
+        .map(|(_, tile)| tile.key().to_string())
 }
 
 /// Take one reading of every stream's counters for the debug block, and
@@ -3983,6 +4097,53 @@ fn choose_surface_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::Text
 #[cfg(test)]
 mod tests {
     use super::{cell, grid, initial_window_size, letterbox, MAX_INITIAL_WINDOW};
+
+    /// MV-11: `0` to `9` are numbers, and nothing else is.
+    #[test]
+    fn a_number_key_is_one_digit() {
+        use super::number_key;
+        assert_eq!(number_key("0"), Some(0));
+        assert_eq!(number_key("7"), Some(7));
+        assert_eq!(number_key("10"), None);
+        assert_eq!(number_key("a"), None);
+        assert_eq!(number_key(""), None);
+    }
+
+    /// MV-11: a click chooses the tile under it, as the tiles are drawn —
+    /// and nothing over a difference tile, which has no sound to choose.
+    #[test]
+    fn a_click_finds_the_tile_under_it() {
+        use super::tile_at;
+        use crate::layout::{Composition, Layout};
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let quad = Composition::in_order(Layout::preset("2x2").expect("a preset"), 0);
+        assert_eq!(
+            tile_at(&quad, screen, egui::pos2(100.0, 100.0)).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            tile_at(&quad, screen, egui::pos2(700.0, 100.0)).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            tile_at(&quad, screen, egui::pos2(700.0, 500.0)).as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            tile_at(&quad, screen, egui::pos2(900.0, 100.0)),
+            None,
+            "off the wall"
+        );
+
+        let pair = Composition::in_order(Layout::preset("latency-pair").expect("a preset"), 0);
+        let found: Vec<Option<String>> = [(10.0, 10.0), (790.0, 10.0), (400.0, 590.0)]
+            .into_iter()
+            .map(|(x, y)| tile_at(&pair, screen, egui::pos2(x, y)))
+            .collect();
+        assert!(found.contains(&Some("raw".to_string())), "{found:?}");
+        assert!(found.contains(&Some("coded".to_string())), "{found:?}");
+        assert!(!found.contains(&Some("diff".to_string())), "{found:?}");
+    }
 
     /// The whole window, as a single-stream grid gives it.
     fn whole(width: u32, height: u32) -> (f32, f32, f32, f32) {

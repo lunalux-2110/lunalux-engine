@@ -41,10 +41,10 @@
 //! clicked says how many times it clicked. Continuous rate correction is a
 //! real feature and is not this brief's.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunalux_stream::{
     AudioFrame, AudioReceiver, AudioSessionStatsSnapshot, AvSync, AvSyncSnapshot, DeliveredFrame,
@@ -232,6 +232,273 @@ impl Ring {
 }
 
 // =====================================================================
+// The tap: a received sound carried on to a sender (MV-11)
+// =====================================================================
+
+/// How much of a tapped sound is held before the sender starts taking it,
+/// and again after it ran dry: the tap's own share of the output's delay.
+const TAP_PRIME_MS: u64 = 10;
+
+/// The furthest a tapped sound may fall behind before what arrives is
+/// dropped and counted — the newest-wins rule the speakers' ring keeps
+/// ([`HEADROOM_MS`]), for the same reason: the output should carry the
+/// sound of the picture it carries, not a backlog.
+const TAP_MAX_MS: u64 = 40;
+
+/// Room in a tap. Headroom, not latency: the depth is [`TAP_PRIME_MS`] to
+/// [`TAP_MAX_MS`].
+const TAP_RING_MS: u64 = 250;
+
+/// Which of a received sound's channels a [`SoundTap`] carries, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carve {
+    /// One pair — 0 is channels 1–2 — onto the tap's first two channels,
+    /// silence above: the pair the operator is listening to, as a stereo
+    /// output carries it. A pair past the sound's last channel wraps round,
+    /// as the speakers' pair selector does.
+    Pair(u32),
+    /// Channel *n* onto channel *n*, silence above what the sound carries,
+    /// and anything past the tap's own count left off: a converter's
+    /// sixteen, embedded as they came — OBS-05's carve, received rather
+    /// than mixed.
+    Straight,
+}
+
+/// `Carve::Straight` in [`SoundTap::carve`]'s one word; any other value is
+/// a pair.
+const CARVE_STRAIGHT: u32 = u32::MAX;
+
+/// What a [`SoundTap`] has done, for the output's panel line.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SoundTapStats {
+    /// Sound waiting for the sender, in milliseconds.
+    pub buffered_ms: f64,
+    /// Whether the sender is being given sound, rather than the silence a
+    /// tap sends while it fills.
+    pub flowing: bool,
+    /// Samples the sender asked for that had not arrived, sent as silence.
+    pub underrun_samples: u64,
+    /// Samples dropped because keeping them would have put the output more
+    /// than [`TAP_MAX_MS`] behind.
+    pub late_samples: u64,
+    /// Times the tap ran dry and had to fill again: the audible count.
+    pub gaps: u64,
+    /// The sample rate of a sound the tap would not carry — nothing is
+    /// resampled — or `None`.
+    pub refused_rate: Option<u32>,
+}
+
+/// A received sound, carried on to a sender (MV-11).
+///
+/// The wall's monitored tile is heard on the machine's speakers and sent on
+/// with the wall's picture. The speakers are [`AudioMonitor`]'s own ring;
+/// this is the second place the same packets go, filled by the same pump
+/// (a session's queue has one reader) and emptied by a 2110-30 sender's
+/// [`AudioSource`](lunalux_stream::AudioSource), which pulls on its own
+/// media clock.
+///
+/// # The contract
+///
+/// - **The sender never waits.** [`take`](Self::take) is a copy out of a
+///   lock-free ring, and what is not there is silence, counted.
+/// - **Producers take turns.** While the monitored tile changes, the old
+///   tile's pump and the new one's can both be offering for a moment; a
+///   producer that finds the other one mid-offer drops its packet rather
+///   than waiting (a pump is not the device callback, but it is holding a
+///   session queue), and the ring is only ever written by one of them at a
+///   time.
+/// - **The sound is carved and scaled on the way in**, on the pump's
+///   thread: to the tap's channel count ([`Carve`]) and from the received
+///   format's full scale to the sender's (L16 into an L24 sender is a
+///   shift, exactly).
+/// - **Nothing is resampled.** A sound at a rate other than the sender's
+///   is refused and said, not converted. Two 48 kHz clocks drift apart;
+///   the ring's floor and ceiling turn that into an occasional counted gap
+///   or drop, which is the rule the speakers' ring already keeps.
+#[derive(Debug)]
+pub struct SoundTap {
+    slots: Vec<AtomicI32>,
+    mask: usize,
+    write: AtomicUsize,
+    read: AtomicUsize,
+    channels: usize,
+    sample_rate: u32,
+    full_scale: i32,
+    carve: AtomicU32,
+    /// Held by whichever producer is offering, with the scratch it carves
+    /// into.
+    producer: Mutex<Vec<i32>>,
+    flowing: AtomicBool,
+    prime: usize,
+    max: usize,
+    underrun_samples: AtomicU64,
+    late_samples: AtomicU64,
+    gaps: AtomicU64,
+    refused_rate: AtomicU32,
+}
+
+impl SoundTap {
+    /// A tap into a sender of `channels` channels at `sample_rate`, whose
+    /// samples reach `full_scale` (its format's
+    /// [`full_scale`](st2110_core::audio::SampleFormat::full_scale)).
+    pub fn new(sample_rate: u32, channels: u16, full_scale: i32, carve: Carve) -> Arc<Self> {
+        let channels = usize::from(channels.max(1));
+        let per_ms = sample_rate as usize * channels / 1000;
+        let capacity = (per_ms * TAP_RING_MS as usize).max(2).next_power_of_two();
+        let tap = Self {
+            slots: (0..capacity).map(|_| AtomicI32::new(0)).collect(),
+            mask: capacity - 1,
+            write: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            channels,
+            sample_rate,
+            full_scale,
+            carve: AtomicU32::new(CARVE_STRAIGHT),
+            producer: Mutex::new(Vec::new()),
+            flowing: AtomicBool::new(false),
+            prime: per_ms * TAP_PRIME_MS as usize,
+            max: per_ms * TAP_MAX_MS as usize,
+            underrun_samples: AtomicU64::new(0),
+            late_samples: AtomicU64::new(0),
+            gaps: AtomicU64::new(0),
+            refused_rate: AtomicU32::new(0),
+        };
+        tap.set_carve(carve);
+        Arc::new(tap)
+    }
+
+    /// Carry the sound this way from the next packet on.
+    pub fn set_carve(&self, carve: Carve) {
+        let word = match carve {
+            Carve::Pair(pair) => pair.min(CARVE_STRAIGHT - 1),
+            Carve::Straight => CARVE_STRAIGHT,
+        };
+        self.carve.store(word, Ordering::Relaxed);
+    }
+
+    pub fn carve(&self) -> Carve {
+        match self.carve.load(Ordering::Relaxed) {
+            CARVE_STRAIGHT => Carve::Straight,
+            pair => Carve::Pair(pair),
+        }
+    }
+
+    /// Channels in each of the sender's sample frames.
+    pub fn channels(&self) -> u16 {
+        self.channels as u16
+    }
+
+    fn len(&self) -> usize {
+        let write = self.write.load(Ordering::Acquire);
+        let read = self.read.load(Ordering::Acquire);
+        write.wrapping_sub(read) & self.mask
+    }
+
+    /// Producer side: one received packet's samples, interleaved in
+    /// `channels`, reaching `full_scale`, at `sample_rate`.
+    pub fn offer(&self, samples: &[i32], channels: usize, full_scale: i32, sample_rate: u32) {
+        if sample_rate != self.sample_rate {
+            self.refused_rate.store(sample_rate, Ordering::Relaxed);
+            return;
+        }
+        self.refused_rate.store(0, Ordering::Relaxed);
+        let channels = channels.max(1);
+        let frames = samples.len() / channels;
+        let need = frames * self.channels;
+        let Ok(mut scratch) = self.producer.try_lock() else {
+            // The other producer, mid-offer, during a change of tile.
+            self.late_samples.fetch_add(need as u64, Ordering::Relaxed);
+            return;
+        };
+        if scratch.len() < need {
+            // Only ever grows, and only while the first packets of a new
+            // packet size arrive.
+            scratch.resize(need, 0);
+        }
+        let scale = |sample: i32| -> i32 {
+            let scaled =
+                i64::from(sample) * i64::from(self.full_scale) / i64::from(full_scale.max(1));
+            scaled.clamp(-i64::from(self.full_scale), i64::from(self.full_scale) - 1) as i32
+        };
+        let carve = self.carve();
+        for (frame, out) in samples
+            .chunks_exact(channels)
+            .zip(scratch[..need].chunks_exact_mut(self.channels))
+        {
+            for (channel, slot) in out.iter_mut().enumerate() {
+                *slot = match carve {
+                    Carve::Pair(pair) if channel < 2 => {
+                        scale(frame[(pair as usize * 2 + channel) % channels])
+                    }
+                    Carve::Pair(_) => 0,
+                    Carve::Straight if channel < channels => scale(frame[channel]),
+                    Carve::Straight => 0,
+                };
+            }
+        }
+        if self.len() + need > self.max {
+            self.late_samples.fetch_add(need as u64, Ordering::Relaxed);
+            return;
+        }
+        let mut write = self.write.load(Ordering::Relaxed);
+        for sample in &scratch[..need] {
+            self.slots[write & self.mask].store(*sample, Ordering::Relaxed);
+            write = write.wrapping_add(1);
+        }
+        self.write.store(write, Ordering::Release);
+    }
+
+    /// Consumer side: fill `out` — whole sample frames of this tap's
+    /// channels — with sound, or silence while there is none. Never waits.
+    /// Returns how many real samples were written.
+    pub fn take(&self, out: &mut [i32]) -> usize {
+        let available = self.len();
+        if !self.flowing.load(Ordering::Relaxed) {
+            if available < self.prime.max(out.len()) {
+                // Filling: silence, and not an underrun — nothing was due.
+                out.fill(0);
+                return 0;
+            }
+            self.flowing.store(true, Ordering::Relaxed);
+        }
+        let take = out.len().min(available);
+        let mut read = self.read.load(Ordering::Relaxed);
+        for slot in &mut out[..take] {
+            *slot = self.slots[read & self.mask].load(Ordering::Relaxed);
+            read = read.wrapping_add(1);
+        }
+        self.read.store(read, Ordering::Release);
+        if take < out.len() {
+            out[take..].fill(0);
+            self.underrun_samples
+                .fetch_add((out.len() - take) as u64, Ordering::Relaxed);
+            self.gaps.fetch_add(1, Ordering::Relaxed);
+            self.flowing.store(false, Ordering::Relaxed);
+        }
+        take
+    }
+
+    pub fn stats(&self) -> SoundTapStats {
+        let per_ms = self.sample_rate as f64 * self.channels as f64 / 1000.0;
+        SoundTapStats {
+            buffered_ms: if per_ms > 0.0 {
+                self.len() as f64 / per_ms
+            } else {
+                0.0
+            },
+            flowing: self.flowing.load(Ordering::Relaxed),
+            underrun_samples: self.underrun_samples.load(Ordering::Relaxed),
+            late_samples: self.late_samples.load(Ordering::Relaxed),
+            gaps: self.gaps.load(Ordering::Relaxed),
+            refused_rate: match self.refused_rate.load(Ordering::Relaxed) {
+                0 => None,
+                rate => Some(rate),
+            },
+        }
+    }
+}
+
+// =====================================================================
 // What the overlay reads
 // =====================================================================
 
@@ -334,7 +601,17 @@ pub struct AudioMonitor {
     label: String,
     /// How many channels the essence carries, for a pair selector.
     essence_channels: u16,
+    /// Where this sound is also carried on to, if anywhere (MV-11).
+    tap: Mutex<Option<Arc<SoundTap>>>,
+    /// Each channel's peak over the last [`METER_PERIOD`], full scale 1.0
+    /// (MV-11's meters).
+    levels: Mutex<Vec<f32>>,
 }
+
+/// How long a meter's reading covers. A tenth of a second is what a
+/// peak meter's eye follows, and the pump publishes once per period rather
+/// than per packet.
+const METER_PERIOD: Duration = Duration::from_millis(100);
 
 /// The parts of the output the pump thread publishes and the overlay reads.
 #[derive(Debug, Default)]
@@ -406,6 +683,8 @@ impl AudioMonitor {
             stream_index,
             label,
             essence_channels,
+            tap: Mutex::new(None),
+            levels: Mutex::new(vec![0.0; usize::from(essence_channels)]),
         });
 
         let pump_monitor = Arc::clone(&monitor);
@@ -484,6 +763,27 @@ impl AudioMonitor {
     /// The pair [`AudioMonitor::set_pair`] last chose.
     pub fn pair(&self) -> u32 {
         self.out.pair.load(Ordering::Relaxed)
+    }
+
+    /// Carry this sound on to `tap` as well, or stop (MV-11), from the
+    /// pump's next pass. Receiving and the speakers are untouched.
+    pub fn set_tap(&self, tap: Option<Arc<SoundTap>>) {
+        if let Ok(mut slot) = self.tap.lock() {
+            *slot = tap;
+        }
+    }
+
+    /// Whether this sound is being carried on to a tap.
+    pub fn tapped(&self) -> bool {
+        self.tap.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Each channel's peak over the last tenth of a second, 1.0 being full
+    /// scale — a meter's reading, whether or not the sound is audible
+    /// (MV-11). All zero until the first packets, and again once they
+    /// stop.
+    pub fn levels(&self) -> Vec<f32> {
+        self.levels.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
     /// Stop the pump thread, which closes the sound device with it.
@@ -572,8 +872,14 @@ fn pump(
     let mut floats = vec![0.0f32; scratch.len()];
     let channels = format.channels.max(1) as usize;
     let full_scale = format.sample.full_scale() as f32;
+    // MV-11's meters: each channel's peak since the last publication.
+    let mut peaks = vec![0.0f32; channels];
+    let mut metered_at = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
+        // Once a pass, not once a packet: a tile becoming the monitored
+        // one reaches this pump within a pass.
+        let tap = monitor.tap.lock().ok().and_then(|slot| slot.clone());
         let audible = monitor.out.audible.load(Ordering::Relaxed);
         if audible && output.is_none() {
             let ring = Arc::new(Ring::new(ring_samples));
@@ -610,25 +916,47 @@ fn pump(
                 sync.note_audio(&frame);
             }
             seen += 1;
-            let Some((ring, _)) = output.as_ref() else {
-                // Received and measured, and not played: this window is
-                // not the one on the speakers.
+            // Unpacked once, whatever happens to it next: metered, carried
+            // on to the tap, and played — each only if wanted.
+            let Some(samples) = unpack(&frame, &mut scratch) else {
                 continue;
             };
-            let samples = frame.samples();
-            if ring.len() + samples > max_samples {
-                // Further behind the picture than MAX_BUFFER_MS allows.
-                // Dropped, not buffered — see that constant.
-                monitor
-                    .out
-                    .late_samples
-                    .fetch_add(samples as u64, Ordering::Relaxed);
-                continue;
+            let unpacked = &scratch[..samples];
+            meter(unpacked, channels, full_scale, &mut peaks);
+            if let Some(tap) = &tap {
+                tap.offer(
+                    unpacked,
+                    channels,
+                    format.sample.full_scale(),
+                    format.sample_rate,
+                );
             }
-            push_frame(&frame, ring, &mut scratch, &mut floats, full_scale);
+            if let Some((ring, _)) = output.as_ref() {
+                if ring.len() + samples > max_samples {
+                    // Further behind the picture than MAX_BUFFER_MS allows.
+                    // Dropped, not buffered — see that constant.
+                    monitor
+                        .out
+                        .late_samples
+                        .fetch_add(samples as u64, Ordering::Relaxed);
+                } else {
+                    push_unpacked(unpacked, ring, &mut floats, full_scale);
+                }
+            }
+            // Otherwise received, metered and measured, and not played:
+            // this is not the sound on the speakers.
             if seen >= MAX_PACKETS_PER_PASS {
                 break;
             }
+        }
+        if metered_at.elapsed() >= METER_PERIOD {
+            metered_at = Instant::now();
+            if let Ok(mut levels) = monitor.levels.lock() {
+                if levels.len() == peaks.len() {
+                    levels.copy_from_slice(&peaks);
+                }
+            }
+            peaks.fill(0.0);
         }
         // Priming, with hysteresis. Playback starts once the ring holds
         // the target and stops the moment it is empty — which turns a
@@ -679,7 +1007,31 @@ const MAX_PACKETS_PER_PASS: usize = 100;
 /// what is counted here is that the *device* did not get it).
 const MAX_SAMPLE_FRAMES: usize = 480;
 
-/// Unpack one packet into the ring, returning how many samples it stored.
+/// Unpack one packet's wire-native samples into `scratch`, returning how
+/// many there are — or `None` for a packet longer than the scratch (see
+/// [`MAX_SAMPLE_FRAMES`]) or one that would not unpack.
+fn unpack(frame: &AudioFrame, scratch: &mut [i32]) -> Option<usize> {
+    let samples = frame.samples();
+    if samples > scratch.len() {
+        return None;
+    }
+    frame.unpack_into(&mut scratch[..samples]).ok()?;
+    Some(samples)
+}
+
+/// Normalise unpacked samples to `f32` and store them in the ring,
+/// returning how many it stored.
+fn push_unpacked(unpacked: &[i32], ring: &Ring, floats: &mut [f32], full_scale: f32) -> usize {
+    let samples = unpacked.len().min(floats.len());
+    for (out, raw) in floats[..samples].iter_mut().zip(unpacked) {
+        *out = *raw as f32 / full_scale;
+    }
+    ring.push(&floats[..samples])
+}
+
+/// Unpack one packet into the ring, returning how many samples it stored:
+/// the pump's two steps in one, for the tests that check the arithmetic.
+#[cfg(test)]
 fn push_frame(
     frame: &AudioFrame,
     ring: &Ring,
@@ -687,17 +1039,23 @@ fn push_frame(
     floats: &mut [f32],
     full_scale: f32,
 ) -> usize {
-    let samples = frame.samples();
-    if samples > scratch.len() {
-        return 0;
+    match unpack(frame, scratch) {
+        Some(samples) => push_unpacked(&scratch[..samples], ring, floats, full_scale),
+        None => 0,
     }
-    if frame.unpack_into(&mut scratch[..samples]).is_err() {
-        return 0;
+}
+
+/// Raise each channel's running peak to what this packet reached, 1.0
+/// being full scale.
+fn meter(unpacked: &[i32], channels: usize, full_scale: f32, peaks: &mut [f32]) {
+    for frame in unpacked.chunks_exact(channels.max(1)) {
+        for (peak, sample) in peaks.iter_mut().zip(frame) {
+            let level = (*sample as f32).abs() / full_scale;
+            if level > *peak {
+                *peak = level;
+            }
+        }
     }
-    for (out, raw) in floats[..samples].iter_mut().zip(&scratch[..samples]) {
-        *out = *raw as f32 / full_scale;
-    }
-    ring.push(&floats[..samples])
 }
 
 // =====================================================================
@@ -1132,6 +1490,115 @@ mod tests {
         let mut floats = vec![0.0f32; 4];
         assert_eq!(push_frame(&frame, &ring, &mut scratch, &mut floats, 1.0), 0);
         assert!(ring.is_empty(), "nothing half-written reached the device");
+    }
+
+    const L16: i32 = 1 << 15;
+    const L24: i32 = 1 << 23;
+
+    /// Enough of a sound to take a tap past its fill, in `channels`, each
+    /// channel's samples the channel's number times `step`.
+    fn offer_ms(tap: &SoundTap, ms: usize, channels: usize, full_scale: i32, step: i32) {
+        let frames = 48 * ms;
+        let samples: Vec<i32> = (0..frames * channels)
+            .map(|i| (i % channels) as i32 * step + step)
+            .collect();
+        for packet in samples.chunks(48 * channels) {
+            tap.offer(packet, channels, full_scale, 48_000);
+        }
+    }
+
+    /// A stereo output carries the pair the operator is listening to,
+    /// scaled from the received format to its own: an L16 sound into an
+    /// L24 sender is exactly a shift of eight.
+    #[test]
+    fn a_tap_carries_the_chosen_pair_scaled_to_the_sender() {
+        let tap = SoundTap::new(48_000, 2, L24, Carve::Pair(1));
+        offer_ms(&tap, 20, 4, L16, 100);
+        let mut out = vec![0i32; 2 * 48];
+        assert_eq!(tap.take(&mut out), out.len());
+        // Channels 3 and 4 of the sound (300, 400), at L24's scale.
+        for frame in out.chunks_exact(2) {
+            assert_eq!(frame, [300 * 256, 400 * 256]);
+        }
+    }
+
+    /// An SDI embed carries a sound's channels where they were, and
+    /// silence above what it has.
+    #[test]
+    fn a_straight_tap_keeps_channels_in_place_and_silences_the_rest() {
+        let tap = SoundTap::new(48_000, 16, L24, Carve::Straight);
+        offer_ms(&tap, 20, 2, L24, 1000);
+        let mut out = vec![0i32; 16 * 6];
+        assert_eq!(tap.take(&mut out), out.len());
+        for frame in out.chunks_exact(16) {
+            assert_eq!(&frame[..2], [1000, 2000]);
+            assert!(frame[2..].iter().all(|s| *s == 0), "{frame:?}");
+        }
+    }
+
+    /// A pair past the sound's last channel wraps round, as the speakers'
+    /// selector does, rather than going silent.
+    #[test]
+    fn a_pair_past_the_last_channel_wraps_round() {
+        let tap = SoundTap::new(48_000, 2, L24, Carve::Pair(3));
+        offer_ms(&tap, 20, 2, L24, 10);
+        let mut out = vec![0i32; 2];
+        tap.take(&mut out);
+        assert_eq!(out, [10, 20]);
+    }
+
+    /// Silence while it fills, and not an underrun; once flowing, a sender
+    /// asking for more than there is gets silence for the rest and a gap
+    /// is counted.
+    #[test]
+    fn a_tap_fills_before_it_flows_and_counts_a_gap_when_it_runs_dry() {
+        let tap = SoundTap::new(48_000, 2, L24, Carve::Straight);
+        let mut out = vec![7i32; 2 * 48];
+        offer_ms(&tap, 5, 2, L24, 1);
+        assert_eq!(tap.take(&mut out), 0, "5 ms is under the 10 ms fill");
+        assert!(out.iter().all(|s| *s == 0));
+        assert_eq!(tap.stats().underrun_samples, 0, "filling is not a gap");
+        assert!(!tap.stats().flowing);
+
+        offer_ms(&tap, 10, 2, L24, 1);
+        let mut drained = 0;
+        while tap.take(&mut out) == out.len() {
+            drained += 1;
+        }
+        assert_eq!(drained, 15, "15 ms offered, taken a millisecond at a time");
+        let stats = tap.stats();
+        assert_eq!(stats.gaps, 1);
+        assert_eq!(stats.underrun_samples, out.len() as u64);
+        assert!(!stats.flowing, "it fills again before it flows again");
+    }
+
+    /// Past its ceiling a tap drops what arrives, newest first, and counts
+    /// it — the output carries the sound of now, not a backlog.
+    #[test]
+    fn a_tap_drops_what_would_put_it_too_far_behind() {
+        let tap = SoundTap::new(48_000, 2, L24, Carve::Straight);
+        offer_ms(&tap, 100, 2, L24, 1);
+        let stats = tap.stats();
+        assert!(stats.buffered_ms <= TAP_MAX_MS as f64, "{stats:?}");
+        assert_eq!(stats.late_samples, (100 - TAP_MAX_MS) * 48 * 2);
+    }
+
+    /// Nothing is resampled: a sound at another rate is refused and said.
+    #[test]
+    fn a_tap_refuses_a_rate_it_would_have_to_resample() {
+        let tap = SoundTap::new(48_000, 2, L24, Carve::Straight);
+        tap.offer(&[1, 2, 3, 4], 2, L24, 96_000);
+        assert_eq!(tap.stats().refused_rate, Some(96_000));
+        assert_eq!(tap.stats().buffered_ms, 0.0);
+        offer_ms(&tap, 1, 2, L24, 1);
+        assert_eq!(tap.stats().refused_rate, None, "a 48 kHz sound clears it");
+    }
+
+    #[test]
+    fn a_meter_reads_each_channels_peak_against_full_scale() {
+        let mut peaks = vec![0.0f32; 2];
+        meter(&[L24 / 2, -L24 / 4, -L24, 0], 2, L24 as f32, &mut peaks);
+        assert_eq!(peaks, vec![1.0, 0.25]);
     }
 
     #[test]

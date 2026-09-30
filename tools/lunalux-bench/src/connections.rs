@@ -4135,6 +4135,65 @@ mod tests {
         assert_eq!(follows(0), None, "a viewer slot has no sound to carry");
     }
 
+    /// MV-11: a wall's tiles register their sound as `<tile>/Audio` on the
+    /// one device a LunaLux node hangs every receiver off, beside Viewer's
+    /// windows and the OBS source's. Each tile's picture is described by its
+    /// own name, so each finds its own sound — and two walls' tiles of the
+    /// same name do not find each other's.
+    #[test]
+    fn a_wall_tiles_sound_follows_its_own_picture() {
+        let receiver = |id: &str, label: &str, description: &str, essence| lunalux_nmos::Receiver {
+            id: id.into(),
+            description: description.into(),
+            label: label.into(),
+            essence,
+            device_id: "machine".into(),
+            group: None,
+            media_types: Vec::new(),
+        };
+        let tile = |wall: &str, name: &str| {
+            format!("A tile of the LunaLux multiviewer on this machine ({wall}): {name}")
+        };
+        let all = vec![
+            receiver(
+                "t1",
+                "multiview.Tile 1",
+                &tile("Multiview 1", "Tile 1"),
+                Essence::Video,
+            ),
+            receiver(
+                "t2",
+                "multiview.Tile 2",
+                &tile("Multiview 1", "Tile 2"),
+                Essence::Video,
+            ),
+            receiver(
+                "t2a",
+                "multiview.Tile 2/Audio",
+                &format!("{}/Audio", tile("Multiview 1", "Tile 2")),
+                Essence::Audio,
+            ),
+            receiver(
+                "t1a",
+                "multiview.Tile 1/Audio",
+                &format!("{}/Audio", tile("Multiview 1", "Tile 1")),
+                Essence::Audio,
+            ),
+            receiver(
+                "w1",
+                "multiview2.Tile 1",
+                &tile("Multiview 2", "Tile 1"),
+                Essence::Video,
+            ),
+            receiver("c1a", "Cam 1/Audio", "Cam 1/Audio", Essence::Audio),
+        ];
+        let follows =
+            |anchor: usize| companion(&all, &all[anchor], Essence::Audio).map(|r| r.id.as_str());
+        assert_eq!(follows(0), Some("t1a"));
+        assert_eq!(follows(1), Some("t2a"));
+        assert_eq!(follows(4), None, "wall 2's Tile 1 is not wall 1's");
+    }
+
     /// N-16: the three pair shapes the bench has, each finding its own
     /// sound by what the source says rather than by how it is spelled.
     ///

@@ -79,6 +79,24 @@ impl Hosted {
             .find(|sender| sender["label"] == label)
     }
 
+    /// The wall's tiles' sound receivers (MV-11) the node still
+    /// advertises.
+    fn sounds(&self) -> Vec<Value> {
+        let body = self.service.node().read("/x-nmos/node/v1.3/receivers").body;
+        serde_json::from_str::<Value>(&body)
+            .expect("IS-04 answers JSON")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|receiver| {
+                receiver["description"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with(TILE) && d.ends_with("/Audio"))
+            })
+            .collect()
+    }
+
     /// The wall's tiles the node still advertises as receivers.
     fn tiles(&self) -> Vec<Value> {
         let body = self.service.node().read("/x-nmos/node/v1.3/receivers").body;
@@ -91,7 +109,8 @@ impl Hosted {
             .filter(|receiver| {
                 receiver["description"]
                     .as_str()
-                    .is_some_and(|d| d.starts_with(TILE))
+                    // A tile's picture; its sound (MV-11) says `/Audio`.
+                    .is_some_and(|d| d.starts_with(TILE) && !d.ends_with("/Audio"))
             })
             .collect()
     }
@@ -287,7 +306,7 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
         &mut running,
         &said,
         &mut transcript,
-        || hosted.tiles().len() == 4,
+        || hosted.tiles().len() == 4 && hosted.sounds().len() == 4,
     ) {
         eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
         return;
@@ -338,5 +357,10 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
         hosted.tiles().is_empty(),
         "the wall's tiles are still on the node after it quit: {:?}",
         hosted.tiles()
+    );
+    assert!(
+        hosted.sounds().is_empty(),
+        "the tiles' sound receivers are still on the node after it quit: {:?}",
+        hosted.sounds()
     );
 }
