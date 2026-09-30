@@ -131,6 +131,9 @@ pub enum Command {
     /// The window is open; this is how to reach it.
     Window(WindowHandle),
     Page(u16),
+    /// Close the window without asking (MV-24): a termination signal, never
+    /// the menu's Quit, which is allowed to ask.
+    Quit,
     Stop,
 }
 
@@ -196,6 +199,14 @@ impl Handle {
     pub fn page_opened(&self, port: u16) {
         let _ = self.tx.send(Command::Page(port));
     }
+
+    /// Close the wall's window without asking (MV-24) — a termination
+    /// signal's quit, never the one the menu's Quit can put up a prompt
+    /// for. `false` means nothing was there to hear it (the wall is
+    /// already gone some other way).
+    pub fn quit(&self) -> bool {
+        self.tx.send(Command::Quit).is_ok()
+    }
 }
 
 /// The running control thread.
@@ -230,6 +241,7 @@ impl Control {
             restart_needed: Vec::new(),
             codecs: Vec::new(),
             restarting: false,
+            quit_asked: false,
         };
         controller.codecs = available_codecs(controller.context.codec_dir.as_deref());
 
@@ -356,6 +368,9 @@ struct Controller {
     restart_needed: Vec<String>,
     codecs: Vec<String>,
     restarting: bool,
+    /// A termination signal asked to quit before the window was open
+    /// (MV-24): closed the moment it is.
+    quit_asked: bool,
 }
 
 impl Controller {
@@ -385,11 +400,24 @@ impl Controller {
                     // Whatever the page changed while the window was still
                     // opening, the window now catches up with.
                     patcher.set_walls(self.sinks());
+                    if self.quit_asked {
+                        // A signal arrived before the window existed: close
+                        // it the moment it does, rather than letting it show.
+                        patcher.close();
+                    }
                     self.patcher = Some(patcher);
                 }
                 Ok(Command::Page(port)) => {
                     self.page_port = Some(port);
                     self.refresh_menu();
+                }
+                Ok(Command::Quit) => {
+                    self.quit_asked = true;
+                    // With no window yet, `Command::Window` above closes it
+                    // the moment it opens.
+                    if let Some(patcher) = &self.patcher {
+                        patcher.close();
+                    }
                 }
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -486,7 +514,10 @@ impl Controller {
         } else {
             "xdg-open"
         };
-        if let Err(e) = std::process::Command::new(opener).arg(&url).spawn() {
+        let mut command = std::process::Command::new(opener);
+        command.arg(&url);
+        lunalux_view::termination::release_held_signals(&mut command);
+        if let Err(e) = command.spawn() {
             lunalux_log::say!("lunalux-multiview: could not open {url} ({opener}: {e})");
         }
     }
@@ -755,10 +786,16 @@ impl Controller {
         let Some(program) = self.context.reopen.first() else {
             return Err("this wall does not know how it was started".to_string());
         };
-        std::process::Command::new(program)
+        let mut command = std::process::Command::new(program);
+        command
             .args(&self.context.reopen[1..])
             .arg("--claim-wait")
-            .arg("10")
+            .arg("10");
+        // The new process holds the termination signals itself, first thing
+        // in its own `main` — releasing them here only returns it to the
+        // ordinary, unheld state until it does (MV-24).
+        lunalux_view::termination::release_held_signals(&mut command);
+        command
             .spawn()
             .map_err(|e| format!("could not start the wall again: {e}"))?;
         self.restarting = true;

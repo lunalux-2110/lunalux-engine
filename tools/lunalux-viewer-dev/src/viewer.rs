@@ -123,7 +123,7 @@ pub fn run(options: Options) -> Result<(), String> {
     // rule): a SIGTERM — a logout, `apt remove`, the uninstaller — is a
     // quit, with every window saved and its receivers off the node, not a
     // death a controller reads as a crash.
-    hold_termination_signals();
+    lunalux_view::termination::hold_termination_signals();
     let store = Store::beside(&options.config_path);
     let Some(lock) = store.claim()? else {
         return bring_forward(&store, options.page_port);
@@ -224,7 +224,10 @@ pub fn run(options: Options) -> Result<(), String> {
         .name("lunalux-viewer-control".into())
         .spawn(move || control.run(rx))
         .map_err(|e| format!("starting Viewer's control thread: {e}"))?;
-    quit_on_termination(tx.clone());
+    lunalux_view::termination::quit_on_termination("viewer-dev", QUIT_WITHIN, {
+        let commands = tx.clone();
+        move || commands.send(Command::Quit).is_ok()
+    });
 
     // The page is served once there is an event loop to open windows on,
     // not before: a machine that cannot show a window (no display) must
@@ -1181,7 +1184,10 @@ impl Control {
         } else {
             "xdg-open"
         };
-        if let Err(e) = std::process::Command::new(opener).arg(&url).spawn() {
+        let mut command = std::process::Command::new(opener);
+        command.arg(&url);
+        lunalux_view::termination::release_held_signals(&mut command);
+        if let Err(e) = command.spawn() {
             lunalux_log::say!("viewer-dev: could not open {url} ({opener}: {e})");
         }
     }
@@ -1458,63 +1464,6 @@ impl Control {
 /// How long a termination signal waits for Viewer's own quit before
 /// ending the process anyway.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
-
-/// The signals that end Viewer from outside: `SIGTERM` (a logout, a
-/// package removal, the uninstaller), `SIGINT` (Ctrl-C) and `SIGHUP`.
-const TERMINATION: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
-
-fn termination_set() -> libc::sigset_t {
-    // SAFETY: `sigemptyset` initialises the set it is handed, and
-    // `sigaddset` only writes into that initialised set.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for signal in TERMINATION {
-            libc::sigaddset(&mut set, signal);
-        }
-        set
-    }
-}
-
-/// Hold the termination signals for [`quit_on_termination`]'s thread to
-/// take — the engine's R-43 arrangement (`lunalux-bench`'s `startup.rs`).
-/// Children started later are not affected: `std::process::Command`
-/// clears the mask in every child.
-fn hold_termination_signals() {
-    let set = termination_set();
-    // SAFETY: a valid, initialised set, and no previous mask wanted.
-    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
-}
-
-/// A thread that waits for a termination signal and asks for a quit — the
-/// same quit the menu's Quit is, with every window saved as it was.
-fn quit_on_termination(commands: Sender<Command>) {
-    let spawned = std::thread::Builder::new()
-        .name("termination".into())
-        .spawn(move || {
-            let set = termination_set();
-            let mut signal: libc::c_int = 0;
-            // SAFETY: a valid set and a valid out-pointer; `sigwait` only
-            // fails on an invalid set, and then waits again.
-            while unsafe { libc::sigwait(&set, &mut signal) } != 0 {}
-            // The quit first, the words after: nothing on this path may
-            // stand between a signal and the quit it asks for.
-            let asked = commands.send(Command::Quit).is_ok();
-            lunalux_log::say!(
-                "viewer-dev: asked to quit — saving the windows and leaving the network"
-            );
-            // A Viewer that has not gone in this long will not go on its
-            // own — its control thread is gone, or a window will not
-            // close. A signal is a promise to end, so it ends; the node
-            // takes its windows off when their lease runs out.
-            std::thread::sleep(if asked { QUIT_WITHIN } else { Duration::ZERO });
-            lunalux_log::say!("viewer-dev: did not quit within {QUIT_WITHIN:?}; ending now");
-            std::process::exit(0);
-        });
-    if let Err(e) = spawned {
-        lunalux_log::say!("viewer-dev: no thread to quit cleanly on SIGTERM ({e})");
-    }
-}
 
 /// A live stream from a description, on Viewer's interface.
 fn live_spec(

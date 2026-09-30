@@ -108,5 +108,8 @@ pub(crate) mod runlog;
 pub mod snapshot;
 pub mod source;
 pub mod synthetic;
+/// MV-24: `SIGTERM`/`SIGINT`/`SIGHUP` as a clean quit — Viewer's and the
+/// wall's one copy of the pattern R-43 gave the engine.
+pub mod termination;
 pub mod unpack;
 pub mod viewstats;
