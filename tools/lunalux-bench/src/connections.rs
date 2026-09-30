@@ -2771,22 +2771,30 @@ pub fn is_large(max_udp: Option<u32>) -> bool {
 /// still says receiving, and nothing will ever decode. So the row says
 /// broken, and why.
 ///
-/// A receiver that declares nothing takes anything, as at patch time; a
+/// A receiver that declares no media types takes any, as at patch time; a
 /// sender that described no stream, or a source nobody can name, is not
-/// judged.
+/// judged. The same for large packets (N-20): a large-packet sender
+/// patched to a receiver that has not said it takes them is broken, and
+/// says so.
 pub(crate) fn judge_broken(routing: &mut Routing) {
-    let sources: Vec<(String, String, String, String)> = routing
+    struct Sent {
+        node: String,
+        id: String,
+        media_type: Option<String>,
+        max_udp: Option<u32>,
+        name: String,
+    }
+    let sources: Vec<Sent> = routing
         .nodes
         .iter()
         .flat_map(|node| {
             node.devices.iter().flat_map(move |device| {
-                device.sources.iter().filter_map(move |source| {
-                    Some((
-                        node.key.clone(),
-                        source.id.clone(),
-                        source.media_type.clone()?,
-                        format!("{} on {}", source.name, node.label),
-                    ))
+                device.sources.iter().map(move |source| Sent {
+                    node: node.key.clone(),
+                    id: source.id.clone(),
+                    media_type: source.media_type.clone(),
+                    max_udp: source.max_udp,
+                    name: format!("{} on {}", source.name, node.label),
                 })
             })
         })
@@ -2795,29 +2803,44 @@ pub(crate) fn judge_broken(routing: &mut Routing) {
         for device in &mut node.devices {
             for destination in &mut device.destinations {
                 destination.broken = None;
-                if !destination.receiving || destination.media_types.is_empty() {
+                if !destination.receiving {
                     continue;
                 }
                 let (Some(from), Some(id)) = (&destination.source_node, &destination.source_id)
                 else {
                     continue;
                 };
-                let Some((_, _, media_type, name)) = sources
-                    .iter()
-                    .find(|(node, sender, _, _)| node == from && sender == id)
-                else {
+                let Some(sent) = sources.iter().find(|s| &s.node == from && &s.id == id) else {
                     continue;
                 };
-                let takes = destination
-                    .media_types
-                    .iter()
-                    .any(|declared| declared.eq_ignore_ascii_case(media_type));
-                if !takes {
+                let name = &sent.name;
+                if let Some(media_type) = &sent.media_type {
+                    let takes = destination.media_types.is_empty()
+                        || destination
+                            .media_types
+                            .iter()
+                            .any(|declared| declared.eq_ignore_ascii_case(media_type));
+                    if !takes {
+                        destination.broken = Some(format!(
+                            "{name} is {media_type}.\nThis receiver now takes {} only, so nothing \
+                             here can decode it.\nThe route is kept. Unpatch it, or restart the \
+                             receiver with {media_type}.",
+                            destination.media_types.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+                // ADR 0035 decision 5, after the fact: its sender turned
+                // large packets on while this receiver, which has not said
+                // it takes them, was patched to it (a wall's output, say).
+                let cap = destination
+                    .max_udp
+                    .unwrap_or(lunalux_nmos::STANDARD_UDP_SIZE_LIMIT);
+                if is_large(sent.max_udp) && sent.max_udp.unwrap_or(0) > cap {
                     destination.broken = Some(format!(
-                        "{name} is {media_type}.\nThis receiver now takes {} only, so nothing \
-                         here can decode it.\nThe route is kept. Unpatch it, or restart the \
-                         receiver with {media_type}.",
-                        destination.media_types.join(", ")
+                        "{name} sends large packets.\nThis receiver {}, so none of them \
+                         arrive.\nThe route is kept. Unpatch it, or turn large packets off.",
+                        takes_sentence(destination.max_udp)
                     ));
                 }
             }
@@ -5723,6 +5746,36 @@ mod tests {
                 .as_deref(),
             Some(NOTHING_ARRIVING_JUMBO)
         );
+    }
+
+    /// N-20: a sender that turned large packets on while a converter was
+    /// patched to it — a wall's output, whose page cannot see its routes —
+    /// leaves that route broken, and saying why; a tile that takes them is
+    /// not.
+    #[test]
+    fn a_route_whose_sender_went_large_under_a_standard_receiver_reads_broken() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].sources[0].max_udp = Some(8020);
+        let converter = &mut routing.nodes[1].devices[0].destinations[0];
+        converter.source_node = Some("a".into());
+        converter.source_id = Some("s1".into());
+        let mut tile = converter.clone();
+        tile.id = "t1".into();
+        tile.name = "Tile 1".into();
+        tile.max_udp = Some(8960);
+        routing.nodes[1].devices[0].destinations.push(tile);
+        judge_broken(&mut routing);
+        let rows = &routing.nodes[1].devices[0].destinations;
+        let why = rows[0]
+            .broken
+            .as_deref()
+            .expect("the converter's route is broken");
+        assert!(
+            why.starts_with("Demo on Pattern Mac sends large packets."),
+            "{why}"
+        );
+        assert!(why.contains("takes standard-size packets only"), "{why}");
+        assert_eq!(rows[1].broken, None, "a tile that takes 8960 is fine");
     }
 
     /// N-20: every source says what it is. This machine's by the keys its
