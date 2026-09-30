@@ -46,7 +46,7 @@
 //! answer (V-02).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,12 @@ pub const STATS_WINDOW: Duration = Duration::from_secs(10);
 /// sampling is a handful of atomic loads.
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
 
+/// A difference tile's gain until the operator picks another (MV-12): ×4,
+/// the middle of the three. At ×1 a difference of a few codes of 1023 is
+/// under one step of the 8-bit screen and a good codec looks perfectly
+/// flat; ×4 makes a few codes a few steps.
+pub const DEFAULT_DIFFERENCE_GAIN: u32 = 4;
+
 /// The settings the wall's menu flips, shared between the window and the
 /// tool that saves them.
 ///
@@ -104,6 +110,10 @@ pub struct ChromeState {
     /// The wall's rate (MV-20): every tile keeps one frame in two, and
     /// the window draws half as often.
     half_rate: AtomicBool,
+    /// MV-12: what a difference tile multiplies `a − b` by, and whether
+    /// it reads a PSNR in its corner.
+    difference_gain: AtomicU32,
+    difference_psnr: AtomicBool,
     generation: AtomicU64,
 }
 
@@ -117,6 +127,8 @@ impl ChromeState {
             stats: AtomicBool::new(stats),
             fullscreen: AtomicBool::new(fullscreen),
             half_rate: AtomicBool::new(false),
+            difference_gain: AtomicU32::new(DEFAULT_DIFFERENCE_GAIN),
+            difference_psnr: AtomicBool::new(true),
             generation: AtomicU64::new(0),
         }
     }
@@ -183,6 +195,34 @@ impl ChromeState {
         } else {
             1
         }
+    }
+
+    /// MV-12: a difference tile's gain, one of
+    /// [`GAINS`](crate::difference::GAINS).
+    pub fn difference_gain(&self) -> u32 {
+        match self.difference_gain.load(Ordering::Relaxed) {
+            0 => DEFAULT_DIFFERENCE_GAIN,
+            gain => gain,
+        }
+    }
+
+    /// Anything not one of [`GAINS`](crate::difference::GAINS) is
+    /// ignored.
+    pub fn set_difference_gain(&self, gain: u32) {
+        if crate::difference::GAINS.contains(&gain)
+            && self.difference_gain.swap(gain, Ordering::Relaxed) != gain
+        {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// MV-12: whether a difference tile reads its PSNR in the corner.
+    pub fn difference_psnr(&self) -> bool {
+        self.difference_psnr.load(Ordering::Relaxed)
+    }
+
+    pub fn set_difference_psnr(&self, on: bool) {
+        Self::set(&self.difference_psnr, on, &self.generation);
     }
 
     /// The window's report of what it now is.
@@ -273,6 +313,11 @@ pub(crate) enum WindowItem {
     /// Show or hide the window's menu — the MENU button, F1, and the Mac
     /// menu bar's *Show Menu*.
     Menu,
+    /// MV-12: a difference tile's gain, one of
+    /// [`GAINS`](crate::difference::GAINS).
+    DifferenceGain(u32),
+    /// MV-12: a difference tile's PSNR readout, on or off.
+    DifferencePsnr,
     /// Quit, asking first if there are pictures on the wall.
     Quit,
     /// Quit, already asked.
@@ -414,6 +459,9 @@ pub(crate) fn draw_menu_button(ctx: &egui::Context, open: bool) -> (bool, egui::
 /// The menu: the window's switches, the tool's lines, and Quit, just below
 /// the MENU button (`below`, where it was drawn). Returns what was
 /// clicked, if anything, and where the panel was drawn.
+///
+/// `difference` is whether the wall has a difference tile (MV-12), whose
+/// gain and PSNR lines are shown only then.
 pub(crate) fn draw_menu(
     ctx: &egui::Context,
     title: &str,
@@ -421,6 +469,7 @@ pub(crate) fn draw_menu(
     tool: &[MenuItem],
     hint: &str,
     below: Option<egui::Rect>,
+    difference: bool,
 ) -> (Option<MenuChoice>, egui::Rect) {
     let top = below.map_or(MENU_BUTTON_AT[1], |button| {
         button.bottom() + MENU_BELOW_BUTTON
@@ -443,6 +492,31 @@ pub(crate) fn draw_menu(
                 toggle(ui, state.labels(), "Labels", WindowItem::Labels);
                 toggle(ui, state.stats(), "Debug stats", WindowItem::Stats);
                 toggle(ui, state.fullscreen(), "Fullscreen", WindowItem::Fullscreen);
+                if difference {
+                    ui.separator();
+                    let gain = ui
+                        .horizontal(|ui| {
+                            ui.label("Difference gain");
+                            let mut picked = None;
+                            for gain in crate::difference::GAINS {
+                                let on = state.difference_gain() == gain;
+                                if ui.selectable_label(on, format!("×{gain}")).clicked() {
+                                    picked = Some(gain);
+                                }
+                            }
+                            picked
+                        })
+                        .inner;
+                    toggle(
+                        ui,
+                        state.difference_psnr(),
+                        "Difference PSNR",
+                        WindowItem::DifferencePsnr,
+                    );
+                    if let Some(gain) = gain {
+                        chosen = Some(MenuChoice::Window(WindowItem::DifferenceGain(gain)));
+                    }
+                }
                 if !tool.is_empty() {
                     ui.separator();
                 }
