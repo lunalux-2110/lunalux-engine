@@ -248,6 +248,12 @@ struct Cli {
     #[arg(long, value_name = "KEY=PATH")]
     tile: Vec<String>,
 
+    /// What a difference tile multiplies `a − b` by (MV-12): 1, 4 or 16.
+    /// The wall's MENU changes it while the wall is up; this is where a
+    /// script, which cannot click, starts it.
+    #[arg(long, value_name = "GAIN", value_parser = ["1", "4", "16"])]
+    difference_gain: Option<String>,
+
     /// Generate this many test streams on loopback and receive them — the
     /// live path with no hardware, and how the envelope is measured.
     #[arg(long, value_name = "N")]
@@ -692,6 +698,9 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     ));
     chrome.set_umd_lines(wall_settings.umd);
     chrome.set_half_rate(wall_settings.rate == Rate::Half);
+    if let Some(gain) = cli.difference_gain.as_deref().and_then(|g| g.parse().ok()) {
+        chrome.set_difference_gain(gain);
+    }
     let fullscreen = wall_settings.fullscreen;
     let page_port = wall_settings.page_port;
     let reopen = reopen_args(&cli, wall_settings.id.as_deref());

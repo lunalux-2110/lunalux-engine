@@ -11,8 +11,8 @@ the picture: 26 equal cells, a white guard cell at each end, and 24 bits of
 the counter between them, most significant first.
 
 This reads the strip in the left half of the snapshot (the raw tile) and
-the right half (the compressed tile) — in the top half of the wall since
-MV-12 put their difference beneath them — and prints both counters and their
+the right half (the compressed tile) — in the top five eighths of the wall
+since MV-12 put their difference beneath them — and prints both counters and their
 difference: how many frames the compressed tile was behind the raw one at
 the moment of the snapshot.
 
@@ -178,10 +178,11 @@ def main():
     path = sys.argv[1]
     width, height, rows = read_png(path)
     half = width // 2
-    # Since MV-12 the pair is the top half of the wall, with their
+    # Since MV-12 the pair is the top five eighths of the wall, with their
     # difference centred beneath; a snapshot from before is the pair alone.
-    raw, raw_row = read_tile(rows, 0, half, height // 2)
-    coded, coded_row = read_tile(rows, half, width, height // 2)
+    pair = height * 5 // 8
+    raw, raw_row = read_tile(rows, 0, half, pair)
+    coded, coded_row = read_tile(rows, half, width, pair)
     if raw is None or coded is None:
         raw, raw_row = read_tile(rows, 0, half)
         coded, coded_row = read_tile(rows, half, width)
