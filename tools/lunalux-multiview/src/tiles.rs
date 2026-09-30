@@ -236,6 +236,9 @@ pub struct TileStatus {
     pub packets: u64,
     pub lost: u64,
     pub damaged: u64,
+    /// For a difference tile (MV-12), the keys of the two tiles it shows
+    /// `a − b` of. Such a tile is not on the network and takes no route.
+    pub difference: Option<(String, String)>,
 }
 
 /// Every tile's [`TileStatus`], published by the patch thread for anyone
@@ -367,9 +370,15 @@ impl Drop for Node {
 /// Advertise every tile of `wall` on the node — or re-advertise it, which
 /// is how a renamed tile's new label reaches a controller: same key, same
 /// NMOS resource, new label.
+///
+/// Not a difference tile (MV-12): nothing can be routed to one, so it is
+/// not a receiver. Its picture is two other tiles', which are.
 fn register(client: &Client, wall: &Wall, media_types: &[String]) {
     let accepted: Vec<&str> = media_types.iter().map(String::as_str).collect();
     for tile in wall.layout().tiles() {
+        if tile.difference().is_some() {
+            continue;
+        }
         client.register_receiver_accepting(
             &wall.node_key(tile.key()),
             &wall.node_label(tile.label()),
@@ -429,6 +438,9 @@ fn patch_loop(
         let wall = &tiles.wall;
         let filled = &mut tiles.filled;
         for (index, tile) in wall.layout().tiles().iter().enumerate() {
+            if tile.difference().is_some() {
+                continue;
+            }
             let node_key = wall.node_key(tile.key());
             let Some(change) = client.take_change(&node_key) else {
                 continue;
@@ -524,8 +536,16 @@ fn relayout(tiles: &mut Tiles, client: &Client, wall: Wall) {
     let old = std::mem::replace(&mut tiles.wall, wall);
     let mut filled = vec![None; tiles.wall.layout().len()];
     for (index, tile) in old.layout().tiles().iter().enumerate() {
-        match tiles.wall.layout().index_of(tile.key()) {
+        // A tile that is now a difference tile (MV-12) takes no stream and
+        // is no receiver: it leaves the network like a tile that went.
+        let to = tiles
+            .wall
+            .layout()
+            .index_of(tile.key())
+            .filter(|&to| tiles.wall.layout().tiles()[to].difference().is_none());
+        match to {
             Some(to) => filled[to] = tiles.filled.get_mut(index).and_then(Option::take),
+            None if tile.difference().is_some() => {}
             None => client.leave(&old.node_key(tile.key())),
         }
     }
@@ -569,6 +589,9 @@ fn publish(
                 packets: meter.map_or(0, |m| m.packets),
                 lost: meter.map_or(0, |m| m.packets_lost),
                 damaged: meter.map_or(0, |m| m.frames_damaged),
+                difference: tile
+                    .difference()
+                    .map(|(a, b)| (a.to_string(), b.to_string())),
             }
         })
         .collect();
@@ -590,6 +613,10 @@ fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
     let showing = patcher.showing();
     let mut all = Vec::with_capacity(tiles.filled.len());
     for (tile, tenant) in tiles.wall.layout().tiles().iter().zip(&tiles.filled) {
+        if tile.difference().is_some() {
+            all.push(None);
+            continue;
+        }
         let counters = tenant.as_ref().and_then(|tenant| {
             showing
                 .streams()

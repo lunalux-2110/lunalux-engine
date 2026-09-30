@@ -263,6 +263,10 @@ function esc(text) {
 // A tile's source in the words of its UMD: the name, and beneath it
 // the group and sender it arrives from (MV-18).
 function sourceCell(t) {
+  // MV-12: a difference tile shows two tiles' pictures, subtracted, and
+  // takes no route of its own.
+  if (t.difference) return `<span class="dim">Difference: <code>${esc(t.difference.a)}</code> − ` +
+    `<code>${esc(t.difference.b)}</code><div class="small">Not on the network. Route to its two tiles.</div></span>`;
   if (!t.source) return `<span class="dim">NO SIGNAL · nothing routed</span>`;
   return `<span class="dot on"></span>${esc(t.source)}` +
     (t.address ? `<div class="small dim">${esc(t.address)}</div>` : "");

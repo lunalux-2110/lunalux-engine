@@ -155,11 +155,13 @@ done
 sed 's/^/  /' "$OUT/pattern.log" | grep "pattern:" || true
 
 echo
-echo "=== the wall: raw on the left, $CODEC on the right ==="
+echo "=== the wall: raw on the left, $CODEC on the right, raw minus $CODEC beneath ==="
 if [ -n "$INTERACTIVE" ]; then
     echo "  Read the delay: left counter minus right counter, and the ruler"
     echo "  steps between the two bars. They must agree. Watch that it stays"
-    echo "  the same. Close the window when you are done."
+    echo "  the same. The tile beneath is their difference (MV-12): mid-grey"
+    echo "  where the codec kept the picture. MENU sets its gain and PSNR."
+    echo "  Close the window when you are done."
 fi
 WALL_DURATION=""
 [ -n "$SECONDS_TO_RUN" ] && WALL_DURATION="--duration $SECONDS_TO_RUN"
@@ -210,7 +212,8 @@ cat >"$OUT/README.md" <<EOF
 
 Machine: $HOSTNAME_NOW. Pattern \`latency\` at $SIZE@$RATE, raw ST 2110-20 to
 \`$DEST\`, $CODEC at $BPP bpp to \`$CODEC_DEST\`${IFACE:+ on \`$IFACE\`}.
-Wall: \`lunalux-multiview --layout latency-pair\`, raw left, compressed right.
+Wall: \`lunalux-multiview --layout latency-pair\`, raw left, compressed right,
+their difference (raw − compressed, MV-12) centred beneath.
 
 ## The reading
 

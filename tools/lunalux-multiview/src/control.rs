@@ -995,7 +995,11 @@ impl Controller {
             "tiles": tiles.iter().map(|tile| json!({
                 "key": tile.key,
                 "label": tile.label,
-                "nmos_label": format!("{}.{}", self.settings.label_prefix(), tile.label),
+                // MV-12: a difference tile is not on the network.
+                "nmos_label": tile.difference.is_none().then(|| {
+                    format!("{}.{}", self.settings.label_prefix(), tile.label)
+                }),
+                "difference": tile.difference.as_ref().map(|(a, b)| json!({ "a": a, "b": b })),
                 "source": tile.source,
                 "address": tile.address,
                 "routed": tile.routed,

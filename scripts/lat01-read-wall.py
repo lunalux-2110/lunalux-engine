@@ -11,7 +11,8 @@ the picture: 26 equal cells, a white guard cell at each end, and 24 bits of
 the counter between them, most significant first.
 
 This reads the strip in the left half of the snapshot (the raw tile) and
-the right half (the compressed tile) and prints both counters and their
+the right half (the compressed tile) — in the top half of the wall since
+MV-12 put their difference beneath them — and prints both counters and their
 difference: how many frames the compressed tile was behind the raw one at
 the moment of the snapshot.
 
@@ -155,11 +156,12 @@ def decode_row(row, x0, x1):
     return value
 
 
-def read_tile(rows, x0, x1):
+def read_tile(rows, x0, x1, bottom=None):
     """The counter in the tile spanning columns [x0, x1): the value three
     adjacent rows agree on, searched from the bottom up (the strip is near
-    the bottom; the numerals and ruler above it never make a strip)."""
-    height = len(rows)
+    the bottom; the numerals and ruler above it never make a strip).
+    `bottom` stops the search above that row."""
+    height = len(rows) if bottom is None else bottom
     for y in range(height - 2, 1, -1):
         value = decode_row(rows[y], x0, x1)
         if value is None:
@@ -174,10 +176,15 @@ def main():
         print(__doc__.strip().split("\n\n")[0])
         sys.exit(0 if len(sys.argv) == 2 else 2)
     path = sys.argv[1]
-    width, _, rows = read_png(path)
+    width, height, rows = read_png(path)
     half = width // 2
-    raw, raw_row = read_tile(rows, 0, half)
-    coded, coded_row = read_tile(rows, half, width)
+    # Since MV-12 the pair is the top half of the wall, with their
+    # difference centred beneath; a snapshot from before is the pair alone.
+    raw, raw_row = read_tile(rows, 0, half, height // 2)
+    coded, coded_row = read_tile(rows, half, width, height // 2)
+    if raw is None or coded is None:
+        raw, raw_row = read_tile(rows, 0, half)
+        coded, coded_row = read_tile(rows, half, width)
     if raw is None or coded is None:
         missing = " and ".join(
             name for name, value in (("raw (left)", raw), ("compressed (right)", coded)) if value is None
