@@ -184,6 +184,11 @@ const SYNTHETIC_FPS: u32 = 60;
 /// published something.
 const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// How long a termination signal waits for the wall's own quit (its window
+/// closing, its outputs and tiles off the node) before ending the process
+/// anyway (MV-24, Viewer's V-06 figure).
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
+
 /// LunaLux Multiviewer: several ST 2110 streams into a layout, in one
 /// window.
 #[derive(Parser)]
@@ -477,6 +482,12 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // First, while this process is still one thread (MV-24): every thread
+    // started afterwards — the receive engine, the control thread, a
+    // saved wall's node registration — inherits the mask, so a `SIGTERM`
+    // (`systemctl stop`, a logout, the uninstaller) cannot kill the wall
+    // through one of them before its own clean quit runs.
+    lunalux_view::termination::hold_termination_signals();
     let matches = Cli::command().get_matches();
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
@@ -726,6 +737,15 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         },
         outputs_must_start: !as_saved,
     })?;
+    // TERM, INT and HUP are a clean quit (MV-24), never the menu's Quit,
+    // which is allowed to ask: closing the window is what the wall's own
+    // restart already uses to end this process the ordinary way, with its
+    // outputs and tiles taken off the node rather than left for their
+    // leases.
+    lunalux_view::termination::quit_on_termination("lunalux-multiview", QUIT_WITHIN, {
+        let handle = control.handle();
+        move || handle.quit()
+    });
     write_sdps(&cli, &control.handle())?;
 
     let page = page::Page::serve(
