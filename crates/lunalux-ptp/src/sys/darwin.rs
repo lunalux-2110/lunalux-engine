@@ -86,6 +86,13 @@ pub fn raw_mach_ns() -> f64 {
     MachTimebase::get().now_ns()
 }
 
+/// A `recvmsg` control buffer, aligned for the `cmsghdr`s the kernel
+/// writes into it — a bare byte array has alignment 1, and the CMSG walk
+/// reads a `cmsghdr` straight out of it (PTP-08; the Linux twin tripped a
+/// debug build's alignment check).
+#[repr(C, align(8))]
+struct ControlBuf([u8; 256]);
+
 /// The macOS PTP socket pair: event (319) and general (320).
 pub struct DarwinIo {
     event: OwnedFd,
@@ -97,7 +104,7 @@ pub struct DarwinIo {
     identity: PortIdentity,
     interface_addr: Ipv4Addr,
     group: Ipv4Addr,
-    cbuf: [u8; 256],
+    cbuf: ControlBuf,
     /// Widest observed `sendto` bracket, nanoseconds — the uncertainty in
     /// every `t3` this platform can produce.
     pub worst_tx_bracket_ns: f64,
@@ -136,7 +143,7 @@ impl DarwinIo {
             identity,
             interface_addr,
             group,
-            cbuf: [0u8; 256],
+            cbuf: ControlBuf([0u8; 256]),
             worst_tx_bracket_ns: 0.0,
         })
     }
@@ -246,7 +253,7 @@ impl PtpIo for DarwinIo {
 fn recv_stamped(
     fd: i32,
     buf: &mut [u8],
-    cbuf: &mut [u8; 256],
+    cbuf: &mut ControlBuf,
     timebase: &MachTimebase,
 ) -> io::Result<Option<Received>> {
     let mut iov = libc::iovec {
@@ -256,8 +263,8 @@ fn recv_stamped(
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cbuf.len() as libc::socklen_t;
+    msg.msg_control = cbuf.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cbuf.0.len() as libc::socklen_t;
 
     // SAFETY: `msg` points at a live iovec and control buffer of the
     // lengths recorded in it; the kernel writes no more than those.

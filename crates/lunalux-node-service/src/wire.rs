@@ -241,6 +241,11 @@ pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
         "path_delay_ns": status.path_delay_ns,
         "path_delay_us": status.path_delay_ns.map(|ns| ns / 1000.0),
         "steps": status.steps,
+        // PTP-08: how often the clock's thread woke with nothing to read,
+        // last second. The limit travels with it so a page or an
+        // automation system does not hard-code where a fault starts.
+        "empty_wakes_per_s": status.empty_wakes_per_s,
+        "empty_wakes_limit": lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S,
         // The trend, oldest first, as the page draws it: how long ago,
         // and what the offset was then (ADR 0030 §8). Kept by the service
         // rather than by a browser tab, so a reload does not lose it.

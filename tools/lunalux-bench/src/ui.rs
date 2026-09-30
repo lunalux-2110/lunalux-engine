@@ -405,6 +405,21 @@ mod tests {
         );
     }
 
+    /// PTP-08: the clock's thread waking with nothing to read reaches the
+    /// page, against the limit the service sends rather than one written
+    /// here.
+    #[test]
+    fn the_page_shows_a_clock_thread_that_wakes_for_nothing() {
+        assert!(
+            PAGE.contains("status.empty_wakes_per_s"),
+            "a spinning clock thread is not shown on the PTP page"
+        );
+        assert!(
+            PAGE.contains("status.empty_wakes_limit"),
+            "the page decides the limit for itself"
+        );
+    }
+
     /// PTP-06 gives the page two more things to be honest about, and
     /// both are the kind that is quietly dropped in a redesign.
     ///

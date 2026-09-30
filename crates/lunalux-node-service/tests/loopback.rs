@@ -1078,6 +1078,13 @@ fn the_machine_answers_what_its_clock_is_doing() {
     assert_eq!(body["offset_ns"], Value::Null);
     assert_eq!(body["grandmaster"], Value::Null);
     assert_eq!(body["region"], Value::Null);
+    // PTP-08: no follower, no wake-ups to count — but the limit is
+    // always there for an automation system to compare against.
+    assert_eq!(body["empty_wakes_per_s"], Value::Null);
+    assert_eq!(
+        body["empty_wakes_limit"],
+        json!(lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S)
+    );
     assert_eq!(body["domain"], json!(127), "the SMPTE ST 2059-2 default");
 }
 

@@ -170,6 +170,84 @@ impl PtpSnapshot {
 /// wander, small enough to hand over in a JSON reply.
 const HISTORY_SECONDS: f64 = 30.0;
 
+/// Wake-ups a second that may read nothing before the loop says so.
+///
+/// A follower that is working wakes eight or so times a second for Sync
+/// and Follow_Up and reads something every time. A wake-up with nothing
+/// behind it is a socket saying it is ready when it is not — on the-brain
+/// (PTP-08) a transmit stamp left on the error queue did it for ever, and
+/// the thread ran a whole core at 100 %. One now and then is harmless; a
+/// handful a second is a fault worth a person's attention.
+pub const EMPTY_WAKES_LIMIT_PER_S: u32 = 5;
+
+/// How long the loop sleeps after a wake-up that read nothing.
+///
+/// This is what makes a socket that stays readable-but-empty cost a
+/// hundred cheap wake-ups a second instead of a core. It delays nothing
+/// that matters: every packet is stamped by the kernel or the NIC on
+/// arrival, so reading one 10 ms later changes no measurement.
+const EMPTY_WAKE_NAP: Duration = Duration::from_millis(10);
+
+/// Counts the loop's wake-ups that read nothing, a second at a time.
+#[derive(Debug)]
+struct EmptyWakes {
+    window_start: Instant,
+    in_window: u32,
+    /// Whether the log has been told. Once per follower: the page shows
+    /// the rate for as long as it lasts, and a log line a second would be
+    /// the firehose L-01 exists to avoid.
+    logged: bool,
+}
+
+impl EmptyWakes {
+    fn new(now: Instant) -> EmptyWakes {
+        EmptyWakes {
+            window_start: now,
+            in_window: 0,
+            logged: false,
+        }
+    }
+
+    fn note(&mut self, shared: &Shared) {
+        self.in_window = self.in_window.saturating_add(1);
+        shared.empty_wakes_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Closes the window once a second has passed, publishing its count.
+    /// Returns the count the first time one is over the limit — the one
+    /// time it should be logged.
+    fn tick(&mut self, now: Instant, shared: &Shared) -> Option<u32> {
+        if now.duration_since(self.window_start) < Duration::from_secs(1) {
+            return None;
+        }
+        let per_s = self.in_window;
+        shared.empty_wakes_per_s.store(per_s, Ordering::Relaxed);
+        self.window_start = now;
+        self.in_window = 0;
+        if per_s > EMPTY_WAKES_LIMIT_PER_S && !self.logged {
+            self.logged = true;
+            return Some(per_s);
+        }
+        None
+    }
+}
+
+/// The follower thread's wake-ups that found nothing to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EmptyWakeCount {
+    /// In the last whole second.
+    pub per_second: u32,
+    /// Since the follower started.
+    pub total: u64,
+}
+
+impl EmptyWakeCount {
+    /// Whether it is over [`EMPTY_WAKES_LIMIT_PER_S`].
+    pub fn is_excessive(&self) -> bool {
+        self.per_second > EMPTY_WAKES_LIMIT_PER_S
+    }
+}
+
 /// A sequence lock over the estimate. One writer, many readers.
 #[derive(Debug)]
 struct Shared {
@@ -211,6 +289,10 @@ struct Shared {
     /// the control channel's half of ADR 0030 §8, which a diagnostics
     /// page renders and a sender never needs.
     master: std::sync::Mutex<Option<MasterDetails>>,
+    /// Wake-ups that read nothing, in the last whole second and in all
+    /// (PTP-08). Control plane only, like `history`.
+    empty_wakes_per_s: AtomicU32,
+    empty_wakes_total: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -275,6 +357,8 @@ impl Shared {
             history: std::sync::Mutex::new(std::collections::VecDeque::new()),
             gm: std::sync::Mutex::new(None),
             master: std::sync::Mutex::new(None),
+            empty_wakes_per_s: AtomicU32::new(0),
+            empty_wakes_total: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         }
     }
@@ -507,6 +591,15 @@ impl PtpService {
         self.shared.master.lock().ok().and_then(|m| m.clone())
     }
 
+    /// How often the follower thread woke with nothing to read (PTP-08).
+    /// Near zero on a healthy machine; see [`EMPTY_WAKES_LIMIT_PER_S`].
+    pub fn empty_wakes(&self) -> EmptyWakeCount {
+        EmptyWakeCount {
+            per_second: self.shared.empty_wakes_per_s.load(Ordering::Relaxed),
+            total: self.shared.empty_wakes_total.load(Ordering::Relaxed),
+        }
+    }
+
     /// Blocks until the follower reaches `Locked`, or `timeout` passes.
     ///
     /// This is how a caller avoids the acquisition step landing under a
@@ -564,6 +657,7 @@ fn follow(
     let mut recent: std::collections::VecDeque<(f64, f64)> = std::collections::VecDeque::new();
     let window_ns = cfg.error_window.as_nanos() as f64;
     let mut published_gm: Option<GrandmasterId> = None;
+    let mut empty_wakes = EmptyWakes::new(Instant::now());
 
     while !shared.stop.load(Ordering::Acquire) {
         // Keep the bridge to the host's raw clock fresh **before**
@@ -581,8 +675,18 @@ fn follow(
         let raw_map = io.raw_map();
 
         // A short poll so `stop` is noticed promptly on shutdown.
-        if io.wait(50).unwrap_or(false) {
+        //
+        // **A wake-up must read something, or the loop naps.** A socket
+        // that polls ready and then has nothing to read would otherwise
+        // turn this loop into a spin — PTP-08 found the-brain's follower
+        // at 100 % of a core, for hours, over a transmit stamp left on
+        // the error queue. A failing `poll` is the same case: it returns
+        // at once, every time.
+        let woke = io.wait(50);
+        let mut read_any = false;
+        if matches!(woke, Ok(true)) {
             while let Ok(Some(got)) = io.recv(&mut buf) {
+                read_any = true;
                 let msg = &buf[..got.len];
                 // A Sync we cannot stamp in the run's own domain is not a
                 // weaker sample, it is one from another clock. Drop it.
@@ -704,6 +808,22 @@ fn follow(
                     }
                 }
             }
+        }
+
+        if !read_any && !matches!(woke, Ok(false)) {
+            empty_wakes.note(shared);
+            thread::sleep(EMPTY_WAKE_NAP);
+        }
+        if let Some(per_s) = empty_wakes.tick(Instant::now(), shared) {
+            // Written, and a failure ignored: a closed stderr must not take
+            // the clock's thread down with it (lunalux-log's `say`).
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "PTP: the clock's thread woke {per_s} times in a second with nothing to \
+                 read (more than {EMPTY_WAKES_LIMIT_PER_S} is a fault). It naps between them, \
+                 so the cost is small. Shown on the PTP page; logged once."
+            );
         }
 
         // The heartbeat is *the service is alive*, never *the clock is
@@ -1415,5 +1535,113 @@ mod tests {
         };
         assert_eq!(tb.quality().state, ClockState::Holdover);
         assert!(tb.quality().grandmaster.is_some());
+    }
+
+    /// A socket that `poll` says is ready and that never has anything to
+    /// read — the-brain's socket with a transmit stamp stuck on its error
+    /// queue, as any backend could produce it.
+    struct ReadableButEmpty {
+        waits: Arc<AtomicU64>,
+        started: Instant,
+    }
+
+    impl PtpIo for ReadableButEmpty {
+        fn identity(&self) -> wire::PortIdentity {
+            wire::PortIdentity {
+                clock: wire::ClockId::from_mac([0x02, 0, 0, 0, 0, 0x08]),
+                port: 1,
+            }
+        }
+        fn interface_addr(&self) -> Ipv4Addr {
+            Ipv4Addr::LOCALHOST
+        }
+        fn quality(&self) -> TimestampQuality {
+            TimestampQuality::Software
+        }
+        fn sched_now_ns(&self) -> f64 {
+            self.started.elapsed().as_nanos() as f64
+        }
+        fn wait(&mut self, _timeout_ms: i32) -> io::Result<bool> {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        fn recv(&mut self, _buf: &mut [u8]) -> io::Result<Option<crate::sys::Received>> {
+            Ok(None)
+        }
+        fn send_delay_req(&mut self, _msg: &[u8]) -> io::Result<Option<f64>> {
+            Ok(None)
+        }
+    }
+
+    /// PTP-08: the follower's loop does not spin on a socket that is
+    /// readable and empty. The-brain's did, at 100 % of a core, for
+    /// hours; a spinning loop calls `wait` hundreds of thousands of times
+    /// in 100 ms, a napping one about ten.
+    #[test]
+    fn a_readable_but_empty_socket_does_not_spin_the_loop() {
+        let waits = Arc::new(AtomicU64::new(0));
+        let mut io = ReadableButEmpty {
+            waits: Arc::clone(&waits),
+            started: Instant::now(),
+        };
+        let shared = Arc::new(Shared::new());
+        let worker = Arc::clone(&shared);
+        let cfg = ServiceConfig::smpte("fake0");
+        let h = thread::spawn(move || {
+            follow(&mut io, &cfg, TimestampQuality::Software, &worker, None);
+        });
+        thread::sleep(Duration::from_millis(100));
+        shared.stop.store(true, Ordering::Release);
+        h.join().unwrap();
+
+        let calls = waits.load(Ordering::Relaxed);
+        assert!(calls >= 2, "the loop never ran: {calls} waits");
+        assert!(calls <= 25, "{calls} waits in 100 ms is a spin");
+        assert_eq!(
+            shared.empty_wakes_total.load(Ordering::Relaxed),
+            calls,
+            "every wake-up that read nothing is counted"
+        );
+    }
+
+    /// The guard publishes a whole second's count, says so once when it
+    /// is over the limit, and goes back to zero when it stops.
+    #[test]
+    fn empty_wakes_are_counted_per_second_and_logged_once() {
+        let shared = Shared::new();
+        let t0 = Instant::now();
+        let mut guard = EmptyWakes::new(t0);
+        let second = |n: u64| t0 + Duration::from_millis(1_000 * n + 1);
+
+        // A healthy second: a few, not a fault.
+        for _ in 0..EMPTY_WAKES_LIMIT_PER_S {
+            guard.note(&shared);
+        }
+        assert_eq!(guard.tick(t0 + Duration::from_millis(500), &shared), None);
+        assert_eq!(guard.tick(second(1), &shared), None);
+        assert_eq!(shared.empty_wakes_per_s.load(Ordering::Relaxed), 5);
+
+        // Over the limit: said once...
+        for _ in 0..100 {
+            guard.note(&shared);
+        }
+        assert_eq!(guard.tick(second(2), &shared), Some(100));
+        // ...and not again while it lasts, though the rate stays visible.
+        for _ in 0..100 {
+            guard.note(&shared);
+        }
+        assert_eq!(guard.tick(second(3), &shared), None);
+        assert_eq!(shared.empty_wakes_per_s.load(Ordering::Relaxed), 100);
+
+        // It stops: the rate goes back to zero, the total remembers.
+        assert_eq!(guard.tick(second(4), &shared), None);
+        assert_eq!(shared.empty_wakes_per_s.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.empty_wakes_total.load(Ordering::Relaxed), 205);
+        let at = |per_second| EmptyWakeCount {
+            per_second,
+            total: 0,
+        };
+        assert!(!at(EMPTY_WAKES_LIMIT_PER_S).is_excessive());
+        assert!(at(EMPTY_WAKES_LIMIT_PER_S + 1).is_excessive());
     }
 }

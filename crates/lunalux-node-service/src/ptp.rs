@@ -148,6 +148,11 @@ pub struct PtpStatus {
     /// Steps applied since the service started. The first is acquisition;
     /// any later one moved a running clock.
     pub steps: u32,
+    /// Wake-ups in the last second on which the follower's thread found
+    /// nothing to read (PTP-08). Near zero when healthy; over
+    /// [`lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S`] is a fault the
+    /// page shows. `None` when no follower is running.
+    pub empty_wakes_per_s: Option<u32>,
     /// Where the shared clock region is, for a tool or a person to check.
     pub region: Option<PathBuf>,
     /// Why it is not doing what the settings ask, when it is not. Always
@@ -175,6 +180,7 @@ impl PtpStatus {
             trend: Vec::new(),
             grandmaster: None,
             steps: 0,
+            empty_wakes_per_s: None,
             region: None,
             note,
         }
@@ -489,6 +495,7 @@ impl PtpSupervisor {
             trend: trend_of(&running.service),
             grandmaster: running.service.master_details(),
             steps: snapshot.steps,
+            empty_wakes_per_s: Some(running.service.empty_wakes().per_second),
             region: Some(running.region.clone()),
             note: inner.note.clone(),
         }
