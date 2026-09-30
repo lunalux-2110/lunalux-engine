@@ -8,6 +8,7 @@
 #   bash scripts/r47-wall-envelope.sh --wall heavy --no-resend
 #   bash scripts/r47-wall-envelope.sh --wall r44 --bin target/release   # a branch's wall
 #   bash scripts/r47-wall-envelope.sh --wall r44 --rate half            # MV-20
+#   bash scripts/r47-wall-envelope.sh --wall r44 --remote-env LUNALUX_CODEC_TIMING=1   # C-13
 #
 # Run from the dev Mac. The wall runs on --host (lab-brat) inside this
 # ssh session: lab-brat's Local Network privacy denies multicast to a
@@ -32,6 +33,14 @@
 # the one installed on --host: it is copied into the run's folder there
 # and removed with it. `--codec FILE` does the same for the PyroWave
 # plugin; `--resend-size` / `--resend-fps` change the output's shape.
+#
+# `--remote-env NAME=VALUE` (C-13, repeatable) sets a variable in the wall's
+# environment on --host, e.g. `LUNALUX_CODEC_TIMING=1` for the codec's
+# per-stage encode times in the wall's own stderr (its wall.txt). Before
+# this, in-wall codec timing needed a copy of the script. The value is
+# limited to letters, digits and `_ . / : , = + -`, because it is spliced
+# into the remote shell's command line; anything else is refused by name.
+# The variables a run used are written to remote-env.txt in its folder.
 set -u
 
 WALL=r44
@@ -44,6 +53,7 @@ WALL_BIN=""
 CODEC=""
 EXTRA=""
 RATE=full
+REMOTE_VARS=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --wall) WALL="$2"; shift 2 ;;
@@ -56,6 +66,10 @@ while [ $# -gt 0 ]; do
         --codec) CODEC="$2"; shift 2 ;;
         --resend-size|--resend-fps) EXTRA="$EXTRA $1 $2"; shift 2 ;;
         --rate) RATE="$2"; EXTRA="$EXTRA --rate $2"; shift 2 ;;
+        --remote-env)
+            [[ "$2" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:,=+-]*$ ]] ||
+                { echo "--remote-env wants NAME=VALUE, the value only [A-Za-z0-9_./:,=+-]: $2" >&2; exit 2; }
+            REMOTE_VARS+=("$2"); shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -118,6 +132,10 @@ if [ -n "$WALL_BIN" ]; then
     git -C "$ROOT" describe --tags --always --dirty >"$OUT/wall-build.txt" 2>/dev/null
     "${SSH[@]}" "cat > ~/$REMOTE/VERSION" <"$OUT/wall-build.txt"
     REMOTE_ENV="LUNALUX_BIN=~/$REMOTE/bin"
+fi
+if [ ${#REMOTE_VARS[@]} -gt 0 ]; then
+    REMOTE_ENV="$REMOTE_ENV ${REMOTE_VARS[*]}"
+    printf '%s\n' "${REMOTE_VARS[@]}" >"$OUT/remote-env.txt"
 fi
 if [ -n "$CODEC" ]; then
     "${SSH[@]}" "mkdir -p ~/$REMOTE/codecs" || exit 1
