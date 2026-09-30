@@ -811,6 +811,17 @@ typedef struct {
    * so a host that zero-initialises its config is unchanged.
    */
   int32_t audio_only;
+  /**
+   * Bytes of RTP payload per video datagram (OBS-18, ADR 0035
+   * decision 2). **Zero takes the standard size** (1208), which is what
+   * every sender was before this field. The one other size a host
+   * should ask for is `8000`, "large packets": the description then
+   * declares `MAXUDP`, and only a LunaLux receiver on a jumbo network
+   * takes it. A budget whose datagrams the media interface's MTU cannot
+   * carry is refused with [`LL_ERR_CONFIG`], naming both numbers.
+   * Ignored on an audio-only sender.
+   */
+  uint32_t payload_budget;
 } LlSenderConfig;
 
 /**

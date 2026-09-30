@@ -1105,7 +1105,7 @@ pub extern "C" fn lunalux_media_interface() -> *mut c_char {
 /// [`lunalux_media_interface`]'s resolution, shared with
 /// [`media_interface_cap`] so a receiver's own cap is read from the same
 /// interface its defaults would join on.
-fn resolve_media_interface() -> Option<String> {
+pub(crate) fn resolve_media_interface() -> Option<String> {
     let configured = lunalux_config::Config::open(None)
         .ok()
         .and_then(|loaded| loaded.config.interface(None));

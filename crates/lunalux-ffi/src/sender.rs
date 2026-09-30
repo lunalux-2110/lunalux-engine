@@ -346,6 +346,15 @@ pub struct LlSenderConfig {
     /// submit frames. **Zero is every sender before this field existed**,
     /// so a host that zero-initialises its config is unchanged.
     pub audio_only: i32,
+    /// Bytes of RTP payload per video datagram (OBS-18, ADR 0035
+    /// decision 2). **Zero takes the standard size** (1208), which is what
+    /// every sender was before this field. The one other size a host
+    /// should ask for is `8000`, "large packets": the description then
+    /// declares `MAXUDP`, and only a LunaLux receiver on a jumbo network
+    /// takes it. A budget whose datagrams the media interface's MTU cannot
+    /// carry is refused with [`LL_ERR_CONFIG`], naming both numbers.
+    /// Ignored on an audio-only sender.
+    pub payload_budget: u32,
 }
 
 /// What a sender is, read once at open.
@@ -1648,6 +1657,12 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         planned = planned.with_frame_buffers(queue + 2, queue);
     }
 
+    if config.payload_budget != 0 {
+        let budget = config.payload_budget as usize;
+        check_budget_against_mtu(budget, &interface)?;
+        planned = with_payload_budget(planned, budget);
+    }
+
     let planar = match config.frames {
         LL_FRAMES_PGROUPS => false,
         LL_FRAMES_PLANAR_444 => true,
@@ -1751,6 +1766,11 @@ fn compressed(
     // would have used.
     video.frame_pool_frames = raw.frame_pool_frames;
     video.frame_queue_capacity = raw.frame_queue_capacity;
+    // OBS-18: the budget, and the packet buffers that follow it.
+    video.payload_budget = raw.payload_budget;
+    video.packet_pool_buffers = raw.packet_pool_buffers;
+    video.packet_buffer_bytes = raw.packet_buffer_bytes;
+    video.packet_queue_capacity = raw.packet_queue_capacity;
     // ADR 0026 decision 4: the codec carries 4:4:4, never 4:2:0. The host's
     // frames are 4:2:2 pgroups; ruling 1 keeps those two questions apart,
     // and the session converts between them.
@@ -1784,6 +1804,65 @@ fn compressed(
         ),
     };
     Ok((video, audio))
+}
+
+/// Fewest packets a pool or queue is scaled down to.
+const MIN_TX_PACKETS: usize = 64;
+
+/// A payload budget, with the packet buffers that follow it (OBS-18).
+///
+/// A packet buffer holds exactly one datagram, so its size follows the
+/// budget. The counts move the other way: the defaults are a span of time
+/// at the standard budget, and a larger budget is fewer packets across the
+/// same span. This is what `lunalux-pattern` does for `--payload-budget`.
+fn with_payload_budget(config: SenderConfig, budget: usize) -> SenderConfig {
+    let scale = |count: usize| {
+        (count * lunalux_stream::DEFAULT_PAYLOAD_BUDGET / budget.max(1)).max(MIN_TX_PACKETS)
+    };
+    let pool = scale(config.packet_pool_buffers);
+    let queue = scale(config.packet_queue_capacity);
+    config.with_payload_budget(budget).with_packet_buffers(
+        pool,
+        budget + st2110_core::rtp::FIXED_HEADER_LEN,
+        queue,
+    )
+}
+
+/// Refuse a budget whose datagrams the media interface cannot carry.
+/// An interface that cannot be found, or whose MTU is unknown, is not
+/// refused here: the session says so when it opens.
+fn check_budget_against_mtu(
+    budget: usize,
+    interface: &InterfaceSelector,
+) -> Result<(), (i32, String)> {
+    let Ok(interfaces) = lunalux_net::list_interfaces() else {
+        return Ok(());
+    };
+    let found = match interface {
+        InterfaceSelector::Name(name) => interfaces.into_iter().find(|i| &i.name == name),
+        InterfaceSelector::Address(addr) => interfaces.into_iter().find(|i| i.ipv4.contains(addr)),
+        InterfaceSelector::Default | InterfaceSelector::Index(_) => {
+            let Some(name) = crate::receiver::resolve_media_interface() else {
+                return Ok(());
+            };
+            interfaces.into_iter().find(|i| i.name == name)
+        }
+    };
+    let Some((name, mtu)) = found.and_then(|i| i.mtu.map(|m| (i.name, m))) else {
+        return Ok(());
+    };
+    let overhead = st2110_core::rtp::FIXED_HEADER_LEN + 20 + 8;
+    let datagram = budget + overhead;
+    if datagram <= mtu as usize {
+        return Ok(());
+    }
+    Err((
+        LL_ERR_CONFIG,
+        format!(
+            "a payload budget of {budget} puts {datagram}-byte packets on {name}, whose MTU is \
+             {mtu}: set the MTU in the system's network settings, or use standard packets"
+        ),
+    ))
 }
 
 /// The fallible body of [`lunalux_sender_open`], in ordinary Rust.
