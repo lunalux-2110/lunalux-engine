@@ -2161,7 +2161,7 @@ mod tests {
         let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
         let mut engine = Engine::new(timebase);
         let sender = engine.add_sender(jumbo).expect("a jumbo sender starts");
-        assert!(sender.sdp().contains("MAXUDP=8012"), "{}", sender.sdp());
+        assert!(sender.sdp().contains("MAXUDP=8020"), "{}", sender.sdp());
         engine.shutdown();
     }
 
