@@ -1168,6 +1168,28 @@ pub fn start_growable(
     headroom: usize,
     iface: Option<&str>,
 ) -> Result<RunningSources, String> {
+    grow(specs, headroom, iface, true)
+}
+
+/// [`start_growable`], without the one sound a set of streams plays of
+/// itself (the first stream's own `m=audio`): for a wall whose tiles each
+/// have a sound of their own ([`RunningSources::open_sound`], MV-11), where
+/// starting it only to stop it would open the machine's sound device for
+/// nothing.
+pub fn start_growable_without_sound(
+    specs: &[SourceSpec],
+    headroom: usize,
+    iface: Option<&str>,
+) -> Result<RunningSources, String> {
+    grow(specs, headroom, iface, false)
+}
+
+fn grow(
+    specs: &[SourceSpec],
+    headroom: usize,
+    iface: Option<&str>,
+    first_sound: bool,
+) -> Result<RunningSources, String> {
     // **An empty set is legal.** It used to be refused, on the reasonable
     // ground that nothing in this project ever wanted one — until MV-01
     // found the case that does: a multiviewer with every tile empty is a
@@ -1479,6 +1501,7 @@ pub fn start_growable(
 
     // Started last, after every picture is running: a sound device that
     // will not open must not be the reason a viewer shows nothing.
+    let audio_side = audio_side.filter(|_| first_sound);
     let (audio, audio_sessions) = match audio_side.and_then(|(index, side)| {
         start_audio(
             &mut engine,

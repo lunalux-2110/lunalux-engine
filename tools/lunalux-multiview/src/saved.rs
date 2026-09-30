@@ -151,6 +151,61 @@ impl Output {
     }
 }
 
+/// How the wall's sound is laid out on the wire (MV-11): the OBS output's
+/// two shapes, by the same names on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    /// ST 2110-30's conformance level A, which every 2110 receiver takes:
+    /// two channels, 1 ms packets — the pair the operator is listening to.
+    #[default]
+    Standard,
+    /// Sixteen channels at 125 µs, which is what a Blackmagic converter
+    /// embeds into its SDI output — and the only shape it does, whatever
+    /// its NMOS capabilities say (PTP-02's bench, 2026-09-21). The heard
+    /// tile's channels go where they came from, silence above.
+    SdiEmbed,
+}
+
+impl Shape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Shape::Standard => "standard",
+            Shape::SdiEmbed => "sdi-embed",
+        }
+    }
+
+    /// Channels on the wire.
+    pub fn channels(self) -> u16 {
+        match self {
+            Shape::Standard => 2,
+            Shape::SdiEmbed => 16,
+        }
+    }
+
+    /// Nanoseconds of sound in each packet.
+    pub fn ptime_ns(self) -> u64 {
+        match self {
+            Shape::Standard => 1_000_000,
+            Shape::SdiEmbed => 125_000,
+        }
+    }
+}
+
+/// The wall's sound output (MV-11): the heard tile's sound, as its own
+/// ST 2110-30 sender, cut from the same session as the uncompressed
+/// picture so Bench's audio-follow routes the two together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundOutput {
+    pub enabled: bool,
+    pub group: Ipv4Addr,
+    pub port: u16,
+    pub shape: Shape,
+    /// The interface it leaves by; `None` is the wall's own.
+    pub interface: Option<String>,
+    /// What a controller calls it.
+    pub label: String,
+}
+
 /// Everything a wall is, as it is saved and served.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallSettings {
@@ -177,6 +232,14 @@ pub struct WallSettings {
     pub page_port: u16,
     pub resend: Output,
     pub resend20: Output,
+    /// MV-11: the tile whose sound is heard — on the speakers and on the
+    /// sound output — by key, or none. Kept when a layout without the tile
+    /// is chosen, like its name, so switching back brings it back.
+    pub sound: Option<String>,
+    /// MV-11: which pair of that sound's channels the speakers and a
+    /// standard sound output carry: 0 is 1–2, as Viewer's `pair` is.
+    pub pair: u32,
+    pub resend30: SoundOutput,
 }
 
 impl WallSettings {
@@ -231,6 +294,19 @@ impl WallSettings {
                 label: format!("{prefix}.PGM raw"),
                 labels: true,
             },
+            sound: None,
+            pair: 0,
+            // A group of its own per wall, clear of every wall's pictures
+            // (which count up in 239.20.2.x), so wall 2's sound never lands
+            // on wall 1's anything.
+            resend30: SoundOutput {
+                enabled: false,
+                group: Ipv4Addr::new(239, 20, 3, n.min(250) as u8),
+                port: 20004,
+                shape: Shape::Standard,
+                interface: None,
+                label: format!("{prefix}.PGM sound"),
+            },
         }
     }
 
@@ -274,6 +350,16 @@ impl WallSettings {
             "page_port": self.page_port,
             "resend": output_json(&self.resend, true),
             "resend20": output_json(&self.resend20, false),
+            "sound": self.sound,
+            "pair": self.pair,
+            "resend30": {
+                "enabled": self.resend30.enabled,
+                "group": self.resend30.group.to_string(),
+                "port": self.resend30.port,
+                "shape": self.resend30.shape.as_str(),
+                "interface": self.resend30.interface,
+                "label": self.resend30.label,
+            },
         })
     }
 
@@ -324,6 +410,9 @@ impl WallSettings {
                 "page_port" => next.page_port = port(value, "page_port")?,
                 "resend" => apply_output(&mut next.resend, value, "resend", unknown)?,
                 "resend20" => apply_output(&mut next.resend20, value, "resend20", unknown)?,
+                "sound" => next.sound = optional_text(value, "sound")?,
+                "pair" => next.pair = pair(value)?,
+                "resend30" => apply_sound_output(&mut next.resend30, value, unknown)?,
                 other => {
                     if unknown == Unknown::Refuse {
                         return Err(format!(
@@ -344,6 +433,18 @@ impl WallSettings {
                 next.resend.group, next.resend.port
             ));
         }
+        for picture in [&next.resend, &next.resend20] {
+            if next.resend30.enabled
+                && picture.enabled
+                && (picture.group, picture.port) == (next.resend30.group, next.resend30.port)
+            {
+                return Err(format!(
+                    "The sound output and a picture output are both going to {}:{}. Give the \
+                     sound its own group or port.",
+                    picture.group, picture.port
+                ));
+            }
+        }
         let changed = changed_fields(&before, &next);
         *self = next;
         Ok(changed)
@@ -361,7 +462,7 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 14] = [
+const FIELDS: [&str; 17] = [
     "name",
     "layout",
     "tile_names",
@@ -375,6 +476,9 @@ const FIELDS: [&str; 14] = [
     "page_port",
     "resend",
     "resend20",
+    "sound",
+    "pair",
+    "resend30",
     "schema",
 ];
 
@@ -439,6 +543,56 @@ fn apply_output(
         }
     }
     Ok(())
+}
+
+/// The sound output's settings (MV-11), each on its own.
+fn apply_sound_output(
+    output: &mut SoundOutput,
+    value: &Value,
+    unknown: Unknown,
+) -> Result<(), String> {
+    let Some(fields) = value.as_object() else {
+        return Err("`resend30` is an object of the sound output's settings".to_string());
+    };
+    for (key, value) in fields {
+        let field = format!("resend30.{key}");
+        match key.as_str() {
+            "enabled" => output.enabled = boolean(value, &field)?,
+            "group" => output.group = group(value, &field)?,
+            "port" => output.port = port(value, &field)?,
+            "shape" => output.shape = shape(value)?,
+            "interface" => output.interface = optional_text(value, &field)?,
+            "label" => output.label = name(value, &field)?,
+            other => {
+                if unknown == Unknown::Refuse {
+                    return Err(format!(
+                        "`resend30.{other}` is not a setting of the sound output"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shape(value: &Value) -> Result<Shape, String> {
+    match value.as_str().map(str::trim) {
+        Some("standard") => Ok(Shape::Standard),
+        Some("sdi-embed") => Ok(Shape::SdiEmbed),
+        _ => Err(
+            "`resend30.shape` is \"standard\" (2 channels, 1 ms — any 2110 receiver) or \
+             \"sdi-embed\" (16 channels, 125 µs — what a Blackmagic converter embeds)"
+                .to_string(),
+        ),
+    }
+}
+
+/// A pair of a sound's channels: 0 for 1–2, as Viewer counts them.
+fn pair(value: &Value) -> Result<u32, String> {
+    match value.as_u64() {
+        Some(pair @ 0..=31) => Ok(pair as u32),
+        _ => Err("`pair` is 0 for channels 1–2, 1 for 3–4, and so on".to_string()),
+    }
 }
 
 /// The UMD's line switches: either or both, the other kept.
@@ -925,6 +1079,93 @@ mod tests {
         assert_ne!(one.resend.group, two.resend20.group);
         assert_eq!(two.page_port, FIRST_PAGE_PORT + 1);
         assert_eq!(two.name, "Multiview 2");
+    }
+
+    /// MV-11: nothing is heard and no sound is sent until somebody says
+    /// so, and each wall's sound goes to a group of its own, clear of
+    /// every wall's pictures.
+    #[test]
+    fn a_new_wall_hears_nothing_and_its_sound_has_a_group_of_its_own() {
+        let (one, two) = (WallSettings::new(Some("1")), WallSettings::new(Some("2")));
+        assert_eq!((one.sound.as_deref(), one.pair), (None, 0));
+        assert!(!one.resend30.enabled);
+        assert_eq!(one.resend30.shape, Shape::Standard);
+        assert_eq!(one.resend30.label, "multiview.PGM sound");
+        assert_eq!(two.resend30.label, "multiview2.PGM sound");
+        assert_ne!(one.resend30.group, two.resend30.group);
+        for picture in [&one.resend, &one.resend20, &two.resend, &two.resend20] {
+            for sound in [&one.resend30, &two.resend30] {
+                assert_ne!(picture.group, sound.group);
+            }
+        }
+    }
+
+    /// MV-11: the heard tile, its pair and the sound output are saved with
+    /// the wall and read back as they were.
+    #[test]
+    fn what_is_heard_and_the_sound_output_read_back_as_saved() {
+        let store = scratch("mv11-sound");
+        let mut wall = WallSettings::new(Some("1"));
+        let changed = wall
+            .apply(
+                &json!({
+                    "sound": "pgm",
+                    "pair": 1,
+                    "resend30": { "enabled": true, "shape": "sdi-embed", "port": 20010 },
+                }),
+                Unknown::Refuse,
+            )
+            .expect("a good change");
+        assert_eq!(changed, vec!["sound", "pair", "resend30"]);
+        store.save(&wall).expect("saved");
+        let back = store.load("1").expect("reads").expect("there");
+        assert_eq!(back, wall);
+        assert_eq!(back.sound.as_deref(), Some("pgm"));
+        assert_eq!(back.resend30.shape, Shape::SdiEmbed);
+        assert_eq!(back.resend30.shape.channels(), 16);
+
+        // Nothing heard is `null`, as Viewer's `sound` is.
+        wall.apply(&json!({ "sound": null }), Unknown::Refuse)
+            .unwrap();
+        assert_eq!(wall.sound, None);
+        let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
+    }
+
+    /// MV-11: a shape, a pair and a sound output setting that are not
+    /// things are refused by name, and nothing moves.
+    #[test]
+    fn a_bad_sound_setting_is_refused_by_name() {
+        let mut wall = WallSettings::new(Some("1"));
+        for (patch, says) in [
+            (json!({ "resend30": { "shape": "surround" } }), "sdi-embed"),
+            (json!({ "pair": 40 }), "`pair`"),
+            (
+                json!({ "resend30": { "size": "1920x1080" } }),
+                "resend30.size",
+            ),
+        ] {
+            let before = wall.clone();
+            let problem = wall.apply(&patch, Unknown::Refuse).expect_err("refused");
+            assert!(problem.contains(says), "{problem}");
+            assert_eq!(wall, before);
+        }
+    }
+
+    /// MV-11: the sound and a picture on one destination is refused.
+    #[test]
+    fn the_sound_and_a_picture_on_one_destination_is_refused() {
+        let mut wall = WallSettings::new(Some("1"));
+        let group = wall.resend20.group.to_string();
+        let problem = wall
+            .apply(
+                &json!({
+                    "resend20": { "enabled": true },
+                    "resend30": { "enabled": true, "group": group, "port": 20002 },
+                }),
+                Unknown::Refuse,
+            )
+            .expect_err("refused");
+        assert!(problem.contains("sound output"), "{problem}");
     }
 
     #[test]

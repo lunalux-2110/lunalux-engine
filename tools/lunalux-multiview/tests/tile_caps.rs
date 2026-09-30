@@ -74,7 +74,8 @@ impl Hosted {
             .filter(|receiver| {
                 receiver["description"]
                     .as_str()
-                    .is_some_and(|d| d.starts_with(TILE))
+                    // A tile's picture; its sound (MV-11) says `/Audio`.
+                    .is_some_and(|d| d.starts_with(TILE) && !d.ends_with("/Audio"))
             })
             .collect()
     }
@@ -186,7 +187,14 @@ fn advertised(codec_dir: &Path) -> Vec<Value> {
         None,
         Some(codec_dir.to_path_buf()),
     );
-    let node = tiles::Node::attach(wall, host.port, vec![None; 4], Arc::default());
+    let node = tiles::Node::attach(
+        wall,
+        host.port,
+        vec![None; 4],
+        Arc::default(),
+        Arc::new(lunalux_view::chrome::ChromeState::default()),
+        Arc::default(),
+    );
     let deadline = Instant::now() + Duration::from_secs(8);
     let found = loop {
         let found = host.tiles();

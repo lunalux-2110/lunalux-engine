@@ -47,12 +47,15 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use lunalux_view::app::WindowHandle;
-use lunalux_view::chrome::{ChromeState, MenuItem, MenuKind, WallMenu};
+use lunalux_view::chrome::{
+    ChromeState, MenuItem, MenuKind, WallMenu, MONITOR_CHOICE, MONITOR_NONE,
+};
 use lunalux_view::layout::Layout;
 use lunalux_view::resend::WallSink;
 
 use crate::resend::{ReSendOptions, Resend};
 use crate::resend20::{ReSend20, ReSend20Options};
+use crate::resend30::{ReSend30, ReSend30Options};
 use crate::saved::{Rate, Unknown, WallLock, WallSettings, WallStore};
 use crate::tiles;
 
@@ -89,6 +92,10 @@ pub struct Context {
     /// Whether outputs start transmitting or wait for a controller.
     pub resend_idle: bool,
     pub resend20_idle: bool,
+    /// MV-11: the sound output's key, and its two switches.
+    pub resend30_key: String,
+    pub no_resend30_nmos: bool,
+    pub resend30_idle: bool,
     /// The machine's settings file, for the page's "where is this saved".
     pub config_path: PathBuf,
     /// This executable and the arguments to reopen this wall with, for
@@ -114,6 +121,8 @@ pub struct Setup {
     pub tiles: Option<Sender<tiles::Change>>,
     pub board: tiles::Board,
     pub chrome: Arc<ChromeState>,
+    /// MV-11: what is heard, shared with the tiles' patch thread.
+    pub ears: tiles::Ears,
     pub context: Context,
     /// Whether an output that will not start is the end of the run (a wall
     /// opened from the command line, where `--resend` was asked for) or a
@@ -231,8 +240,10 @@ impl Control {
             chrome: Arc::clone(&setup.chrome),
             seen: setup.chrome.generation(),
             context: setup.context,
+            ears: setup.ears,
             resend: None,
             resend20: None,
+            resend30: None,
             problems: BTreeMap::new(),
             retired: Vec::new(),
             patcher: None,
@@ -257,6 +268,21 @@ impl Control {
                 controller.problems.insert(which.field(), problem);
             }
         }
+        // MV-11: the sound output, after the pictures — its description is
+        // cut from the uncompressed picture's session.
+        if controller.settings.resend30.enabled {
+            if let Err(problem) = controller.start_sound() {
+                if setup.outputs_must_start {
+                    return Err(problem);
+                }
+                lunalux_log::say!("lunalux-multiview: {problem}");
+                controller.problems.insert(SOUND, problem);
+            }
+        }
+        // A click on a tile, or its number, chooses what is heard; and what
+        // was heard when the wall was saved is heard again.
+        controller.chrome.set_monitoring(true);
+        controller.hear();
         controller.reconcile_login_item();
         controller.refresh_menu();
         let sinks = controller.sinks();
@@ -294,14 +320,30 @@ impl Control {
 
     /// Stop the thread and hand back the outputs, so their numbers can be
     /// printed before they are taken down.
-    pub fn stop(mut self) -> (Option<Resend>, Option<ReSend20>) {
+    pub fn stop(mut self) -> Outputs {
         let _ = self.handle.tx.send(Command::Stop);
         match self.thread.take().map(JoinHandle::join) {
-            Some(Ok(mut controller)) => (controller.resend.take(), controller.resend20.take()),
-            _ => (None, None),
+            Some(Ok(mut controller)) => Outputs {
+                resend: controller.resend.take(),
+                resend20: controller.resend20.take(),
+                resend30: controller.resend30.take(),
+            },
+            _ => Outputs::default(),
         }
     }
 }
+
+/// The wall's outputs at the end of a run, for their numbers.
+#[derive(Default)]
+pub struct Outputs {
+    pub resend: Option<Resend>,
+    pub resend20: Option<ReSend20>,
+    /// MV-11: the sound output.
+    pub resend30: Option<ReSend30>,
+}
+
+/// The sound output's field (MV-11), where a problem is filed under it.
+const SOUND: &str = "resend30";
 
 /// The wall's two outputs, by the name their settings go by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,8 +396,12 @@ struct Controller {
     /// The chrome generation last saved.
     seen: u64,
     context: Context,
+    /// MV-11: what is heard, shared with the tiles' patch thread.
+    ears: tiles::Ears,
     resend: Option<Resend>,
     resend20: Option<ReSend20>,
+    /// MV-11: the sound output.
+    resend30: Option<ReSend30>,
     /// Why an output that should be on is not, by field.
     problems: BTreeMap<&'static str, String>,
     retired: Vec<Retired>,
@@ -391,6 +437,7 @@ impl Controller {
                     let sdp = match which {
                         "resend" => self.resend.as_ref().map(Resend::sdp),
                         "resend20" => self.resend20.as_ref().map(ReSend20::sdp),
+                        "resend30" => self.resend30.as_ref().map(ReSend30::sdp),
                         _ => None,
                     };
                     let _ = reply.send(sdp);
@@ -424,6 +471,9 @@ impl Controller {
             }
             self.follow_the_window();
             self.retired.retain(|old| !old.released());
+            // MV-11: the heard tile's sound opens on the patch thread, and
+            // how many pairs it has is only known then.
+            self.refresh_menu();
         }
     }
 
@@ -495,6 +545,25 @@ impl Controller {
                 self.open_page();
                 Ok(())
             }
+            // MV-11: a click on a tile, or its number: hear it — or, on
+            // the tile already heard, hear nothing.
+            id if id.starts_with(MONITOR_CHOICE) => {
+                let key = &id[MONITOR_CHOICE.len()..];
+                let next = match self.settings.sound.as_deref() == Some(key) {
+                    true => Value::Null,
+                    false => json!(key),
+                };
+                self.apply(&json!({ "sound": next }))
+            }
+            MONITOR_NONE => self.apply(&json!({ "sound": null })),
+            "pair" => {
+                let pairs = self.heard_pairs().max(1);
+                self.apply(&json!({ "pair": (self.settings.pair + 1) % pairs }))
+            }
+            "resend30" => {
+                let on = self.resend30.is_none();
+                self.apply(&json!({ "resend30": { "enabled": on } }))
+            }
             _ => Ok(()),
         };
         if let Err(problem) = outcome {
@@ -558,6 +627,47 @@ impl Controller {
                 kind,
             });
         }
+        // MV-11: what is heard, and the sound output. The line silences
+        // the heard tile; choosing one is a click on it or its number.
+        let heard = self.heard_label();
+        items.push(MenuItem {
+            id: MONITOR_NONE.to_string(),
+            label: match &heard {
+                Some(label) => format!("Sound: {label}"),
+                None => "Sound".to_string(),
+            },
+            detail: Some(match heard {
+                Some(_) => "Click here for none, or a tile to hear it".to_string(),
+                None => "Click a tile, or press its number, to hear it".to_string(),
+            }),
+            kind: MenuKind::Toggle(self.settings.sound.is_some()),
+        });
+        let pairs = self.heard_pairs();
+        if pairs > 1 {
+            let first = self.settings.pair % pairs * 2 + 1;
+            items.push(MenuItem {
+                id: "pair".to_string(),
+                label: format!("Channels {first}–{}", first + 1),
+                detail: Some(format!("Next pair of {}", pairs * 2)),
+                kind: MenuKind::Action,
+            });
+        }
+        let output = &self.settings.resend30;
+        items.push(MenuItem {
+            id: SOUND.to_string(),
+            label: "Sound output (ST 2110-30)".to_string(),
+            detail: Some(match (&self.resend30, self.problems.get(SOUND)) {
+                (None, Some(problem)) => first_sentence(problem),
+                (Some(sound), _) if !sound.enabled() => "Stopped by a controller.".to_string(),
+                _ => format!(
+                    "{} to {}:{}",
+                    output.shape.as_str(),
+                    output.group,
+                    output.port
+                ),
+            }),
+            kind: MenuKind::Toggle(self.resend30.is_some()),
+        });
         // MV-20: the owner's "performance mode", beside the outputs it
         // also slows.
         items.push(MenuItem {
@@ -669,6 +779,17 @@ impl Controller {
         // Nothing below here refuses.
         let name_changed = changed.iter().any(|f| f == "name");
         self.settings = next;
+
+        // MV-11: the sound output follows its own settings, and the
+        // uncompressed picture whose session its description is cut from;
+        // what is heard follows the heard tile and its pair.
+        let sound_moves = changed.iter().any(|f| f == "resend30")
+            || (changed.iter().any(|f| f == "resend20") && self.settings.resend30.enabled);
+        if sound_moves {
+            self.restart_sound();
+        } else if changed.iter().any(|f| f == "sound" || f == "pair") {
+            self.hear();
+        }
 
         if changed.iter().any(|f| f == "labels") {
             self.chrome.set_labels(self.settings.labels);
@@ -960,6 +1081,114 @@ impl Controller {
         Ok(())
     }
 
+    // ------------------------------------------------------------ sound
+
+    /// Put what is heard into effect (MV-11): the chosen tile on the
+    /// speakers at its pair and into the sound output, every other tile
+    /// silent, and the speaker mark on the chosen one.
+    fn hear(&self) {
+        let mut ears = self.ears.lock().unwrap_or_else(|p| p.into_inner());
+        ears.heard = self.settings.sound.clone();
+        ears.pair = self.settings.pair;
+        ears.tap = self.resend30.as_ref().map(|sound| Arc::clone(sound.tap()));
+        if let Some(sound) = &self.resend30 {
+            sound.set_pair(self.settings.pair);
+        }
+        tiles::listen(&self.chrome, &ears);
+    }
+
+    /// The heard tile's name, as its UMD says it, when it is in the
+    /// layout.
+    fn heard_label(&self) -> Option<String> {
+        let key = self.settings.sound.as_deref()?;
+        let layout = self.wall.layout();
+        layout
+            .index_of(key)
+            .map(|index| layout.tiles()[index].label().to_string())
+    }
+
+    /// How many pairs the heard tile's sound has, when it has one.
+    fn heard_pairs(&self) -> u32 {
+        self.settings
+            .sound
+            .as_deref()
+            .and_then(|key| self.chrome.sound(key))
+            .map_or(0, |sound| u32::from(sound.essence_channels()).div_ceil(2))
+    }
+
+    fn start_sound(&mut self) -> Result<(), String> {
+        let output = self.settings.resend30.clone();
+        let interface = output
+            .interface
+            .clone()
+            .or_else(|| self.settings.interface.clone())
+            .or_else(|| self.context.machine_interface.clone());
+        let sound = ReSend30::start(&ReSend30Options {
+            destination: SocketAddrV4::new(output.group, output.port),
+            interface,
+            shape: output.shape,
+            key: format!(
+                "{}{}",
+                self.settings.key_prefix(),
+                self.context.resend30_key
+            ),
+            label: output.label,
+            no_nmos: self.context.no_resend30_nmos,
+            node_service_port: self.context.node_service_port,
+            start_enabled: !self.context.resend30_idle,
+            picture_sdp: self.resend20.as_ref().map(ReSend20::sdp),
+        })
+        .map_err(|e| format!("The sound output did not start: {e}"))?;
+        self.resend30 = Some(sound);
+        Ok(())
+    }
+
+    /// Stop the sound output if it runs, and start it again as its settings
+    /// now say if they say it is on — and hear it either way. A sound
+    /// output that will not start is said on the page, not a refusal: it
+    /// goes last, after whatever else the change moved (its description is
+    /// cut from the uncompressed picture's), and a picture change already
+    /// made is not undone for it.
+    fn restart_sound(&mut self) {
+        self.problems.remove(SOUND);
+        // Off the node and its socket closed before a new one takes the
+        // same group and key.
+        self.resend30 = None;
+        if self.settings.resend30.enabled {
+            if let Err(problem) = self.start_sound() {
+                lunalux_log::say!("lunalux-multiview: {problem}");
+                self.problems.insert(SOUND, problem);
+            }
+        }
+        self.hear();
+    }
+
+    fn sound_status(&self) -> Value {
+        let state = match &self.resend30 {
+            Some(sound) if sound.enabled() => "sending",
+            Some(_) => "stopped by a controller",
+            None if self.problems.contains_key(SOUND) => "failed",
+            None => "off",
+        };
+        let tap = self.resend30.as_ref().map(ReSend30::tap_stats);
+        json!({
+            "state": state,
+            "problem": self.problems.get(SOUND),
+            "destination": self.resend30.as_ref().map(|s| s.destination().to_string()),
+            "shape": self.resend30.as_ref().map(|s| s.shape().as_str()),
+            "clock": self.resend30.as_ref().map(|s| s.clock().to_string()),
+            "packets_sent": self.resend30.as_ref().map(|s| s.stats().packets_queued),
+            "paired_with_resend20": self.resend30.as_ref().map(ReSend30::paired),
+            "carrying": self.heard_label(),
+            "buffered_ms": tap.map(|t| (t.buffered_ms * 10.0).round() / 10.0),
+            "gaps": tap.map(|t| t.gaps),
+            "refused_rate": tap.and_then(|t| t.refused_rate),
+            "nmos": self.resend30.as_ref().and_then(ReSend30::nmos),
+            "media": self.resend30.as_ref().map(|_| "audio/L24"),
+            "sdp": self.resend30.as_ref().map(|_| "api/v1/wall/sdp/resend30"),
+        })
+    }
+
     // ------------------------------------------------------ login items
 
     fn set_login_item(&self) -> Result<(), String> {
@@ -1043,11 +1272,19 @@ impl Controller {
                 "packets": tile.packets,
                 "lost": tile.lost,
                 "damaged": tile.damaged,
+                // MV-11: its sound, when it has one, and whether it is heard.
+                "sound": (tile.sound_channels > 0).then(|| json!({
+                    "channels": tile.sound_channels,
+                    "packets": tile.sound_packets,
+                    "lost": tile.sound_lost,
+                })),
+                "heard": tile.heard,
             })).collect::<Vec<_>>(),
             "layout_text": self.wall.layout().to_text(),
             "outputs": {
                 "resend": self.output_status(Which::Resend),
                 "resend20": self.output_status(Which::Resend20),
+                "resend30": self.sound_status(),
             },
             "clock": crate::clock::describe(),
             "open_at_login_installed": self.settings.id.as_deref().is_some_and(crate::autostart::is_set),

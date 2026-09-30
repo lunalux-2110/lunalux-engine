@@ -187,6 +187,14 @@ impl ChromeState {
         self.sounds.lock().ok()?.get(key).cloned()
     }
 
+    /// MV-11: every tile's sound, by key.
+    pub fn sounds(&self) -> BTreeMap<String, Arc<crate::audio::AudioMonitor>> {
+        self.sounds
+            .lock()
+            .map(|sounds| sounds.clone())
+            .unwrap_or_default()
+    }
+
     /// Whether each tile's name is drawn over it (its UMD).
     pub fn labels(&self) -> bool {
         self.labels.load(Ordering::Relaxed)

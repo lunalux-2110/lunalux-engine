@@ -153,6 +153,7 @@ fn respond(handle: &Handle, mut request: Request) {
         },
         (Method::Get, "/api/v1/wall/sdp/resend") => sdp(request, handle.sdp("resend")),
         (Method::Get, "/api/v1/wall/sdp/resend20") => sdp(request, handle.sdp("resend20")),
+        (Method::Get, "/api/v1/wall/sdp/resend30") => sdp(request, handle.sdp("resend30")),
         (_, "/api/v1/wall" | "/api/v1/wall/restart") => json_reply(
             request,
             405,

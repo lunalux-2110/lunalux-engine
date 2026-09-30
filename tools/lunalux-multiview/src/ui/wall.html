@@ -37,6 +37,8 @@
   details.panel[open] > summary::before { content: "▾"; }
   summary .state { text-transform: none; letter-spacing: 0; font-weight: 500; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  /* A class's display would otherwise beat the attribute. */
+  [hidden] { display: none !important; }
   .grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px;
           align-items: center; margin-top: 10px; }
   .grid label { color: var(--dim); font-size: 13px; }
@@ -116,10 +118,16 @@
       <span class="small dim">Tiles that keep their key keep their route.</span>
     </div>
     <table>
-      <thead><tr><th>Key</th><th>Name</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th></tr></thead>
+      <thead><tr><th>Key</th><th>Name</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th><th>Sound</th></tr></thead>
       <tbody id="tiles"></tbody>
     </table>
-    <div class="row"><button id="save-names">Save names</button></div>
+    <div class="row" id="pair-row" hidden>
+      <label for="pair" class="dim">Channels</label>
+      <select id="pair"></select>
+      <span class="small dim">of the heard tile, on the speakers and a standard sound output.</span>
+    </div>
+    <div class="row"><button id="save-names">Save names</button>
+      <span class="small dim">On the wall: click a tile, or press its number, to hear it. 0 hears none.</span></div>
     <details style="margin-top:10px">
       <summary class="small dim" style="cursor:pointer">Edit the layout as text</summary>
       <p class="small dim">One tile a line: <code>tile x y w h key name</code>. Fractions of the window.</p>
@@ -179,6 +187,32 @@
     </div>
     <div class="row"><button id="resend20-apply">Apply</button></div>
     <div class="problem" id="resend20-problem"></div>
+  </details>
+
+  <details class="panel" id="p-resend30">
+    <summary>Sound output · ST 2110-30 <span class="state" id="resend30-state"></span></summary>
+    <div class="row">
+      <button id="resend30-toggle">…</button>
+      <span class="small dim" id="resend30-live" style="white-space:pre-line"></span>
+    </div>
+    <p class="small dim">The heard tile's sound. Cut from the uncompressed output's session,
+      so a converter routed to it from Connections gets the sound as well.</p>
+    <div class="grid">
+      <label>Multicast group</label>
+      <div><input type="text" class="mid" data-field="group" data-form="resend30">
+           port <input type="number" class="short" data-field="port" data-form="resend30"></div>
+      <label>Shape</label>
+      <div><select data-field="shape" data-form="resend30">
+             <option value="standard">Standard · 2 channels, 1 ms · any 2110 receiver</option>
+             <option value="sdi-embed">SDI embed · 16 channels, 125 µs · Blackmagic converter</option>
+           </select></div>
+      <label>Interface</label>
+      <div><select data-field="interface" data-form="resend30"></select></div>
+      <label>NMOS name</label>
+      <div><input type="text" class="mid" data-field="label" data-form="resend30"></div>
+    </div>
+    <div class="row"><button id="resend30-apply">Apply</button></div>
+    <div class="problem" id="resend30-problem"></div>
   </details>
 
   <details class="panel" id="p-network">
@@ -272,6 +306,15 @@ function sourceCell(t) {
     (t.address ? `<div class="small dim">${esc(t.address)}</div>` : "");
 }
 
+// MV-11: a tile's sound — heard, or a button to hear it — and its channels.
+function soundCell(t) {
+  if (!t.sound) return `<span class="dim">—</span>`;
+  const ch = `<span class="small dim">${t.sound.channels} ch</span>`;
+  return t.heard
+    ? `<span class="dot on"></span>Heard <button class="stop" data-hear="">Stop</button> ${ch}`
+    : `<button data-hear="${esc(t.key)}">Hear</button> ${ch}`;
+}
+
 function render(next) {
   wall = next;
   const w = wall.wall;
@@ -285,9 +328,12 @@ function render(next) {
 
   // The one line that says what the wall is doing.
   const showing = wall.tiles.filter((t) => t.source).length;
-  const outs = ["resend", "resend20"]
+  const outs = ["resend", "resend20", "resend30"]
     .filter((k) => wall.outputs[k].state === "sending")
-    .map((k) => k === "resend" ? "compressed output on" : "uncompressed output on");
+    .map((k) => ({ resend: "compressed output on", resend20: "uncompressed output on",
+                   resend30: "sound output on" })[k]);
+  const heard = wall.tiles.find((t) => t.heard);
+  if (heard) outs.unshift(`hearing ${heard.label}`);
   $("status").textContent =
     `${wall.tiles.length} tiles · ${showing} showing a picture` +
     (w.rate === "half" ? " · half rate" : "") +
@@ -327,7 +373,8 @@ function render(next) {
       <td><input type="text" data-key="${esc(t.key)}" value="${esc(t.label)}"></td>
       <td>${sourceCell(t)}</td>
       <td class="num">${t.source ? t.lost : ""}</td>
-      <td class="num">${t.source ? t.damaged : ""}</td></tr>`).join("");
+      <td class="num">${t.source ? t.damaged : ""}</td>
+      <td>${soundCell(t)}</td></tr>`).join("");
     for (const input of $("tiles").querySelectorAll("input")) {
       input.addEventListener("input", () => dirty.add("names"));
     }
@@ -336,16 +383,25 @@ function render(next) {
     const rows = $("tiles").querySelectorAll("tr");
     wall.tiles.forEach((t, i) => {
       const cells = rows[i] && rows[i].children;
-      if (!cells || cells.length < 5) return;
+      if (!cells || cells.length < 6) return;
       cells[2].innerHTML = sourceCell(t);
       cells[3].textContent = t.source ? t.lost : "";
       cells[4].textContent = t.source ? t.damaged : "";
+      cells[5].innerHTML = soundCell(t);
     });
+  }
+  // The heard tile's channel pairs, when it has more than one.
+  const pairs = heard && heard.sound ? Math.ceil(heard.sound.channels / 2) : 0;
+  $("pair-row").hidden = pairs < 2;
+  if (pairs >= 2) {
+    const choices = [...Array(pairs).keys()].map((p) => [String(p), `${2 * p + 1}–${2 * p + 2}`]);
+    options($("pair"), choices, String(Math.min(w.pair, pairs - 1)));
   }
   if (!dirty.has("layout-text")) $("layout-text").value = wall.layout_text;
 
   // Outputs.
   for (const key of ["resend", "resend20"]) renderOutput(key);
+  renderSound();
 
   // Network.
   if (!dirty.has("network")) {
@@ -399,6 +455,47 @@ function renderOutput(key) {
   options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
   get("label").value = o.label;
   get("labels").checked = o.labels;
+}
+
+// MV-11: the sound output's panel.
+function renderSound() {
+  const o = wall.wall.resend30;
+  const s = wall.outputs.resend30;
+  const dot = { sending: "on", "stopped by a controller": "held", failed: "fail", off: "off" }[s.state] || "off";
+  $("resend30-state").innerHTML = `<span class="dot ${dot}"></span>${esc(s.state)}`;
+  const running = s.state === "sending" || s.state === "stopped by a controller";
+  const toggle = $("resend30-toggle");
+  toggle.textContent = running ? "Turn off" : "Turn on";
+  toggle.className = running ? "stop" : "go";
+  $("resend30-live").textContent = running
+    ? `${s.shape} → ${s.destination} · ${s.packets_sent} packets · ` +
+      (s.carrying ? `carrying ${s.carrying}` : "no tile heard, so silence") +
+      (s.gaps ? ` · ${s.gaps} gaps` : "") +
+      (s.refused_rate ? ` · ${s.refused_rate} Hz sound refused, nothing is resampled` : "") +
+      (s.paired_with_resend20 ? "" : "\nNot paired: the uncompressed output was off when this started.") +
+      (s.nmos ? `\n${s.nmos}` : "")
+    : "";
+  if (running && s.sdp) $("resend30-live").insertAdjacentHTML("beforeend", ` · <a href="${esc(s.sdp)}">SDP</a>`);
+  $("resend30-problem").textContent = s.problem || "";
+  if (dirty.has("resend30")) return;
+  const get = (f) => document.querySelector(`[data-form="resend30"][data-field="${f}"]`);
+  get("group").value = o.group;
+  get("port").value = o.port;
+  get("shape").value = o.shape;
+  const ifaces = wall.choices.interfaces.map((i) => [i, i]);
+  options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
+  get("label").value = o.label;
+}
+
+function soundPatch() {
+  const get = (f) => document.querySelector(`[data-form="resend30"][data-field="${f}"]`);
+  return {
+    group: get("group").value.trim(),
+    port: Number(get("port").value),
+    shape: get("shape").value,
+    interface: get("interface").value || null,
+    label: get("label").value.trim(),
+  };
 }
 
 function outputPatch(key) {
@@ -460,6 +557,24 @@ for (const key of ["resend", "resend20"]) {
     button.disabled = false;
   });
 }
+// MV-11: hear a tile, or none; its pair; the sound output.
+$("tiles").addEventListener("click", (e) => {
+  const button = e.target.closest("button[data-hear]");
+  if (button) change({ sound: button.dataset.hear || null }, "tiles-problem");
+});
+$("pair").addEventListener("change", () => change({ pair: Number($("pair").value) }, "tiles-problem"));
+$("resend30-apply").addEventListener("click", async () => {
+  $("resend30-apply").disabled = true;
+  await change({ resend30: soundPatch() }, "resend30-problem", "resend30");
+  $("resend30-apply").disabled = false;
+});
+$("resend30-toggle").addEventListener("click", async () => {
+  const running = ["sending", "stopped by a controller"].includes(wall.outputs.resend30.state);
+  $("resend30-toggle").disabled = true;
+  const patch = running ? { enabled: false } : Object.assign(soundPatch(), { enabled: true });
+  await change({ resend30: patch }, "resend30-problem", "resend30");
+  $("resend30-toggle").disabled = false;
+});
 $("save-network").addEventListener("click", () => change({
   interface: $("interface").value || null,
   page_port: Number($("page_port").value),
