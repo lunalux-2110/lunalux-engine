@@ -2,15 +2,17 @@
 //! into decoded frames.
 //!
 //! ```text
-//!   PacketSource ─▶ session thread ─▶ FrameSender ─▶ FrameReceiver (consumer)
-//!                        │
-//!                        ├─ st2110_core::rtp          (parse)
-//!                        ├─ st2110_core::reassemble   (frame lifecycle — unchanged)
-//!                        ├─ st2110_core::coded        (payload, unit reassembly)
-//!                        ├─ Decoder                   (the plugin)
-//!                        ├─ FramePool                 (buffers)
-//!                        └─ CodedSessionStats         (counters)
+//!   PacketSource ─▶ session thread ─▶ hand-off ─▶ decode thread ─▶ FrameSender ─▶ FrameReceiver
+//!                        │                             │
+//!                        ├─ st2110_core::rtp           ├─ Decoder     (the plugin)
+//!                        ├─ st2110_core::reassemble    ├─ FramePool   (buffers)
+//!                        ├─ st2110_core::coded         └─ pack / GPU planes
+//!                        └─ CodedSessionStats (counters, shared by both)
 //! ```
+//!
+//! Two threads since LX-10: this one never waits on a decoder, so a slow
+//! GPU costs whole frames (`frames_dropped_decoder_behind`) rather than the
+//! packets it would have left in the queue. See [`crate::coded_decode`].
 //!
 //! # The frame lifecycle is not re-implemented
 //!
@@ -57,11 +59,12 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lunalux_codec_host::{CodecFrameMut, CodecPlugin, Decoder};
+use lunalux_codec_host::{CodecPlugin, Decoder};
 
+use crate::coded_decode::{self, Decode, DecodeFeed, FrameFacts, Output};
 use crate::planar_stage::PlanarStage;
 use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
-use lunalux_timebase::{MediaTime, TimeBase};
+use lunalux_timebase::MediaTime;
 use st2110_core::coded::{self, UnitAssembler};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
@@ -71,10 +74,10 @@ use st2110_core::rtp;
 use crate::coded_config::{CodedReceiverConfig, ConsumerFrames};
 use crate::coded_stats::{CodedSessionStats, CodedSessionStatsSnapshot};
 use crate::error::StreamError;
-use crate::frame::{FrameBuf, FrameIntegrity, FramePool, VideoFrame};
+use crate::frame::FramePool;
 use crate::gpu_frame::GpuVideoFrame;
 use crate::planar_frame::PlanarFramePool;
-use crate::queue::{self, FrameReceiver, FrameSender};
+use crate::queue::{self, FrameReceiver};
 use crate::session::SessionId;
 use crate::source::PacketSource;
 
@@ -125,8 +128,10 @@ const IDLE_SLEEP: Duration = Duration::from_micros(200);
 const STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
-/// As for the compressed sender: this thread runs a decoder, which C-01
-/// measured at ~1 ms per 1080p frame, so it declares what it uses.
+/// Sized when this thread ran the decoder too (C-01 measured ~1 ms per
+/// 1080p frame). Since LX-10 the decoder has its own thread and this one
+/// only reassembles, so on macOS the claim is generous; it is left as it
+/// was because the Mac's scheduling was not what LX-10 measured.
 const RESERVATION_COMPUTATION: Duration = Duration::from_micros(400);
 
 /// A running compressed receiver session.
@@ -137,6 +142,9 @@ pub struct CodedReceiverSession {
     stats: Arc<CodedSessionStats>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// The decode thread (LX-10). Ends on its own once the session thread
+    /// has stopped and every frame handed to it is decoded.
+    decode_thread: Option<JoinHandle<()>>,
     thread_policy: Option<ThreadReservation>,
 }
 
@@ -258,21 +266,6 @@ impl PreparedCodedReceiver {
     }
 }
 
-/// Where a finished frame goes.
-enum Output {
-    /// Packed into a pooled `FrameBuf` and sent as a [`VideoFrame`].
-    Packed { pool: FramePool, tx: FrameSender },
-    /// Decoded into GPU-resident planes and sent as a [`GpuVideoFrame`]
-    /// (LX-09). The packed sender is held and never used, so a consumer of
-    /// [`CodedReceiver::frames`](crate::CodedReceiver::frames) sees a live
-    /// session with no packed frames rather than one that has ended.
-    Gpu {
-        pool: PlanarFramePool,
-        tx: FrameSender<GpuVideoFrame>,
-        _packed: FrameSender,
-    },
-}
-
 impl CodedReceiverSession {
     /// Start a prepared compressed receiver reading `source`.
     #[allow(clippy::type_complexity)]
@@ -281,7 +274,6 @@ impl CodedReceiverSession {
         prepared: PreparedCodedReceiver,
         source: S,
         flow: FlowId,
-        timebase: Arc<dyn TimeBase>,
     ) -> Result<(Self, FrameReceiver, Option<FrameReceiver<GpuVideoFrame>>), StreamError> {
         let PreparedCodedReceiver {
             config,
@@ -295,18 +287,32 @@ impl CodedReceiverSession {
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
 
-        let core = Core {
-            source,
-            flow,
-            payload_type: config.payload_type,
-            timebase,
+        // The consumer queue's depth is the hand-off's too: the same
+        // question — how many finished frames may wait for the next stage —
+        // with the same answer (see `coded_decode`'s module docs).
+        let (feed, decode_queue) = coded_decode::handoff(config.frame_queue_capacity);
+        let (payload_type, max_coded_unit_bytes) =
+            (config.payload_type, config.max_coded_unit_bytes);
+        let decode = Decode {
             decoder,
             stage,
-            assembler: FrameAssembler::new(),
-            units: UnitAssembler::new(config.max_coded_unit_bytes),
             output,
             stats: Arc::clone(&stats),
             config,
+        };
+        let decode_thread = thread::Builder::new()
+            .name(format!("lunalux-coded-dec-{}", id.0))
+            .spawn(move || coded_decode::run(decode, decode_queue))
+            .map_err(|source| StreamError::SpawnSessionThread { source })?;
+
+        let core = Core {
+            source,
+            flow,
+            payload_type,
+            assembler: FrameAssembler::new(),
+            units: UnitAssembler::new(max_coded_unit_bytes),
+            feed,
+            stats: Arc::clone(&stats),
             open: None,
             frame_index: 0,
             units_this_frame: 0,
@@ -338,6 +344,7 @@ impl CodedReceiverSession {
                 stats,
                 stop,
                 thread: Some(thread),
+                decode_thread: Some(decode_thread),
                 thread_policy,
             },
             frames_rx,
@@ -370,9 +377,12 @@ impl CodedReceiverSession {
         self.thread_policy
     }
 
-    /// Whether the session thread is still running.
+    /// Whether the session is still running: its session thread, or its
+    /// decode thread finishing the frames handed to it.
     pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        [&self.thread, &self.decode_thread]
+            .into_iter()
+            .any(|t| t.as_ref().is_some_and(|t| !t.is_finished()))
     }
 
     /// Stop the session and take its final counters.
@@ -386,6 +396,11 @@ impl CodedReceiverSession {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // The session thread dropped its end of the hand-off as it ended,
+        // so the decode thread is finishing the last frames and will end.
+        if let Some(thread) = self.decode_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -397,8 +412,9 @@ impl Drop for CodedReceiverSession {
 
 /// The frame currently being received.
 enum Open {
-    /// A frame is open and its arrival instant is known. Coded units go to
-    /// the decoder as they complete; the pixels appear at `finish`.
+    /// A frame is open and its arrival instant is known. Coded units are
+    /// copied into the hand-off's frame as they complete, and the whole
+    /// frame goes to the decode thread when it closes.
     Filling { arrival: MediaTime },
     /// The session joined this frame part-way through (TEST-03): counted
     /// as `frames_dropped_partial_start` when it started, its payloads go
@@ -415,24 +431,17 @@ struct Core<S: PacketSource> {
     source: S,
     flow: FlowId,
     payload_type: Option<u8>,
-    timebase: Arc<dyn TimeBase>,
-    decoder: Decoder,
-    /// The planar frame the decoder writes into, allocated once.
-    ///
-    /// **Ruling 8**: pgroups never cross the codec boundary, so a decoder
-    /// produces planar samples and this session packs them into the -20
-    /// wire bytes every consumer downstream expects.
-    stage: PlanarStage,
     assembler: FrameAssembler,
     units: UnitAssembler,
-    output: Output,
+    /// The decode thread's input (LX-10): the frame being filled with
+    /// coded units, and the bounded hand-off it goes into when it closes.
+    feed: DecodeFeed,
     stats: Arc<CodedSessionStats>,
-    config: CodedReceiverConfig,
     open: Option<Open>,
     frame_index: u64,
-    /// Coded units handed to the decoder for the frame currently open, so
-    /// a frame that received nothing at all is distinguishable from one
-    /// that received everything.
+    /// Whole coded units collected for the frame currently open, so a
+    /// frame that received nothing at all is distinguishable from one that
+    /// received everything.
     units_this_frame: u32,
     /// True until a frame is delivered clean (C-07).
     ///
@@ -600,6 +609,7 @@ impl<S: PacketSource> Core<S> {
         let orphaned = u64::from(self.units.start_frame());
         self.units_abandoned(orphaned, false);
         self.units_this_frame = 0;
+        self.feed.filling().clear();
 
         // The raw session's rule (`starts_at_image_origin`), in this
         // payload's terms (TEST-03). A session that joined a stream
@@ -667,8 +677,8 @@ impl<S: PacketSource> Core<S> {
         }
     }
 
-    /// Rebuild coded units out of this payload and hand the complete ones
-    /// to the decoder.
+    /// Rebuild coded units out of this payload and copy the complete ones
+    /// into the frame the decode thread will get.
     fn place(&mut self, payload: &coded::CodedPayload<'_>) {
         if matches!(self.open, Some(Open::Skipped)) {
             self.stats.packet_skipped_rate();
@@ -690,19 +700,12 @@ impl<S: PacketSource> Core<S> {
         if !step.complete {
             return;
         }
-        match self.decoder.packet(self.units.completed()) {
-            Ok(()) => {
-                self.stats.unit_decoded();
-                self.units_this_frame += 1;
-            }
-            // The decoder refusing a *whole* unit is the codec's doing,
-            // not the network's, and is counted apart from `units_lost`.
-            Err(_) => self.stats.unit_refused(),
-        }
+        self.feed.filling().push_unit(self.units.completed());
+        self.units_this_frame += 1;
     }
 
-    /// A frame is finished: decode it and hand it to the consumer.
-    /// `at_teardown` is true only for the frame the flush in [`run`]
+    /// A frame is finished: account for it, and hand its units to the
+    /// decode thread. `at_teardown` is true only for the frame the flush in [`run`]
     /// closes at session end: a lifecycle artifact (frame-model.md policy
     /// 7), not a stream-health signal, so its damage and its one orphaned
     /// unit are counted separately from ordinary loss.
@@ -743,8 +746,8 @@ impl<S: PacketSource> Core<S> {
 
         // A frame that arrived whole, out of units that all arrived, is
         // the signal that the join is over — the -20 path's test, with
-        // the added condition that something was actually decoded into
-        // it. Bounded per [`MAX_JOINING_FRAMES`] so a stream that never
+        // the added condition that at least one whole unit arrived for it.
+        // Bounded per [`MAX_JOINING_FRAMES`] so a stream that never
         // produces one clean frame cannot hide real loss behind "still
         // joining" forever.
         //
@@ -771,229 +774,21 @@ impl<S: PacketSource> Core<S> {
             return;
         };
 
-        if matches!(self.output, Output::Gpu { .. }) {
-            self.finish_gpu_frame(report, arrival, clean, missing, at_teardown);
-            return;
-        }
-        let Output::Packed { pool, .. } = &self.output else {
-            unreachable!("the GPU output returned above");
-        };
-        let Some(mut buf) = pool.acquire() else {
-            // Every frame buffer is still held by the consumer or the
-            // queue. Honest failure: count it, keep receiving — and still
-            // finish the decoder's frame, so the next one does not begin
-            // with this one's packets in it.
-            self.stats.frame_dropped_no_buffer();
-            self.discard_decoder_frame();
-            self.frame_index += 1;
-            return;
-        };
-
-        // Timed inside, decode and pack apart. It was timed here as well
-        // until LX-09, which recorded every frame's decode twice — once
-        // alone and once with the pack in it — so the "decode mean" the
-        // bench read was the codec plus half the pack.
-        if !self.decode_into(&mut buf) {
-            self.stats.frame_dropped_decode();
-            self.frame_index += 1;
-            return;
-        }
-
-        let integrity = if clean {
-            FrameIntegrity::Complete
-        } else {
-            if at_teardown {
-                self.stats.frame_damaged_at_teardown();
-            } else {
-                self.stats.frame_damaged();
-            }
-            FrameIntegrity::Damaged {
-                missing_packets: missing,
-            }
-        };
-        let frame = VideoFrame {
-            format: self.config.format,
-            width: self.config.width,
-            height: self.config.height,
-            data: buf,
+        // Decided here, on the network's evidence; the decode thread adds
+        // the decoder's (it took at least one unit) before it calls the
+        // frame `Complete`. A frame dropped because the decoder is behind
+        // still takes its index, so a consumer sees the gap.
+        let facts = FrameFacts {
             rtp_time: report.rtp_timestamp,
             arrival,
-            integrity,
             index: self.frame_index,
+            clean,
+            missing,
+            at_teardown,
         };
         self.frame_index += 1;
-
-        let Output::Packed { tx, .. } = &self.output else {
-            unreachable!("the GPU output returned above");
-        };
-        let delivery = tx.send(frame);
-        self.count_delivery(delivery);
-        let _ = self.timebase.now();
-    }
-
-    fn count_delivery(&self, delivery: queue::Delivery) {
-        match delivery {
-            queue::Delivery::Queued => self.stats.frame_delivered(),
-            queue::Delivery::EvictedOldest => {
-                self.stats.frame_delivered();
-                self.stats.frame_dropped_consumer();
-            }
-            queue::Delivery::NoConsumer => self.stats.frame_dropped_consumer(),
+        if self.feed.submit(facts) {
+            self.stats.frame_dropped_decoder_behind();
         }
-    }
-
-    /// The GPU consumer's half of [`finish_frame`](Self::finish_frame)
-    /// (LX-09): decode straight into GPU-resident planes in the codec's own
-    /// chroma, and hand them over. No pack, and nothing comes back through
-    /// host memory — `pack` is never recorded on this path, so its mean
-    /// reads zero because it *is* zero.
-    fn finish_gpu_frame(
-        &mut self,
-        report: FrameReport,
-        arrival: MediaTime,
-        clean: bool,
-        missing: u32,
-        at_teardown: bool,
-    ) {
-        let Output::Gpu { pool, .. } = &self.output else {
-            return;
-        };
-        let Some(mut planes) = pool.acquire() else {
-            // Every GPU frame is held by the queue or by a display still
-            // reading one. Counted exactly as the packed path counts it.
-            self.stats.frame_dropped_no_buffer();
-            self.discard_decoder_frame();
-            self.frame_index += 1;
-            return;
-        };
-
-        let (width, height, chroma, depth) = (
-            self.config.width,
-            self.config.height,
-            self.config.chroma,
-            self.config.frame_depth(),
-        );
-        let began = Instant::now();
-        let decoded = {
-            let mut view = planes.stage_mut().write_view();
-            let mut out = CodecFrameMut {
-                width,
-                height,
-                chroma,
-                depth,
-                storage: view.storage(),
-            };
-            self.decoder.finish(&mut out).is_ok()
-        };
-        self.stats.decoded(began.elapsed().as_nanos() as u64);
-        if !decoded {
-            self.stats.frame_dropped_decode();
-            self.frame_index += 1;
-            return;
-        }
-
-        let integrity = if clean {
-            FrameIntegrity::Complete
-        } else {
-            if at_teardown {
-                self.stats.frame_damaged_at_teardown();
-            } else {
-                self.stats.frame_damaged();
-            }
-            FrameIntegrity::Damaged {
-                missing_packets: missing,
-            }
-        };
-        let frame = GpuVideoFrame {
-            planes,
-            format: self.config.format,
-            width,
-            height,
-            rtp_time: report.rtp_timestamp,
-            arrival,
-            integrity,
-            index: self.frame_index,
-        };
-        self.frame_index += 1;
-        let Output::Gpu { tx, .. } = &self.output else {
-            return;
-        };
-        let delivery = tx.send(frame);
-        self.count_delivery(delivery);
-    }
-
-    /// Ask the decoder for the frame, then hand back -20 wire bytes.
-    ///
-    /// **Ruling 8 in the receive direction.** The decoder fills the planar
-    /// stage — pgroups never cross the codec boundary in either direction
-    /// — and this session packs those samples into `buf`, because
-    /// everything downstream of it speaks the engine's wire format. The
-    /// session is that edge, and converting here rather than pushing
-    /// planar frames outward keeps `VideoFrame` meaning exactly what it
-    /// means on the -20 path.
-    fn decode_into(&mut self, buf: &mut FrameBuf) -> bool {
-        // The frame's own structure, not the decoder's configuration
-        // (ruling 1). Still 4:2:2 — ruling 8 changed the layout the codec
-        // sees, not the chroma.
-        let (width, height, chroma, depth) = (
-            self.config.width,
-            self.config.height,
-            self.config.frame_chroma(),
-            self.config.frame_depth(),
-        );
-
-        let began = Instant::now();
-        let decoded = {
-            let Self { decoder, stage, .. } = self;
-            let mut view = stage.write_view();
-            let mut out = CodecFrameMut {
-                width,
-                height,
-                chroma,
-                depth,
-                storage: view.storage(),
-            };
-            decoder.finish(&mut out).is_ok()
-        };
-        self.stats.decoded(began.elapsed().as_nanos() as u64);
-        if !decoded {
-            return false;
-        }
-
-        // The mirror of the sender's unpack, timed on its own for the same
-        // reason: it is the engine's pixel format being paid for, not the
-        // codec's work, and it is what disappears for a consumer that can
-        // take planar frames.
-        let began_pack = Instant::now();
-        let packed = self.stage.pack_into(&mut buf[..]);
-        self.stats.packed(began_pack.elapsed().as_nanos() as u64);
-        packed
-    }
-
-    /// Close the decoder's frame and throw the picture away, for the path
-    /// where there is nowhere to put it.
-    ///
-    /// The `finish` still has to happen: the ABI's decode is per frame,
-    /// and skipping it would carry this frame's packets into the next
-    /// one's picture. The stage is this session's own, so the throwaway
-    /// needs no buffer from the pool at all — it decodes into the stage
-    /// and simply does not pack it out.
-    fn discard_decoder_frame(&mut self) {
-        let (width, height, chroma, depth) = (
-            self.config.width,
-            self.config.height,
-            self.config.frame_chroma(),
-            self.config.frame_depth(),
-        );
-        let Self { decoder, stage, .. } = self;
-        let mut view = stage.write_view();
-        let mut out = CodecFrameMut {
-            width,
-            height,
-            chroma,
-            depth,
-            storage: view.storage(),
-        };
-        let _ = decoder.finish(&mut out);
     }
 }

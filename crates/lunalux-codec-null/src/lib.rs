@@ -239,6 +239,17 @@ pub const CHROMA_MASK_ENV: &str = "LUNALUX_NULL_CODEC_CHROMA_444_ONLY";
 /// engine's own sender never produces one.
 pub const REQUIRE_PLANAR_ENV: &str = "LUNALUX_NULL_CODEC_REQUIRE_PLANAR";
 
+/// Environment variable naming a number of milliseconds every decode
+/// `finish` sleeps before it returns.
+///
+/// The fourth test seam, and it exists for **LX-10**: a receiver whose
+/// decoder falls behind must lose whole frames, counted, and never the
+/// packets queued behind a decoder that is waiting on a GPU. This codec
+/// decodes in microseconds, so without the seam no test could stand up a
+/// decoder slower than the stream it is fed. Unset (the default) sleeps
+/// not at all.
+pub const DECODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_DECODE_DELAY_MS";
+
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
     static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -353,6 +364,12 @@ fn is_planar(frame: &Frame) -> bool {
 
 fn planar_required() -> bool {
     std::env::var_os(REQUIRE_PLANAR_ENV).is_some()
+}
+
+/// See [`DECODE_DELAY_ENV`].
+fn decode_delay() -> Option<std::time::Duration> {
+    let ms: u64 = std::env::var(DECODE_DELAY_ENV).ok()?.trim().parse().ok()?;
+    Some(std::time::Duration::from_millis(ms))
 }
 
 /// Bytes a frame covers, in whichever storage it is.
@@ -943,6 +960,9 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
         );
     }
     state.needs_clear = true;
+    if let Some(delay) = decode_delay() {
+        std::thread::sleep(delay);
+    }
     state.ok();
     0
 }

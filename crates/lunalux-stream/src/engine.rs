@@ -1586,13 +1586,8 @@ impl Engine {
     ) -> Result<CodedReceiver, StreamError> {
         let id = SessionId(self.next_id);
         let name = prepared.config().name.clone();
-        let (session, frames, gpu_frames) = crate::coded_session::CodedReceiverSession::start(
-            id,
-            prepared,
-            source,
-            flow,
-            Arc::clone(&self.timebase),
-        )?;
+        let (session, frames, gpu_frames) =
+            crate::coded_session::CodedReceiverSession::start(id, prepared, source, flow)?;
         let stats = session.stats_handle();
         let thread_policy = session.thread_policy();
         self.next_id += 1;

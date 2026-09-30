@@ -1587,6 +1587,21 @@ fn report_run(report: &app::RunReport) {
             stats.rx.drops(),
             stats.rx.drops_bpf_kernel,
         );
+        // LX-10: a compressed tile's decode, on its own thread — what it
+        // cost, how long a frame waited for it, and the frames it was too
+        // busy for (received whole, never decoded; not packet loss).
+        if let Some(coded) = &stream.coded {
+            lunalux_log::say!(
+                "lunalux-multiview: [{}] decode {:.2} ms mean, {:.2} worst; waited {:.2} ms mean, \
+                 {:.2} worst; {} frames dropped, decoder behind",
+                stream.label,
+                coded.decode.mean_ms(),
+                coded.decode.worst_ms(),
+                coded.decode_wait.mean_ms(),
+                coded.decode_wait.worst_ms(),
+                coded.frames_dropped_decoder_behind,
+            );
+        }
         // MV-20: what half rate passed over on purpose — not in "dropped",
         // because nothing went wrong with it.
         if stats.frames_skipped_rate > 0 {
