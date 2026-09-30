@@ -99,9 +99,9 @@ any other, and the folder is removed when its last copy goes.
 ## Capped binaries run in secure-execution mode
 
 `linux-dev-update.sh` and the `.deb` grant file capabilities (LX-09):
-`cap_sys_nice` to `lunalux-viewer-dev`, `lunalux-multiview` and
-`lunalux-probe`, and `lunalux-bench` also `cap_net_admin` and
-`cap_net_bind_service`. A binary with file capabilities runs with
+`cap_sys_nice` to `lunalux-viewer-dev`, `lunalux-multiview`,
+`lunalux-probe` and (LX-14) `lunalux-pattern`, and `lunalux-bench` also
+`cap_net_admin` and `cap_net_bind_service`. A binary with file capabilities runs with
 `AT_SECURE` set, and that changes what its environment can do:
 
 - **The dynamic loader ignores `LD_LIBRARY_PATH`, `LD_PRELOAD` and the
@@ -120,6 +120,40 @@ any other, and the folder is removed when its last copy goes.
 To debug with any of those, run an uncapped copy: a build straight out of
 `target/`, or `cp ~/.local/bin/lunalux-viewer-dev /tmp/` (a copy does not
 keep the capabilities). `getcap ~/.local/bin/*` shows which are capped.
+
+## Real-time priority: who outranks whom
+
+Linux has no counterpart of the Mac's time-constraint reservation. What
+keeps LunaLux's timing threads running on a busy box is `SCHED_FIFO`, in
+one ladder (`lunalux-net`'s `sys.rs`):
+
+| Thread | `SCHED_FIFO` | Why there |
+|---|---|---|
+| Receive reader (`lunalux-rx`) | 30 | Drains the socket. Nothing may starve it (LX-13). |
+| Receive session | 25 | Drains the reader's queue. |
+| Sender pacer (`lunalux-tx`) | 20 | Holds the 1 ms marks (LX-14). Below receiving, so a box that sends and shows never loses packets on the way in. |
+| What feeds a pacer: sender session, a pattern's frame loop, a view's audio pump | 15 | Below the pacer it feeds. |
+
+A thread gets its class only if the binary has `cap_sys_nice` or the
+user an `RLIMIT_RTPRIO` at least that high. Otherwise it runs at ordinary
+priority, and a sender says so once: on stderr, and on its row in
+Settings. `ps -L -o tid,cls,rtprio,comm -p PID` shows what the kernel
+granted (`FF` is FIFO, `TS` is ordinary).
+
+**OBS on Linux** is not ours to capture. Its LunaLux output asks for the
+same priorities from inside OBS's process, and is refused unless the user
+may have them. The way to grant it without touching OBS's binary is a
+limit for a group:
+
+```sh
+echo '@lunalux - rtprio 30' | sudo tee /etc/security/limits.d/90-lunalux-rtprio.conf
+sudo groupadd -f lunalux && sudo usermod -aG lunalux "$USER"
+# log out and back in; `ulimit -r` then says 30
+```
+
+Capping `obs` itself (`setcap cap_sys_nice=ep /usr/bin/obs`) also works,
+but puts OBS in secure-execution mode (above), which changes how it finds
+its own plugins and libraries.
 
 ## A dedicated core: locking the GPU clocks
 
