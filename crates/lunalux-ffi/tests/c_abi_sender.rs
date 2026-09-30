@@ -1410,7 +1410,12 @@ fn an_audio_only_sender_with_no_audio_destination_is_refused_by_name() {
 }
 
 fn loopback_name() -> CString {
-    CString::new(if cfg!(target_os = "macos") { "lo0" } else { "lo" }).unwrap()
+    CString::new(if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    })
+    .unwrap()
 }
 
 /// OBS-18: a host that asks for large packets gets a description that
@@ -1428,7 +1433,9 @@ fn large_packets_are_declared_and_the_default_is_standard() {
         let sdp = unsafe { lunalux_sender_describe(ptr::null(), &config, LlEssence::All) };
         assert!(!sdp.is_null(), "describe: {}", last_error());
         // SAFETY: the string this library just returned, not yet freed.
-        let text = unsafe { CStr::from_ptr(sdp) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr(sdp) }
+            .to_string_lossy()
+            .into_owned();
         // SAFETY: freeing the string this library returned, exactly once.
         unsafe { lunalux_string_free(sdp) };
         text
@@ -1450,8 +1457,5 @@ fn a_budget_beyond_the_interface_mtu_is_refused_with_both_numbers() {
     let sdp = unsafe { lunalux_sender_describe(ptr::null(), &config, LlEssence::All) };
     assert!(sdp.is_null());
     let error = last_error();
-    assert!(
-        error.contains("100000") && error.contains("MTU"),
-        "{error}"
-    );
+    assert!(error.contains("100000") && error.contains("MTU"), "{error}");
 }

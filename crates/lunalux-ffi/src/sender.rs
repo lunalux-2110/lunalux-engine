@@ -1660,7 +1660,8 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
     if config.payload_budget != 0 {
         let budget = config.payload_budget as usize;
         check_budget_against_mtu(budget, &interface)?;
-        planned = with_payload_budget(planned, budget);
+        // TR-05's scaling, shared with the pattern tool and the wall (N-20).
+        planned = planned.with_scaled_payload_budget(budget);
     }
 
     let planar = match config.frames {
@@ -1804,28 +1805,6 @@ fn compressed(
         ),
     };
     Ok((video, audio))
-}
-
-/// Fewest packets a pool or queue is scaled down to.
-const MIN_TX_PACKETS: usize = 64;
-
-/// A payload budget, with the packet buffers that follow it (OBS-18).
-///
-/// A packet buffer holds exactly one datagram, so its size follows the
-/// budget. The counts move the other way: the defaults are a span of time
-/// at the standard budget, and a larger budget is fewer packets across the
-/// same span. This is what `lunalux-pattern` does for `--payload-budget`.
-fn with_payload_budget(config: SenderConfig, budget: usize) -> SenderConfig {
-    let scale = |count: usize| {
-        (count * lunalux_stream::DEFAULT_PAYLOAD_BUDGET / budget.max(1)).max(MIN_TX_PACKETS)
-    };
-    let pool = scale(config.packet_pool_buffers);
-    let queue = scale(config.packet_queue_capacity);
-    config.with_payload_budget(budget).with_packet_buffers(
-        pool,
-        budget + st2110_core::rtp::FIXED_HEADER_LEN,
-        queue,
-    )
 }
 
 /// Refuse a budget whose datagrams the media interface cannot carry.
