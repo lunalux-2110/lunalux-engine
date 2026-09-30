@@ -1,0 +1,23 @@
+# LunaLux NMOS node identity — which UUID each of this machine's NMOS
+# resources keeps. Written by LunaLux; safe to read, and safe to delete
+# if you want this machine to appear as a brand new node.
+#
+# Deleting or changing a line makes that resource a *different* resource
+# to every controller on the network, so routing to it will need redoing.
+
+device = 0150cb3f-f375-4873-b489-f1d0b7409ff0
+flow:pattern:Pattern 1 = 4a8ac0ef-6419-417d-a2f0-b6eab73d7130
+flow:pattern:Pattern 2 = 6006d91d-9124-42b7-952c-91c5be9f7389
+node = a15936bb-07a4-4e4b-b4d3-9bf39dd96921
+receiver:lunalux-multiview:1 = 25db7461-dc88-4cb4-a20f-9a2914a700eb
+receiver:lunalux-multiview:1/audio = 6d85d3b2-f118-44ef-8f01-92066f3035ac
+receiver:lunalux-multiview:2 = e9968335-7e67-410c-a2df-f0ecbd8e9402
+receiver:lunalux-multiview:2/audio = ce3b8c1f-569d-4be2-8d63-b6fc975bd5d1
+receiver:lunalux-multiview:3 = 30cb8726-8df6-46c6-b1d4-60c25b7f8f2e
+receiver:lunalux-multiview:3/audio = 7b3b21aa-6293-47fe-a087-8ce348bb5c7b
+receiver:lunalux-multiview:4 = 82ddc959-0c22-420b-be84-66377d8e251e
+receiver:lunalux-multiview:4/audio = 66de3abb-e263-45c8-9f37-cf52c1eee027
+sender:pattern:Pattern 1 = 80c4dba7-9500-424e-b31a-5c28bba0b3b1
+sender:pattern:Pattern 2 = b7f7f97b-4557-4c7c-b907-7da753cae3e5
+source:pattern:Pattern 1 = b4f9ab36-bc90-443b-96e5-b7b013009231
+source:pattern:Pattern 2 = fc28d06b-ce21-425d-8fd1-0ec093d561c1

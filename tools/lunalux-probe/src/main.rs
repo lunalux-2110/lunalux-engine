@@ -88,6 +88,10 @@ enum Command {
     ///
     /// WHICH NUMBERS GATE THE EXIT CODE
     ///
+    /// Both: a run in which nothing at all arrived. It measured nothing,
+    /// and says so ("joined, nothing arriving") rather than passing as a
+    /// clean run of zeros.
+    ///
     /// Uncompressed: any RX drop, packets_lost, frames_damaged,
     /// frames_dropped_no_buffer, sequence_resyncs, an RTP/SRD parse error
     /// or a placement error. Frames Probe itself skipped, the frame in

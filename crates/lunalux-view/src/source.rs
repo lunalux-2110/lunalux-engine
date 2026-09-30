@@ -1092,6 +1092,9 @@ fn mapped_coded_stats(coded: &lunalux_stream::CodedSessionStatsSnapshot) -> Sess
         // and stay in `coded_stats`.
         packets_lost_at_join: coded.packets_lost_at_join,
         frames_damaged_at_teardown: coded.frames_damaged_at_teardown,
+        // The receive thread's own counters are the same type on both
+        // paths; R-50's re-join count lives there.
+        rx: coded.rx,
         ..Default::default()
     }
 }

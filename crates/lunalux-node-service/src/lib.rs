@@ -80,7 +80,7 @@ pub mod wire;
 pub use client::{Build, Client, Presence};
 pub use http::{Fault, Reply};
 pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
-pub use report::{raster_mismatch_reason, Counters, Meter, ReceiverReport};
+pub use report::{raster_mismatch_reason, Counters, Meter, ReceiverReport, NOTHING_ARRIVING};
 pub use service::{
     AttachmentSummary, Service, ServiceResponse, DEFAULT_LEASE, DEFAULT_MAX_WAIT,
     DEFAULT_MAX_WAITERS,

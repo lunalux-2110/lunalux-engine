@@ -551,8 +551,184 @@ impl LinkWatch {
 pub(crate) struct Membership {
     pub socket: UdpSocket,
     pub interface: String,
+    /// The interface address the group is joined on now: the one it was
+    /// opened with, or the one V-03's recovery joined it on since.
+    pub address: Ipv4Addr,
     pub group: Ipv4Addr,
     pub sources: Vec<Ipv4Addr>,
+}
+
+/// How long a flow may go from its join with nothing at all arriving
+/// before its group is joined again (R-50).
+///
+/// A 2110 sender puts a packet on the wire every few microseconds, and the
+/// first one reaches a receiver whose join took within a few hundred
+/// milliseconds at most — R-50 measured the first packet inside the
+/// probe's first 250 ms on every one of its joins. A second of nothing is
+/// a join that did not take or a sender that is not sending, and joining
+/// again costs two IGMP messages either way.
+pub(crate) const NOTHING_AFTER_JOIN: Duration = Duration::from_secs(1);
+
+/// The longest wait between two re-joins of a flow that is still
+/// receiving nothing. The wait doubles from [`NOTHING_AFTER_JOIN`] up to
+/// this, so a tile patched to a sender that is switched off costs its
+/// network one leave and one report every eight seconds — and a join that
+/// was lost is retried five times in its first half-minute.
+pub(crate) const REJOIN_WAIT_CAP: Duration = Duration::from_secs(8);
+
+/// One flow's join, followed until the first packet arrives (R-50).
+///
+/// Plain values, so the rule can be tested without a network: the receive
+/// loop asks [`JoinTake::due`] whether it is time, and tells the flow
+/// what it found with [`JoinTake::rejoined`]. Once anything has arrived
+/// the flow is forgotten, and never looked at again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JoinTake {
+    /// When the next re-join is due, if nothing has arrived by then.
+    next: Instant,
+    /// The wait that follows the next re-join.
+    wait: Duration,
+    /// Re-joins made so far.
+    pub rejoins: u32,
+}
+
+impl JoinTake {
+    /// A flow joined at `joined`.
+    pub(crate) fn joined(joined: Instant) -> Self {
+        Self {
+            next: joined + NOTHING_AFTER_JOIN,
+            wait: NOTHING_AFTER_JOIN * 2,
+            rejoins: 0,
+        }
+    }
+
+    /// When this flow next wants looking at.
+    pub(crate) fn next(&self) -> Instant {
+        self.next
+    }
+
+    /// Whether a flow that has received nothing is due a re-join at `now`.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+
+    /// Record a re-join made at `now`; the next is due after a wait twice
+    /// the last, up to [`REJOIN_WAIT_CAP`].
+    pub(crate) fn rejoined(&mut self, now: Instant) {
+        self.rejoins = self.rejoins.saturating_add(1);
+        self.next = now + self.wait;
+        self.wait = (self.wait * 2).min(REJOIN_WAIT_CAP);
+    }
+}
+
+/// Every flow on one receive thread whose join has not yet delivered a
+/// packet, indexed by the thread's own slot numbers (R-50).
+///
+/// Sized once, when the thread starts, for every slot it can ever hold,
+/// so a live join records itself here without allocating. The loop's only
+/// cost while nothing is pending is one comparison of an `Option`.
+pub(crate) struct JoinWatch {
+    slots: Vec<Option<JoinTake>>,
+    /// The earliest [`JoinTake::next`] among the pending, or `None` when
+    /// every flow has received something.
+    next: Option<Instant>,
+}
+
+impl JoinWatch {
+    /// Room for `slots` flows, the first `joined` of them joined at `now`.
+    pub(crate) fn new(slots: usize, joined: impl IntoIterator<Item = usize>, now: Instant) -> Self {
+        let mut watch = Self {
+            slots: vec![None; slots],
+            next: None,
+        };
+        for slot in joined {
+            watch.joined(slot, now);
+        }
+        watch
+    }
+
+    /// A flow has joined `slot` at `now`.
+    pub(crate) fn joined(&mut self, slot: usize, now: Instant) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            let take = JoinTake::joined(now);
+            *entry = Some(take);
+            self.next = Some(self.next.map_or(take.next(), |n| n.min(take.next())));
+        }
+    }
+
+    /// The flow in `slot` has left.
+    pub(crate) fn left(&mut self, slot: usize) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            *entry = None;
+        }
+    }
+
+    /// Whether anything is due at `now` — the one test the loop makes on
+    /// every pass.
+    #[inline]
+    pub(crate) fn any_due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    /// Walk the pending flows at `now`. `received(slot)` says whether the
+    /// flow has had anything since its join; `rejoin(slot)` joins its
+    /// group again and says whether that worked. A flow that has received
+    /// is forgotten; one that has not and is due is re-joined.
+    pub(crate) fn look(
+        &mut self,
+        now: Instant,
+        mut received: impl FnMut(usize) -> bool,
+        mut rejoin: impl FnMut(usize) -> bool,
+    ) {
+        let mut next: Option<Instant> = None;
+        for (slot, entry) in self.slots.iter_mut().enumerate() {
+            let Some(take) = entry else {
+                continue;
+            };
+            if !take.due(now) {
+                next = Some(next.map_or(take.next(), |n| n.min(take.next())));
+                continue;
+            }
+            if received(slot) {
+                *entry = None;
+                continue;
+            }
+            // A re-join the kernel refused (the interface is away: V-03's
+            // watch has that) is still a try, and waits as long as one
+            // that worked before the next.
+            let _ = rejoin(slot);
+            take.rejoined(now);
+            next = Some(next.map_or(take.next(), |n| n.min(take.next())));
+        }
+        self.next = next;
+    }
+}
+
+/// Leave `group` and join it again on `address`, so the kernel sends the
+/// network a fresh membership report (R-50).
+///
+/// A plain join would not do it: for a membership the socket still holds
+/// the kernel answers `EADDRINUSE` and sends nothing (see the module
+/// docs). The leave is what makes the join new. Its error is ignored — a
+/// membership that was not held is exactly what this is for, and Linux
+/// answers that with `EADDRNOTAVAIL` where Darwin says nothing.
+pub(crate) fn rejoin_afresh(
+    socket: &UdpSocket,
+    group: Ipv4Addr,
+    sources: &[Ipv4Addr],
+    address: Ipv4Addr,
+) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    if sources.is_empty() {
+        let _ = socket.leave_multicast_v4(&group, &address);
+        socket.join_multicast_v4(&group, &address)
+    } else {
+        for source in sources {
+            let _ = socket.leave_ssm_v4(source, &group, &address);
+            socket.join_ssm_v4(source, &group, &address)?;
+        }
+        Ok(())
+    }
 }
 
 /// Join `group` again on `address`, and report what the kernel thought.
@@ -685,6 +861,130 @@ mod tests {
             rejoin_group(&socket, group, &[], address).expect("rejoin"),
             "the membership had been lost, and the rejoin put it back"
         );
+    }
+
+    /// R-50's rule on plain values: nothing for a second after the join is
+    /// a re-join, and the wait before the next doubles to eight seconds.
+    #[test]
+    fn a_join_that_hears_nothing_for_a_second_is_joined_again() {
+        let t0 = Instant::now();
+        let secs = |s: u64| t0 + Duration::from_secs(s);
+        let mut take = JoinTake::joined(t0);
+
+        assert!(!take.due(t0 + Duration::from_millis(999)));
+        assert!(take.due(secs(1)), "one second of nothing");
+
+        // Re-joins at 1, 3, 7, 15, 23, 31 s: waits of 2, 4, 8, 8, 8.
+        let mut at = Vec::new();
+        let mut now = t0;
+        while take.rejoins < 6 {
+            now += Duration::from_millis(1);
+            if take.due(now) {
+                take.rejoined(now);
+                at.push((now - t0).as_millis());
+            }
+        }
+        assert_eq!(at, [1_000, 3_000, 7_000, 15_000, 23_000, 31_000]);
+    }
+
+    /// The watch forgets a flow the moment it has received, re-joins only
+    /// the one that has not, and costs nothing once no flow is pending.
+    #[test]
+    fn only_the_flow_that_heard_nothing_is_joined_again() {
+        let t0 = Instant::now();
+        let mut watch = JoinWatch::new(4, [0, 1], t0);
+        let mut rejoined = Vec::new();
+
+        // Nothing is looked at before a second has passed.
+        assert!(!watch.any_due(t0 + Duration::from_millis(500)));
+
+        // Slot 0 has received; slot 1 has not.
+        let one = t0 + NOTHING_AFTER_JOIN;
+        assert!(watch.any_due(one));
+        watch.look(
+            one,
+            |slot| slot == 0,
+            |slot| {
+                rejoined.push(slot);
+                true
+            },
+        );
+        assert_eq!(rejoined, [1]);
+
+        // Slot 0 is gone for good; slot 1 is next due two seconds later.
+        assert!(!watch.any_due(one + Duration::from_millis(1_999)));
+        assert!(watch.any_due(one + Duration::from_secs(2)));
+
+        // A flow joining later is followed from its own join.
+        let late = one + Duration::from_millis(500);
+        watch.joined(2, late);
+        rejoined.clear();
+        watch.look(
+            late + NOTHING_AFTER_JOIN,
+            |_| false,
+            |slot| {
+                rejoined.push(slot);
+                true
+            },
+        );
+        assert_eq!(rejoined, [2], "slot 1 is not due yet; slot 2 is");
+
+        // Once everything has received, nothing is ever due again.
+        watch.look(one + Duration::from_secs(60), |_| true, |_| true);
+        assert!(!watch.any_due(one + Duration::from_secs(3_600)));
+
+        // A slot past the watch's size is ignored, not a panic.
+        watch.joined(9, t0);
+        assert!(!watch.any_due(one + Duration::from_secs(3_600)));
+    }
+
+    /// A flow that leaves before its second is up is never re-joined.
+    #[test]
+    fn a_flow_that_left_is_not_joined_again() {
+        let t0 = Instant::now();
+        let mut watch = JoinWatch::new(2, [0], t0);
+        watch.left(0);
+        let mut rejoined = false;
+        watch.look(
+            t0 + Duration::from_secs(5),
+            |_| false,
+            |_| {
+                rejoined = true;
+                true
+            },
+        );
+        assert!(!rejoined);
+        assert!(!watch.any_due(t0 + Duration::from_secs(60)));
+    }
+
+    /// A fresh re-join leaves the membership held, where a plain join of a
+    /// held membership would have done nothing at all.
+    #[test]
+    fn a_fresh_rejoin_leaves_the_membership_held() {
+        let Some(loopback) = multicast_loopback() else {
+            eprintln!("SKIP: this host's loopback interface does not carry multicast");
+            return;
+        };
+        let address = loopback.primary_ipv4().expect("an address");
+        let group = Ipv4Addr::new(239, 100, 50, 50);
+        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .expect("bind a membership socket");
+        SockRef::from(&socket)
+            .join_multicast_v4(&group, &address)
+            .expect("the first join");
+
+        rejoin_afresh(&socket, group, &[], address).expect("leave and join again");
+        assert!(
+            !rejoin_group(&socket, group, &[], address).expect("rejoin"),
+            "the membership is held after a fresh re-join"
+        );
+
+        // And from no membership at all, which is what it is for.
+        SockRef::from(&socket)
+            .leave_multicast_v4(&group, &address)
+            .expect("drop the membership");
+        rejoin_afresh(&socket, group, &[], address).expect("join from nothing");
+        assert!(!rejoin_group(&socket, group, &[], address).expect("rejoin"));
     }
 
     /// An interface that reappears in the list before it has an address

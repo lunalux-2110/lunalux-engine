@@ -3859,6 +3859,7 @@ mod tests {
             destination("viewer"),
             destination("joining"),
             destination("short"),
+            destination("never"),
         ];
         routing.nodes[1].devices[0].destinations = vec![destination("remote")];
 
@@ -3878,10 +3879,17 @@ mod tests {
             raster_mismatch: Some((1280, 720)),
             ..ReceiverReport::NOT_LISTENING
         };
+        // R-50: joined, and not one packet since.
+        let never = ReceiverReport {
+            listening: Some(Duration::from_secs(3)),
+            nothing_arrived: true,
+            ..ReceiverReport::NOT_LISTENING
+        };
         let reports = HashMap::from([
             ("viewer".to_string(), getting_nothing),
             ("joining".to_string(), just_joined),
             ("short".to_string(), smaller),
+            ("never".to_string(), never),
             ("remote".to_string(), getting_nothing),
         ]);
         judge_from_receivers(&mut routing, &reports);
@@ -3905,6 +3913,11 @@ mod tests {
         assert_eq!(
             own[2].signal_reason.as_deref(),
             Some("The stream is sending 1280x720, smaller than its description. Re-route it.")
+        );
+        assert_eq!(own[3].signal, Some(false), "nothing since the join");
+        assert_eq!(
+            own[3].signal_reason.as_deref(),
+            Some("Joined, nothing arriving.")
         );
         let remote = &routing.nodes[1].devices[0].destinations[0];
         assert_eq!(

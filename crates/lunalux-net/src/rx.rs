@@ -52,7 +52,9 @@ use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
 use crate::packet::{FlowId, RxPacket};
 use crate::pool::{BufferPool, PoolBuf};
-use crate::rejoin::{rejoin_group, InterfaceSource, LinkTarget, LinkWatch, RxLink};
+use crate::rejoin::{
+    rejoin_afresh, rejoin_group, InterfaceSource, JoinWatch, LinkTarget, LinkWatch, RxLink,
+};
 // Only `open_membership_sockets` builds one, and only the BPF backend needs
 // one built — see the type's own gate in `rejoin.rs`.
 #[cfg(target_os = "macos")]
@@ -843,6 +845,7 @@ pub struct RxStats {
     packets_ignored_flow: AtomicU64,
     drops_bad_checksum: AtomicU64,
     drops_bpf_kernel: AtomicU64,
+    rejoins: AtomicU64,
 }
 
 impl RxStats {
@@ -862,6 +865,7 @@ impl RxStats {
             packets_ignored_flow: self.packets_ignored_flow.load(Ordering::Relaxed),
             drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
             drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
+            rejoins: self.rejoins.load(Ordering::Relaxed),
         }
     }
 }
@@ -951,6 +955,13 @@ pub struct RxStatsSnapshot {
     /// held. It is still ours to report (packet-model.md rule 3), and it
     /// is the number that says whether the reader kept up with the tap.
     pub drops_bpf_kernel: u64,
+    /// Times this flow's group was left and joined again because nothing
+    /// had arrived since its join (R-50): first after one second, then
+    /// after a wait that doubles to eight. Not a drop and not an alarm on
+    /// its own — a sender that is switched off moves it too — but a
+    /// number that moves and then stops, with packets arriving, is a join
+    /// that did not take the first time and did the next.
+    pub rejoins: u64,
 }
 
 impl RxStatsSnapshot {
@@ -1299,6 +1310,24 @@ impl Sink {
     #[inline]
     fn flow(&self, flow: FlowId) -> FlowCounters<'_> {
         FlowCounters(self.lanes_of(flow))
+    }
+
+    /// Whether anything of `flow` has reached this thread since its
+    /// consumers were admitted — delivered or dropped, it arrived (R-50).
+    /// Read only by the join watch, and only while the flow has not yet
+    /// been heard.
+    fn has_received(&self, flow: FlowId) -> bool {
+        if self.demuxed && self.local(flow) >= self.flows.len() {
+            return false;
+        }
+        self.lanes_of(flow).iter().any(|lane| {
+            let stats = &lane.stats;
+            stats.packets.load(Ordering::Relaxed) > 0
+                || stats.drops_pool_exhausted.load(Ordering::Relaxed) > 0
+                || stats.drops_queue_full.load(Ordering::Relaxed) > 0
+                || stats.truncated.load(Ordering::Relaxed) > 0
+                || stats.drops_bad_checksum.load(Ordering::Relaxed) > 0
+        })
     }
 
     /// Counters for the thread and its taps.
@@ -2109,6 +2138,7 @@ fn add_snapshots(a: RxStatsSnapshot, b: RxStatsSnapshot) -> RxStatsSnapshot {
             .saturating_add(b.packets_ignored_flow),
         drops_bad_checksum: a.drops_bad_checksum.saturating_add(b.drops_bad_checksum),
         drops_bpf_kernel: a.drops_bpf_kernel.saturating_add(b.drops_bpf_kernel),
+        rejoins: a.rejoins.saturating_add(b.rejoins),
     }
 }
 
@@ -2930,6 +2960,8 @@ fn apply_control(
     sink: &mut Sink,
     sockets: &mut Vec<Option<RxSocket>>,
     poller: &mut Poller,
+    joins: &mut JoinWatch,
+    now: Instant,
 ) {
     while let Ok(message) = control.try_recv() {
         match message {
@@ -2940,9 +2972,15 @@ fn apply_control(
                     sockets.resize_with(slot + 1, || None);
                 }
                 let fd = request.socket.as_ref().map(|s| s.socket.as_raw_fd());
+                let multicast = request.socket.as_ref().and_then(RxSocket::group).is_some();
                 sockets[slot] = request.socket;
                 sink.admit(request.slot, request.lanes);
                 poller.set_slot(slot, fd);
+                if multicast {
+                    joins.joined(slot, now);
+                } else {
+                    joins.left(slot);
+                }
             }
             Control::Leave(flow) => {
                 // Closing the socket is what actually stops the cost: the
@@ -2953,6 +2991,7 @@ fn apply_control(
                     *held = None;
                 }
                 poller.set_slot(slot, None);
+                joins.left(slot);
             }
         }
     }
@@ -2985,6 +3024,8 @@ fn apply_bpf_control(
     taps: &mut [crate::bpf::BpfTap],
     routes: &mut Vec<BpfRoute>,
     memberships: &mut Vec<Membership>,
+    joins: &mut JoinWatch,
+    now: Instant,
 ) {
     while let Ok(message) = control.try_recv() {
         match message {
@@ -3002,8 +3043,12 @@ fn apply_bpf_control(
                         None => routes.push(route),
                     }
                 }
+                let slot = sink.local(request.slot);
                 if let Some(membership) = request.membership {
                     memberships.push(membership);
+                    joins.joined(slot, now);
+                } else {
+                    joins.left(slot);
                 }
                 sink.admit(request.slot, request.lanes);
                 if let (Some((tap, program)), Some(flows)) = (request.program, request.filter_flows)
@@ -3026,6 +3071,7 @@ fn apply_bpf_control(
                     let gone = routes.remove(route);
                     memberships.retain(|membership| membership.group != gone.dst_ip);
                 }
+                joins.left(sink.local(flow));
             }
         }
     }
@@ -3053,6 +3099,17 @@ fn rx_loop(
     };
     let mut sink = sink;
     let headroom = sink.lanes.capacity();
+    // R-50: every multicast flow is followed from its join until its first
+    // packet, and joined again if a second passes with nothing.
+    let mut joins = JoinWatch::new(
+        sockets.capacity().max(sockets.len()),
+        sockets
+            .iter()
+            .enumerate()
+            .filter(|(_, socket)| socket.as_ref().and_then(RxSocket::group).is_some())
+            .map(|(slot, _)| slot),
+        Instant::now(),
+    );
     let mut poller = Poller::with_slots(
         sockets
             .iter()
@@ -3094,6 +3151,9 @@ fn rx_loop(
                 // (V-03, `crate::rejoin`) — so a stream that is
                 // delivering never reaches that code at all.
                 recover_sockets(&mut watch, &sockets, ready);
+                if joins.any_due(ready) {
+                    look_at_socket_joins(&mut joins, &sink, &sockets, ready);
+                }
                 mark = ready;
                 continue;
             }
@@ -3104,7 +3164,14 @@ fn rx_loop(
         // poll and the drain: the thread is not holding a packet, nothing
         // is borrowed from the sink, and the work is a handful of moves
         // into slots reserved at spawn.
-        apply_control(&control, &mut sink, &mut sockets, &mut poller);
+        apply_control(
+            &control,
+            &mut sink,
+            &mut sockets,
+            &mut poller,
+            &mut joins,
+            ready,
+        );
 
         let mut had_input = false;
         for (index, socket) in sockets.iter().enumerate() {
@@ -3143,6 +3210,9 @@ fn rx_loop(
             watch.saw_traffic();
         } else {
             recover_sockets(&mut watch, &sockets, mark);
+        }
+        if joins.any_due(mark) {
+            look_at_socket_joins(&mut joins, &sink, &sockets, mark);
         }
 
         rounds = rounds.wrapping_add(1);
@@ -3192,6 +3262,40 @@ fn recover_sockets(watch: &mut LinkWatch, sockets: &[Option<RxSocket>], now: Ins
             watch.recovered(&returned, touched.then_some(!restored_any));
         }
     }
+}
+
+/// R-50: re-join, on the socket path, every flow that has had nothing
+/// since its join and is due.
+fn look_at_socket_joins(
+    joins: &mut JoinWatch,
+    sink: &Sink,
+    sockets: &[Option<RxSocket>],
+    now: Instant,
+) {
+    joins.look(
+        now,
+        |slot| sink.has_received(FlowId(sink.base + slot as u16)),
+        |slot| {
+            let Some(socket) = sockets.get(slot).and_then(Option::as_ref) else {
+                return false;
+            };
+            let Some(group) = socket.group() else {
+                return false;
+            };
+            let done = rejoin_afresh(
+                &socket.socket,
+                group,
+                &socket.sources,
+                socket.interface.addr,
+            )
+            .is_ok();
+            if done {
+                sink.flow(FlowId(sink.base + slot as u16))
+                    .bump(|s| &s.rejoins);
+            }
+            done
+        },
+    );
 }
 
 /// The `poll` skeleton both backends sit on: N sources plus the wake
@@ -3889,6 +3993,7 @@ fn open_membership_sockets(sockets: &[RxSocket]) -> io::Result<Vec<Membership>> 
         memberships.push(Membership {
             socket: UdpSocket::from(membership),
             interface: socket.interface.name.clone(),
+            address: socket.interface.addr,
             group,
             sources: socket.sources().to_vec(),
         });
@@ -3976,6 +4081,16 @@ fn bpf_rx_loop(
     // walking it is not a risk worth taking for a few bytes.
     routes.reserve(sink.lanes.capacity().saturating_sub(routes.len()));
     memberships.reserve(sink.lanes.capacity().saturating_sub(memberships.len()));
+    // R-50: every multicast flow is followed from its join until its first
+    // packet, and joined again if a second passes with nothing.
+    let mut joins = JoinWatch::new(
+        sink.lanes.capacity().max(routes.len()),
+        routes
+            .iter()
+            .filter(|route| route.dst_ip.is_multicast())
+            .map(|route| sink.local(route.flow)),
+        Instant::now(),
+    );
 
     let mut poller = Poller::new(taps.iter().map(|tap| tap.as_raw_fd()), &waker);
     // Which watched interface each tap is bound to, resolved once: the
@@ -4020,6 +4135,9 @@ fn bpf_rx_loop(
         let timed_out = match outcome {
             PollOutcome::Ready => false,
             PollOutcome::Idle if immediate => {
+                if joins.any_due(ready) {
+                    look_at_bpf_joins(&mut joins, &sink, &routes, &memberships, ready);
+                }
                 mark = ready;
                 continue;
             }
@@ -4038,6 +4156,8 @@ fn bpf_rx_loop(
             &mut taps,
             &mut routes,
             &mut memberships,
+            &mut joins,
+            ready,
         );
 
         let mut drained = false;
@@ -4082,7 +4202,7 @@ fn bpf_rx_loop(
                 &mut taps,
                 &mut poller,
                 &tap_entries,
-                &memberships,
+                &mut memberships,
                 Instant::now(),
             );
         }
@@ -4094,6 +4214,9 @@ fn bpf_rx_loop(
 
         mark = Instant::now();
         loop_stats.record_pass(mark.duration_since(ready));
+        if joins.any_due(mark) {
+            look_at_bpf_joins(&mut joins, &sink, &routes, &memberships, mark);
+        }
 
         rounds = rounds.wrapping_add(1);
         if rounds.is_multiple_of(BPF_STATS_EVERY) {
@@ -4238,7 +4361,7 @@ fn recover_taps(
     taps: &mut [crate::bpf::BpfTap],
     poller: &mut Poller,
     tap_entries: &[Option<usize>],
-    memberships: &[Membership],
+    memberships: &mut [Membership],
     now: Instant,
 ) {
     for returned in watch.check(now) {
@@ -4258,7 +4381,7 @@ fn recover_taps(
         let mut touched = false;
         let mut restored_any = false;
         if !failed {
-            for membership in memberships {
+            for membership in memberships.iter_mut() {
                 if membership.interface != returned.interface {
                     continue;
                 }
@@ -4269,6 +4392,7 @@ fn recover_taps(
                     returned.address,
                 ) {
                     Ok(restored) => {
+                        membership.address = returned.address;
                         touched = true;
                         restored_any |= restored;
                     }
@@ -4285,6 +4409,47 @@ fn recover_taps(
             watch.recovered(&returned, touched.then_some(!restored_any));
         }
     }
+}
+
+/// R-50: re-join, on the BPF path, every flow that has had nothing since
+/// its join and is due. The tap reads the wire whatever the membership
+/// says, so it is the membership socket that joins again.
+#[cfg(target_os = "macos")]
+fn look_at_bpf_joins(
+    joins: &mut JoinWatch,
+    sink: &Sink,
+    routes: &[BpfRoute],
+    memberships: &[Membership],
+    now: Instant,
+) {
+    let flow_of = |slot: usize| FlowId(sink.base + slot as u16);
+    joins.look(
+        now,
+        |slot| sink.has_received(flow_of(slot)),
+        |slot| {
+            let flow = flow_of(slot);
+            let Some(route) = routes.iter().find(|route| route.flow == flow) else {
+                return false;
+            };
+            let Some(membership) = memberships
+                .iter()
+                .find(|membership| membership.group == route.dst_ip)
+            else {
+                return false;
+            };
+            let done = rejoin_afresh(
+                &membership.socket,
+                membership.group,
+                &membership.sources,
+                membership.address,
+            )
+            .is_ok();
+            if done {
+                sink.flow(flow).bump(|s| &s.rejoins);
+            }
+            done
+        },
+    );
 }
 
 /// How long ago the kernel captured a frame stamped `tstamp_us`.
@@ -4651,6 +4816,7 @@ mod tests {
             packets_ignored_flow: 100,
             drops_bad_checksum: 5,
             drops_bpf_kernel: 1000,
+            rejoins: 3,
         };
         assert_eq!(
             snap.drops(),

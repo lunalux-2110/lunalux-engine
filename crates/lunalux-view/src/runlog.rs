@@ -50,6 +50,9 @@ const TICK: Duration = Duration::from_secs(1);
 struct Seen {
     signal: Option<SignalState>,
     link_note: Option<String>,
+    /// Whether the receive thread's re-join of this stream (R-50) has been
+    /// written down: once, the first time it happens.
+    said_rejoin: bool,
 }
 
 /// The viewer's half of the run log: when the last tick was, and what was
@@ -184,14 +187,26 @@ impl RunLog {
                 },
             });
 
+            let receiver = stream.stats();
             lunalux_log::log(Record::ReceiverTick {
                 name: label,
                 elapsed_ms,
-                stats: stream.stats(),
+                stats: receiver,
                 // A compressed stream keeps no drain meter; the run log
                 // gets the default rather than a number nothing measured.
                 drain: stream.drain().unwrap_or_default(),
             });
+
+            // R-50: a join that heard nothing for a second is made again by
+            // the receive thread itself. Said once; the count is in every
+            // tick.
+            if receiver.rx.rejoins > 0 && !seen.said_rejoin {
+                lunalux_log::event("join_retaken")
+                    .about(stream.label())
+                    .message("nothing arrived in the first second; joined the group again")
+                    .emit();
+                seen.said_rejoin = true;
+            }
 
             // V-03: the card's own wording, so the file and the screen say
             // the same thing about the same cable.

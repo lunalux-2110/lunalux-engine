@@ -1,0 +1,3 @@
+probe live: joined "r50-e-new-socket" (session session-0)
+probe live: receive path: recvmmsg (Linux batch, up to 64 datagrams per syscall)
+probe live: session thread: ordinary priority (no reservation granted)
