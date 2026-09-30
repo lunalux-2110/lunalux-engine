@@ -454,6 +454,7 @@ pub(crate) struct RxMirror {
     packets_ignored_flow: AtomicU64,
     drops_bad_checksum: AtomicU64,
     drops_bpf_kernel: AtomicU64,
+    rejoins: AtomicU64,
 }
 
 impl RxMirror {
@@ -474,6 +475,7 @@ impl RxMirror {
             .store(s.drops_bad_checksum, Ordering::Relaxed);
         self.drops_bpf_kernel
             .store(s.drops_bpf_kernel, Ordering::Relaxed);
+        self.rejoins.store(s.rejoins, Ordering::Relaxed);
     }
 
     pub(crate) fn load(&self) -> RxStatsSnapshot {
@@ -488,6 +490,7 @@ impl RxMirror {
             packets_ignored_flow: self.packets_ignored_flow.load(Ordering::Relaxed),
             drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
             drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
+            rejoins: self.rejoins.load(Ordering::Relaxed),
         }
     }
 }
@@ -632,6 +635,7 @@ mod tests {
             packets_ignored_flow: 11,
             drops_bad_checksum: 4,
             drops_bpf_kernel: 13,
+            rejoins: 2,
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);
@@ -646,6 +650,7 @@ mod tests {
         assert_eq!(snap.rx.packets_ignored_flow, 11);
         assert_eq!(snap.rx.drops_bad_checksum, 4);
         assert_eq!(snap.rx.drops_bpf_kernel, 13);
+        assert_eq!(snap.rx.rejoins, 2, "R-50: a join that was made again");
     }
 
     #[test]

@@ -258,6 +258,8 @@ pub fn run(
     // The join boundary, watched at this loop's own resolution rather
     // than at the stats interval: a 1-second interval would put a whole
     // second of real loss on the join's side of the line.
+    // R-50: whether the join took, said once each way, as `live` does.
+    let mut join_words = crate::cmd_live::JoinWords::default();
 
     loop {
         match gpu_frames {
@@ -271,6 +273,7 @@ pub fn run(
             }
         }
         let now = Instant::now();
+        join_words.observe(now.duration_since(start), &receiver.stats().rx);
         if now.duration_since(last_print) >= stats_interval {
             print_stats(
                 opts.json,
@@ -318,7 +321,8 @@ pub fn run(
     engine.shutdown();
     let final_stats = receiver.stats();
     print_stats(opts.json, elapsed, receiver.name(), &subtype, &final_stats);
-    Ok(!has_unexplained_drops(&final_stats))
+    let heard = join_words.finish(elapsed, &final_stats.rx);
+    Ok(heard && !has_unexplained_drops(&final_stats))
 }
 
 /// Which GPU the planes are on, for the consumer line.
@@ -664,7 +668,7 @@ fn rx_json(rx: &lunalux_net::RxStatsSnapshot) -> String {
         "{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
          \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\
          \"rx_time_fallbacks\":{},\"packets_ignored_flow\":{},\
-         \"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}}",
+         \"drops_bad_checksum\":{},\"drops_bpf_kernel\":{},\"rejoins\":{}}}",
         rx.packets,
         rx.bytes,
         rx.drops_pool_exhausted,
@@ -675,6 +679,7 @@ fn rx_json(rx: &lunalux_net::RxStatsSnapshot) -> String {
         rx.packets_ignored_flow,
         rx.drops_bad_checksum,
         rx.drops_bpf_kernel,
+        rx.rejoins,
     )
 }
 

@@ -892,6 +892,7 @@ mod tests {
             packets_ignored_flow: 11,
             drops_bad_checksum: 4,
             drops_bpf_kernel: 13,
+            rejoins: 2,
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);

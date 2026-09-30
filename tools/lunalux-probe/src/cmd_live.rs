@@ -214,6 +214,9 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     // moved. Nothing on a media thread — this is Probe's own poll loop, the
     // one that already builds strings for the screen.
     let mut glitches = lunalux_log::ReceiverWatch::new(receiver.name());
+    // R-50: whether the join took, said once each way — never a run of
+    // zeros that nobody reads as "nothing arrived".
+    let mut join_words = JoinWords::default();
 
     loop {
         if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
@@ -237,6 +240,7 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         if lunalux_log::is_on() {
             glitches.observe(&receiver.stats(), now);
         }
+        join_words.observe(now.duration_since(start), &receiver.stats().rx);
         if now.duration_since(last_print) >= stats_interval {
             print_stats(
                 opts.json,
@@ -308,7 +312,67 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         None => true,
     };
 
-    Ok(!has_unexplained_drops(&final_stats) && audio_clean)
+    // A run that heard nothing measured nothing, and must not pass as a
+    // clean one (R-50: LX-14's two empty runs read as zero loss).
+    let heard = join_words.finish(elapsed, &final_stats.rx);
+
+    Ok(heard && !has_unexplained_drops(&final_stats) && audio_clean)
+}
+
+/// How long a run waits with nothing at all before saying so: the two
+/// seconds a receiver's report waits before calling no signal
+/// (`lunalux-node-service`'s `NO_SIGNAL_AFTER`), so the probe and a
+/// Connections row say it at the same moment.
+const NOTHING_ARRIVING_AFTER: Duration = Duration::from_secs(2);
+
+/// What a live run says about its join (R-50), each thing once.
+///
+/// The receive thread joins the group again by itself when a second
+/// passes with nothing (`lunalux-net`'s join watch); this is where a person
+/// reading the run hears about it, and about a join that never delivered.
+#[derive(Debug, Default)]
+pub(crate) struct JoinWords {
+    said_rejoined: bool,
+    said_nothing: bool,
+    said_arrived: bool,
+}
+
+impl JoinWords {
+    pub(crate) fn observe(&mut self, elapsed: Duration, rx: &lunalux_net::RxStatsSnapshot) {
+        let heard = rx.received() > 0;
+        if rx.rejoins > 0 && !self.said_rejoined {
+            self.said_rejoined = true;
+            lunalux_log::say!(
+                "probe live: nothing arrived in the first second; joined the group again"
+            );
+        }
+        if !heard && !self.said_nothing && elapsed >= NOTHING_ARRIVING_AFTER {
+            self.said_nothing = true;
+            lunalux_log::say!("probe live: joined, nothing arriving");
+        }
+        if heard && self.said_rejoined && !self.said_arrived {
+            self.said_arrived = true;
+            lunalux_log::say!(
+                "probe live: packets arriving, {:.1} s after the join ({} re-join{})",
+                elapsed.as_secs_f64(),
+                rx.rejoins,
+                if rx.rejoins == 1 { "" } else { "s" }
+            );
+        }
+    }
+
+    /// The closing word, and whether anything was heard at all.
+    pub(crate) fn finish(&mut self, elapsed: Duration, rx: &lunalux_net::RxStatsSnapshot) -> bool {
+        self.observe(elapsed, rx);
+        let heard = rx.received() > 0;
+        if !heard {
+            lunalux_log::say!(
+                "probe live: nothing arrived in {:.0} s; this run measured nothing",
+                elapsed.as_secs_f64()
+            );
+        }
+        heard
+    }
 }
 
 /// Everything the second essence adds to a live run: its session, the RTCP
@@ -970,7 +1034,8 @@ fn render_json(
          \"raster_mismatch\":{raster_mismatch},\"sequence_resyncs\":{},\
          \"rx\":{{\"packets\":{},\"bytes\":{},\"drops_pool_exhausted\":{},\
          \"drops_queue_full\":{},\"recv_errors\":{},\"truncated\":{},\"rx_time_fallbacks\":{},\
-         \"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\"drops_bpf_kernel\":{}}},\
+         \"packets_ignored_flow\":{},\"drops_bad_checksum\":{},\"drops_bpf_kernel\":{},\
+         \"rejoins\":{}}},\
          \"rate\":{rate},\"latency\":{latency},\"drain\":{drain}}}\n",
         elapsed.as_millis() as u64,
         json::escape(name),
@@ -1006,6 +1071,7 @@ fn render_json(
         s.rx.packets_ignored_flow,
         s.rx.drops_bad_checksum,
         s.rx.drops_bpf_kernel,
+        s.rx.rejoins,
     )
 }
 

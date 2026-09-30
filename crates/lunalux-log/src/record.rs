@@ -111,7 +111,7 @@ pub struct ViewerCounters {
 #[derive(Debug, Clone)]
 pub struct Event {
     /// A stable machine-readable tag: `session_join`, `signal_lost`,
-    /// `link_watch`, `nmos_node`, `patch`, `stderr`. Grep keys, so they
+    /// `link_watch`, `join_retaken`, `nmos_node`, `patch`, `stderr`. Grep keys, so they
     /// are `&'static str` and chosen once.
     pub kind: &'static str,
     /// What the event is about, when that is a nameable thing.
@@ -588,6 +588,7 @@ fn write_rx_stats(line: &mut Line, rx: &RxStatsSnapshot) {
         .u64("packets_ignored_flow", rx.packets_ignored_flow)
         .u64("drops_bad_checksum", rx.drops_bad_checksum)
         .u64("drops_bpf_kernel", rx.drops_bpf_kernel)
+        .u64("rejoins", rx.rejoins)
         .end_object();
 }
 

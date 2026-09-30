@@ -121,6 +121,11 @@ pub struct ReceiverReport {
     /// than the stream's description (MV-16). Its frames are not shown, so
     /// this is no signal, and [`reason`](Self::reason) says why.
     pub raster_mismatch: Option<(u32, u32)>,
+    /// Not one packet, byte or frame since the join (R-50). A join that
+    /// did not take, or a sender that is not sending: either way the
+    /// receiver has had nothing at all, which is more than "no signal"
+    /// says, and [`reason`](Self::reason) says it.
+    pub nothing_arrived: bool,
 }
 
 impl ReceiverReport {
@@ -133,6 +138,7 @@ impl ReceiverReport {
         frames_damaged: 0,
         last_frame_age: None,
         raster_mismatch: None,
+        nothing_arrived: false,
     };
 
     /// Whether frames are arriving, by the receiver's own account.
@@ -185,8 +191,16 @@ impl ReceiverReport {
 
     /// Why this receiver has no signal, when it knows more than "nothing
     /// is arriving" — for an operator, in the words the tile uses.
+    ///
+    /// Two things are known: a picture smaller than its description
+    /// (MV-16), and a join that has had nothing at all (R-50). A stream
+    /// that arrived and then stopped needs no why — "no signal" is the
+    /// whole of it.
     pub fn reason(&self) -> Option<String> {
-        self.raster_mismatch.map(raster_mismatch_reason)
+        if let Some(raster) = self.raster_mismatch {
+            return Some(raster_mismatch_reason(raster));
+        }
+        (self.nothing_arrived && self.signal() == Some(false)).then(|| NOTHING_ARRIVING.to_string())
     }
 
     /// Bits per second, the unit a utilization document speaks.
@@ -209,6 +223,7 @@ pub fn report_json(report: &ReceiverReport) -> Value {
         "raster_mismatch": report
             .raster_mismatch
             .map(|(width, height)| json!({ "width": width, "height": height })),
+        "nothing_arrived": report.nothing_arrived,
         "signal": report.signal(),
         "reason": report.reason(),
     })
@@ -248,8 +263,18 @@ pub fn report_of(value: &Value) -> ReceiverReport {
             };
             Some((side("width")?, side("height")?))
         }),
+        // Missing (a receiver older than R-50) reads as "something came",
+        // so an old report never gains a reason it did not give.
+        nothing_arrived: value
+            .get("nothing_arrived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
+
+/// What a row and a report say when a receiver has joined and had not one
+/// packet since (R-50). The brief's words.
+pub const NOTHING_ARRIVING: &str = "Joined, nothing arriving.";
 
 /// What a tile, a row and a report say when a stream's picture is smaller
 /// than its description (MV-16). Short, and ending in what to do.
@@ -351,6 +376,9 @@ impl Meter {
                 .last_frame
                 .map(|at| stream.latest.0.saturating_duration_since(at)),
             raster_mismatch: stream.latest.1.raster_mismatch,
+            nothing_arrived: stream.latest.1.packets == stream.at_join.packets
+                && stream.latest.1.payload_bytes == stream.at_join.payload_bytes
+                && stream.latest.1.frames == stream.at_join.frames,
         };
         // Made as of the newest sample and aged from there, so a receiver
         // that stops sampling ages exactly as one that stops reporting.
@@ -371,6 +399,55 @@ mod tests {
             frames_damaged: 0,
             raster_mismatch: None,
         }
+    }
+
+    /// R-50: a receiver that has had not one packet since its join says
+    /// so, from the moment it is no signal; one whose frames stopped does
+    /// not claim nothing ever came.
+    #[test]
+    fn a_join_that_had_nothing_says_joined_nothing_arriving() {
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        for tick in 0..=19u64 {
+            meter.sample(
+                t0 + Duration::from_millis(tick * 100),
+                Some(Counters::default()),
+            );
+        }
+        let early = meter.report(t0 + Duration::from_millis(1_900));
+        assert!(early.nothing_arrived);
+        assert_eq!(early.signal(), None, "too early to say");
+        assert_eq!(early.reason(), None, "and so no reason yet");
+
+        meter.sample(t0 + Duration::from_secs(2), Some(Counters::default()));
+        let report = meter.report(t0 + Duration::from_secs(2));
+        assert_eq!(report.signal(), Some(false));
+        assert_eq!(
+            report.reason().as_deref(),
+            Some("Joined, nothing arriving.")
+        );
+
+        // Across the node service and back.
+        let back = report_of(&report_json(&report));
+        assert!(back.nothing_arrived);
+        assert_eq!(back.reason().as_deref(), Some(NOTHING_ARRIVING));
+
+        // A report from before R-50 has no such field, and gains no reason.
+        let mut old = report_json(&report);
+        old.as_object_mut()
+            .expect("an object")
+            .remove("nothing_arrived");
+        assert!(!report_of(&old).nothing_arrived);
+
+        // Frames that came and stopped: no signal, and no claim that
+        // nothing ever arrived.
+        let mut stopped = Meter::new();
+        stopped.sample(t0, Some(Counters::default()));
+        stopped.sample(t0 + Duration::from_millis(100), Some(counters(3)));
+        let report = stopped.report(t0 + Duration::from_secs(5));
+        assert_eq!(report.signal(), Some(false));
+        assert!(!report.nothing_arrived);
+        assert_eq!(report.reason(), None);
     }
 
     /// MV-16: a stream smaller than its description delivers no frame, and
@@ -552,6 +629,7 @@ mod tests {
             frames_damaged: 0,
             last_frame_age: Some(Duration::from_millis(10)),
             raster_mismatch: None,
+            nothing_arrived: false,
         };
         let soon = report.aged(Duration::from_millis(900));
         assert_eq!(soon.bytes_per_s, 1e9);
@@ -572,6 +650,7 @@ mod tests {
             frames_damaged: 2,
             last_frame_age: Some(Duration::from_millis(16)),
             raster_mismatch: None,
+            nothing_arrived: false,
         };
         assert_eq!(report_of(&report_json(&report)), report);
         assert_eq!(
