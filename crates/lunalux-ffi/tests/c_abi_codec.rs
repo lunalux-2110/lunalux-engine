@@ -184,6 +184,7 @@ impl Plan {
             frame_queue_frames: 0,
             audio_ring_ms: 0,
             audio_only: 0,
+            payload_budget: 0,
         }
     }
 }
