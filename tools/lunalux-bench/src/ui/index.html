@@ -1039,6 +1039,11 @@
         <dt class="hidden" id="ptp-reconcile-k"
             title="Moving from the network card&rsquo;s clock to this machine&rsquo;s. Added to the error senders declare.">Card to host clock</dt>
         <dd class="hidden" id="ptp-reconcile"></dd>
+        <!-- PTP-08: the clock's thread waking with nothing to read. Only
+             when it is over the limit — a healthy clock has no such row. -->
+        <dt class="hidden" id="ptp-wakes-k"
+            title="The clock woke with nothing to read. It should not. This machine&rsquo;s log has it.">Empty wake-ups</dt>
+        <dd class="hidden" id="ptp-wakes"></dd>
       </dl>
 
       <!-- The trend. One number tells you where the clock is; the shape
@@ -4675,6 +4680,16 @@ function renderPtp(status) {
     $('ptp-reconcile').classList.toggle('hidden', !bridged);
     if (bridged) {
       $('ptp-reconcile').textContent = '\u00b1' + status.reconcile_us.toFixed(2) + ' \u00b5s';
+    }
+    // PTP-08: a clock thread waking for nothing is a fault, in amber, and
+    // only while it lasts. The limit comes with the number.
+    const wakes = status.empty_wakes_per_s || 0;
+    const wasteful = wakes > (status.empty_wakes_limit ?? 5);
+    $('ptp-wakes-k').classList.toggle('hidden', !wasteful);
+    $('ptp-wakes').classList.toggle('hidden', !wasteful);
+    if (wasteful) {
+      $('ptp-wakes').innerHTML = '<span class="stepped">'
+        + escapeHtml(wakes.toLocaleString()) + ' a second</span>';
     }
   }
 
