@@ -174,7 +174,13 @@ fn the_sender_switch_is_an_api_route_behind_the_site_token() {
     let door = open_door(&app);
     let body = r#"{"node":"bmd-unit-a","sender":"s1","on":true}"#;
 
-    let none = call(&door, "POST", "/api/v1/connections/switch", None, Some(body));
+    let none = call(
+        &door,
+        "POST",
+        "/api/v1/connections/switch",
+        None,
+        Some(body),
+    );
     assert_eq!(none.status, 401, "{}", none.body);
 
     for path in [

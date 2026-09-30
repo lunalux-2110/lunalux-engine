@@ -5567,9 +5567,27 @@ mod tests {
     fn power_cycled() -> FakeState {
         FakeState {
             senders: vec![
-                ("s1".into(), "SDI 1".into(), false, "239.10.10.1".into(), 5004),
-                ("s1a".into(), "SDI 1/Audio".into(), false, "239.10.10.2".into(), 5006),
-                ("s2".into(), "SDI 2".into(), false, "239.10.10.3".into(), 5004),
+                (
+                    "s1".into(),
+                    "SDI 1".into(),
+                    false,
+                    "239.10.10.1".into(),
+                    5004,
+                ),
+                (
+                    "s1a".into(),
+                    "SDI 1/Audio".into(),
+                    false,
+                    "239.10.10.2".into(),
+                    5006,
+                ),
+                (
+                    "s2".into(),
+                    "SDI 2".into(),
+                    false,
+                    "239.10.10.3".into(),
+                    5004,
+                ),
             ],
             routable: true,
             ..Default::default()
@@ -5629,17 +5647,26 @@ mod tests {
                     "s2".into(),
                     r#"{"code":400,"error":"Sender is locked","debug":null}"#.into(),
                 )],
-                senders: vec![("s0".into(), "SDI 0".into(), true, "239.10.10.9".into(), 5004)]
-                    .into_iter()
-                    .chain(power_cycled().senders)
-                    .collect(),
+                senders: vec![(
+                    "s0".into(),
+                    "SDI 0".into(),
+                    true,
+                    "239.10.10.9".into(),
+                    5004,
+                )]
+                .into_iter()
+                .chain(power_cycled().senders)
+                .collect(),
                 ..power_cycled()
             },
         );
 
-        let error =
-            switch_device_on(("BMD Unit A", &a.client("BMD Unit A")), DEVICE, "BMD Unit A")
-                .unwrap_err();
+        let error = switch_device_on(
+            ("BMD Unit A", &a.client("BMD Unit A")),
+            DEVICE,
+            "BMD Unit A",
+        )
+        .unwrap_err();
 
         assert_eq!(
             error,
@@ -5741,7 +5768,9 @@ mod tests {
             usable: true,
             reason: None,
         };
-        connections.patch("a", "s1", "b", "r1", &local, true).unwrap();
+        connections
+            .patch("a", "s1", "b", "r1", &local, true)
+            .unwrap();
         let received_by = || {
             connections
                 .routing()
@@ -5757,7 +5786,10 @@ mod tests {
         assert_eq!(received_by(), ["Viewer 1 on Bench Mac"]);
 
         let error = connections.switch("a", "s1", false).unwrap_err();
-        assert!(error.contains("Viewer 1 on Bench Mac is receiving it"), "{error}");
+        assert!(
+            error.contains("Viewer 1 on Bench Mac is receiving it"),
+            "{error}"
+        );
         assert!(a.sending("s1"));
     }
 

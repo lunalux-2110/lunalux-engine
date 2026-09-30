@@ -292,12 +292,10 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // switched on without patching it — from a source row, or by an
         // automation system (ADR 0033). Through the door, with the token,
         // like every route here.
-        "/api/v1/connections/switch" | "/api/v1/connections/switch-all" => {
-            match request.method() {
-                tiny_http::Method::Post => switch_senders(app, &path, &body),
-                _ => Err("Turn a sender on or off with a POST.".into()),
-            }
-        }
+        "/api/v1/connections/switch" | "/api/v1/connections/switch-all" => match request.method() {
+            tiny_http::Method::Post => switch_senders(app, &path, &body),
+            _ => Err("Turn a sender on or off with a POST.".into()),
+        },
         // The node service's PTP document, readable through the door: the
         // PTP page reads this, so it works on another machine's page too.
         "/api/v1/ptp" | "/api/v1/ptp-scan" => {
