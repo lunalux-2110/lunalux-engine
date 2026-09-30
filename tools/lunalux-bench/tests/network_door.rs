@@ -164,6 +164,61 @@ fn the_door_refuses_a_capture_setup_asked_for_from_another_machine() {
     );
 }
 
+/// N-21: an automation system turns a sender on through the door, with
+/// the site token like everything else there. This engine is not looking
+/// for devices, so the switch is answered with that sentence — which
+/// shows the route is reached, and refused only for its own reason.
+#[test]
+fn the_sender_switch_is_an_api_route_behind_the_site_token() {
+    let app = engine("switch", TOKEN);
+    let door = open_door(&app);
+    let body = r#"{"node":"bmd-unit-a","sender":"s1","on":true}"#;
+
+    let none = call(
+        &door,
+        "POST",
+        "/api/v1/connections/switch",
+        None,
+        Some(body),
+    );
+    assert_eq!(none.status, 401, "{}", none.body);
+
+    for path in [
+        "/api/v1/connections/switch",
+        "/api/v1/connections/switch-all",
+    ] {
+        let body = if path.ends_with("-all") {
+            r#"{"node":"bmd-unit-a","device":"d1"}"#
+        } else {
+            body
+        };
+        let answer = call(&door, "POST", path, Some(TOKEN), Some(body));
+        assert_eq!(answer.status, 400, "{path}: {}", answer.body);
+        assert!(
+            answer.body["error"]
+                .as_str()
+                .unwrap()
+                .contains("not looking for devices"),
+            "{path}: {}",
+            answer.body
+        );
+        // A change is a POST: a link or a prefetch never switches a sender.
+        let get = call(&door, "GET", path, Some(TOKEN), None);
+        assert_eq!(get.status, 400);
+        assert_eq!(get.body["error"], "Turn a sender on or off with a POST.");
+    }
+
+    let unsaid = call(
+        &door,
+        "POST",
+        "/api/v1/connections/switch",
+        Some(TOKEN),
+        Some(r#"{"node":"bmd-unit-a","sender":"s1"}"#),
+    );
+    assert_eq!(unsaid.status, 400);
+    assert_eq!(unsaid.body["error"], "Say \"on\": true or false.");
+}
+
 /// Every request a fake wall was sent: `"<METHOD> <url>"` and its body.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 

@@ -1033,6 +1033,7 @@ mod tests {
             note: None,
             media_type: None,
             sending: Some(true),
+            received_by: Vec::new(),
         }
     }
 

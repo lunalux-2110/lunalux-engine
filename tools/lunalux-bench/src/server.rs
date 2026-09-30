@@ -288,6 +288,14 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         "/api/v1/engine" => Ok(crate::network::engine_json(app, &app.local_apps())),
         "/api/v1/machines" => Ok(machines_json(app)),
         "/api/v1/site-token" => site_token(app, &request, &body),
+        // N-21: a sender switched off (a power cycle does that) can be
+        // switched on without patching it — from a source row, or by an
+        // automation system (ADR 0033). Through the door, with the token,
+        // like every route here.
+        "/api/v1/connections/switch" | "/api/v1/connections/switch-all" => match request.method() {
+            tiny_http::Method::Post => switch_senders(app, &path, &body),
+            _ => Err("Turn a sender on or off with a POST.".into()),
+        },
         // The node service's PTP document, readable through the door: the
         // PTP page reads this, so it works on another machine's page too.
         "/api/v1/ptp" | "/api/v1/ptp-scan" => {
@@ -1233,8 +1241,10 @@ fn connections_json(routing: &Routing) -> Value {
                     // takes, so the page never offers a compressed flow to
                     // a receiver that cannot decode it.
                     "media_type": source.media_type,
-                    // N-11: `true` sending, `false` idle, `null` cannot say.
+                    // N-11: `true` sending, `false` off, `null` cannot say.
                     "sending": source.sending,
+                    // N-21: every destination receiving it, by name.
+                    "received_by": source.received_by,
                 })).collect::<Vec<_>>(),
                 "destinations": device.destinations.iter().map(|destination| json!({
                     "id": destination.id,
@@ -1359,6 +1369,48 @@ fn unpatch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .about(receiver)
             .field("node", node)
             .field("receiver", receiver);
+        match &outcome {
+            Ok(message) => event.field("made", true).message(message.clone()).emit(),
+            Err(reason) => event.field("made", false).message(reason.clone()).emit(),
+        }
+    }
+    let message = outcome?;
+    Ok(json!({ "ok": true, "message": message }))
+}
+
+/// `POST /api/v1/connections/switch` `{node, sender, on}` turns one sender
+/// on or off; `POST /api/v1/connections/switch-all` `{node, device}` turns
+/// on every sender of that device that is off (N-21). `node` is the key
+/// `/api/connections` lists; `sender` and `device` are the ids under it.
+fn switch_senders(app: &Arc<App>, path: &str, body: &str) -> Result<Value, String> {
+    let body: Value =
+        serde_json::from_str(body).map_err(|_| "The request is not readable JSON.".to_string())?;
+    let field = |name: &str, missing: &str| -> Result<String, String> {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| missing.to_string())
+    };
+    let node = field("node", "No device was named.")?;
+    let (outcome, about, what) = if path.ends_with("/switch-all") {
+        let device = field("device", "No device was named.")?;
+        (app.switch_all_on(&node, &device), device, "all on")
+    } else {
+        let sender = field("sender", "No sender was named.")?;
+        let on = body
+            .get("on")
+            .and_then(Value::as_bool)
+            .ok_or("Say \"on\": true or false.")?;
+        let what = if on { "on" } else { "off" };
+        (app.switch_sender(&node, &sender, on), sender, what)
+    };
+    // L-01, as for a patch: made or refused, with the sentence.
+    if lunalux_log::is_on() {
+        let event = lunalux_log::event("switch")
+            .about(&about)
+            .field("node", node.as_str())
+            .field("switch", what);
         match &outcome {
             Ok(message) => event.field("made", true).message(message.clone()).emit(),
             Err(reason) => event.field("made", false).message(reason.clone()).emit(),

@@ -786,6 +786,9 @@ mod tests {
             "api/connections",
             "api/connections/patch",
             "api/connections/unpatch",
+            // N-21: a source row's switch, and a device's Turn all on.
+            "api/v1/connections/switch",
+            "api/v1/connections/switch-all",
         ] {
             assert!(PAGE.contains(route), "the page never calls {route}");
         }

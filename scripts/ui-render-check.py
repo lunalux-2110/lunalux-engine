@@ -210,7 +210,10 @@ def fixture_tall():
                 {"id": f"m{mac}s{n}", "name": f"Pattern {n + 1}", "essence": "video",
                  "format": "1920x1080p60", "destination": f"239.20.{mac}.{n}:5004",
                  "also_called": None, "note": None, "media_type": "video/raw",
-                 "sending": n % 2 == 0}
+                 "sending": n % 2 == 0,
+                 "received_by": [f"SDI {d + 1} on BMD Unit {'AB'[b]}"
+                                 for b in range(2) for d in range(16) if d % 3 == 0]
+                 if (mac, n) == (0, 0) else []}
                 for n in range(6)]}]})
     for box in range(2):
         nodes.append({
@@ -269,6 +272,35 @@ def fixture_broken():
             row["broken"] = ("Programme on Mac B is video/pyrowave.\nThis receiver now takes "
                              "video/raw only, so nothing here can decode it.")
     return state
+
+
+def fixture_senders(states, refusing=()):
+    """N-21: the bench converter's own senders, as `/api/connections` lists
+    them. `states` is (name, essence, sending, received_by) per sender; a
+    name in `refusing` answers Turn on with the device's refusal."""
+    state = fixture()
+    sources = []
+    for n, (name, essence, sending, received_by) in enumerate(states):
+        sources.append({
+            "id": f"bmd-s{n}", "name": name, "essence": essence,
+            "format": "48 kHz · 2 ch" if essence == "audio" else "1920x1080p60",
+            "destination": f"239.21.10.{n + 1}:5004", "also_called": None, "note": None,
+            "media_type": "audio/L24" if essence == "audio" else "video/raw",
+            "sending": sending, "received_by": received_by,
+            "refuses": name in refusing})
+    device = state["nodes"][2]["devices"][0]
+    device.update({"id": "bmd-a", "name": "BMD Unit A", "sources": sources})
+    return state
+
+
+# A power cycle: every sender off, addresses kept.
+POWER_CYCLED = [("SDI 1", "video", False, []), ("SDI 1/Audio", "audio", False, []),
+                ("SDI 2", "video", False, [])]
+ALL_OFF_LINE = "All of BMD Unit A's senders are off.\nA power cycle does that."
+# One off among others: SDI 1 is received, SDI 3 is on and received by
+# nothing.
+ONE_OFF = [("SDI 1", "video", True, ["SDI 3 on Mac B"]), ("SDI 2", "video", False, []),
+           ("SDI 3", "video", True, [])]
 
 
 def machines_doc():
@@ -364,6 +396,41 @@ window.fetch = async function (url, options) {
     Object.assign(row, {receiving: false, source: null, source_node: null, source_id: null,
                         listening_to: null});
     return reply({message: `Unpatched ${row.name}.`});
+  }
+  // N-21: a sender's switch, and a device's Turn all on.
+  const sourcesOf = (node) => {
+    for (const n of (state ? state.nodes : [])) if (n.key === node) return n.devices;
+    return [];
+  };
+  if (path === '/api/v1/connections/switch' && method === 'POST') {
+    window.__FAKE.lastSwitch = {path, ...body};
+    for (const d of sourcesOf(body.node)) for (const src of d.sources) {
+      if (src.id !== body.sender) continue;
+      if (src.refuses) {
+        return reply({error: `${src.name} would not turn on. The device said: "Sender is locked"`}, 400);
+      }
+      src.sending = body.on;
+      return reply({ok: true, message: `${src.name} is ${body.on ? 'on' : 'off'}.`});
+    }
+    return reply({error: 'No such sender.'}, 400);
+  }
+  if (path === '/api/v1/connections/switch-all' && method === 'POST') {
+    window.__FAKE.lastSwitch = {path, ...body};
+    const device = sourcesOf(body.node).find((d) => d.id === body.device);
+    if (!device) return reply({error: 'No such device.'}, 400);
+    let turned = 0;
+    const refused = [];
+    for (const src of device.sources) {
+      if (src.sending !== false) continue;
+      if (src.refuses) refused.push(`${src.name} would not turn on. The device said: "Sender is locked"`);
+      else { src.sending = true; turned += 1; }
+    }
+    const total = device.sources.length;
+    if (refused.length) {
+      return reply({error: [`Turned on ${turned} of ${total} senders on ${device.name}.`,
+                            ...refused].join('\n')}, 400);
+    }
+    return reply({ok: true, message: `Turned on ${turned} senders on ${device.name}.`});
   }
   if (path === '/api/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
   if (path === '/api/demo/start' && method === 'POST') {
@@ -533,9 +600,29 @@ DRIVER = r"""
     const result = document.getElementById('connections-result');
     const sources = [...document.querySelectorAll('#connections-sources button.port')]
       .map((b) => b.textContent);
+    // N-21: each source row's state word and its switch, by name; and the
+    // line a device whose every sender is off says, with its button.
+    const buttonsOf = (el) => [...el.querySelectorAll('button:not(.port)')].map((b) => ({
+      label: b.textContent, disabled: b.disabled, title: b.title,
+      background: getComputedStyle(b).backgroundColor}));
+    const sourceRows = {};
+    for (const row of document.querySelectorAll('#connections-sources .source-row')) {
+      const state = row.querySelector('.port .line .state');
+      sourceRows[row.querySelector('.port b').textContent] = {
+        text: row.querySelector('.port').textContent,
+        sub: row.querySelector('.port .sub').textContent,
+        state: state ? state.textContent : null,
+        stateColour: state ? getComputedStyle(state).color : null,
+        buttons: buttonsOf(row)};
+    }
+    const deviceOff = [...document.querySelectorAll('#connections-sources .device-off')]
+      .map((line) => ({text: line.querySelector('span').textContent,
+                       color: getComputedStyle(line).color, buttons: buttonsOf(line)}));
     return {
       rows,
       sources,
+      sourceRows,
+      deviceOff,
       // R-40: the too-few-BPF-devices line, wherever it landed.
       warnings: [...document.querySelectorAll('#connections-section .bpf-warning')].map((p) => ({
         text: p.firstChild ? p.firstChild.textContent : '', color: getComputedStyle(p).color,
@@ -822,6 +909,7 @@ DRIVER = r"""
       PATCH_FROM = null;
       patchFromMissing = 0;
       window.__FAKE.lastPatch = null;
+      window.__FAKE.lastSwitch = null;
       // UI-06: every scenario starts on Both, the default, unless it says.
       if (typeof setEssences === 'function') setEssences(scenario.essences || 'both');
       const result = document.getElementById('connections-result');
@@ -866,6 +954,19 @@ DRIVER = r"""
             }
           }
           await refreshConnections();
+        } else if (step.pressSource || step.pressDevice) {
+          // N-21: a source row's switch, or a device's Turn all on.
+          const within = step.pressSource
+            ? [...document.querySelectorAll('#connections-sources .source-row')]
+                .find((row) => row.querySelector('.port b').textContent === step.pressSource.row)
+            : document.querySelector('#connections-sources .device-off');
+          const label = (step.pressSource || step.pressDevice).button;
+          if (!within) throw new Error(`nothing to press ${label} on`);
+          const button = [...within.querySelectorAll('button:not(.port)')]
+            .find((b) => b.textContent === label);
+          if (!button) throw new Error(`no ${label} button there`);
+          button.click();
+          await sleep(3000);
         } else if (step.press) {
           const row = rowNamed(step.press.row);
           if (!row) throw new Error(`no destination named ${step.press.row}`);
@@ -882,6 +983,7 @@ DRIVER = r"""
       }
       results[scenario.name] = scenario.panel === 'layout' ? readLayout()
         : {...read(), lastPatch: window.__FAKE.lastPatch || null,
+           lastSwitch: window.__FAKE.lastSwitch || null,
            destinationsShown: [...document.querySelectorAll('#connections-destinations .port-row .port b')]
              .map((b) => b.textContent),
            sourcesShown: [...document.querySelectorAll('#connections-sources button.port b')]
@@ -1200,6 +1302,17 @@ SCENARIOS = [
     {"name": "ptp-after-a-step", "panel": "ptp", "ptp": ptp(steps=2)},
     {"name": "ptp-not-running", "panel": "ptp",
      "ptp": ptp(running=False, note="The PTP network en8 is not on this machine.")},
+    # N-21: a converter after a power cycle — every sender off, said once
+    # on the device, with Turn all on; one sender off among others; and a
+    # device that refuses.
+    {"name": "all-senders-off", "fixture": fixture_senders(POWER_CYCLED), "steps": []},
+    {"name": "turn-all-on", "fixture": fixture_senders(POWER_CYCLED),
+     "steps": [{"pressDevice": {"button": "Turn all on"}}]},
+    {"name": "one-sender-off", "fixture": fixture_senders(ONE_OFF), "steps": []},
+    {"name": "turn-one-on", "fixture": fixture_senders(ONE_OFF),
+     "steps": [{"pressSource": {"row": "SDI 2", "button": "Turn on"}}]},
+    {"name": "switch-refused", "fixture": fixture_senders(POWER_CYCLED, refusing=("SDI 2",)),
+     "steps": [{"pressDevice": {"button": "Turn all on"}}]},
 ]
 
 
@@ -1439,7 +1552,8 @@ def check(results, tokens):
     # UI-08: the PTP page reads at a glance.
     ptp_rows = ["Offset from master", "Worst in 5s", "Frequency correction", "Path delay",
                 "Clock steps"]
-    figure = re.compile(r"^(?:[+\u2212\u00b1]?-?\d+(?:\.\d+)? (?:\u00b5s|ppm)|\d+|not yet)$")
+    # N-21: signed with a true minus, never an ASCII hyphen.
+    figure = re.compile(r"^(?:[+\u2212\u00b1]?\d+(?:\.\d+)? (?:\u00b5s|ppm)|\d+|not yet)$")
     for s in [n for n in ran if results[n].get("panel") == "ptp"]:
         r = results[s]
         on = s != "ptp-off"
@@ -1924,8 +2038,100 @@ def check(results, tokens):
         sources = results[s].get("sources", [])
         if not any(SHORT_NAME in t and "sending" in t for t in sources):
             fail(s, f"this machine's pattern does not say it is sending: {sources}")
-        if not any("Programme" in t and "idle" in t for t in sources):
-            fail(s, f"Mac B's Programme does not say it is idle: {sources}")
+        # N-21: off, not idle — and it can be turned on from its row.
+        if not any("Programme" in t and "off" in t for t in sources):
+            fail(s, f"Mac B's Programme does not say it is off: {sources}")
+
+    # N-21: what a source row says and offers, by name.
+    def source_row(scenario, name):
+        row = results[scenario].get("sourceRows", {}).get(name)
+        if row is None:
+            fail(scenario, f"source {name} is not on the page")
+        return row or {"buttons": [], "state": None, "sub": ""}
+
+    def switch_offered(scenario, name, label, colour):
+        row = source_row(scenario, name)
+        found = [b for b in row["buttons"] if b["label"] == label]
+        others = [b["label"] for b in row["buttons"] if b["label"] != label]
+        if not found:
+            fail(scenario, f"{name} does not offer {label} (it offers {others or 'nothing'})")
+            return
+        if found[0]["disabled"]:
+            fail(scenario, f"{name}'s {label} is disabled")
+        if found[0]["background"] != tokens[colour]:
+            fail(scenario, f"{name}'s {label} is {found[0]['background']}, not --{colour}")
+        if others:
+            fail(scenario, f"{name} offers {others} beside {label}")
+
+    def reads(scenario, name, word):
+        state = source_row(scenario, name)["state"]
+        if state != word:
+            fail(scenario, f"{name} reads {state!r}, not {word!r}")
+
+    s = "all-senders-off"
+    if s in ran:
+        lines = results[s]["deviceOff"]
+        if len(lines) != 1 or lines[0]["text"] != ALL_OFF_LINE:
+            fail(s, f"the device line is {lines}, not said once as {ALL_OFF_LINE!r}")
+        elif [b["label"] for b in lines[0]["buttons"]] != ["Turn all on"] \
+                or lines[0]["buttons"][0]["background"] != tokens["good"]:
+            fail(s, f"the device line offers {lines[0]['buttons']}, not a green Turn all on")
+        for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
+            reads(s, name, "off")
+            switch_offered(s, name, "Turn on", "good")
+        if source_row(s, SHORT_NAME)["buttons"]:
+            fail(s, "a source that cannot say whether it is on is offered a switch")
+
+    s = "turn-all-on"
+    if s in ran:
+        sent = results[s].get("lastSwitch") or {}
+        if sent != {"path": "/api/v1/connections/switch-all", "node": "unit-a",
+                    "device": "bmd-a"}:
+            fail(s, f"Turn all on sent {sent}")
+        r = results[s]["result"]
+        if not r or not r["ok"] or r["text"] != "Turned on 3 senders on BMD Unit A.":
+            fail(s, f"the result is {r}")
+        if results[s]["deviceOff"]:
+            fail(s, "the device line stays after every sender turned on")
+        for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
+            reads(s, name, "sending")
+            switch_offered(s, name, "Turn off", "bad")
+
+    s = "one-sender-off"
+    if s in ran:
+        if results[s]["deviceOff"]:
+            fail(s, "a device with senders on says every sender is off")
+        reads(s, "SDI 1", "sending")
+        received = source_row(s, "SDI 1")
+        if received["buttons"]:
+            fail(s, f"SDI 1 is received and still offers {received['buttons']}")
+        if not received["sub"].startswith("received by SDI 3 on Mac B"):
+            fail(s, f"SDI 1 does not say who is receiving it: {received['sub']!r}")
+        reads(s, "SDI 2", "off")
+        switch_offered(s, "SDI 2", "Turn on", "good")
+        reads(s, "SDI 3", "sending")
+        switch_offered(s, "SDI 3", "Turn off", "bad")
+
+    s = "turn-one-on"
+    if s in ran:
+        sent = results[s].get("lastSwitch") or {}
+        if sent != {"path": "/api/v1/connections/switch", "node": "unit-a",
+                    "sender": "bmd-s1", "on": True}:
+            fail(s, f"Turn on sent {sent}")
+        reads(s, "SDI 2", "sending")
+        r = results[s]["result"]
+        if not r or not r["ok"]:
+            fail(s, f"the result is {r}")
+
+    s = "switch-refused"
+    if s in ran:
+        r = results[s]["result"]
+        if not r or not r["bad"] or "Turned on 2 of 3" not in r["text"] \
+                or 'The device said: "Sender is locked"' not in r["text"]:
+            fail(s, f"a refusal does not say why, in red: {r}")
+        reads(s, "SDI 2", "off")
+        switch_offered(s, "SDI 2", "Turn on", "good")
+        reads(s, "SDI 1", "sending")
 
     # UI-06: the chosen source is judged by what it sends now.
     s = "source-changes-codec"
