@@ -1359,10 +1359,12 @@ fn report_resend(resend: &resend::Resend) {
     // whose frames-sent figure looks wrong says why.
     lunalux_log::say!(
         "lunalux-multiview: re-send — {} packets dropped for want of a buffer, {} for a full \
-         queue, {} slots the producer missed",
+         queue, {} slots the producer missed, {} slots deferred (a frame with less lead than its \
+         encode went out whole a slot later)",
         stats.packets_dropped_no_buffer,
         stats.packets_dropped_queue_full,
         stats.slots_skipped,
+        stats.slots_deferred,
     );
     let (pacer, handover) = resend.timing();
     lunalux_log::say!("lunalux-multiview: re-send — {}", handover.line());

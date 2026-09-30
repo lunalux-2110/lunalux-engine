@@ -100,7 +100,9 @@ for key, values in keys.items():
 EOF
     echo
     echo "== GPU utilisation (nvidia-smi, once a second)"
-    awk -F, 'NR > 0 { gsub(/ %/, "", $2); s += $2; n++; if ($2 > m) m = $2 }
+    # `+ 0` makes each sample a number: a field changed by gsub is a string,
+    # and "7" > "45" as strings (MV-25).
+    awk -F, 'NR > 0 { v = $2 + 0; s += v; n++; if (v > m) m = v }
              END { if (n) printf "  %.0f %% mean, %d %% worst over %d samples\n", s / n, m, n }' \
         "$out/gpu.csv"
     if [ -e "$out/layers/before-ethtool.txt" ]; then

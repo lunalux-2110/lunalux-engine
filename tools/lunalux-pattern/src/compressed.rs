@@ -213,13 +213,14 @@ pub fn print_stats(json: bool, elapsed_s: f64, name: &str, stats: &CodedSenderSt
         println!(
             "{{\"elapsed_s\":{elapsed_s:.3},\"name\":\"{name}\",\"coded\":true,\
              \"frames_sent\":{},\"frames_dropped_encode\":{},\"frames_dropped_queue_full\":{},\
-             \"slots_skipped\":{},\"packets_queued\":{},\"coded_bytes\":{},\"mbps\":{mbps:.1},\
+             \"slots_skipped\":{},\"slots_deferred\":{},\"packets_queued\":{},\"coded_bytes\":{},\"mbps\":{mbps:.1},\
              \"unpack_mean_ms\":{:.3},\"encode_mean_ms\":{:.3},\"encode_worst_ms\":{:.3},\
              \"unexplained_drops\":{}}}",
             stats.frames_sent,
             stats.frames_dropped_encode,
             stats.frames_dropped_queue_full,
             stats.slots_skipped,
+            stats.slots_deferred,
             stats.packets_queued,
             stats.coded_bytes,
             stats.unpack.mean_ms(),
@@ -229,12 +230,14 @@ pub fn print_stats(json: bool, elapsed_s: f64, name: &str, stats: &CodedSenderSt
         );
     } else {
         println!(
-            "[{elapsed_s:>8.2}s] {name}: frames {} sent / {} refused / {} dropped / {} skipped | \
+            "[{elapsed_s:>8.2}s] {name}: frames {} sent / {} refused / {} dropped / {} skipped / \
+             {} deferred | \
              {:.1} Mbps, {} packets/frame | unpack {:.2} ms, encode {:.2} ms (worst {:.2}){}",
             stats.frames_sent,
             stats.frames_dropped_encode,
             stats.frames_dropped_queue_full,
             stats.slots_skipped,
+            stats.slots_deferred,
             mbps,
             stats.packets_per_frame(),
             stats.unpack.mean_ms(),

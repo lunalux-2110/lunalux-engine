@@ -250,6 +250,17 @@ pub const REQUIRE_PLANAR_ENV: &str = "LUNALUX_NULL_CODEC_REQUIRE_PLANAR";
 /// not at all.
 pub const DECODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_DECODE_DELAY_MS";
 
+/// Environment variable naming a number of milliseconds every
+/// `encode_begin` sleeps before it returns.
+///
+/// The fifth test seam, the encoder's twin of [`DECODE_DELAY_ENV`], and it
+/// exists for **MV-25**: a frame that reaches a compressed sender with
+/// less lead than its encode takes must go out whole in the next slot
+/// rather than late in this one. This codec encodes in microseconds, so
+/// without the seam no test could stand up an encode as slow as a GPU's.
+/// Unset (the default) sleeps not at all.
+pub const ENCODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_ENCODE_DELAY_MS";
+
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
     static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -368,7 +379,16 @@ fn planar_required() -> bool {
 
 /// See [`DECODE_DELAY_ENV`].
 fn decode_delay() -> Option<std::time::Duration> {
-    let ms: u64 = std::env::var(DECODE_DELAY_ENV).ok()?.trim().parse().ok()?;
+    delay_from(DECODE_DELAY_ENV)
+}
+
+/// See [`ENCODE_DELAY_ENV`].
+fn encode_delay() -> Option<std::time::Duration> {
+    delay_from(ENCODE_DELAY_ENV)
+}
+
+fn delay_from(name: &str) -> Option<std::time::Duration> {
+    let ms: u64 = std::env::var(name).ok()?.trim().parse().ok()?;
     Some(std::time::Duration::from_millis(ms))
 }
 
@@ -821,6 +841,9 @@ unsafe extern "C" fn encode_begin(instance: *mut c_void, frame: *const Frame) ->
         );
     }
     state.packets = bytes.div_ceil(PACKET_BYTES);
+    if let Some(delay) = encode_delay() {
+        std::thread::sleep(delay);
+    }
     state.ok();
     state.packets as i32
 }

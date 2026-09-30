@@ -24,6 +24,11 @@
 # itself ("this machine missed frame slots", raw and compressed equal), and
 # the test rightly refuses as a reference. 3 of 4 loaded gates did that.
 #
+# `coded_slow_encode` (MV-25) asserts that no frame of a 60 fps stream is
+# handed to the pacer late, against a producer sleeping to its own clock
+# and an encode sleeping 5 ms: a sleep that oversleeps under a 16-way gate
+# is the machine, not the rule.
+#
 # The value is `num-test-threads`, not a constant: a constant is only a
 # whole-machine reservation on a machine with that many threads. At 8 it
 # locked all of an 8-thread Mac but only half of the-brain's 16, where
@@ -41,6 +46,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + binary(demo_smoke)
 + test(=host_audio_crosses_the_c_abi_and_reaches_the_wire)
 + test(=the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot)
++ binary(coded_slow_encode)
 '''
 threads-required = "num-test-threads"
 
