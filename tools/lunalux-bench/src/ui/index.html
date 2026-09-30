@@ -2138,7 +2138,8 @@ function drawSource(node, source) {
     toggle.disabled = !node.can_be_routed;
     toggle.title = !node.can_be_routed ? `${node.label} is not answering right now.`
       : turnOn ? `Turn on ${source.name}. Its address stays as it is.`
-      : `Turn off ${source.name}. Nothing on this network is receiving it.`;
+      : `Turn off ${source.name}. Nothing listed here is receiving it.\n` +
+        'A receiver set up by hand from its address would lose it too.';
     toggle.onclick = () => switchSenders(toggle,
       `Turning ${turnOn ? 'on' : 'off'} ${source.name}…`,
       'api/v1/connections/switch', {node: node.key, sender: source.id, on: turnOn});
