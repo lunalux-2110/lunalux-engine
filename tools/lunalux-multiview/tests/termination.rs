@@ -22,7 +22,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -139,17 +139,6 @@ fn answer(service: &Arc<Service>, mut stream: TcpStream) {
     let _ = stream.flush();
 }
 
-fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if ready() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("waited eight seconds for {what}");
-}
-
 /// Where the null codec's dylib was built for this run.
 fn codec_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("a test executable path");
@@ -181,12 +170,54 @@ impl Drop for Running {
     }
 }
 
+/// The wall could not be reached at all — a machine with no display (a
+/// bare SSH session, the shape `linux-gate.sh` runs in), which
+/// `lunalux_view::app`'s `event_loop()` reports as "creating the event
+/// loop: …" and this test treats as a skip, exactly as `viewer_app.rs`'s
+/// `launch()` does for the same machine shape.
+struct NoDisplay(String);
+
+/// Wait for `ready`, or notice the wall has already gone — in which case
+/// `said` (its stderr so far) says whether that is this machine having no
+/// display (a skip) or a real failure (a panic, with the words to show it).
+fn until_ready_or_gone(
+    what: &str,
+    running: &mut Running,
+    said: &mpsc::Receiver<String>,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), NoDisplay> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut lines = Vec::new();
+    while Instant::now() < deadline {
+        while let Ok(line) = said.try_recv() {
+            lines.push(line);
+        }
+        if ready() {
+            return Ok(());
+        }
+        if let Some(status) = running.0.try_wait().expect("waitable") {
+            while let Ok(line) = said.recv_timeout(Duration::from_millis(200)) {
+                lines.push(line);
+            }
+            if lines
+                .iter()
+                .any(|line| line.contains("creating the event loop"))
+            {
+                return Err(NoDisplay(lines.join(" | ")));
+            }
+            panic!("the wall exited ({status}) before {what}: {lines:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("waited eight seconds for {what}: {lines:?}");
+}
+
 /// **MV-24's acceptance**: a wall with an output on, `SIGTERM`, exit 0
 /// within 2 s, off the node.
 #[test]
 fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
     let hosted = Hosted::start();
-    let child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
         .args([
             "--layout",
             "2x2",
@@ -217,18 +248,40 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
             "/tmp/lunalux-tests-deliberately-absent-settings.toml",
         )
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("the multiviewer binary runs");
+    let stderr = child.stderr.take().expect("piped");
+    let (tx, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = tx.send(line);
+        }
+    });
     let mut running = Running(child);
 
-    until("the wall's output to appear in the node's IS-04", || {
-        hosted.advertised_sender(SENDER_LABEL).is_some()
-    });
-    until(
+    if let Err(NoDisplay(said)) = until_ready_or_gone(
+        "the wall's output to appear in the node's IS-04",
+        &mut running,
+        &said,
+        || hosted.advertised_sender(SENDER_LABEL).is_some(),
+    ) {
+        eprintln!("SKIPPED: this machine cannot open a wall window ({said})");
+        return;
+    }
+    if let Err(NoDisplay(said)) = until_ready_or_gone(
         "the wall's four tiles to appear in the node's IS-04",
+        &mut running,
+        &said,
         || hosted.tiles().len() == 4,
-    );
+    ) {
+        eprintln!("SKIPPED: this machine cannot open a wall window ({said})");
+        return;
+    }
 
     // SAFETY: a signal to a child this test started and still owns.
     let asked = Instant::now();
