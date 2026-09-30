@@ -48,6 +48,7 @@ use lunalux_stream::{
     FrameReceiver, GpuVideoFrame, Receiver, ReceiverConfig, RtcpReceiverConfig, RxGroup, SessionId,
     SessionStatsSnapshot, StreamError, DEFAULT_FRAME_POOL_FRAMES, DEFAULT_FRAME_QUEUE_CAPACITY,
     DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS, DEFAULT_PACKET_QUEUE_CAPACITY,
+    MAX_DECLARED_PACKET_BUFFER_BYTES,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
@@ -259,6 +260,10 @@ pub struct RunningSource {
     /// removes a synthetic tile must stop its generator, and a set-wide
     /// list would have kept it running until the whole wall closed.
     _generator: Option<SyntheticSender>,
+    /// Whether this stream joined the set's **large-packet group** rather
+    /// than its first one (TR-10), so a patch gives its slot back to the
+    /// group it took it from.
+    on_large_group: bool,
 }
 
 impl RunningSource {
@@ -482,6 +487,9 @@ struct Shared {
     /// growable. `None` for a replay-only or single-shot set, where a
     /// patch has nothing to join.
     group: Option<RxGroup>,
+    /// The second group, for streams whose packets are too large for the
+    /// first (TR-10). Opened the first time one needs it.
+    large: LargeFlows,
     /// The codec directories this wall has loaded, and the plugins in
     /// them.
     ///
@@ -495,6 +503,71 @@ struct Shared {
     /// It is also what keeps a decoder's library alive for as long as any
     /// tile is decoding through it — see [`CodecCache`].
     codecs: CodecCache,
+}
+
+/// Where a stream whose datagrams do not fit the set's first group goes
+/// (TR-10).
+///
+/// A wall or a Viewer opens its group before anything is routed to it,
+/// sized for standard packets, and the engine refuses a flow whose
+/// datagrams would not fit its buffers rather than truncate them. So a
+/// large-packet stream (ADR 0035) routed there — the uncompressed kind or
+/// the compressed — used to be refused at the join, and before TR-10 a
+/// compressed one was truncated instead. It joins a second group, opened
+/// the first time one needs it: buffers for the largest datagram a
+/// description may declare, and each slot's pool scaled to hold about
+/// what a standard slot does (decision 8). One more tap on the interface,
+/// not one per stream (M4-08's 37.6 %), and the standard tiles are not
+/// touched.
+struct LargeFlows {
+    group: Mutex<Option<RxGroup>>,
+    /// The interface the first group taps, which this one taps too.
+    tap_interface: Option<String>,
+    /// The first group's slot count: this one takes as many.
+    headroom: usize,
+}
+
+impl LargeFlows {
+    fn new(tap_interface: Option<String>, headroom: usize) -> LargeFlows {
+        LargeFlows {
+            group: Mutex::new(None),
+            tap_interface,
+            headroom,
+        }
+    }
+
+    /// The group a flow of `buffer_bytes` joins, and whether it is this
+    /// one: `first` when its buffers fit, else the large group, opened
+    /// now if it is not open yet.
+    fn group_for(
+        &self,
+        engine: &mut Engine,
+        first: &RxGroup,
+        buffer_bytes: usize,
+    ) -> Result<(RxGroup, bool), String> {
+        if buffer_bytes <= first.buffer_bytes() {
+            return Ok((first.clone(), false));
+        }
+        let mut slot = self.group.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = slot.as_ref() {
+            return Ok((group.clone(), true));
+        }
+        let tap = self.tap_interface.as_deref().ok_or_else(|| {
+            "this stream's packets are larger than this window's shared capture takes, and no \
+             network interface is set to open a second one on"
+                .to_string()
+        })?;
+        let group = engine
+            .add_rx_group_sized(MAX_DECLARED_PACKET_BUFFER_BYTES, self.headroom.max(1), tap)
+            .map_err(|e| format!("opening a capture for large packets: {e}"))?;
+        *slot = Some(group.clone());
+        Ok((group, true))
+    }
+
+    /// The large group, if one was opened.
+    fn opened(&self) -> Option<RxGroup> {
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// Codec plugin directories, loaded at most once each.
@@ -813,9 +886,13 @@ impl RunningSources {
             // which is the bug MV-03 found on the raw path, and it would
             // have arrived on this one the moment a compressed tile could
             // be patched at all.
+            let from = match stream.on_large_group {
+                true => self.shared.large.opened().unwrap_or_else(|| group.clone()),
+                false => group.clone(),
+            };
             let left = match &stream.feed {
-                Feed::Raw(receiver) => engine.leave_receiver(&group, receiver).map(|_| ()),
-                Feed::Coded(receiver) => engine.leave_coded_receiver(&group, receiver).map(|_| ()),
+                Feed::Raw(receiver) => engine.leave_receiver(&from, receiver).map(|_| ()),
+                Feed::Coded(receiver) => engine.leave_coded_receiver(&from, receiver).map(|_| ()),
             };
             match left {
                 Ok(()) => retired.push(stream.label().to_string()),
@@ -834,6 +911,7 @@ impl RunningSources {
             streams.push(Arc::new(join_one(
                 &mut engine,
                 &group,
+                &self.shared.large,
                 &self.shared.codecs,
                 spec,
             )?));
@@ -1352,6 +1430,7 @@ fn grow(
     // as correct for it — one tap either way, and not a behaviour this
     // brief has any reason to change.
     let flow_slots = headroom + coded_indices.len();
+    let large = LargeFlows::new(tap_interface.clone(), flow_slots);
     if !socket_indices.is_empty() || (headroom > 0 && tap_interface.is_some()) {
         let configs: Vec<ReceiverConfig> = socket_indices
             .iter()
@@ -1395,6 +1474,7 @@ fn grow(
                 timebase: Arc::clone(&clock),
                 spec: specs[*index].clone(),
                 _generator: generators[*index].take(),
+                on_large_group: false,
             });
         }
     }
@@ -1417,14 +1497,22 @@ fn grow(
         let plugin =
             codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &labels[index])?;
         let frame_rate = config.frame_rate;
+        let mut on_large_group = false;
         let receiver = match &group {
-            Some(group) => start_coded(
-                &mut engine,
-                Some(group),
-                (**config).clone(),
-                &plugin,
-                &labels[index],
-            )?,
+            // Its packets decide the group, as a patch's do (TR-10).
+            Some(group) => {
+                let (group, on_large) = large
+                    .group_for(&mut engine, group, config.packet_buffer_bytes)
+                    .map_err(|e| format!("{}: {e}", labels[index]))?;
+                on_large_group = on_large;
+                start_coded(
+                    &mut engine,
+                    Some(&group),
+                    (**config).clone(),
+                    &plugin,
+                    &labels[index],
+                )?
+            }
             // No shared thread to join, because this set has no
             // uncompressed stream to have opened one: a standalone
             // compressed viewer (MV-02's case, and unchanged by MV-05), or a
@@ -1462,6 +1550,7 @@ fn grow(
             timebase: Arc::clone(&clock),
             spec: specs[index].clone(),
             _generator: generators[index].take(),
+            on_large_group,
         });
         prepared[index] = Prepared::Done;
     }
@@ -1494,6 +1583,7 @@ fn grow(
             timebase: Arc::clone(&clock),
             spec: specs[index].clone(),
             _generator: generators[index].take(),
+            on_large_group: false,
         });
     }
 
@@ -1522,6 +1612,7 @@ fn grow(
         shared: Arc::new(Shared {
             engine: Mutex::new(engine),
             group,
+            large,
             codecs,
         }),
         streams: streams.into_iter().map(Arc::new).collect(),
@@ -1541,6 +1632,7 @@ fn grow(
 fn join_one(
     engine: &mut Engine,
     group: &RxGroup,
+    large: &LargeFlows,
     codecs: &CodecCache,
     spec: &SourceSpec,
 ) -> Result<RunningSource, String> {
@@ -1571,20 +1663,28 @@ fn join_one(
             // does not get a second opinion about it. A controller routing
             // a compressed flow to a tile is not telling this wall
             // anything; the SDP is.
+            // A stream whose packets do not fit this group's buffers
+            // joins the large-packet one (TR-10).
             let feed = match prepared {
                 Prepared::Socket { config } => {
                     let frame_rate = config.frame_rate;
-                    let receiver = engine
-                        .join_receiver(group, config)
+                    let (group, on_large) = large
+                        .group_for(engine, group, config.packet_buffer_bytes)
                         .map_err(|e| format!("{label}: {e}"))?;
-                    (Feed::Raw(Box::new(receiver)), frame_rate)
+                    let receiver = engine
+                        .join_receiver(&group, config)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    (Feed::Raw(Box::new(receiver)), frame_rate, on_large)
                 }
                 Prepared::Coded { config, codec_dir } => {
                     let plugin =
                         codecs.plugin_for(codec_dir.as_deref(), &config.media_subtype, &label)?;
                     let frame_rate = config.frame_rate;
-                    let receiver = start_coded(engine, Some(group), *config, &plugin, &label)?;
-                    (Feed::Coded(Box::new(receiver)), frame_rate)
+                    let (group, on_large) = large
+                        .group_for(engine, group, config.packet_buffer_bytes)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    let receiver = start_coded(engine, Some(&group), *config, &plugin, &label)?;
+                    (Feed::Coded(Box::new(receiver)), frame_rate, on_large)
                 }
                 Prepared::Replay { .. } | Prepared::Done => {
                     unreachable!("a live stream is socket-backed or compressed")
@@ -1598,6 +1698,7 @@ fn join_one(
                 timebase,
                 spec: spec.clone(),
                 _generator: None,
+                on_large_group: feed.2,
             })
         }
         SourceSpec::Synthetic {
@@ -1626,6 +1727,7 @@ fn join_one(
                 spec: spec.clone(),
                 // Held by the tile, so unpatching it stops the generator.
                 _generator: Some(generator),
+                on_large_group: false,
             })
         }
         SourceSpec::Pcap { path, .. } => Err(format!(
@@ -1920,6 +2022,12 @@ fn prepare_live(
                 if let Some(name) = iface {
                     coded.interface = InterfaceSelector::Name(name.to_string());
                 }
+                // ADR 0035 decision 5's receiver half, for a compressed
+                // stream as for a raw one (TR-10): refused before anything
+                // is joined.
+                coded
+                    .declined_for_cap(media_interface_cap(iface))
+                    .map_err(|e| e.to_string())?;
                 let label = coded.name.clone();
                 let description = format!(
                     "{label} — live {} {}x{} compressed ({})",

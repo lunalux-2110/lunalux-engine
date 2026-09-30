@@ -116,6 +116,7 @@ fn options_coded(port: u16, dest: u16, enabled: bool) -> resend::ReSendOptions {
         no_nmos: false,
         node_service_port: port,
         start_enabled: enabled,
+        large_packets: false,
     }
 }
 

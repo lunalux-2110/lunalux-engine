@@ -200,7 +200,7 @@ pub use coded_stats::{
 pub use config::{
     video_format_from_fmtp, ReceiverConfig, DEFAULT_FRAME_POOL_FRAMES,
     DEFAULT_FRAME_QUEUE_CAPACITY, DEFAULT_PACKET_BUFFER_BYTES, DEFAULT_PACKET_POOL_BUFFERS,
-    DEFAULT_PACKET_QUEUE_CAPACITY,
+    DEFAULT_PACKET_QUEUE_CAPACITY, MAX_DECLARED_PACKET_BUFFER_BYTES,
 };
 pub use drain::{DrainSnapshot, STALL_THRESHOLD};
 pub use engine::{

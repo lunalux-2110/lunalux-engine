@@ -86,6 +86,10 @@ pub struct ReSendOptions {
     /// Whether the wall carries its tiles' names and no-signal lines
     /// (MV-04's `--resend-labels`). On unless an operator said otherwise.
     pub labels: bool,
+    /// Large packets (ADR 0035, TR-10): the one 8000-byte payload budget,
+    /// with the packet pool scaled to hold about the same bytes and the
+    /// file declaring `MAXUDP`.
+    pub large_packets: bool,
 }
 
 /// The running re-send: an engine, a compressed sender, and its NMOS
@@ -575,6 +579,9 @@ fn sender_config(
     };
     config.multicast_loop = options.destination.ip().is_multicast();
     config.bpp_x1000 = options.bpp_x1000;
+    if options.large_packets {
+        config = config.with_scaled_payload_budget(lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET);
+    }
 
     // **The two lines this whole brief is about.** The producer hands over
     // planar 4:4:4 samples it wrote itself, and the codec is configured

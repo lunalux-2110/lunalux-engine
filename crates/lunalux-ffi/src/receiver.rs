@@ -547,6 +547,10 @@ fn open_coded(
 ) -> Result<LlReceiver, (i32, String)> {
     let mut config = CodedReceiverConfig::from_stream_description(description)
         .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
+    // ADR 0035 decision 5's receiver half, as `open_raw` has it (TR-10).
+    config
+        .declined_for_cap(media_interface_cap(&interface))
+        .map_err(|e| (LL_ERR_CONFIG, e.to_string()))?;
     config.interface = interface;
     let plugin = codec::resolve(&config.media_subtype, dir, Wanted::Decode)?;
     let info = LlStreamInfo {

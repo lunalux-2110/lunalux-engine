@@ -1035,6 +1035,14 @@ impl Controller {
         let interface = self.output_interface(which);
         let destination = SocketAddrV4::new(output.group, output.port);
         let prefix = self.settings.key_prefix();
+        // ADR 0035 decision 6: an interface below a jumbo MTU cannot carry
+        // large packets, on either output (TR-10). LunaLux never changes
+        // the MTU.
+        if output.large_packets {
+            if let Some(why) = large_packets_unavailable(interface.as_deref()) {
+                return Err(why);
+            }
+        }
         match which {
             Which::Resend => {
                 let resend = Resend::start(&ReSendOptions {
@@ -1052,18 +1060,12 @@ impl Controller {
                     node_service_port: self.context.node_service_port,
                     start_enabled: !self.context.resend_idle,
                     labels,
+                    large_packets: output.large_packets,
                 })
                 .map_err(|e| format!("The compressed output did not start: {e}"))?;
                 self.resend = Some(resend);
             }
             Which::Resend20 => {
-                // ADR 0035 decision 6: an interface below a jumbo MTU
-                // cannot carry them. LunaLux never changes the MTU.
-                if output.large_packets {
-                    if let Some(why) = large_packets_unavailable(interface.as_deref()) {
-                        return Err(why);
-                    }
-                }
                 let resend20 = ReSend20::start(&ReSend20Options {
                     destination,
                     interface,
@@ -1357,11 +1359,8 @@ impl Controller {
             "sdp": self.running(which).then(|| format!("api/v1/wall/sdp/{}", which.field())),
             // ADR 0035 decision 6: why this output's large packets are
             // greyed here — its interface below a jumbo MTU — or null.
-            // Only the uncompressed output has them.
-            "large_packets_unavailable": match which {
-                Which::Resend => None,
-                Which::Resend20 => large_packets_unavailable(self.output_interface(which).as_deref()),
-            },
+            // Both outputs have them since TR-10.
+            "large_packets_unavailable": large_packets_unavailable(self.output_interface(which).as_deref()),
         })
     }
 

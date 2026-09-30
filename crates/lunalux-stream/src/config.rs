@@ -229,7 +229,7 @@ impl ReceiverConfig {
             }
         }
 
-        let packet_buffer_bytes = declared_packet_buffer_bytes(fmtp);
+        let packet_buffer_bytes = declared_packet_buffer_bytes(fmtp.max_udp);
         Ok(Self {
             name: format!("{}:{}", address, media.port),
             bind: SocketAddrV4::new(address, media.port),
@@ -308,13 +308,19 @@ impl ReceiverConfig {
     /// both ends of the comparison. Call this before opening a socket or
     /// joining a group; on `Err`, nothing should be.
     pub fn declined_for_cap(&self, cap: Option<u32>) -> Result<(), ConfigError> {
-        let declared = self.declared_max_udp.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
-        let cap = cap.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
-        if declared > cap {
-            return Err(ConfigError::MaxUdpAboveCap { declared, cap });
-        }
-        Ok(())
+        declined_for_cap(self.declared_max_udp, cap)
     }
+}
+
+/// [`ReceiverConfig::declined_for_cap`] for any receiver that kept its
+/// sender's `MAXUDP` — the compressed one too (TR-10).
+pub(crate) fn declined_for_cap(declared: Option<u32>, cap: Option<u32>) -> Result<(), ConfigError> {
+    let declared = declared.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
+    let cap = cap.unwrap_or(STANDARD_UDP_SIZE_LIMIT);
+    if declared > cap {
+        return Err(ConfigError::MaxUdpAboveCap { declared, cap });
+    }
+    Ok(())
 }
 
 /// How large this stream's datagrams say they are, as a receive buffer
@@ -342,8 +348,8 @@ impl ReceiverConfig {
 /// wire: a claim larger than any Ethernet frame is capped, and if such
 /// datagrams somehow arrive the RX counters report them as `truncated`
 /// rather than the engine pre-allocating for a stream that cannot exist.
-fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
-    let declared = fmtp.max_udp.unwrap_or(0) as usize;
+pub(crate) fn declared_packet_buffer_bytes(max_udp: Option<u32>) -> usize {
+    let declared = max_udp.unwrap_or(0) as usize;
     declared.saturating_add(UDP_HEADER_LEN).clamp(
         DEFAULT_PACKET_BUFFER_BYTES,
         MAX_DECLARED_PACKET_BUFFER_BYTES,
@@ -358,7 +364,7 @@ fn declared_packet_buffer_bytes(fmtp: &VideoFmtp) -> usize {
 /// buffers against a standard one's 468 MB (TR-07) — the buffer grew with
 /// `MAXUDP` but the count never came back down. [`MIN_PACKET_POOL_BUFFERS`]
 /// is the floor a very large declaration cannot scale below.
-fn scaled_packet_pool_buffers(buffer_bytes: usize) -> usize {
+pub(crate) fn scaled_packet_pool_buffers(buffer_bytes: usize) -> usize {
     (DEFAULT_PACKET_POOL_BUFFERS * DEFAULT_PACKET_BUFFER_BYTES / buffer_bytes.max(1))
         .max(MIN_PACKET_POOL_BUFFERS)
 }
