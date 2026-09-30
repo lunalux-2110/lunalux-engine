@@ -756,6 +756,56 @@ fn a_host_can_say_which_engine_and_which_bench() {
     }
 }
 
+/// N-18 through the C door: a plain attach tells the node this library's
+/// build as the app's; `lunalux_node_attach_as` tells the plugin's own,
+/// and the library's beside it either way.
+#[test]
+fn a_host_says_which_build_it_is() {
+    let machine = Machine::start();
+    let plain = attach(machine.port);
+    let app = CString::new("lunalux-obs").unwrap();
+    let instance = CString::new("2").unwrap();
+    let version = CString::new("v0.3.1-12-gabc1234").unwrap();
+    // SAFETY: all three strings are NUL-terminated and outlive the call.
+    let plugin = unsafe {
+        lunalux_node_attach_as(
+            app.as_ptr(),
+            instance.as_ptr(),
+            version.as_ptr(),
+            machine.port,
+        )
+    };
+    assert!(!plugin.is_null(), "attach_as: {}", last_error());
+    until("both to attach", || {
+        machine.service.attachments().len() == 2
+    });
+
+    let mut builds: Vec<_> = machine
+        .service
+        .attachments()
+        .into_iter()
+        .map(|a| (a.instance, a.version, a.library))
+        .collect();
+    builds.sort();
+    let library = Some(lunalux_log::BUILD.to_string());
+    assert_eq!(
+        builds,
+        vec![
+            ("1".to_string(), library.clone(), library.clone()),
+            (
+                "2".to_string(),
+                Some("v0.3.1-12-gabc1234".to_string()),
+                library
+            ),
+        ]
+    );
+    // SAFETY: the handles from the two attaches, each detached once.
+    unsafe {
+        lunalux_node_detach(plain);
+        lunalux_node_detach(plugin);
+    }
+}
+
 /// N-13 through the C door: a source reports what it is getting on every
 /// tick, the client carries it to the machine's node service, and a source
 /// showing nothing (a null receiver) is filed as receiving nothing — no

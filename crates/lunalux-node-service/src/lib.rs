@@ -77,7 +77,7 @@ pub mod report;
 mod service;
 pub mod wire;
 
-pub use client::{Client, Presence};
+pub use client::{Build, Client, Presence};
 pub use http::{Fault, Reply};
 pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
 pub use report::{raster_mismatch_reason, Counters, Meter, ReceiverReport};

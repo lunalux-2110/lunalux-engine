@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 
 use lunalux_bench::app::App;
 use lunalux_config::Config;
-use lunalux_node_service::{wire, Client};
+use lunalux_node_service::{wire, Build, Client};
 
 mod support;
 use support::serve_for_test;
@@ -143,6 +143,47 @@ fn an_app_registers_with_the_node_bench_is_hosting() {
     until("the resource to leave when the app quits", || {
         !labels(&app).contains(&"Camera 4".to_string())
     });
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// N-18: the engine document says which build each attached app is — its
+/// own and the library it linked — and `null` for an app that did not say,
+/// which Machines reads as "unknown".
+#[test]
+fn the_engine_says_which_build_each_attached_app_is() {
+    let (_app, page, dir) = bench("attached-build");
+    let plugin = Client::attach_as(
+        "lunalux-obs",
+        "1",
+        Build {
+            version: Some("v0.3.1-12-gabc1234".into()),
+            library: Some("v0.3.1-40-gdef5678".into()),
+        },
+        port_of(&page),
+    );
+    let old = Client::attach("lunalux-obs", "2", port_of(&page));
+    until("both to attach", || {
+        plugin.presence().attached && old.presence().attached
+    });
+
+    let (status, body) = get(&page, "/api/v1/engine");
+    assert_eq!(status, 200, "{body}");
+    let engine: Value = serde_json::from_str(&body).expect("JSON");
+    let attached = engine["attached"].as_array().expect("attached[]");
+    let by = |instance: &str| {
+        attached
+            .iter()
+            .find(|a| a["instance"] == instance)
+            .unwrap_or_else(|| panic!("instance {instance} in {attached:?}"))
+            .clone()
+    };
+    assert_eq!(by("1")["version"], "v0.3.1-12-gabc1234");
+    assert_eq!(by("1")["library"], "v0.3.1-40-gdef5678");
+    assert_eq!(by("2")["version"], Value::Null);
+    assert_eq!(by("2")["library"], Value::Null);
+
+    drop(plugin);
+    drop(old);
     std::fs::remove_dir_all(dir).ok();
 }
 

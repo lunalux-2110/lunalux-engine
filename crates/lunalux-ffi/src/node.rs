@@ -55,7 +55,7 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
-use lunalux_node_service::Client;
+use lunalux_node_service::{Build, Client};
 
 use crate::engine::{into_token, null_arg};
 use crate::error::{clear_error, set_error, LL_AGAIN, LL_ERR_PANIC, LL_OK};
@@ -149,6 +149,10 @@ struct ChangeStrings {
 /// service is on, or **0 to read this machine's settings**, which is what
 /// every real consumer passes.
 ///
+/// The app tells the service which build it is as this library's own
+/// (`lunalux_version()`); a host with a build of its own says so with
+/// [`lunalux_node_attach_as`] instead (N-18).
+///
 /// Returns null only if the attachment could not be started at all (a
 /// panic, or a string that is not UTF-8). **It does not return null because
 /// nothing is listening**: with no service on this machine the app simply
@@ -164,8 +168,33 @@ pub unsafe extern "C" fn lunalux_node_attach(
     instance: *const c_char,
     port: u16,
 ) -> *mut LlNode {
-    // SAFETY: the caller contract — both are null or NUL-terminated, and
-    // the borrows end inside this call.
+    // SAFETY: the caller contract, passed on unchanged; a null version is
+    // the library's own.
+    unsafe { lunalux_node_attach_as(app, instance, std::ptr::null(), port) }
+}
+
+/// [`lunalux_node_attach`], saying which build this app is (N-18) — the
+/// OBS plugin's own `git describe` — so the engine's Machines page can
+/// show it. `version` null or empty is this library's build, which is what
+/// [`lunalux_node_attach`] sends.
+///
+/// The library's build is told as well, whatever `version` says: it is
+/// what the engine compares with its own to call an app stale, since an
+/// app's own build (from its own repository) never matches the engine's.
+///
+/// # Safety
+///
+/// `app`, `instance` and `version` must be null or NUL-terminated C
+/// strings.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_node_attach_as(
+    app: *const c_char,
+    instance: *const c_char,
+    version: *const c_char,
+    port: u16,
+) -> *mut LlNode {
+    // SAFETY: the caller contract — all three are null or NUL-terminated,
+    // and the borrows end inside this call.
     let app = match unsafe { text_or(app, "lunalux-app") } {
         Ok(text) => text,
         Err(code) => {
@@ -174,11 +203,18 @@ pub unsafe extern "C" fn lunalux_node_attach(
         }
     };
     let instance = unsafe { text_or(instance, "-") }.unwrap_or_else(|_| "-".to_string());
+    // A version that is not UTF-8 is not worth refusing an attachment
+    // over: it reads as the library's, like null.
+    let version = unsafe { text_or(version, "") }.unwrap_or_default();
+    let mut build = Build::of_library(lunalux_log::BUILD);
+    if !version.trim().is_empty() {
+        build.version = Some(version.trim().to_string());
+    }
 
     let made = guard::catch(|| {
         let port = if port == 0 { settings_port() } else { port };
         Box::into_raw(Box::new(LlNode {
-            client: Client::attach(&app, &instance, port),
+            client: Client::attach_as(&app, &instance, build, port),
         }))
     });
     match made {

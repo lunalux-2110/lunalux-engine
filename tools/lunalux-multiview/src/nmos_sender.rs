@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lunalux_node_service::Client;
+use lunalux_node_service::{Build, Client};
 
 /// How often a sender's thread asks the node service what a controller has
 /// decided. The tiles' patch loop uses the same cadence for the same
@@ -85,9 +85,10 @@ impl SenderPresence {
         enabled: Arc<AtomicBool>,
         counters: Box<dyn Fn() -> String + Send>,
     ) -> Self {
-        let client = Arc::new(Client::attach(
+        let client = Arc::new(Client::attach_as(
             APP,
             &std::process::id().to_string(),
+            Build::of_library(lunalux_log::BUILD),
             advert.node_service_port,
         ));
         client.register_sender(

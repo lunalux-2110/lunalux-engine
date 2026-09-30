@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use lunalux_node_service::{Client, Counters};
+use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::{self, Desk, DeskEvent, DeskKey, Patcher, RunOptions};
 use lunalux_view::chrome::{ChromeState, MenuItem, MenuKind, WallChrome, WallMenu};
 use lunalux_view::layout::{Composition, Layout};
@@ -185,9 +185,11 @@ pub fn run(options: Options) -> Result<(), String> {
     }
 
     let client = options.nmos.then(|| {
-        Arc::new(Client::attach(
+        // Saying its build (N-18), for the engine's Machines page.
+        Arc::new(Client::attach_as(
             APP,
             &std::process::id().to_string(),
+            Build::of_library(lunalux_log::BUILD),
             options.node_service_port,
         ))
     });

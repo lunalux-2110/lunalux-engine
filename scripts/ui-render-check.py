@@ -274,7 +274,9 @@ def fixture_broken():
 def machines_doc():
     """N-12: `/api/v1/machines` on prawnstar — itself, lab-brat answering
     with a hot CPU, a wall and a broken route, and the-brain refusing the
-    token; two senders on one group."""
+    token; two senders on one group. N-18: prawnstar's OBS and wall on its
+    own build, plus an OBS too old to say; lab-brat's OBS plugin and wall
+    built with an older library."""
     engine = lambda label, cpu, **more: {
         "machine": label, "label": label, "version": "v0.4.0-12-gabc",
         "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
@@ -284,13 +286,26 @@ def machines_doc():
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
         "self": engine("prawnstar", 0.2, senders=[
             {"id": "p1", "name": "Pattern 1", "essence": "video",
-             "destination": "239.21.10.1:5004", "sending": True}]),
+             "destination": "239.21.10.1:5004", "sending": True}],
+            apps=[{"kind": "wall", "name": "Desk wall", "port": 7820, "page": "apps/7820/"}],
+            attached=[
+                {"app": "lunalux-obs", "instance": "1", "nodes": 3,
+                 "version": "v0.3.1-12-gplugin", "library": "v0.4.0-12-gabc"},
+                {"app": "lunalux-obs", "instance": "2", "nodes": 1,
+                 "version": None, "library": None},
+                {"app": "lunalux-multiview", "instance": "9", "nodes": 4,
+                 "version": "v0.4.0-12-gabc", "library": "v0.4.0-12-gabc"}]),
         "machines": [
             {"key": "n-lab", "label": "lab-brat", "href": "http://10.0.0.99:7810/",
              "is_self": False, "found_by": ["dns-sd"], "problem": None,
              "engine": engine("lab-brat", 0.95,
                  apps=[{"kind": "wall", "name": "Studio wall", "port": 7820,
                         "page": "apps/7820/"}],
+                 attached=[
+                     {"app": "lunalux-obs", "instance": "1", "nodes": 2,
+                      "version": "v0.3.1-9-gold", "library": "v0.4.0-3-gstale"},
+                     {"app": "lunalux-multiview", "instance": "7", "nodes": 4,
+                      "version": "v0.4.0-3-gstale", "library": "v0.4.0-3-gstale"}],
                  receivers=[{"id": "t1", "name": "Tile 1", "essence": "video",
                              "receiving": True, "source": "Pattern 1 on prawnstar",
                              "broken": "Pattern 1 on prawnstar is video/raw."}])},
@@ -676,6 +691,8 @@ DRIVER = r"""
             broken: [...tr.querySelectorAll('.broken')].map((el) => ({
               text: el.textContent, title: el.title, color: getComputedStyle(el).color})),
             apps: [...tr.querySelectorAll('td.list a')].map((a) => a.getAttribute('href')),
+            tags: [...tr.querySelectorAll('td.list .tag')].map((el) => ({
+              text: el.textContent, title: el.title, color: getComputedStyle(el).color})),
           };
         }
         results[scenario.name] = {
@@ -1383,6 +1400,26 @@ def check(results, tokens):
             fail(s, "the converter's group is not marked as not LunaLux")
         if r["token"] != "studio-b-7f3a":
             fail(s, f"the token field shows {r['token']!r}")
+        # N-18: which build each attached app is — red when stale.
+        tag = lambda row, text: next((t for t in (row or {}).get("tags", [])
+                                      if t["text"] == text), None)
+        if me:
+            plugin = tag(me, "v0.3.1-12-gplugin")
+            if not plugin or plugin["color"] == tokens["bad"]:
+                fail(s, f"prawnstar's current OBS plugin build is {plugin}, not plain")
+            unknown = tag(me, "build unknown")
+            if not unknown or unknown["color"] != tokens["bad"]:
+                fail(s, f"an OBS too old to say its build is {unknown}, not red")
+            if tag(me, "v0.4.0-12-gabc"):
+                fail(s, "a wall on this engine's own build repeats the Version column")
+        if lab:
+            plugin = tag(lab, "v0.3.1-9-gold")
+            if not plugin or plugin["color"] != tokens["bad"] \
+                    or "v0.4.0-3-gstale" not in plugin["title"]:
+                fail(s, f"lab-brat's stale OBS plugin is {plugin}, not red with its library")
+            wall = tag(lab, "v0.4.0-3-gstale")
+            if not wall or wall["color"] != tokens["bad"]:
+                fail(s, f"lab-brat's stale wall is {wall}, not red")
 
     # UI-08: the PTP page reads at a glance.
     ptp_rows = ["Offset from master", "Worst in 5s", "Frequency correction", "Path delay",

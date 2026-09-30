@@ -131,6 +131,33 @@ enum Departure {
     Leaving,
 }
 
+/// Which build an app is, told to the service when it attaches (N-18), so
+/// the engine can say on its Machines page what each attached app is
+/// running.
+///
+/// Both halves are optional: an app that says neither attaches exactly as
+/// one older than N-18 does, and reads "unknown".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Build {
+    /// The app's own build string — the OBS plugin's `git describe`.
+    pub version: Option<String>,
+    /// The LunaLux Library build the app linked — what the engine
+    /// compares with its own to call an app stale. An app's own build
+    /// cannot be compared (the plugin has its own repo); this can.
+    pub library: Option<String>,
+}
+
+impl Build {
+    /// An app built in this workspace, whose build is the library's:
+    /// `lunalux_log::BUILD` for both halves.
+    pub fn of_library(build: &str) -> Self {
+        Self {
+            version: Some(build.to_string()),
+            library: Some(build.to_string()),
+        }
+    }
+}
+
 /// Whether this app has an NMOS presence on this machine, and the sentence
 /// to show a person about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +276,13 @@ impl Client {
     /// resource identity and must not change between releases. `instance`
     /// tells two runs of it apart and is free-form — a pid will do.
     pub fn attach(app: &str, instance: &str, port: u16) -> Client {
+        Self::attach_as(app, instance, Build::default(), port)
+    }
+
+    /// [`attach`](Self::attach), saying which build this app is (N-18) —
+    /// told on every attach, so a host restarted under a running app
+    /// still learns it.
+    pub fn attach_as(app: &str, instance: &str, build: Build, port: u16) -> Client {
         let shared = Arc::new(Shared::default());
         shared.lock().fault = Some("not attached yet".to_string());
 
@@ -258,7 +292,7 @@ impl Client {
             let instance = instance.to_string();
             std::thread::Builder::new()
                 .name("lunalux-node-writer".into())
-                .spawn(move || write_loop(&shared, port, &app, &instance))
+                .spawn(move || write_loop(&shared, port, &app, &instance, &build))
         };
         let poller = {
             let shared = Arc::clone(&shared);
@@ -686,14 +720,14 @@ impl Drop for Client {
 
 // ---------------------------------------------------------------- the writer
 
-fn write_loop(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) {
+fn write_loop(shared: &Arc<Shared>, port: u16, app: &str, instance: &str, build: &Build) {
     loop {
         if shared.lock().stop {
             return;
         }
         let token = shared.lock().token.clone();
         let Some(token) = token else {
-            if attach_once(shared, port, app, instance).is_err() {
+            if attach_once(shared, port, app, instance, build).is_err() {
                 wait(shared, &shared.work, RETRY);
             }
             continue;
@@ -720,8 +754,23 @@ fn write_loop(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) {
     }
 }
 
-fn attach_once(shared: &Arc<Shared>, port: u16, app: &str, instance: &str) -> Result<(), ()> {
-    let body = json!({ "app": app, "instance": instance }).to_string();
+fn attach_once(
+    shared: &Arc<Shared>,
+    port: u16,
+    app: &str,
+    instance: &str,
+    build: &Build,
+) -> Result<(), ()> {
+    let mut body = json!({ "app": app, "instance": instance });
+    // Left out rather than sent empty, as the host's own `version` is: an
+    // absent field is "unknown" on both sides of the wire.
+    if let Some(version) = build.version.as_deref().filter(|v| !v.is_empty()) {
+        body["version"] = json!(version);
+    }
+    if let Some(library) = build.library.as_deref().filter(|v| !v.is_empty()) {
+        body["library"] = json!(library);
+    }
+    let body = body.to_string();
     let reply = http::request(
         port,
         "POST",

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lunalux_node_service::{Client, Counters};
+use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::Patcher;
 use lunalux_view::layout::{Composition, Layout};
 use lunalux_view::source::{self, RunningSource, SdpInput, SourceSpec};
@@ -266,7 +266,14 @@ impl Node {
     /// manual door still works, which is the whole of ADR 0022's "with no
     /// host present, an app has no NMOS presence but still works".
     pub fn attach(wall: Wall, port: u16, filled: Vec<Option<Tenant>>, board: Board) -> Self {
-        let client = Arc::new(Client::attach(APP, &std::process::id().to_string(), port));
+        // Saying its build (N-18), so the engine's Machines page can show
+        // a wall left running from an older install.
+        let client = Arc::new(Client::attach_as(
+            APP,
+            &std::process::id().to_string(),
+            Build::of_library(lunalux_log::BUILD),
+            port,
+        ));
         // What a tile can be given (MV-07): asked of the codec directory a
         // routed tile finds its decoder in, the way Bench's viewer slots
         // ask it. Without it a tile advertised `video/raw` alone, and a

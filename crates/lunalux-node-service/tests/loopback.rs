@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use lunalux_nmos_node::{Identity, Node, NodeConfig};
-use lunalux_node_service::{wire, Client, Service};
+use lunalux_node_service::{wire, Build, Client, Service};
 
 /// The audio essence's own transport file, as an app registering a
 /// 2110-30 sender hands it over.
@@ -881,6 +881,49 @@ fn an_app_is_told_which_build_hosts_the_node() {
         port
     };
     assert_eq!(obs(free).presence().host_version, None);
+}
+
+/// N-18: an app tells the node which build it is, over the wire, and the
+/// host reads it per attachment — the plugin's own build and the library it
+/// linked, or nothing at all from an app that did not say.
+#[test]
+fn the_node_is_told_which_build_each_app_is() {
+    let hosted = Hosted::start();
+    let plugin = Client::attach_as(
+        "lunalux-obs",
+        "1",
+        Build {
+            version: Some("v0.3.1-12-gabc1234".into()),
+            library: Some("v0.3.1-40-gdef5678".into()),
+        },
+        hosted.port,
+    );
+    let silent = Client::attach("some-other-app", "1", hosted.port);
+    until("both apps to attach", || {
+        plugin.presence().attached && silent.presence().attached
+    });
+
+    let mut builds: Vec<_> = hosted
+        .service
+        .attachments()
+        .into_iter()
+        .map(|a| (a.app, a.version, a.library))
+        .collect();
+    builds.sort();
+    assert_eq!(
+        builds,
+        vec![
+            (
+                "lunalux-obs".to_string(),
+                Some("v0.3.1-12-gabc1234".to_string()),
+                Some("v0.3.1-40-gdef5678".to_string())
+            ),
+            ("some-other-app".to_string(), None, None),
+        ]
+    );
+    drop(plugin);
+    drop(silent);
+    hosted.close();
 }
 
 /// The service that arrives late: an app started before Bench puts itself

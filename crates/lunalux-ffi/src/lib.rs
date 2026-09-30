@@ -148,7 +148,7 @@ pub use error::{
     LL_ERR_PANIC, LL_ERR_SDP, LL_OK,
 };
 pub use node::{
-    lunalux_node_attach, lunalux_node_change_release, lunalux_node_detach,
+    lunalux_node_attach, lunalux_node_attach_as, lunalux_node_change_release, lunalux_node_detach,
     lunalux_node_host_version, lunalux_node_leave, lunalux_node_presence,
     lunalux_node_receiver_closed, lunalux_node_receiver_report, lunalux_node_receiver_report_audio,
     lunalux_node_register_receiver, lunalux_node_register_receiver_accepting,

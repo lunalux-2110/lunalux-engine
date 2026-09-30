@@ -509,6 +509,9 @@
   #machines-table .problem { color: var(--warn); white-space: pre-line; }
   #machines-table .tag { font-size: 11px; color: var(--dim); }
   #machines-table .broken { color: var(--bad); font-weight: 600; }
+  /* N-18: an attached app built with another library than this engine's. */
+  #machines-table .tag.stale { color: var(--bad); font-weight: 600; }
+  #machines-table td.list .tag { white-space: nowrap; }
   #machines-table a.open { margin-left: 8px; font-size: 12px; }
   #groups-table tr.shared td { color: var(--bad); }
   #groups-table td.group { font-family: ui-monospace, monospace; white-space: nowrap; }
@@ -3744,13 +3747,37 @@ function receiversCell(receivers) {
   }).join('<br>');
 }
 
+// Which build an attached app is (N-18), red when the LunaLux Library it
+// linked is not this engine's: a stale install. OBS always says its plugin
+// build; a wall or Viewer only when it differs, since the Version column
+// already says this engine's.
+function buildTag(a, engineVersion, always) {
+  const linked = a.library || a.version;
+  if (!linked) {
+    return '<span class="tag stale" title="Too old to say which build it is.">build unknown</span>';
+  }
+  const stale = linked !== engineVersion;
+  if (!stale && !always) return '';
+  const title = stale ? `Built with ${linked}.\nThis machine runs ${engineVersion}.` : `Built with ${linked}.`;
+  return `<span class="tag${stale ? ' stale' : ''}" title="${escapeHtml(title)}">` +
+    `${escapeHtml(a.version || linked)}</span>`;
+}
+
+const APP_OF_KIND = {wall: 'lunalux-multiview', viewer: 'lunalux-viewer'};
+
 // Walls and Viewer are links to their own pages; OBS keeps its own UI and
 // is named with how many nodes it holds (ADR 0033).
-function appsCell(apps, base, attached) {
-  const links = (apps || []).map(a =>
-    `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>`);
-  for (const a of (attached || []).filter(a => a.app === 'lunalux-obs')) {
-    links.push(`OBS <span class="tag">${a.nodes} node${a.nodes === 1 ? '' : 's'}</span>`);
+function appsCell(apps, base, attached, engineVersion) {
+  attached = attached || [];
+  const links = (apps || []).map(a => {
+    const tags = attached.filter(x => x.app === APP_OF_KIND[a.kind])
+      .map(x => buildTag(x, engineVersion, false)).filter(Boolean);
+    return `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>` +
+      [...new Set(tags)].map(t => ' ' + t).join('');
+  });
+  for (const a of attached.filter(a => a.app === 'lunalux-obs')) {
+    links.push(`OBS <span class="tag">${a.nodes} node${a.nodes === 1 ? '' : 's'}</span> ` +
+      buildTag(a, engineVersion, true));
   }
   return links.length ? links.join('<br>') : '<span class="util-unknown">—</span>';
 }
@@ -3779,7 +3806,7 @@ function renderMachines(data) {
         `<td class="list">${loadCell(e.utilization)}</td>` +
         `<td class="list">${sendersCell(e.senders)}</td>` +
         `<td class="list">${receiversCell(e.receivers)}</td>` +
-        `<td class="list">${appsCell(e.apps, base, e.attached)}</td>`;
+        `<td class="list">${appsCell(e.apps, base, e.attached, e.version)}</td>`;
     }
     rows.appendChild(tr);
   }
