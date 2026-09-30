@@ -222,8 +222,10 @@ mod tests {
             "ptp-steps",
             "ptp-spark",
             "ptp-gm-fields",
-            // The mechanism, displayed and not chosen (§4).
+            // The mechanism, displayed and not chosen (§4) — and, since
+            // UI-08, a badge beside the lock word.
             "ptp-mechanism",
+            "ptp-stamps",
         ] {
             assert!(PAGE.contains(control), "the clock page has no {control}");
         }
@@ -337,7 +339,7 @@ mod tests {
     #[test]
     fn a_machine_with_no_clock_says_so_instead_of_showing_an_empty_grid() {
         assert!(
-            PAGE.contains("<div class=\"facts-grid hidden\" id=\"ptp-facts\">"),
+            PAGE.contains("<dl class=\"readout hidden\" id=\"ptp-facts\">"),
             "the live numbers must start hidden"
         );
         assert!(
@@ -424,10 +426,19 @@ mod tests {
         );
         // The third answer: a machine with no follower running does not
         // know what its own NIC will turn out to do, and must not
-        // pre-announce either.
+        // pre-announce either — no paragraph, no badge (UI-08), just the
+        // one dim line under the switch while PTP is off.
         assert!(
-            PAGE.contains("status.mechanism === 'unknown'"),
+            PAGE.contains("status.mechanism !== 'unknown'"),
             "the page assumes a mechanism before a follower has opened a socket"
+        );
+        assert!(
+            PAGE.contains("Shows hardware or software timestamps once on."),
+            "PTP off does not say when the mechanism will be known"
+        );
+        assert!(
+            !PAGE.contains("Timestamping is decided when the follower opens its socket."),
+            "the pre-enable explanation is back, and it read as a warning (UI-08)"
         );
     }
 

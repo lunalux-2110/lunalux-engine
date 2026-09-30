@@ -82,6 +82,17 @@ And the Utilization page (TOOL-06), from `/api/v1/utilization` fixtures:
   only — and the header chip names it from any tab;
 - before the first measurement the page says so instead of drawing zeros.
 
+And the PTP clock page (UI-08), from `/api/v1/ptp` fixtures — off, locked
+on software and on hardware timestamps, after a step, and not running:
+
+- every figure is a labelled row, label left and value right on one line,
+  and every value is a figure — "Clock steps: 2 (one while running)", the
+  running step in amber, never a sentence wrapped in a tile;
+- a badge beside the lock word says hardware or software with its accuracy;
+  hardware is green, software neutral; no badge before a follower runs;
+- PTP off shows one dim line under the switch and nothing amber or red —
+  a warning is for something that is wrong.
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -354,6 +365,8 @@ window.fetch = async function (url, options) {
     return reply({ok: true, message: 'Opening LunaLux Viewer.'});
   }
   if (path === '/api/v1/machines') return reply(window.__FAKE.machines || {});
+  // UI-08: this machine's clock, as the node service reports it.
+  if (path === '/api/v1/ptp') return reply(window.__FAKE.ptp || {});
   if (path === '/api/v1/utilization') {
     const u = window.__FAKE.utilization;
     if (u && u.status) return reply(u.body, u.status);
@@ -390,7 +403,8 @@ DRIVER = r"""
   const tokens = {good: colour(css.getPropertyValue('--good').trim()),
                   bad: colour(css.getPropertyValue('--bad').trim()),
                   warn: colour(css.getPropertyValue('--warn').trim()),
-                  accent: colour(css.getPropertyValue('--accent').trim())};
+                  accent: colour(css.getPropertyValue('--accent').trim()),
+                  dim: colour(css.getPropertyValue('--dim').trim())};
 
   // TOOL-06: the Utilization page, read the way an operator reads it.
   const shown = (id) => !document.getElementById(id).classList.contains('hidden')
@@ -680,6 +694,69 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'ptp') {
+      // UI-08: the PTP page, drawn from one `/api/v1/ptp` answer.
+      const was = location.hash;
+      try {
+        window.__FAKE.ptp = JSON.parse(JSON.stringify(scenario.ptp));
+        STATUS = scenario.status || null;
+        ptpShown = null;
+        location.hash = '#ptp';
+        showSection();
+        await refreshPtp();
+        const el = (id) => document.getElementById(id);
+        const box = (node) => node.getBoundingClientRect();
+        const word = el('ptp-state-word');
+        const stamps = el('ptp-stamps');
+        const rows = [];
+        for (const dt of el('ptp-facts').querySelectorAll('dt')) {
+          const dd = dt.nextElementSibling;
+          if (!visible(dt)) continue;
+          const k = box(dt), v = box(dd);
+          const size = parseFloat(getComputedStyle(dd).fontSize);
+          rows.push({label: dt.textContent.trim(), value: dd.textContent.trim(),
+                     // Label left, value right, on one line.
+                     leftOfValue: k.right <= v.left, sameLine: Math.abs(k.top - v.top) < 2,
+                     oneLine: v.height <= size * 1.8 + 12,
+                     amber: [...dd.querySelectorAll('*')].filter((n) =>
+                       getComputedStyle(n).color === tokens.warn).map((n) => n.textContent)});
+        }
+        // Anything on the clock panel written in a warning colour, and
+        // visible — a warning is for something that is wrong.
+        const panel = document.querySelector('#section-ptp .panel');
+        const coloured = (rgb) => [...panel.querySelectorAll('*')]
+          .filter((n) => visible(n) && n.childNodes.length && [...n.childNodes].some(
+            (c) => c.nodeType === 3 && c.textContent.trim()) && getComputedStyle(n).color === rgb
+            && n.tagName !== 'BUTTON')
+          .map((n) => n.textContent.trim());
+        // An older page (--page) has no badge and no pre-enable line: read
+        // them as absent, so the rules say what is missing.
+        const w = box(word), b = stamps ? box(stamps) : null;
+        const before = el('ptp-before');
+        results[scenario.name] = {
+          panel: 'ptp',
+          word: {text: word.textContent, color: getComputedStyle(word).color},
+          stamps: stamps && visible(stamps) ? {text: stamps.textContent, color: getComputedStyle(stamps).color,
+                                     besideWord: b.left >= w.right && b.top < w.bottom && b.bottom > w.top}
+                                  : null,
+          facts: visible(el('ptp-facts')) ? rows : null,
+          before: before && visible(before) ? {text: before.textContent.trim(),
+                                               color: getComputedStyle(before).color,
+                                               underSwitch: box(before).top >= box(el('ptp-toggle')).bottom
+                                                 && box(before).top - box(el('ptp-toggle')).bottom < 24}
+                                             : null,
+          mechanism: el('ptp-mechanism').textContent.trim(),
+          amber: coloured(tokens.warn),
+          red: coloured(tokens.bad),
+          dim: getComputedStyle(el('ptp-toggle-hint')).color,
+        };
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
     if (scenario.panel === 'processes') {
       // N-19: the Processes panel, drawn from one `/api/ps` answer.
       try {
@@ -933,6 +1010,39 @@ def demo(default_shape="embed", live=False, request=None, not_sending=None):
             "default_shape": default_shape, "clock_setting": "PTP"}
 
 
+def ptp(state="locked", mechanism="software", steps=1, enabled=True, running=True, **more):
+    """UI-08: `/api/v1/ptp` as the node service writes it (wire.rs's
+    ptp_status_json). Off, it is PtpStatus::off: no follower, so no
+    mechanism yet. On, a locked follower on domain 127 — software on a Mac,
+    hardware on the-brain's card with what reconciling it costs."""
+    if not running:
+        return {"enabled": enabled, "running": False, "interface": "en8", "domain": 127,
+                "mechanism": "unknown", "timestamp_note": None, "reconcile_ns": None,
+                "reconcile_us": None, "state": "off", "locked": False, "hears_master": False,
+                "offset_ns": None, "offset_us": None, "offset_now_ns": None,
+                "offset_now_us": None, "freq_ppb": None, "freq_ppm": None,
+                "path_delay_ns": None, "path_delay_us": None, "trend": [],
+                "grandmaster": None, "steps": 0, "region": None, **more}
+    hardware = mechanism == "hardware"
+    reconcile = 180 if hardware else None
+    return {"enabled": True, "running": True, "interface": "en8", "domain": 127,
+            "mechanism": mechanism, "timestamp_note": None, "reconcile_ns": reconcile,
+            "reconcile_us": reconcile / 1000 if reconcile else None,
+            "state": state, "locked": state == "locked", "hears_master": True,
+            "offset_ns": 500 if hardware else 31_000, "offset_us": 0.5 if hardware else 31.0,
+            "offset_now_ns": -210.0 if hardware else 12_400.0,
+            "offset_now_us": -0.21 if hardware else 12.4,
+            "freq_ppb": -4_210.0, "freq_ppm": -4.21,
+            "path_delay_ns": 2_800.0, "path_delay_us": 2.8,
+            "trend": [{"ago_s": 30 - n, "offset_us": (n % 5) - 2.0} for n in range(30)],
+            "grandmaster": {"identity": "7C-2E-0D-FF-FE-1B-A4-74", "source_port": "1",
+                            "domain": 127, "version": "2.0", "priority1": 128,
+                            "priority2": 128, "clock_class": 6, "clock_accuracy": 33,
+                            "offset_scaled_log_variance": 20061, "steps_removed": 1,
+                            "time_source": 32, "traceable": True},
+            "steps": steps, "region": "/tmp/lunalux-ptp", "note": None, **more}
+
+
 PICTURES = ["bars", "grid", "sync-test", "gradient", "latency", "solid", "image"]
 
 # N-15: what a row restarted by Bench (N-11) was started with — the owner's
@@ -1050,6 +1160,14 @@ SCENARIOS = [
                {"press": {"row": "SDI 1", "button": "Patch"}}]},
     # N-12: every machine on the network, one row each, and the groups.
     {"name": "machines", "panel": "machines", "machines": machines_doc()},
+    # UI-08: the PTP page — off, locked on each mechanism, after a step of
+    # a running clock, and asked for but not running.
+    {"name": "ptp-off", "panel": "ptp", "ptp": ptp(enabled=False, running=False)},
+    {"name": "ptp-locked-software", "panel": "ptp", "ptp": ptp()},
+    {"name": "ptp-locked-hardware", "panel": "ptp", "ptp": ptp(mechanism="hardware")},
+    {"name": "ptp-after-a-step", "panel": "ptp", "ptp": ptp(steps=2)},
+    {"name": "ptp-not-running", "panel": "ptp",
+     "ptp": ptp(running=False, note="The PTP network en8 is not on this machine.")},
 ]
 
 
@@ -1265,6 +1383,79 @@ def check(results, tokens):
             fail(s, "the converter's group is not marked as not LunaLux")
         if r["token"] != "studio-b-7f3a":
             fail(s, f"the token field shows {r['token']!r}")
+
+    # UI-08: the PTP page reads at a glance.
+    ptp_rows = ["Offset from master", "Worst in 5s", "Frequency correction", "Path delay",
+                "Clock steps"]
+    figure = re.compile(r"^(?:[+\u2212\u00b1]?-?\d+(?:\.\d+)? (?:\u00b5s|ppm)|\d+|not yet)$")
+    for s in [n for n in ran if results[n].get("panel") == "ptp"]:
+        r = results[s]
+        on = s != "ptp-off"
+        live = s.startswith("ptp-locked") or s == "ptp-after-a-step"
+        # Warnings only for things that are wrong: nothing amber or red on
+        # an off or a locked clock, except the count of a running clock
+        # being stepped.
+        allowed_amber = ["(one while running)"] if s == "ptp-after-a-step" else []
+        if [t for t in r["amber"] if t not in allowed_amber]:
+            fail(s, f"amber on the panel: {r['amber']}")
+        if s != "ptp-not-running" and r["red"]:
+            fail(s, f"red on the panel: {r['red']}")
+        # Before PTP is on: one dim line under the switch, and no badge.
+        if not on:
+            if r["word"]["text"] != "Off":
+                fail(s, f"the clock reads {r['word']['text']!r}")
+            b = r["before"]
+            if not b or b["text"] != "Shows hardware or software timestamps once on.":
+                fail(s, f"the pre-enable line is {b}")
+            elif b["color"] != tokens["dim"] or not b["underSwitch"]:
+                fail(s, f"the pre-enable line is not a dim line under the switch: {b}")
+            if r["mechanism"]:
+                fail(s, f"PTP off still explains timestamping: {r['mechanism']!r}")
+        elif r["before"]:
+            fail(s, f"PTP is on and the pre-enable line is still shown: {r['before']}")
+        if not live:
+            if r["stamps"]:
+                fail(s, f"no follower, and a timestamp badge says {r['stamps']['text']!r}")
+            if r["facts"] is not None:
+                fail(s, "no follower, and the live figures are shown")
+            continue
+        # The badge: beside the lock word, with the accuracy.
+        hardware = s == "ptp-locked-hardware"
+        want = "Hardware \u2014 sub-microsecond" if hardware else "Software \u2014 tens of \u00b5s"
+        st = r["stamps"]
+        if not st or st["text"] != want:
+            fail(s, f"the timestamp badge is {st and st['text']!r}, not {want!r}")
+        elif not st["besideWord"]:
+            fail(s, "the timestamp badge is not beside the lock word")
+        elif hardware and st["color"] != tokens["good"]:
+            fail(s, f"hardware is {st['color']}, not --good {tokens['good']}")
+        elif not hardware and st["color"] in (tokens["warn"], tokens["bad"], tokens["good"]):
+            fail(s, f"software is coloured {st['color']}: it is not wrong, and not the better one")
+        # Every figure a labelled row, label left and value right.
+        rows = r["facts"] or []
+        labels_shown = [row["label"] for row in rows]
+        want_rows = ptp_rows + (["Card to host clock"] if hardware else [])
+        if labels_shown != want_rows:
+            fail(s, f"the rows are {labels_shown}, not {want_rows}")
+        for row in rows:
+            if not (row["leftOfValue"] and row["sameLine"] and row["oneLine"]):
+                fail(s, f"{row['label']} is not a label-left, value-right row: {row}")
+            value = row["value"]
+            if row["label"] == "Clock steps" and s == "ptp-after-a-step":
+                if value != "2 (one while running)":
+                    fail(s, f"Clock steps reads {value!r}, not '2 (one while running)'")
+                if row["amber"] != ["(one while running)"]:
+                    fail(s, f"the running step is not amber: {row['amber']}")
+            elif not figure.match(value):
+                fail(s, f"{row['label']} holds {value!r}, not a figure")
+        if hardware and "Hardware timestamps" not in r["mechanism"]:
+            fail(s, f"the hardware explanation is missing: {r['mechanism']!r}")
+        if not hardware and "Software timestamps" not in r["mechanism"]:
+            fail(s, f"the software explanation is missing: {r['mechanism']!r}")
+    s = "ptp-not-running"
+    if s in ran and (results[s]["word"]["text"] != "Not running"
+                     or results[s]["word"]["color"] != tokens["bad"]):
+        fail(s, f"a clock asked for and not running reads {results[s]['word']}")
 
     # UI-04: tone is a checkbox on every pattern.
     s = "sender-every-picture"
@@ -1783,6 +1974,12 @@ def summarise(results):
                 f"{nic} in {shape['in']['text'].strip()} / out {shape['out']['text'].strip()}"
                 for nic, shape in result["nics"].items())
             print(f"  {name:<24} {result['waiting'] or nics}   chip {result['indicator']!r}")
+            continue
+        if result.get("panel") == "ptp":
+            rows = " · ".join(f"{row['label']}: {row['value']}" for row in result["facts"] or [])
+            print(f"  {name:<24} {result['word']['text']} · "
+                  f"{(result['stamps'] or {}).get('text', 'no badge')} · "
+                  f"{rows or (result['before'] or {}).get('text', '')}")
             continue
         if result.get("panel") == "processes":
             print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
