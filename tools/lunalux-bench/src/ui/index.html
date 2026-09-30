@@ -361,6 +361,28 @@
   .port-row button:disabled {
     background: var(--panel); color: var(--dim); border-color: var(--edge);
   }
+  /* N-21: a source row is its card and, when there is one, its switch —
+     green Turn on for a sender that is off, red Turn off for one that is
+     on and patched to nothing. Same colours and floor as Patch/Unpatch. */
+  .source-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 4px; }
+  .source-row .port { margin-bottom: 0; flex: 1 1 auto; min-width: 0; }
+  .source-row .actions { display: flex; align-items: center; flex: none; }
+  .source-row button.turn-on, .source-row button.turn-off, .device-off button.turn-on {
+    white-space: nowrap; min-width: 84px; padding: 4px 10px; font-size: 13px;
+    font-weight: 600; border-color: transparent; color: var(--action-ink);
+  }
+  .source-row button.turn-on, .device-off button.turn-on { background: var(--good); }
+  .source-row button.turn-off { background: var(--bad); }
+  .source-row button:disabled, .device-off button:disabled {
+    background: var(--panel); color: var(--dim); border-color: var(--edge);
+  }
+  .port .line .state.no-input { color: var(--warn); }
+  /* N-21: every sender on a device is off — said once, on its heading. */
+  .device-off { display: flex; gap: 8px; align-items: center; margin: 4px 0 6px;
+                color: var(--warn); font-size: 12px; }
+  .device-off span { white-space: pre-line; flex: 1 1 auto; }
+  /* N-21: a result can be a few short sentences, one per line. */
+  #connections-result { white-space: pre-line; }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
   /* R-40: too few BPF devices on this machine — one amber line. */
   .bpf-warning { color: var(--warn); }
@@ -1977,6 +1999,11 @@ function drawNode(node, which) {
       name.textContent = device.name;
       group.appendChild(name);
     }
+    // N-21: a device whose every sender is off — what a power cycle
+    // leaves — says so once, here, with the one action that undoes it.
+    if (which === 'sources' && allSendersOff(device)) {
+      group.appendChild(drawDeviceOff(node, device));
+    }
     for (const port of ports) {
       group.appendChild(which === 'sources'
         ? drawSource(node, port)
@@ -2001,9 +2028,59 @@ function drawNode(node, which) {
   return group;
 }
 
+// N-21: every sender on the device says it is off. A sender that cannot
+// say (no connection API) is not counted as off.
+function allSendersOff(device) {
+  return device.sources.length > 0 && device.sources.every((s) => s.sending === false);
+}
+
+function drawDeviceOff(node, device) {
+  const line = document.createElement('div');
+  line.className = 'device-off';
+  const said = document.createElement('span');
+  said.textContent = `All of ${device.name}'s senders are off.\nA power cycle does that.`;
+  line.appendChild(said);
+  const all = document.createElement('button');
+  all.className = 'turn-on';
+  all.textContent = 'Turn all on';
+  all.disabled = !node.can_be_routed;
+  all.title = node.can_be_routed
+    ? `Turn on every sender on ${device.name}. Their addresses stay as they are.`
+    : `${node.label} is not answering right now.`;
+  all.onclick = () => switchSenders(all, `Turning on ${device.name}'s senders…`,
+    'api/v1/connections/switch-all', {node: node.key, device: device.id});
+  line.appendChild(all);
+  return line;
+}
+
+// N-21: one request, one result line, then the rows re-read — the same
+// shape as a patch.
+async function switchSenders(button, busy, url, body) {
+  button.disabled = true;
+  try {
+    showConnectionsBusy(busy);
+    const answer = await postJSON(url, body);
+    showConnectionsResult(answer);
+    await settleConnections();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// N-21: who is receiving a source, for its second line — the first name,
+// and how many more (all of them on hover).
+function receivedBy(source) {
+  const names = source.received_by || [];
+  if (!names.length) return '';
+  return `received by ${names[0]}${names.length > 1 ? ` and ${names.length - 1} more` : ''}`;
+}
+
 function drawSource(node, source) {
+  const row = document.createElement('div');
+  row.className = 'source-row';
   const button = document.createElement('button');
   button.className = 'port';
+  row.appendChild(button);
   const chosen = PATCH_FROM && PATCH_FROM.node === node.key && PATCH_FROM.id === source.id;
   if (chosen) button.classList.add('chosen');
   // No format means the device is not describing a stream — nothing to
@@ -2012,22 +2089,31 @@ function drawSource(node, source) {
   // OBS-10: a compressed flow says which codec it is, once, where the
   // format is — it is the one fact that decides who can receive it.
   const codec = compressedSubtype(source.media_type);
+  // N-21: a sender that is off and describes nothing is off — the note
+  // about its missing description would only restate that.
+  const off = source.sending === false;
   const facts = sendable
     ? `${source.format}${codec ? ' · ' + codec : ''}` +
       `${source.destination ? ' · ' + source.destination : ''}`
-    : (source.note || 'not sending a picture');
-  // N-11: whether it is sending. Nothing at all when the node cannot say,
-  // which is not the same as idle. UI-06: beside the name, on the first
+    : off ? '' : (source.note || 'not sending a picture');
+  // N-11, N-21: sending, off, or on with nothing on its input (it is on
+  // and describes no stream). Nothing at all when the node cannot say,
+  // which is not the same as off. UI-06: beside the name, on the first
   // line; what it is on the second; the device's longer name for it only
   // on hover.
   const stateWord = source.sending === true
-    ? '<span class="state routed">sending</span>'
-    : source.sending === false ? '<span class="state">idle</span>' : '';
-  const sub = `${source.essence} · ${facts}`;
+    ? (sendable ? '<span class="state routed">sending</span>'
+      : '<span class="state no-input">on, no signal in</span>')
+    : off ? '<span class="state">off</span>' : '';
+  // N-21: who is receiving it, first — it is why Turn off is not offered.
+  const sub = [receivedBy(source), source.essence, facts].filter(Boolean).join(' · ');
   button.innerHTML =
     `<span class="line"><b>${escapeHtml(source.name)}</b>${stateWord}</span>` +
     `<span class="sub">${escapeHtml(sub)}</span>`;
-  button.title = [source.name, source.also_called, sub].filter(Boolean).join('\n');
+  const listeners = source.received_by || [];
+  button.title = [source.name, source.also_called, sub,
+                  listeners.length > 1 ? 'Received by:\n' + listeners.join('\n') : null]
+    .filter(Boolean).join('\n');
   button.disabled = !sendable;
   button.onclick = () => {
     PATCH_FROM = chosen
@@ -2037,7 +2123,29 @@ function drawSource(node, source) {
     patchFromMissing = 0;
     renderConnections(CONNECTIONS);
   };
-  return button;
+
+  // N-21: one action, only where there is one to take. Off: green Turn
+  // on. On and received by nothing: red Turn off. On and received: no
+  // button — the row's second line says who is receiving it.
+  const turnOn = off;
+  const turnOff = source.sending === true && !listeners.length;
+  if (turnOn || turnOff) {
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const toggle = document.createElement('button');
+    toggle.className = turnOn ? 'turn-on' : 'turn-off';
+    toggle.textContent = turnOn ? 'Turn on' : 'Turn off';
+    toggle.disabled = !node.can_be_routed;
+    toggle.title = !node.can_be_routed ? `${node.label} is not answering right now.`
+      : turnOn ? `Turn on ${source.name}. Its address stays as it is.`
+      : `Turn off ${source.name}. Nothing on this network is receiving it.`;
+    toggle.onclick = () => switchSenders(toggle,
+      `Turning ${turnOn ? 'on' : 'off'} ${source.name}…`,
+      'api/v1/connections/switch', {node: node.key, sender: source.id, on: turnOn});
+    actions.appendChild(toggle);
+    row.appendChild(actions);
+  }
+  return row;
 }
 
 // OBS-10: the codec a sender's media type names, or '' for uncompressed
@@ -4476,14 +4584,16 @@ function renderPtp(status) {
     const waiting = '<span style="font-size:13px;color:var(--dim);">not yet</span>';
     // Signed, and explicitly so: "+31 µs" and "-31 µs" are different
     // facts about a clock and a bare magnitude throws one of them away.
+    // N-21: the frequency correction is signed the same way \u2014 a true
+    // minus, never an ASCII hyphen, and a plus when it is not negative.
+    const signed = (value, digits) =>
+      (value >= 0 ? '+' : '\u2212') + escapeHtml(Math.abs(value).toFixed(digits));
     $('ptp-offset').innerHTML = status.offset_now_us === null || status.offset_now_us === undefined
-      ? waiting
-      : (status.offset_now_us >= 0 ? '+' : '\u2212')
-        + escapeHtml(Math.abs(status.offset_now_us).toFixed(1)) + ' \u00b5s';
+      ? waiting : signed(status.offset_now_us, 1) + ' \u00b5s';
     $('ptp-worst').innerHTML = status.offset_us === null || status.offset_us === undefined
       ? waiting : escapeHtml(status.offset_us.toFixed(1)) + ' \u00b5s';
     $('ptp-freq').innerHTML = status.freq_ppm === null || status.freq_ppm === undefined
-      ? waiting : escapeHtml(status.freq_ppm.toFixed(2)) + ' ppm';
+      ? waiting : signed(status.freq_ppm, 2) + ' ppm';
     $('ptp-delay').innerHTML = status.path_delay_us === null || status.path_delay_us === undefined
       ? waiting : escapeHtml(status.path_delay_us.toFixed(1)) + ' \u00b5s';
     // A step after the first one moved a clock that was already running,
