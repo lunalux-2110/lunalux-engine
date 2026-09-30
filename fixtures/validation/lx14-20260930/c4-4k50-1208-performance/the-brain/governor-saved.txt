@@ -1,0 +1,16 @@
+cpu0 schedutil
+cpu10 schedutil
+cpu11 schedutil
+cpu12 schedutil
+cpu13 schedutil
+cpu14 schedutil
+cpu15 schedutil
+cpu1 schedutil
+cpu2 schedutil
+cpu3 schedutil
+cpu4 schedutil
+cpu5 schedutil
+cpu6 schedutil
+cpu7 schedutil
+cpu8 schedutil
+cpu9 schedutil

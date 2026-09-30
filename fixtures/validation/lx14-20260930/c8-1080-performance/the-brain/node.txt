@@ -1,0 +1,16 @@
+gate_lock_wait_s 0
+run c8-1080-performance
+start 2026-09-30T01:57:38-04:00
+bin /home/engineer/.local/bin
+caps cap_sys_nice=ep
+rtprio_limit 0
+governor_before  16 performance
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 1.24 2.64 1.91
+engine_pid 2735935
+governor_run  16 performance
+pattern_pid 2847882
+pattern_exit 0
+end 2026-09-30T01:58:26-04:00
+leftover 0

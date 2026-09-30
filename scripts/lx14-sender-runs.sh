@@ -66,7 +66,10 @@ node_main() {
     # need sudo the-brain grants without asking (see the driver's check).
     as_root() { sudo -n "$@"; }
 
-    local gov_saved=""
+    # Global, not local: the EXIT trap runs after node_main has returned,
+    # and a local would be gone by then (it was — 2026-09-30, the governor
+    # stayed on `performance` after the run that set it).
+    gov_saved=""
     restore() {
         if [ -n "$gov_saved" ]; then
             # Core by core, with cpupower: sudo-rs on the-brain allows it

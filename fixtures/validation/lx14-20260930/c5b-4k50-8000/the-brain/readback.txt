@@ -1,0 +1,12 @@
+# +3 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2866148  FF     15  55   -  15 lunalux-pattern
+2866158  TS      -  19   0  10 lunalux-log
+2866163  FF     20  60   -   6 lunalux-tx
+2866164  FF     15  55   -  13 lunalux-sender-
+# +30 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2866148  FF     15  55   -   1 lunalux-pattern
+2866158  TS      -  19   0   9 lunalux-log
+2866163  FF     20  60   -   8 lunalux-tx
+2866164  FF     15  55   -  10 lunalux-sender-

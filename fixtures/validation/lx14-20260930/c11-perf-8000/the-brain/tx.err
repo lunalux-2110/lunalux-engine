@@ -1,0 +1,2 @@
+pattern: logging this run to /home/engineer/lunalux/scratch/lx14/c11-perf-8000/tx.jsonl
+pattern: sending 1920x1080@60 to 239.20.31.1:5004 as 'lx14-c11-perf-8000'

@@ -1,0 +1,15 @@
+gate_lock_wait_s 0
+run c5-4k50-8000
+start 2026-09-30T01:54:38-04:00
+bin /home/engineer/.local/bin
+caps cap_sys_nice=ep
+rtprio_limit 0
+governor_before  16 performance
+rt_runtime_us 950000
+rmem_max 16777216 wmem_max 4194304
+load 2.60 3.66 2.02
+engine_pid 2735935
+pattern_pid 2820213
+pattern_exit 0
+end 2026-09-30T01:55:25-04:00
+leftover 0

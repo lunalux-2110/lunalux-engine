@@ -1,0 +1,5 @@
+probe: logging this run to /home/engineer/lunalux/scratch/lx14/c7-1080-local-rx/local-rx.jsonl
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+probe live: joined "lx14-c7-1080-local-rx" (session session-0)
+probe live: receive path: recvmmsg (Linux batch, up to 64 datagrams per syscall)
+probe live: session thread: SCHED_FIFO priority 25

@@ -1,0 +1,12 @@
+# +3 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2892928  FF     15  55   -  12 lunalux-pattern
+2892937  TS      -  19   0   9 lunalux-log
+2892938  FF     20  60   -  10 lunalux-tx
+2892939  FF     15  55   -   2 lunalux-sender-
+# +30 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2892928  FF     15  55   -   2 lunalux-pattern
+2892937  TS      -  19   0  12 lunalux-log
+2892938  FF     20  60   -   9 lunalux-tx
+2892939  FF     15  55   -   8 lunalux-sender-

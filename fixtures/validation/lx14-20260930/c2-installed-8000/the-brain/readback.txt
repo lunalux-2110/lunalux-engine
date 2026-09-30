@@ -1,0 +1,12 @@
+# +3 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2756952  FF     15  55   -   1 lunalux-pattern
+2756961  TS      -  19   0   2 lunalux-log
+2756963  FF     20  60   -   7 lunalux-tx
+2756964  FF     15  55   -  15 lunalux-sender-
+# +30 s
+    TID CLS RTPRIO PRI  NI PSR COMMAND
+2756952  FF     15  55   -   9 lunalux-pattern
+2756961  TS      -  19   0   2 lunalux-log
+2756963  FF     20  60   -   5 lunalux-tx
+2756964  FF     15  55   -  15 lunalux-sender-
