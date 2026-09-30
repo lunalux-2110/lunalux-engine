@@ -328,10 +328,16 @@ fn the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot() {
     let mut stderr = String::new();
     std::io::Read::read_to_string(pattern.stderr.as_mut().unwrap(), &mut stderr).ok();
     assert!(status.success(), "the pattern failed:\n{stderr}");
-    assert!(
-        !stderr.contains("WARNING"),
-        "the pattern says the pair slipped:\n{stderr}"
-    );
+    // Every warning but one is the pattern saying the pair slipped. The
+    // one is LX-14's: a sender refused real-time priority says so, and a
+    // test binary in a build tree is always refused on Linux (the
+    // capability is the installed binary's). That is about the machine's
+    // permission, not about the pair, and the frames below are the check
+    // that the pair held anyway.
+    let slipped = stderr
+        .lines()
+        .any(|line| line.contains("WARNING") && !line.contains("runs at ordinary priority"));
+    assert!(!slipped, "the pattern says the pair slipped:\n{stderr}");
     engine.shutdown();
 
     for (name, collected) in [("raw", &raw_frames), ("compressed", &coded_frames)] {

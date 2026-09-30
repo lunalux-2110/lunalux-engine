@@ -187,7 +187,8 @@ fi
 # The two senders' last stats lines: whether the pair stayed aligned at the
 # source is the first thing to check before believing any reading.
 SLIPPED="no"
-grep -q "WARNING" "$OUT/pattern.log" && SLIPPED="YES — see pattern.log"
+# Every warning but the real-time priority notice (LX-14) is a slip.
+grep "WARNING" "$OUT/pattern.log" | grep -v -q "runs at ordinary priority" && SLIPPED="YES — see pattern.log"
 
 READ_FRAMES="(pending — not read by a person)"
 READ_STEPS=""
