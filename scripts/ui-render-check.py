@@ -296,7 +296,8 @@ def fixture_senders(states, refusing=()):
 # A power cycle: every sender off, addresses kept.
 POWER_CYCLED = [("SDI 1", "video", False, []), ("SDI 1/Audio", "audio", False, []),
                 ("SDI 2", "video", False, [])]
-ALL_OFF_LINE = "All of BMD Unit A's senders are off.\nA power cycle does that."
+# N-23: no longer a line of its own — the device heading switch's hover.
+ALL_OFF_LINE = "All of BMD Unit A's senders are off. A power cycle does that."
 # One off among others: SDI 1 is received, SDI 3 is on and received by
 # nothing.
 ONE_OFF = [("SDI 1", "video", True, ["SDI 3 on Mac B"]), ("SDI 2", "video", False, []),
@@ -600,29 +601,38 @@ DRIVER = r"""
     const result = document.getElementById('connections-result');
     const sources = [...document.querySelectorAll('#connections-sources button.port')]
       .map((b) => b.textContent);
-    // N-21: each source row's state word and its switch, by name; and the
-    // line a device whose every sender is off says, with its button.
-    const buttonsOf = (el) => [...el.querySelectorAll('button:not(.port)')].map((b) => ({
-      label: b.textContent, disabled: b.disabled, title: b.title,
-      background: getComputedStyle(b).backgroundColor}));
+    // N-23: each source row's switch, by name — no label any more, so what
+    // it means is read off its classes, its disabled state and its hover —
+    // and the device heading's own switch, the same way.
+    const switchOf = (el) => {
+      const sw = el.querySelector('.switch');
+      if (!sw) return null;
+      return {on: sw.classList.contains('on'), noInput: sw.classList.contains('no-input'),
+              mixed: sw.classList.contains('mixed'), disabled: sw.disabled, title: sw.title,
+              background: getComputedStyle(sw).backgroundColor};
+    };
     const sourceRows = {};
     for (const row of document.querySelectorAll('#connections-sources .source-row')) {
-      const state = row.querySelector('.port .line .state');
+      const port = row.querySelector('.port');
+      const pad = parseFloat(getComputedStyle(port).paddingTop) +
+        parseFloat(getComputedStyle(port).paddingBottom);
       sourceRows[row.querySelector('.port b').textContent] = {
-        text: row.querySelector('.port').textContent,
-        sub: row.querySelector('.port .sub').textContent,
-        state: state ? state.textContent : null,
-        stateColour: state ? getComputedStyle(state).color : null,
-        buttons: buttonsOf(row)};
+        text: port.textContent,
+        sub: port.querySelector('.sub').textContent,
+        switch: switchOf(row),
+        // N-23: the switch sits beside the card, so the card's own height
+        // (less its padding, the same way readLayout's tallestRowInLines
+        // reads it) is what says whether it is still two lines.
+        heightEm: (port.getBoundingClientRect().height - pad) /
+          parseFloat(getComputedStyle(port).fontSize)};
     }
-    const deviceOff = [...document.querySelectorAll('#connections-sources .device-off')]
-      .map((line) => ({text: line.querySelector('span').textContent,
-                       color: getComputedStyle(line).color, buttons: buttonsOf(line)}));
+    const deviceLines = [...document.querySelectorAll('#connections-sources .device-line')]
+      .map((line) => ({text: line.querySelector('span').textContent, switch: switchOf(line)}));
     return {
       rows,
       sources,
       sourceRows,
-      deviceOff,
+      deviceLines,
       // R-40: the too-few-BPF-devices line, wherever it landed.
       warnings: [...document.querySelectorAll('#connections-section .bpf-warning')].map((p) => ({
         text: p.firstChild ? p.firstChild.textContent : '', color: getComputedStyle(p).color,
@@ -955,16 +965,14 @@ DRIVER = r"""
           }
           await refreshConnections();
         } else if (step.pressSource || step.pressDevice) {
-          // N-21: a source row's switch, or a device's Turn all on.
+          // N-23: a source row's switch, or a device heading's.
           const within = step.pressSource
             ? [...document.querySelectorAll('#connections-sources .source-row')]
-                .find((row) => row.querySelector('.port b').textContent === step.pressSource.row)
-            : document.querySelector('#connections-sources .device-off');
-          const label = (step.pressSource || step.pressDevice).button;
-          if (!within) throw new Error(`nothing to press ${label} on`);
-          const button = [...within.querySelectorAll('button:not(.port)')]
-            .find((b) => b.textContent === label);
-          if (!button) throw new Error(`no ${label} button there`);
+                .find((row) => row.querySelector('.port b').textContent === step.pressSource)
+            : document.querySelector('#connections-sources .device-line');
+          if (!within) throw new Error(`nothing to press ${JSON.stringify(step)}`);
+          const button = within.querySelector('.switch');
+          if (!button) throw new Error('no switch there');
           button.click();
           await sleep(3000);
         } else if (step.press) {
@@ -1302,17 +1310,18 @@ SCENARIOS = [
     {"name": "ptp-after-a-step", "panel": "ptp", "ptp": ptp(steps=2)},
     {"name": "ptp-not-running", "panel": "ptp",
      "ptp": ptp(running=False, note="The PTP network en8 is not on this machine.")},
-    # N-21: a converter after a power cycle — every sender off, said once
-    # on the device, with Turn all on; one sender off among others; and a
-    # device that refuses.
+    # N-23: a converter after a power cycle — every sender off, its heading
+    # switch empty and clickable (N-21's Turn all on); one sender off among
+    # others, its heading switch half; a device that refuses; and a
+    # LunaLux row's switch, which only ever reflects its source.
     {"name": "all-senders-off", "fixture": fixture_senders(POWER_CYCLED), "steps": []},
     {"name": "turn-all-on", "fixture": fixture_senders(POWER_CYCLED),
-     "steps": [{"pressDevice": {"button": "Turn all on"}}]},
+     "steps": [{"pressDevice": True}]},
     {"name": "one-sender-off", "fixture": fixture_senders(ONE_OFF), "steps": []},
     {"name": "turn-one-on", "fixture": fixture_senders(ONE_OFF),
-     "steps": [{"pressSource": {"row": "SDI 2", "button": "Turn on"}}]},
+     "steps": [{"pressSource": "SDI 2"}]},
     {"name": "switch-refused", "fixture": fixture_senders(POWER_CYCLED, refusing=("SDI 2",)),
-     "steps": [{"pressDevice": {"button": "Turn all on"}}]},
+     "steps": [{"pressDevice": True}]},
 ]
 
 
@@ -2019,6 +2028,53 @@ def check(results, tokens):
     for name in ran:
         if results[name].get("panel") == "utilization" and results[name]["overflows"]:
             fail(name, "the network table is wider than its panel")
+    # N-23: what a source row's switch says and does, by name, and the
+    # device heading's own switch beside it.
+    def source_row(scenario, name):
+        row = results[scenario].get("sourceRows", {}).get(name)
+        if row is None:
+            fail(scenario, f"source {name} is not on the page")
+        return row or {"switch": None, "sub": "", "heightEm": 0}
+
+    def switch_of(scenario, name):
+        sw = source_row(scenario, name).get("switch")
+        if sw is None:
+            fail(scenario, f"{name} has no switch")
+            return {"on": False, "noInput": False, "mixed": False, "disabled": True, "title": ""}
+        return sw
+
+    def expect_switch(scenario, name, *, on=False, no_input=False, clickable,
+                       colour=None, title_has=None):
+        sw = switch_of(scenario, name)
+        if sw["on"] != on or sw["noInput"] != no_input:
+            fail(scenario, f"{name}'s switch is {sw}, expected on={on} no_input={no_input}")
+        if sw["disabled"] == clickable:
+            fail(scenario, f"{name}'s switch disabled={sw['disabled']}, "
+                            f"expected clickable={clickable}")
+        if colour and sw["background"] != tokens[colour]:
+            fail(scenario, f"{name}'s switch is {sw['background']}, not --{colour}")
+        if title_has and title_has not in sw["title"]:
+            fail(scenario, f"{name}'s switch hover is {sw['title']!r}, missing {title_has!r}")
+
+    def device_switch(scenario):
+        lines = results[scenario].get("deviceLines", [])
+        if len(lines) != 1:
+            fail(scenario, f"the device line is {lines}, not shown once")
+            return None
+        return lines[0]["switch"]
+
+    def expect_device_switch(scenario, *, on=False, mixed=False, clickable, title_has=None):
+        sw = device_switch(scenario)
+        if sw is None:
+            return
+        if sw["on"] != on or sw["mixed"] != mixed:
+            fail(scenario, f"the device switch is {sw}, expected on={on} mixed={mixed}")
+        if sw["disabled"] == clickable:
+            fail(scenario, f"the device switch disabled={sw['disabled']}, "
+                            f"expected clickable={clickable}")
+        if title_has and title_has not in sw["title"]:
+            fail(scenario, f"the device switch hover is {sw['title']!r}, missing {title_has!r}")
+
     # N-11: patched is not receiving. A row whose source says it has
     # stopped is NO SIGNAL in red, and can still be unpatched; a row whose
     # source nobody can name is not judged; sources say sending or idle.
@@ -2035,52 +2091,25 @@ def check(results, tokens):
             red(s, row, offers(s, row, "Unpatch"))
         if "receiving" not in rows.get("SDI 2", {}).get("text", ""):
             fail(s, "SDI 2's source cannot be named, and it was judged anyway")
-        sources = results[s].get("sources", [])
-        if not any(SHORT_NAME in t and "sending" in t for t in sources):
-            fail(s, f"this machine's pattern does not say it is sending: {sources}")
-        # N-21: off, not idle — and it can be turned on from its row.
-        if not any("Programme" in t and "off" in t for t in sources):
-            fail(s, f"Mac B's Programme does not say it is off: {sources}")
-
-    # N-21: what a source row says and offers, by name.
-    def source_row(scenario, name):
-        row = results[scenario].get("sourceRows", {}).get(name)
-        if row is None:
-            fail(scenario, f"source {name} is not on the page")
-        return row or {"buttons": [], "state": None, "sub": ""}
-
-    def switch_offered(scenario, name, label, colour):
-        row = source_row(scenario, name)
-        found = [b for b in row["buttons"] if b["label"] == label]
-        others = [b["label"] for b in row["buttons"] if b["label"] != label]
-        if not found:
-            fail(scenario, f"{name} does not offer {label} (it offers {others or 'nothing'})")
-            return
-        if found[0]["disabled"]:
-            fail(scenario, f"{name}'s {label} is disabled")
-        if found[0]["background"] != tokens[colour]:
-            fail(scenario, f"{name}'s {label} is {found[0]['background']}, not --{colour}")
-        if others:
-            fail(scenario, f"{name} offers {others} beside {label}")
-
-    def reads(scenario, name, word):
-        state = source_row(scenario, name)["state"]
-        if state != word:
-            fail(scenario, f"{name} reads {state!r}, not {word!r}")
+        # N-23: sending/off left the row for the switch's hover — this
+        # machine's own pattern is a LunaLux sender (on, not clickable),
+        # and so is Mac B's Programme (off, not clickable).
+        expect_switch(s, SHORT_NAME, on=True, clickable=False,
+                      title_has="Stop it on the Sender tab.")
+        expect_switch(s, "Programme", on=False, clickable=False,
+                      title_has="Start it on the Sender tab.")
 
     s = "all-senders-off"
     if s in ran:
-        lines = results[s]["deviceOff"]
-        if len(lines) != 1 or lines[0]["text"] != ALL_OFF_LINE:
-            fail(s, f"the device line is {lines}, not said once as {ALL_OFF_LINE!r}")
-        elif [b["label"] for b in lines[0]["buttons"]] != ["Turn all on"] \
-                or lines[0]["buttons"][0]["background"] != tokens["good"]:
-            fail(s, f"the device line offers {lines[0]['buttons']}, not a green Turn all on")
+        expect_device_switch(s, on=False, mixed=False, clickable=True, title_has=ALL_OFF_LINE)
         for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
-            reads(s, name, "off")
-            switch_offered(s, name, "Turn on", "good")
-        if source_row(s, SHORT_NAME)["buttons"]:
-            fail(s, "a source that cannot say whether it is on is offered a switch")
+            expect_switch(s, name, on=False, clickable=True,
+                          title_has=f"Off. Turn on {name}. Its address stays as it is.")
+        # A source that cannot say whether it is on is not offered a switch
+        # it could click — this machine's pattern is untouched by this
+        # fixture, so it still cannot say.
+        expect_switch(s, SHORT_NAME, on=False, clickable=False,
+                      title_has="does not say whether it is on")
 
     s = "turn-all-on"
     if s in ran:
@@ -2091,26 +2120,29 @@ def check(results, tokens):
         r = results[s]["result"]
         if not r or not r["ok"] or r["text"] != "Turned on 3 senders on BMD Unit A.":
             fail(s, f"the result is {r}")
-        if results[s]["deviceOff"]:
-            fail(s, "the device line stays after every sender turned on")
+        expect_device_switch(s, on=True, mixed=False, clickable=False,
+                              title_has="Every sender on BMD Unit A is on.")
         for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
-            reads(s, name, "sending")
-            switch_offered(s, name, "Turn off", "bad")
+            expect_switch(s, name, on=True, clickable=True, colour="good")
 
     s = "one-sender-off"
     if s in ran:
-        if results[s]["deviceOff"]:
-            fail(s, "a device with senders on says every sender is off")
-        reads(s, "SDI 1", "sending")
+        expect_device_switch(s, on=False, mixed=True, clickable=False,
+                              title_has="2 of 3 senders on BMD Unit A are on.")
+        expect_switch(s, "SDI 1", on=True, clickable=False, colour="good",
+                      title_has="Received by SDI 3 on Mac B")
         received = source_row(s, "SDI 1")
-        if received["buttons"]:
-            fail(s, f"SDI 1 is received and still offers {received['buttons']}")
         if not received["sub"].startswith("received by SDI 3 on Mac B"):
             fail(s, f"SDI 1 does not say who is receiving it: {received['sub']!r}")
-        reads(s, "SDI 2", "off")
-        switch_offered(s, "SDI 2", "Turn on", "good")
-        reads(s, "SDI 3", "sending")
-        switch_offered(s, "SDI 3", "Turn off", "bad")
+        expect_switch(s, "SDI 2", on=False, clickable=True, colour=None)
+        expect_switch(s, "SDI 3", on=True, clickable=True, colour="good")
+        # N-23: the switch sits beside the card without pushing any row
+        # past two lines, even with the longest "received by" sub-text.
+        for name in ("SDI 1", "SDI 2", "SDI 3"):
+            height = source_row(s, name).get("heightEm", 0)
+            if height > 3.2:
+                fail(s, f"{name}'s row is {height:.1f} em tall with its switch — "
+                        "more than two lines")
 
     s = "turn-one-on"
     if s in ran:
@@ -2118,7 +2150,7 @@ def check(results, tokens):
         if sent != {"path": "/api/v1/connections/switch", "node": "unit-a",
                     "sender": "bmd-s1", "on": True}:
             fail(s, f"Turn on sent {sent}")
-        reads(s, "SDI 2", "sending")
+        expect_switch(s, "SDI 2", on=True, clickable=True, colour="good")
         r = results[s]["result"]
         if not r or not r["ok"]:
             fail(s, f"the result is {r}")
@@ -2129,9 +2161,8 @@ def check(results, tokens):
         if not r or not r["bad"] or "Turned on 2 of 3" not in r["text"] \
                 or 'The device said: "Sender is locked"' not in r["text"]:
             fail(s, f"a refusal does not say why, in red: {r}")
-        reads(s, "SDI 2", "off")
-        switch_offered(s, "SDI 2", "Turn on", "good")
-        reads(s, "SDI 1", "sending")
+        expect_switch(s, "SDI 2", on=False, clickable=True)
+        expect_switch(s, "SDI 1", on=True, clickable=True, colour="good")
 
     # UI-06: the chosen source is judged by what it sends now.
     s = "source-changes-codec"

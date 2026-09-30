@@ -361,26 +361,35 @@
   .port-row button:disabled {
     background: var(--panel); color: var(--dim); border-color: var(--edge);
   }
-  /* N-21: a source row is its card and, when there is one, its switch —
-     green Turn on for a sender that is off, red Turn off for one that is
-     on and patched to nothing. Same colours and floor as Patch/Unpatch. */
-  .source-row { display: flex; gap: 6px; align-items: stretch; margin-bottom: 4px; }
+  /* N-23: one small switch at the left of every source row, the same on
+     every row — green and filled when the sender is on and sending, amber
+     when it is on with nothing on its input, empty when off. No text on
+     it: every word "Turn on"/"Turn off" used to carry is on its hover
+     instead. A LunaLux sender's switch only ever reflects its source (its
+     own tab is where it is started and stopped) and is never clickable; a
+     device with its own connection API gets a clickable one. */
+  .source-row { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 4px; }
   .source-row .port { margin-bottom: 0; flex: 1 1 auto; min-width: 0; }
-  .source-row .actions { display: flex; align-items: center; flex: none; }
-  .source-row button.turn-on, .source-row button.turn-off, .device-off button.turn-on {
-    white-space: nowrap; min-width: 84px; padding: 4px 10px; font-size: 13px;
-    font-weight: 600; border-color: transparent; color: var(--action-ink);
+  .switch {
+    flex: none; width: 14px; height: 14px; margin-top: 4px; padding: 0;
+    border-radius: 50%; border: 2px solid var(--dim); background: transparent;
   }
-  .source-row button.turn-on, .device-off button.turn-on { background: var(--good); }
-  .source-row button.turn-off { background: var(--bad); }
-  .source-row button:disabled, .device-off button:disabled {
-    background: var(--panel); color: var(--dim); border-color: var(--edge);
-  }
-  .port .line .state.no-input { color: var(--warn); }
-  /* N-21: every sender on a device is off — said once, on its heading. */
-  .device-off { display: flex; gap: 8px; align-items: center; margin: 4px 0 6px;
-                color: var(--warn); font-size: 12px; }
-  .device-off span { white-space: pre-line; flex: 1 1 auto; }
+  .switch.on { background: var(--good); border-color: var(--good); }
+  .switch.no-input { background: var(--warn); border-color: var(--warn); }
+  .switch.mixed { border-color: var(--good);
+                  background: linear-gradient(to right, var(--good) 50%, transparent 50%); }
+  .switch:not(:disabled):hover { border-color: var(--accent); }
+  /* Dimmed only when off and non-clickable (a LunaLux sender at rest, or a
+     device that is not answering) — an "on" switch never dims just
+     because this page cannot flip it (M6-07's LunaLux senders, N-23). */
+  .switch:disabled { cursor: default; opacity: 1; }
+  .switch:disabled:not(.on):not(.no-input):not(.mixed) { opacity: .45; }
+  /* N-23: a device's senders together, on its heading line — the same
+     switch, and the device's name beside it. Shown only when a device has
+     more than one sender: on its own row, one sender's switch already
+     says everything this would. */
+  .device-line { display: flex; align-items: center; gap: 8px; margin: 4px 0 6px; }
+  .device-line span { color: var(--dim); font-size: 12px; }
   /* N-21: a result can be a few short sentences, one per line. */
   #connections-result { white-space: pre-line; }
   .empty-note { color: var(--dim); font-size: 12px; margin: 4px 0 0; }
@@ -1999,14 +2008,16 @@ function drawNode(node, which) {
       name.textContent = device.name;
       group.appendChild(name);
     }
-    // N-21: a device whose every sender is off — what a power cycle
-    // leaves — says so once, here, with the one action that undoes it.
-    if (which === 'sources' && allSendersOff(device)) {
-      group.appendChild(drawDeviceOff(node, device));
+    // N-23: a device's senders together, on one heading switch — only
+    // where a device has more than one, so a single-sender device (every
+    // LunaLux node so far) is not shown the same fact twice.
+    if (which === 'sources' && device.sources.length > 1) {
+      const line = drawDeviceSwitch(node, device);
+      if (line) group.appendChild(line);
     }
     for (const port of ports) {
       group.appendChild(which === 'sources'
-        ? drawSource(node, port)
+        ? drawSource(node, device, port)
         : drawDestination(node, port));
       drew += 1;
     }
@@ -2028,28 +2039,68 @@ function drawNode(node, which) {
   return group;
 }
 
-// N-21: every sender on the device says it is off. A sender that cannot
-// say (no connection API) is not counted as off.
-function allSendersOff(device) {
-  return device.sources.length > 0 && device.sources.every((s) => s.sending === false);
+// N-23: a LunaLux sender (this machine's own, or another engine's) is
+// started and stopped on its own tab, never here — its switch only ever
+// reflects its source. Told apart the same way `network.rs`'s
+// `groups_in_use` tells a LunaLux node from a third-party one: this
+// machine's own node, or a device the engine calls "LunaLux" (that list
+// also checks the Machines page, which this panel does not have to hand).
+// A device that owns its on/off over IS-05 — a converter, any third-party
+// node with a connection API — gets a clickable switch instead.
+function isLunaLuxDevice(node, device) {
+  return node.is_self || device.name === 'LunaLux';
 }
 
-function drawDeviceOff(node, device) {
+// N-23: the tab a LunaLux sender is actually started and stopped from, for
+// its switch's hover. The Connections list carries no `kind` for a
+// sender, so this goes by name, the way every fixture and bench box named
+// them so far: a wall's own composited output names itself with "wall",
+// an OBS output with "OBS".
+function lunaluxHome(name) {
+  const n = (name || '').toLowerCase();
+  if (n.includes('wall')) {
+    return {start: "Turn on the wall's output on its page.",
+            stop: "Turn off the wall's output on its page."};
+  }
+  if (n.includes('obs')) {
+    return {start: 'Start it on the OBS tab.', stop: 'Stop it on the OBS tab.'};
+  }
+  return {start: 'Start it on the Sender tab.', stop: 'Stop it on the Sender tab.'};
+}
+
+// N-23: the device heading's switch, for every sender on it together —
+// green when all are on, empty when all are off, half when mixed.
+// Clicking an empty one is N-21's Turn all on; a LunaLux device, or one
+// that is not all off, only ever reflects its senders.
+function drawDeviceSwitch(node, device) {
+  const known = device.sources.filter((s) => s.sending === true || s.sending === false);
+  if (!known.length) return null;
+  const onCount = known.filter((s) => s.sending === true).length;
+  const summary = onCount === 0 ? 'off' : onCount === known.length ? 'on' : 'mixed';
+
   const line = document.createElement('div');
-  line.className = 'device-off';
-  const said = document.createElement('span');
-  said.textContent = `All of ${device.name}'s senders are off.\nA power cycle does that.`;
-  line.appendChild(said);
-  const all = document.createElement('button');
-  all.className = 'turn-on';
-  all.textContent = 'Turn all on';
-  all.disabled = !node.can_be_routed;
-  all.title = node.can_be_routed
-    ? `Turn on every sender on ${device.name}. Their addresses stay as they are.`
+  line.className = 'device-line';
+  const sw = document.createElement('button');
+  sw.className = 'switch' + (summary === 'on' ? ' on' : summary === 'mixed' ? ' mixed' : '');
+  const label = document.createElement('span');
+  label.textContent = device.name;
+  line.append(sw, label);
+
+  const sentence = summary === 'on' ? `Every sender on ${device.name} is on.`
+    : summary === 'off' ? `All of ${device.name}'s senders are off. A power cycle does that.`
+    : `${onCount} of ${known.length} senders on ${device.name} are on.`;
+
+  if (isLunaLuxDevice(node, device) || summary !== 'off') {
+    sw.disabled = true;
+    sw.title = sentence;
+    return line;
+  }
+  sw.disabled = !node.can_be_routed;
+  sw.title = node.can_be_routed
+    ? `${sentence}\nTurn on every sender on ${device.name}. Their addresses stay as they are.`
     : `${node.label} is not answering right now.`;
-  all.onclick = () => switchSenders(all, `Turning on ${device.name}'s senders…`,
+  sw.onclick = () => switchSenders(sw, `Turning on ${device.name}'s senders…`,
     'api/v1/connections/switch-all', {node: node.key, device: device.id});
-  line.appendChild(all);
   return line;
 }
 
@@ -2075,40 +2126,45 @@ function receivedBy(source) {
   return `received by ${names[0]}${names.length > 1 ? ` and ${names.length - 1} more` : ''}`;
 }
 
-function drawSource(node, source) {
+function drawSource(node, device, source) {
   const row = document.createElement('div');
   row.className = 'source-row';
+
+  // N-11, N-21: on and sending, on with nothing on its input, or off.
+  // `null`/`undefined` — a device with no connection API — is not the
+  // same as off: it cannot say, so its switch says so instead of guessing.
+  const on = source.sending === true;
+  const off = source.sending === false;
+  // No format means the device is not describing a stream — nothing to
+  // hand a receiver, so the button says why instead of failing later.
+  const sendable = !!source.format;
+
+  // N-23: the switch, at the left of the row. No text on it: what it
+  // means is on its hover, below.
+  const sw = document.createElement('button');
+  sw.className = 'switch' + (on ? (sendable ? ' on' : ' no-input') : '');
+  row.appendChild(sw);
+
   const button = document.createElement('button');
   button.className = 'port';
   row.appendChild(button);
   const chosen = PATCH_FROM && PATCH_FROM.node === node.key && PATCH_FROM.id === source.id;
   if (chosen) button.classList.add('chosen');
-  // No format means the device is not describing a stream — nothing to
-  // hand a receiver, so the button says why instead of failing later.
-  const sendable = !!source.format;
   // OBS-10: a compressed flow says which codec it is, once, where the
   // format is — it is the one fact that decides who can receive it.
   const codec = compressedSubtype(source.media_type);
   // N-21: a sender that is off and describes nothing is off — the note
   // about its missing description would only restate that.
-  const off = source.sending === false;
   const facts = sendable
     ? `${source.format}${codec ? ' · ' + codec : ''}` +
       `${source.destination ? ' · ' + source.destination : ''}`
     : off ? '' : (source.note || 'not sending a picture');
-  // N-11, N-21: sending, off, or on with nothing on its input (it is on
-  // and describes no stream). Nothing at all when the node cannot say,
-  // which is not the same as off. UI-06: beside the name, on the first
-  // line; what it is on the second; the device's longer name for it only
-  // on hover.
-  const stateWord = source.sending === true
-    ? (sendable ? '<span class="state routed">sending</span>'
-      : '<span class="state no-input">on, no signal in</span>')
-    : off ? '<span class="state">off</span>' : '';
-  // N-21: who is receiving it, first — it is why Turn off is not offered.
+  // N-23: sending/off/on-with-no-signal-in used to be a word right here;
+  // it is the switch's hover now (UI-06: beside the name stays reserved
+  // for the name alone, so it never wraps or gets cut short).
   const sub = [receivedBy(source), source.essence, facts].filter(Boolean).join(' · ');
   button.innerHTML =
-    `<span class="line"><b>${escapeHtml(source.name)}</b>${stateWord}</span>` +
+    `<span class="line"><b>${escapeHtml(source.name)}</b></span>` +
     `<span class="sub">${escapeHtml(sub)}</span>`;
   const listeners = source.received_by || [];
   button.title = [source.name, source.also_called, sub,
@@ -2124,27 +2180,33 @@ function drawSource(node, source) {
     renderConnections(CONNECTIONS);
   };
 
-  // N-21: one action, only where there is one to take. Off: green Turn
-  // on. On and received by nothing: red Turn off. On and received: no
-  // button — the row's second line says who is receiving it.
-  const turnOn = off;
-  const turnOff = source.sending === true && !listeners.length;
-  if (turnOn || turnOff) {
-    const actions = document.createElement('div');
-    actions.className = 'actions';
-    const toggle = document.createElement('button');
-    toggle.className = turnOn ? 'turn-on' : 'turn-off';
-    toggle.textContent = turnOn ? 'Turn on' : 'Turn off';
-    toggle.disabled = !node.can_be_routed;
-    toggle.title = !node.can_be_routed ? `${node.label} is not answering right now.`
-      : turnOn ? `Turn on ${source.name}. Its address stays as it is.`
-      : `Turn off ${source.name}. Nothing listed here is receiving it.\n` +
-        'A receiver set up by hand from its address would lose it too.';
-    toggle.onclick = () => switchSenders(toggle,
-      `Turning ${turnOn ? 'on' : 'off'} ${source.name}…`,
-      'api/v1/connections/switch', {node: node.key, sender: source.id, on: turnOn});
-    actions.appendChild(toggle);
-    row.appendChild(actions);
+  const word = on ? (sendable ? 'Sending' : 'On, no signal in') : off ? 'Off' : null;
+  if (word === null) {
+    // A device with no connection API cannot say, which is not idle.
+    sw.disabled = true;
+    sw.title = `${source.name} does not say whether it is on.`;
+  } else if (isLunaLuxDevice(node, device)) {
+    // M6-07: started and stopped on its own tab, never clicked here.
+    sw.disabled = true;
+    const home = lunaluxHome(source.name);
+    sw.title = on ? home.stop : home.start;
+  } else {
+    // N-21: off is refused while anything listed here is receiving it —
+    // the row's second line already says who.
+    const refusedOff = on && listeners.length > 0;
+    sw.disabled = !node.can_be_routed || refusedOff;
+    sw.title = !node.can_be_routed
+      ? `${node.label} is not answering right now.`
+      : refusedOff
+        ? `${word}. Received by ${listeners.join(', ')}.\n` +
+          'A receiver set up by hand from its address would lose it too.'
+        : on
+          ? `${word}. Turn off ${source.name}. Nothing listed here is receiving it.`
+          : `Off. Turn on ${source.name}. Its address stays as it is.`;
+    if (!sw.disabled) {
+      sw.onclick = () => switchSenders(sw, `Turning ${on ? 'off' : 'on'} ${source.name}…`,
+        'api/v1/connections/switch', {node: node.key, sender: source.id, on: !on});
+    }
   }
   return row;
 }
