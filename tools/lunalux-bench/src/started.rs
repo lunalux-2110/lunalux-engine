@@ -153,7 +153,7 @@ mod tests {
             destination: None,
             channel: "SDI 1".into(),
             watch: true,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         }
     }

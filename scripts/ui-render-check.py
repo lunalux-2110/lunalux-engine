@@ -93,6 +93,20 @@ on software and on hardware timestamps, after a step, and not running:
 - PTP off shows one dim line under the switch and nothing amber or red —
   a warning is for something that is wrong.
 
+And large packets (N-20, ADR 0035):
+
+- a large-packet source is never offered to a receiver that has not said
+  it takes one — the converter's Patch is disabled with the reason, a tile
+  that advertised 8960 still patches, and the source's row says "large
+  packets"; switched back to standard size, the Patch comes back;
+- a route whose receiver reports nothing arriving says to check the switch;
+- a source's switch follows its `kind`, never its device's name;
+- the pattern row's checkbox is off by default, posted when ticked, greyed
+  with the reason at MTU 1500 (and still untickable on a row sending with
+  it), and ticking it on a sending row offers Apply;
+- Machines shows each machine's MTU, and Groups in use marks a
+  large-packet sender.
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -120,10 +134,11 @@ LONG_NAME = "LunaLux (10.0.0.100).Pattern 1 — the owner's actual bench name, a
 
 
 def fixture(pattern_name=SHORT_NAME):
+    # N-20: the engine says what each source is; both are pattern rows.
     def source(ident, name, destination):
         return {"id": ident, "name": name, "essence": "video",
                 "format": "1920x1080 @ 60", "destination": destination,
-                "also_called": None, "note": None}
+                "also_called": None, "note": None, "kind": "pattern"}
 
     def destination(ident, name, **state):
         row = {"id": ident, "name": name, "essence": "video", "receiving": False,
@@ -171,7 +186,7 @@ def fixture_compressed():
     state = fixture()
     obs = {"id": "obs-video", "name": "OBS Program", "essence": "video",
            "format": "1920x1080p60", "destination": "239.21.10.9:5004",
-           "also_called": None, "note": None, "media_type": "video/pyrowave"}
+           "also_called": None, "note": None, "media_type": "video/pyrowave", "kind": "obs"}
     state["nodes"][1]["devices"][0]["sources"].append(obs)
     for row in state["nodes"][2]["devices"][0]["destinations"]:
         row["media_types"] = ["video/raw"]
@@ -189,7 +204,7 @@ def fixture_with_audio():
     state["nodes"][0]["devices"][0]["sources"].append(
         {"id": "pattern-audio", "name": "Pattern Sender audio", "essence": "audio",
          "format": "48 kHz · 2 ch", "destination": "239.20.20.1:5006",
-         "also_called": None, "note": None, "media_type": "audio/L24"})
+         "also_called": None, "note": None, "media_type": "audio/L24", "kind": "pattern"})
     state["nodes"][2]["devices"][0]["destinations"].insert(
         1, {"id": "sdi1a", "name": "SDI 1/Audio", "essence": "audio", "receiving": False,
             "source": None, "source_node": None, "source_id": None, "listening_to": None,
@@ -210,7 +225,7 @@ def fixture_tall():
                 {"id": f"m{mac}s{n}", "name": f"Pattern {n + 1}", "essence": "video",
                  "format": "1920x1080p60", "destination": f"239.20.{mac}.{n}:5004",
                  "also_called": None, "note": None, "media_type": "video/raw",
-                 "sending": n % 2 == 0,
+                 "kind": "pattern", "sending": n % 2 == 0,
                  "received_by": [f"SDI {d + 1} on BMD Unit {'AB'[b]}"
                                  for b in range(2) for d in range(16) if d % 3 == 0]
                  if (mac, n) == (0, 0) else []}
@@ -286,10 +301,56 @@ def fixture_senders(states, refusing=()):
             "format": "48 kHz · 2 ch" if essence == "audio" else "1920x1080p60",
             "destination": f"239.21.10.{n + 1}:5004", "also_called": None, "note": None,
             "media_type": "audio/L24" if essence == "audio" else "video/raw",
-            "sending": sending, "received_by": received_by,
+            "sending": sending, "received_by": received_by, "kind": "third-party",
             "refuses": name in refusing})
     device = state["nodes"][2]["devices"][0]
     device.update({"id": "bmd-a", "name": "BMD Unit A", "sources": sources})
+    return state
+
+
+JUMBO_SENTENCE = "Nothing is arriving. Check that the switch passes jumbo frames."
+
+
+def fixture_large(nothing_arriving=False):
+    """N-20 (ADR 0035): this Mac's pattern sends large packets (MAXUDP 8020).
+    The converter's inputs say nothing, so take 1460; a wall tile on this
+    Mac advertised 8960. With `nothing_arriving`, the tile is patched to it
+    and its receiver reports nothing arriving."""
+    state = fixture()
+    pattern = state["nodes"][0]["devices"][0]["sources"][0]
+    pattern.update({"format": "1920x1080p60", "media_type": "video/raw", "sending": True,
+                    "max_udp": 8020, "large_packets": True})
+    tile = {"id": "tile1", "name": "Tile 1", "essence": "video", "receiving": False,
+            "source": None, "source_node": None, "source_id": None, "listening_to": None,
+            "also_called": None, "note": None, "media_types": ["video/raw"], "max_udp": 8960}
+    if nothing_arriving:
+        tile.update({"receiving": True, "source": f"{SHORT_NAME} on LunaLux (10.0.0.100)",
+                     "source_node": "self", "source_id": "pattern",
+                     "listening_to": "239.20.20.1:5004", "signal": False,
+                     "signal_by": "receiver", "signal_reason": JUMBO_SENTENCE})
+    state["nodes"][0]["devices"][0]["destinations"] = [tile]
+    return state
+
+
+def fixture_kinds():
+    """N-20: the page reads each source's `kind`, never a device's name. A
+    LunaLux engine whose device is not called "LunaLux" sends a wall output
+    and an OBS output; a third-party node whose device *is* called
+    "LunaLux" owns its on/off, so its switch is clickable."""
+    state = fixture()
+    state["nodes"][1]["devices"][0]["name"] = "the-brain"
+    state["nodes"][1]["devices"][0]["sources"] = [
+        {"id": "wall20", "name": "multiview.PGM raw", "essence": "video",
+         "format": "1920x1080p60", "destination": "239.20.2.2:20002", "also_called": None,
+         "note": None, "media_type": "video/raw", "sending": False, "kind": "wall"},
+        {"id": "obs", "name": "Camera 4", "essence": "video", "format": "1920x1080p60",
+         "destination": "239.21.10.9:5004", "also_called": None, "note": None,
+         "media_type": "video/raw", "sending": True, "kind": "obs"}]
+    state["nodes"][2]["devices"][0].update({"id": "odd", "name": "LunaLux", "sources": [
+        {"id": "odd-s1", "name": "Out 1", "essence": "video", "format": "1920x1080p60",
+         "destination": "239.21.10.2:5004", "also_called": None, "note": None,
+         "media_type": "video/raw", "sending": False, "received_by": [],
+         "kind": "third-party"}]})
     return state
 
 
@@ -313,7 +374,7 @@ def machines_doc():
     engine = lambda label, cpu, **more: {
         "machine": label, "label": label, "version": "v0.4.0-12-gabc",
         "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
-        "senders": [], "receivers": [], "apps": [],
+        "senders": [], "receivers": [], "apps": [], "media_interface_mtu": 9000,
         "utilization": {**utilization(cpu=cpu), "host": label}, **more}
     return {
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
@@ -331,7 +392,7 @@ def machines_doc():
         "machines": [
             {"key": "n-lab", "label": "lab-brat", "href": "http://10.0.0.99:7810/",
              "is_self": False, "found_by": ["dns-sd"], "problem": None,
-             "engine": engine("lab-brat", 0.95,
+             "engine": engine("lab-brat", 0.95, media_interface_mtu=1500,
                  apps=[{"kind": "wall", "name": "Studio wall", "port": 7820,
                         "page": "apps/7820/"}],
                  attached=[
@@ -353,6 +414,9 @@ def machines_doc():
              "essence": "video", "sending": True, "lunalux": True, "shared": True},
             {"group": "239.21.99.1:5004", "node": "lab-brat", "sender": "Wall out",
              "essence": "video", "sending": False, "lunalux": True, "shared": False},
+            {"group": "239.21.99.2:5004", "node": "prawnstar", "sender": "Pattern 2",
+             "essence": "video", "sending": True, "lunalux": True, "large_packets": True,
+             "shared": False},
         ],
     }
 
@@ -674,6 +738,11 @@ DRIVER = r"""
                  color: getComputedStyle(f('demo-priority')).color},
       blocks: c.querySelectorAll('.audio-block').length,
       picker: visible(f('demo-color-pick')),
+      // N-20: the large-packets checkbox, and why it is greyed.
+      large: f('demo-large-packets') ? {checked: f('demo-large-packets').checked,
+               disabled: f('demo-large-packets').disabled,
+               title: f('demo-large-label').title,
+               hint: f('demo-large-hint').textContent} : null,
       // UI-05: where it sends — a box anything can be typed in, and the
       // range offered beside it.
       destination: {type: f('demo-group').type, value: f('demo-group').value,
@@ -1120,7 +1189,7 @@ def demo_on_base(advertised=None):
 
 
 def demo(default_shape="embed", live=False, request=None, not_sending=None,
-         priority_warning=None):
+         priority_warning=None, large_packets_unavailable=None):
     """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
     (embed) or not (standard); `live` puts a stream on the row, started
@@ -1139,7 +1208,8 @@ def demo(default_shape="embed", live=False, request=None, not_sending=None,
                          "group_index": 0, "destination": "239.21.10.1:5004",
                          "state": state}],
             "groups": [{"index": 0, "address": "239.21.10.1:5004"}],
-            "default_shape": default_shape, "clock_setting": "PTP"}
+            "default_shape": default_shape, "clock_setting": "PTP",
+            "large_packets_unavailable": large_packets_unavailable}
 
 
 def ptp(state="locked", mechanism="software", steps=1, enabled=True, running=True, **more):
@@ -1322,6 +1392,39 @@ SCENARIOS = [
      "steps": [{"pressSource": "SDI 2"}]},
     {"name": "switch-refused", "fixture": fixture_senders(POWER_CYCLED, refusing=("SDI 2",)),
      "steps": [{"pressDevice": True}]},
+    # N-20 (ADR 0035): large packets. A large-packet source is not offered
+    # to a converter, with the reason; a tile that advertised 8960 takes it.
+    {"name": "large-chosen", "fixture": fixture_large(), "steps": [{"choose": SHORT_NAME}]},
+    # The same source, then switched to standard size by its row: the
+    # converter's Patch comes back on the next poll.
+    {"name": "large-then-standard", "fixture": fixture_large(),
+     "steps": [{"choose": SHORT_NAME},
+               {"change": {"source": "pattern", "to": {"max_udp": None,
+                                                       "large_packets": False}}}]},
+    # A route whose receiver reports nothing arriving says to check the switch.
+    {"name": "large-nothing-arriving", "fixture": fixture_large(nothing_arriving=True),
+     "steps": []},
+    # The page reads `kind`: a wall and an OBS output on an engine whose
+    # device is not "LunaLux"; a third-party device that is.
+    {"name": "source-kinds", "fixture": fixture_kinds(), "steps": []},
+    # The row's checkbox: off by default, posted when ticked, greyed with the
+    # reason on a machine at 1500, and a change on a sending row is Apply.
+    {"name": "sender-large-packets", "panel": "sender", "demo": demo(),
+     "steps": [{"click": "demo-large-packets"}, {"start": True}]},
+    {"name": "sender-large-unavailable", "panel": "sender",
+     "demo": demo(large_packets_unavailable="This machine's network card is set to 1500.\n"
+                                            "Set it to 9000 in the system's network settings."),
+     "steps": []},
+    {"name": "sender-large-apply", "panel": "sender",
+     "demo": demo(live=True, request={"pattern": "bars", "level": 100, "width": 1920,
+                                      "height": 1080, "rate": 60, "large_packets": False}),
+     "steps": [{"click": "demo-large-packets"}]},
+    {"name": "sender-large-running", "panel": "sender",
+     "demo": demo(live=True, request={"pattern": "bars", "level": 100, "width": 1920,
+                                      "height": 1080, "rate": 60, "large_packets": True},
+                  large_packets_unavailable="This machine's network card is set to 1500.\n"
+                                            "Set it to 9000 in the system's network settings."),
+     "steps": []},
 ]
 
 
@@ -1524,8 +1627,8 @@ def check(results, tokens):
             if not lab["broken"] or lab["broken"][0]["color"] != tokens["bad"] \
                     or "video/raw" not in lab["broken"][0]["title"]:
                 fail(s, f"lab-brat's broken tile is {lab['broken']}")
-            if "Locked" not in lab["cells"][2]:
-                fail(s, f"lab-brat's PTP reads {lab['cells'][2]!r}")
+            if "Locked" not in lab["cells"][3]:
+                fail(s, f"lab-brat's PTP reads {lab['cells'][3]!r}")
         if not brain or not brain["problem"] or "different site token" not in brain["problem"]["text"]:
             fail(s, f"the-brain's refusal is not said: {brain}")
         elif brain["open"]:
@@ -1537,6 +1640,15 @@ def check(results, tokens):
             fail(s, "the converter's group is not marked as not LunaLux")
         if r["token"] != "studio-b-7f3a":
             fail(s, f"the token field shows {r['token']!r}")
+        # N-20 (ADR 0035 decision 6): each machine's MTU; a large-packet
+        # sender is marked in Groups in use.
+        if me and "9000" not in me["cells"][2]:
+            fail(s, f"prawnstar's MTU cell reads {me['cells'][2]!r}")
+        if lab and "1500" not in lab["cells"][2]:
+            fail(s, f"lab-brat's MTU cell reads {lab['cells'][2]!r}")
+        large = [g for g in r["groups"] if "large packets" in g["text"]]
+        if len(large) != 1 or "Pattern 2" not in large[0]["text"]:
+            fail(s, f"the large-packet sender is not marked once: {r['groups']}")
         # N-18: which build each attached app is — red when stale.
         tag = lambda row, text: next((t for t in (row or {}).get("tags", [])
                                       if t["text"] == text), None)
@@ -2230,6 +2342,94 @@ def check(results, tokens):
             fail(s, f"a list does not scroll: {sc}")
         if sc["sourcesAfter"] or sc["pageAfter"] or sc["destinationsAfter"] != sc["destinations"]:
             fail(s, f"scrolling one list moved something else: {sc}")
+
+    # N-20 (ADR 0035 decision 5): a large-packet source is never offered to
+    # a receiver that has not said it takes one — the converter's Patch is
+    # disabled with the reason, as PyroWave's is — and a tile that
+    # advertised 8960 still patches.
+    s = "large-chosen"
+    if s in ran:
+        for row in ("SDI 1",):
+            refused = offers(s, row, "Patch", enabled=False)
+            if refused and not refused["disabled"]:
+                fail(s, f"{row} takes 1460 and is still offered large packets")
+            if refused and "sends large packets" not in refused.get("title", ""):
+                fail(s, f"{row}'s disabled Patch does not say why (title: {refused.get('title')!r})")
+            if refused and "standard-size packets only" not in refused.get("title", ""):
+                fail(s, f"{row}'s reason does not say what it takes: {refused.get('title')!r}")
+            if refused and refused["background"] == tokens["good"]:
+                fail(s, f"{row}'s refused Patch is still green")
+        for row in ("SDI 2", "SDI 3", "SDI 4"):
+            for button in buttons(s, row):
+                if button["label"] == "Patch" and not button["disabled"]:
+                    fail(s, f"{row} offers a live Patch for large packets")
+        green(s, "Tile 1", offers(s, "Tile 1", "Patch"))
+        sub = results[s].get("sourceRows", {}).get(SHORT_NAME, {}).get("sub", "")
+        if "large packets" not in sub:
+            fail(s, f"the large-packet source's row does not say so: {sub!r}")
+
+    s = "large-then-standard"
+    if s in ran:
+        green(s, "SDI 1", offers(s, "SDI 1", "Patch"))
+
+    # ADR 0035 decision 7: nothing arriving from a large-packet sender says
+    # to check the switch, on the row, in red.
+    s = "large-nothing-arriving"
+    if s in ran:
+        row = results[s]["rows"].get("Tile 1", {})
+        if "no signal" not in row.get("text", "") or JUMBO_SENTENCE not in row.get("text", ""):
+            fail(s, f"Tile 1 does not say to check the switch: {row.get('text')!r}")
+        if row.get("stateColour") != tokens["bad"]:
+            fail(s, f"Tile 1's no signal is {row.get('stateColour')}, not --bad")
+        if row.get("stateTitle") != JUMBO_SENTENCE:
+            fail(s, f"Tile 1's hover is {row.get('stateTitle')!r}")
+
+    # N-20: the switch follows `kind`, not a device's name.
+    s = "source-kinds"
+    if s in ran:
+        expect_switch(s, "multiview.PGM raw", on=False, clickable=False,
+                      title_has="Turn on the wall's output on its page.")
+        expect_switch(s, "Camera 4", on=True, clickable=False,
+                      title_has="Stop the output in OBS.")
+        expect_switch(s, "Out 1", on=False, clickable=True,
+                      title_has="Off. Turn on Out 1.")
+
+    # N-20: the row's checkbox.
+    s = "sender-large-packets"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if not c["large"]:
+            fail(s, "the row has no large-packets checkbox")
+        else:
+            if c["large"]["disabled"]:
+                fail(s, "the checkbox is greyed on a machine with a jumbo MTU")
+            if "Only LunaLux receivers on a jumbo network can take them." not in c["large"]["hint"]:
+                fail(s, f"the help line is {c['large']['hint']!r}")
+        posted = results[s]["started"] or {}
+        if posted.get("large_packets") is not True:
+            fail(s, f"Start posted large_packets={posted.get('large_packets')!r}")
+        if "payload_budget" in posted:
+            fail(s, "Start still posts a free-number payload budget")
+    s = "sender-large-unavailable"
+    if s in ran:
+        large = results[s]["cards"][0]["large"] or {}
+        if not large.get("disabled") or large.get("checked"):
+            fail(s, f"the checkbox on a machine at 1500 is {large}")
+        if not large.get("hint", "").startswith("This machine's network card is set to 1500."):
+            fail(s, f"the greyed checkbox does not say why: {large.get('hint')!r}")
+        if "Set it to 9000" not in large.get("title", ""):
+            fail(s, f"the hover does not say why: {large.get('title')!r}")
+    s = "sender-large-apply"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["start"] != "Apply" or c["startDisabled"]:
+            fail(s, f"ticking large packets on a sending row offers {c['start']!r} "
+                    f"(disabled={c['startDisabled']}), not Apply")
+    s = "sender-large-running"
+    if s in ran:
+        large = results[s]["cards"][0]["large"] or {}
+        if not large.get("checked") or large.get("disabled"):
+            fail(s, f"a row sending large packets on a 1500 machine cannot untick them: {large}")
 
     # The page is invariant to the chosen source's name (UI-02): every
     # character of a long name used to add height to every row.

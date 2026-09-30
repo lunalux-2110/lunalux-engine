@@ -142,6 +142,11 @@ pub struct Output {
     /// Whether the tiles' names are burnt into it — when the wall's own
     /// labels are on. Off is for a downstream that burns in its own.
     pub labels: bool,
+    /// "Large packets (LunaLux receivers only)" (ADR 0035 decision 2): an
+    /// 8000-byte payload budget instead of the standard one. Off by
+    /// default, and only on the uncompressed output — the compressed
+    /// stream does not declare its datagram size yet (N-20's notes).
+    pub large_packets: bool,
 }
 
 impl Output {
@@ -280,6 +285,7 @@ impl WallSettings {
                 interface: None,
                 label: format!("{prefix}.PGM"),
                 labels: true,
+                large_packets: false,
             },
             resend20: Output {
                 enabled: false,
@@ -293,6 +299,7 @@ impl WallSettings {
                 interface: None,
                 label: format!("{prefix}.PGM raw"),
                 labels: true,
+                large_packets: false,
             },
             sound: None,
             pair: 0,
@@ -509,6 +516,9 @@ fn output_json(output: &Output, coded: bool) -> Value {
     map.insert("interface".into(), json!(output.interface));
     map.insert("label".into(), json!(output.label));
     map.insert("labels".into(), json!(output.labels));
+    if !coded {
+        map.insert("large_packets".into(), json!(output.large_packets));
+    }
     Value::Object(map)
 }
 
@@ -535,6 +545,15 @@ fn apply_output(
             "interface" => output.interface = optional_text(value, &field)?,
             "label" => output.label = name(value, &field)?,
             "labels" => output.labels = boolean(value, &field)?,
+            "large_packets" if !coded => output.large_packets = boolean(value, &field)?,
+            "large_packets" => {
+                if boolean(value, &field)? {
+                    return Err(format!(
+                        "`{field}`: the compressed output sends standard-size packets only.\n\
+                         The uncompressed output takes large packets."
+                    ));
+                }
+            }
             other => {
                 if unknown == Unknown::Refuse {
                     return Err(format!("`{which}.{other}` is not a setting of that output"));
@@ -1194,6 +1213,59 @@ mod tests {
             Some("1")
         );
         assert_eq!(store.next_id(), "2");
+        let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
+    }
+
+    /// N-20: large packets are the uncompressed output's setting, off by
+    /// default, saved with the wall and served in its document; the
+    /// compressed output refuses them in a sentence, and a file that says
+    /// nothing reads as off.
+    #[test]
+    fn large_packets_are_the_uncompressed_outputs_and_saved_with_the_wall() {
+        let store = scratch("n20-large");
+        let mut wall = WallSettings::new(Some("1"));
+        assert!(!wall.resend20.large_packets, "off by default");
+        assert_eq!(wall.to_json()["resend20"]["large_packets"], json!(false));
+        assert!(
+            wall.to_json()["resend"].get("large_packets").is_none(),
+            "the compressed output has no such setting"
+        );
+
+        let changed = wall
+            .apply(
+                &json!({ "resend20": { "large_packets": true } }),
+                Unknown::Refuse,
+            )
+            .expect("the uncompressed output takes it");
+        assert_eq!(changed, ["resend20"]);
+        store.save(&wall).expect("saved");
+        let back = store.load("1").expect("reads").expect("there");
+        assert!(back.resend20.large_packets);
+        assert_eq!(back, wall);
+
+        let why = wall
+            .apply(
+                &json!({ "resend": { "large_packets": true } }),
+                Unknown::Refuse,
+            )
+            .expect_err("the compressed output refuses");
+        assert!(
+            why.contains("compressed output sends standard-size packets only"),
+            "{why}"
+        );
+        assert!(wall
+            .apply(
+                &json!({ "resend": { "large_packets": false } }),
+                Unknown::Refuse
+            )
+            .is_ok());
+
+        let old = WallSettings::from_json(
+            "1",
+            &json!({ "schema": 2, "resend20": { "enabled": true } }),
+        )
+        .expect("an older file");
+        assert!(!old.resend20.large_packets);
         let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
     }
 

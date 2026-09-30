@@ -1876,34 +1876,12 @@ const PRODUCER_RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 /// budget, this is the frame the interface has to be able to carry.
 const IPV4_UDP_HEADER_LEN: usize = 20 + 8;
 
-/// The floor under the scaled TX pool and queue counts, so an absurdly
-/// large budget cannot scale them down to nothing: a queue of a handful of
-/// packets would stall a sender that is otherwise healthy.
-const MIN_TX_PACKETS: usize = 256;
-
 /// Apply a payload budget, and give the TX pool buffers large enough to
-/// hold what it produces.
-///
-/// The buffer size is not a second knob for an operator to get wrong: a
-/// packet buffer holds exactly one datagram, so it follows the budget or
-/// the session refuses to start (`SenderConfig::validate`). The *counts*
-/// move the other way. Both defaults are documented as a span of time at
-/// the default budget — roughly 32 ms of lookahead, and twice that again
-/// in buffers — and a budget six times larger is six times fewer packets
-/// across that same span. Scaling them keeps what those numbers mean, and
-/// keeps a jumbo run from reserving 130 MB of packet buffers to hold a
-/// fifth of a second of video.
+/// hold what it produces — `SenderConfig::with_scaled_payload_budget`,
+/// which this tool's TR-05 scaling moved into so a wall's output (N-20)
+/// sizes its pool the same way.
 fn with_payload_budget(config: SenderConfig, budget: usize) -> SenderConfig {
-    let scale = |count: usize| {
-        (count * lunalux_stream::DEFAULT_PAYLOAD_BUDGET / budget.max(1)).max(MIN_TX_PACKETS)
-    };
-    let pool = scale(config.packet_pool_buffers);
-    let queue = scale(config.packet_queue_capacity);
-    config.with_payload_budget(budget).with_packet_buffers(
-        pool,
-        budget + st2110_core::rtp::FIXED_HEADER_LEN,
-        queue,
-    )
+    config.with_scaled_payload_budget(budget)
 }
 
 /// Refuse a budget whose datagrams the sending interface cannot carry.

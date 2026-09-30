@@ -266,7 +266,7 @@ pub fn request(index: usize) -> DemoRequest {
         // A controller asked for this machine's pattern, not for an
         // experiment: the default budget is the one every MTU on the
         // network can carry.
-        payload_budget: None,
+        large_packets: false,
         // A controller asked for this machine's pattern; sound is the
         // operator's choice on the page, and nobody made it.
         tone: None,

@@ -1245,6 +1245,14 @@ fn connections_json(routing: &Routing) -> Value {
                     "sending": source.sending,
                     // N-21: every destination receiving it, by name.
                     "received_by": source.received_by,
+                    // N-20: pattern, wall, obs, viewer or third-party —
+                    // where it is started, and whether this panel may
+                    // switch it.
+                    "kind": source.kind.as_str(),
+                    // ADR 0035: its declared MAXUDP, and whether that makes
+                    // it a large-packet sender.
+                    "max_udp": source.max_udp,
+                    "large_packets": crate::connections::is_large(source.max_udp),
                 })).collect::<Vec<_>>(),
                 "destinations": device.destinations.iter().map(|destination| json!({
                     "id": destination.id,
@@ -1274,6 +1282,9 @@ fn connections_json(routing: &Routing) -> Value {
                     "broken": destination.broken,
                     "note": destination.note,
                     "media_types": destination.media_types,
+                    // ADR 0035 decision 4: the largest datagram it takes;
+                    // `null` is the standard 1460.
+                    "max_udp": destination.max_udp,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -1633,6 +1644,9 @@ fn demo_json(app: &Arc<App>) -> Value {
         // the line an idle row shows. A running row says what its stream
         // actually declares instead.
         "clock_setting": if config.ptp.enabled { "PTP" } else { "free-running" },
+        // ADR 0035 decision 6: why a row's large packets are greyed on this
+        // machine — its media interface below a jumbo MTU — or null.
+        "large_packets_unavailable": app.large_packets_unavailable(),
     })
 }
 
@@ -1917,6 +1931,7 @@ mod tests {
                         signal_by: None,
                         signal_reason: None,
                         broken: None,
+                        max_udp: None,
                     }],
                 }],
             }],

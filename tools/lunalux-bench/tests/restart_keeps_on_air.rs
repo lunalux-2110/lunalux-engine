@@ -266,7 +266,7 @@ fn page_request() -> DemoRequest {
         destination: None,
         channel: String::new(),
         watch: false,
-        payload_budget: None,
+        large_packets: false,
         tone: None,
     }
 }

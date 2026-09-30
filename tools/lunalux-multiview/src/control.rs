@@ -1032,11 +1032,7 @@ impl Controller {
         }
         let output = self.output(which).clone();
         let labels = self.settings.labels && output.labels;
-        let interface = output
-            .interface
-            .clone()
-            .or_else(|| self.settings.interface.clone())
-            .or_else(|| self.context.machine_interface.clone());
+        let interface = self.output_interface(which);
         let destination = SocketAddrV4::new(output.group, output.port);
         let prefix = self.settings.key_prefix();
         match which {
@@ -1061,6 +1057,13 @@ impl Controller {
                 self.resend = Some(resend);
             }
             Which::Resend20 => {
+                // ADR 0035 decision 6: an interface below a jumbo MTU
+                // cannot carry them. LunaLux never changes the MTU.
+                if output.large_packets {
+                    if let Some(why) = large_packets_unavailable(interface.as_deref()) {
+                        return Err(why);
+                    }
+                }
                 let resend20 = ReSend20::start(&ReSend20Options {
                     destination,
                     interface,
@@ -1073,6 +1076,7 @@ impl Controller {
                     node_service_port: self.context.node_service_port,
                     start_enabled: !self.context.resend20_idle,
                     labels,
+                    large_packets: output.large_packets,
                 })
                 .map_err(|e| format!("The uncompressed output did not start: {e}"))?;
                 self.resend20 = Some(resend20);
@@ -1351,8 +1355,47 @@ impl Controller {
                 Which::Resend20 => self.resend20.as_ref().map(|_| "video/raw".to_string()),
             },
             "sdp": self.running(which).then(|| format!("api/v1/wall/sdp/{}", which.field())),
+            // ADR 0035 decision 6: why this output's large packets are
+            // greyed here — its interface below a jumbo MTU — or null.
+            // Only the uncompressed output has them.
+            "large_packets_unavailable": match which {
+                Which::Resend => None,
+                Which::Resend20 => large_packets_unavailable(self.output_interface(which).as_deref()),
+            },
         })
     }
+
+    /// The interface an output leaves by: its own, the wall's, or the
+    /// machine's — the same order [`Controller::start_output`] uses.
+    fn output_interface(&self, which: Which) -> Option<String> {
+        self.output(which)
+            .interface
+            .clone()
+            .or_else(|| self.settings.interface.clone())
+            .or_else(|| self.context.machine_interface.clone())
+    }
+}
+
+/// Why an output leaving by `interface` cannot send large packets, when it
+/// cannot (ADR 0035 decision 6): the interface's MTU is below a jumbo one.
+/// `None` when it can, or when there is no interface or no MTU to read —
+/// the sender then meets the wire as it is.
+fn large_packets_unavailable(interface: Option<&str>) -> Option<String> {
+    let mtu = lunalux_net::find_interface(interface?).ok().flatten()?.mtu;
+    large_packets_unavailable_at(mtu)
+}
+
+/// [`large_packets_unavailable`] with the MTU already read: the sentence
+/// Settings' pattern rows give, word for word.
+fn large_packets_unavailable_at(mtu: Option<u32>) -> Option<String> {
+    let mtu = mtu?;
+    (mtu < lunalux_net::JUMBO_MTU).then(|| {
+        format!(
+            "This machine's network card is set to {mtu}.\nSet it to {} in the system's \
+             network settings.",
+            lunalux_net::JUMBO_MTU
+        )
+    })
 }
 
 /// What the menu says under *Half rate* (MV-20).
@@ -1457,6 +1500,22 @@ impl WallMenu for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR 0035 decision 6: the wall's output says what a pattern row
+    /// says, word for word, on an interface below a jumbo MTU.
+    #[test]
+    fn large_packets_are_unavailable_below_a_jumbo_mtu() {
+        assert_eq!(
+            large_packets_unavailable_at(Some(1500)).as_deref(),
+            Some(
+                "This machine's network card is set to 1500.\nSet it to 9000 in the system's \
+                 network settings."
+            )
+        );
+        assert_eq!(large_packets_unavailable_at(Some(9000)), None);
+        assert_eq!(large_packets_unavailable_at(None), None);
+        assert_eq!(large_packets_unavailable(None), None);
+    }
 
     #[test]
     fn a_menu_line_gets_the_first_sentence_of_a_problem() {

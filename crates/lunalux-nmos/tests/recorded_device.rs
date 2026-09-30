@@ -348,6 +348,10 @@ fn the_converter_says_its_sdi_outputs_take_uncompressed_video_only() {
         assert_eq!(receiver.media_types, ["video/raw"], "{receiver:?}");
         assert!(receiver.accepts("video/raw"));
         assert!(!receiver.accepts("video/pyrowave"), "{receiver:?}");
+        // ADR 0035 decision 9: it advertises no large-packet cap, so it
+        // takes the standard size and never a large-packet sender.
+        assert_eq!(receiver.max_udp, None, "{receiver:?}");
+        assert!(!receiver.takes_datagram(Some(8020)), "{receiver:?}");
     }
 }
 

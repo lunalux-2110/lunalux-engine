@@ -976,7 +976,10 @@ mod tests {
             PAGE[start..end].contains("PATCH_FROM = rejudged(PATCH_FROM);"),
             "the choice must be re-read on every render"
         );
-        assert!(PAGE.contains("mediaType: source.media_type || null};"));
+        // N-20: and what it sends includes its datagram size.
+        assert!(
+            PAGE.contains("mediaType: source.media_type || null, maxUdp: source.max_udp || null};")
+        );
     }
 
     /// UI-06: a pictures-only page (Video) patches without moving the

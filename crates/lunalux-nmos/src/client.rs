@@ -20,6 +20,7 @@ use crate::http::{HttpTransport, Method, TcpTransport, TransportError};
 use crate::model::{
     self, AudioStream, ConnectionApi, ConnectionState, Control, Destination, Device, Essence,
     GroupHint, Receiver, ReceiverState, Sender, SentStream, StreamFormat, GROUP_HINT_TAG,
+    MAX_UDP_CAP,
 };
 
 /// The IS-04 Node API version this client speaks when nobody has said
@@ -684,6 +685,9 @@ impl<T: HttpTransport> NmosClient<T> {
                             .collect()
                     })
                     .unwrap_or_default(),
+                // ADR 0035 decision 4: the largest datagram it takes, so a
+                // controller does not offer it large packets it cannot.
+                max_udp: max_udp_cap(entry),
             });
         }
         Ok(receivers)
@@ -1131,6 +1135,21 @@ fn group_hint(entry: &Value) -> Option<GroupHint> {
         .find_map(GroupHint::parse)
 }
 
+/// The largest datagram a receiver says it takes: the biggest
+/// [`MAX_UDP_CAP`] `maximum` across its `caps.constraint_sets` (IS-04
+/// lets a receiver list several sets, any one of which it accepts).
+/// `None` when no set names it — the standard size, not "no limit".
+fn max_udp_cap(entry: &Value) -> Option<u32> {
+    entry
+        .get("caps")?
+        .get("constraint_sets")?
+        .as_array()?
+        .iter()
+        .filter_map(|set| set.get(MAX_UDP_CAP)?.get("maximum")?.as_u64())
+        .filter_map(|max| u32::try_from(max).ok())
+        .max()
+}
+
 /// The first leg's destination from an IS-05 connection document.
 ///
 /// `staged` answers `"auto"` for parameters the device has not resolved,
@@ -1310,5 +1329,28 @@ mod tests {
         assert_eq!(first_line("\n\n  boom  \nmore"), "boom");
         assert_eq!(first_line(""), "");
         assert_eq!(first_line(&"x".repeat(500)).len(), 200);
+    }
+
+    /// ADR 0035 decision 4, read back: the cap a LunaLux receiver writes
+    /// (`lunalux-nmos-node`'s `constraint_sets`), the largest of several
+    /// sets, and nothing at all for a receiver that names none.
+    #[test]
+    fn a_receivers_max_udp_cap_is_read_from_its_constraint_sets() {
+        let lunalux = serde_json::json!({ "caps": {
+            "media_types": ["video/raw"],
+            "constraint_sets": [{ "urn:x-lunalux:cap:transport:max_udp": { "maximum": 8960 } }],
+        }});
+        assert_eq!(max_udp_cap(&lunalux), Some(8960));
+        let two_sets = serde_json::json!({ "caps": { "constraint_sets": [
+            { "urn:x-lunalux:cap:transport:max_udp": { "maximum": 1460 } },
+            { "urn:x-nmos:cap:format:grain_rate": { "enum": [] } },
+            { "urn:x-lunalux:cap:transport:max_udp": { "maximum": 8960 } },
+        ]}});
+        assert_eq!(max_udp_cap(&two_sets), Some(8960));
+        assert_eq!(
+            max_udp_cap(&serde_json::json!({ "caps": { "media_types": [] } })),
+            None
+        );
+        assert_eq!(max_udp_cap(&serde_json::json!({})), None);
     }
 }

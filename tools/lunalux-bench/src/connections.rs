@@ -115,6 +115,80 @@ pub struct SourceView {
     /// anything here is never offered Turn off: the row says who is
     /// receiving instead.
     pub received_by: Vec<String>,
+    /// What kind of thing it is (N-20): one of this network's LunaLux
+    /// senders — a pattern row, a wall's output, an OBS output, a Viewer's
+    /// — or anything else. The page reads it for where the sender is
+    /// started and whether this panel may switch it. See [`classify`].
+    pub kind: SourceKind,
+    /// Its declared `MAXUDP`, the largest datagram it sends, when it said
+    /// (ADR 0035). `None` is the standard size. Above 1460 it is a
+    /// large-packet sender, offered only to receivers that said they take
+    /// it.
+    pub max_udp: Option<u32>,
+}
+
+/// What kind of sender a [`SourceView`] is (N-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// A pattern row, started on the Sender tab.
+    Pattern,
+    /// A wall's output, turned on on the wall's page.
+    Wall,
+    /// OBS's output, started in OBS.
+    Obs,
+    /// A Viewer's.
+    Viewer,
+    /// A converter, or any node that is not a LunaLux engine: it owns its
+    /// on/off, which this panel may switch over IS-05 (N-21).
+    ThirdParty,
+}
+
+impl SourceKind {
+    /// As `/api/connections` and `/api/v1/engine` say it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Pattern => "pattern",
+            SourceKind::Wall => "wall",
+            SourceKind::Obs => "obs",
+            SourceKind::Viewer => "viewer",
+            SourceKind::ThirdParty => "third-party",
+        }
+    }
+
+    /// Back from [`SourceKind::as_str`], as another engine's document says
+    /// it. `None` for a word this build does not know.
+    pub fn parse(text: &str) -> Option<SourceKind> {
+        [
+            SourceKind::Pattern,
+            SourceKind::Wall,
+            SourceKind::Obs,
+            SourceKind::Viewer,
+            SourceKind::ThirdParty,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == text)
+    }
+
+    /// The kind of a sender on this machine's own node, from the key it was
+    /// registered under: `pattern:` for a row, or the namespace the node
+    /// service gave the app that attached it. `None` for a key none of
+    /// these wrote.
+    pub fn of_key(key: &str) -> Option<SourceKind> {
+        let (prefix, _) = key.split_once(':')?;
+        match prefix {
+            "pattern" | "lunalux-pattern" => Some(SourceKind::Pattern),
+            "lunalux-multiview" => Some(SourceKind::Wall),
+            "lunalux-obs" => Some(SourceKind::Obs),
+            "lunalux-viewer" => Some(SourceKind::Viewer),
+            _ => None,
+        }
+    }
+
+    /// Whether this is one of LunaLux's own: started and stopped where it
+    /// lives, never switched from Connections (N-23).
+    pub fn is_lunalux(self) -> bool {
+        self != SourceKind::ThirdParty
+    }
 }
 
 /// One receiver, as something an operator can route *to*.
@@ -169,6 +243,10 @@ pub struct DestinationView {
     /// restarted without its codec, the route kept for it (N-08). The
     /// page reads this instead of "receiving". See [`judge_broken`].
     pub broken: Option<String>,
+    /// The largest datagram it says it takes — IS-04 `caps`' max_udp
+    /// (ADR 0035 decision 4). `None` when it said nothing: the standard
+    /// 1460, so it is not offered a large-packet sender.
+    pub max_udp: Option<u32>,
 }
 
 /// Who said whether a destination has a signal (N-13).
@@ -1000,6 +1078,17 @@ fn patch_offering(
             source_node,
             target_node,
         )?;
+        // ADR 0035 decision 5: nor large packets to a receiver that has not
+        // said it takes them — a converter drops every one.
+        if let lunalux_nmos::SentStream::Video(video) = &stream {
+            too_large(
+                &receiver,
+                video.max_udp,
+                &sender_name,
+                source_node,
+                target_node,
+            )?;
+        }
     }
 
     // **Routing starts the source** (M6-07). A sender that is switched off
@@ -1065,6 +1154,14 @@ fn patch_offering(
         cannot_decode(
             &receiver,
             &format.media_type(),
+            &sender_name,
+            source_node,
+            target_node,
+        )
+        .map_err(undo)?;
+        too_large(
+            &receiver,
+            format.max_udp,
             &sender_name,
             source_node,
             target_node,
@@ -2202,9 +2299,17 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     // A sender with nothing plugged into it is the normal
                     // state of an idle bench, so it is described rather
                     // than reported as a failure.
+                    max_udp: match &format {
+                        Ok(lunalux_nmos::SentStream::Video(video)) => video.max_udp,
+                        _ => None,
+                    },
                     note: format.err().map(|error| error.to_string()),
                     sending,
                     received_by: Vec::new(),
+                    // Said by `classify`, which knows which nodes are
+                    // LunaLux engines; a controller reading one node does
+                    // not.
+                    kind: SourceKind::ThirdParty,
                 }
             })
             .collect();
@@ -2234,6 +2339,7 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                     signal_by: None,
                     signal_reason: None,
                     broken: None,
+                    max_udp: receiver.max_udp,
                 }
             })
             .collect();
@@ -2288,6 +2394,81 @@ fn cannot_decode(
         listing_name(&receiver.label, &receiver.description).0,
         receiver.media_types.join(", "),
     ))
+}
+
+/// Refuse a route whose sender's datagrams are bigger than the receiver
+/// says it takes (ADR 0035 decision 5) — a receiver that said nothing
+/// takes the standard 1460, so a converter is never handed large packets.
+/// Said the way [`cannot_decode`] says a codec: what the receiver takes,
+/// what the sender is.
+fn too_large(
+    receiver: &lunalux_nmos::Receiver,
+    max_udp: Option<u32>,
+    sender_name: &str,
+    source_node: &str,
+    target_node: &str,
+) -> Result<(), String> {
+    if receiver.takes_datagram(max_udp) {
+        return Ok(());
+    }
+    Err(format!(
+        "{} on {target_node} {}.\n{sender_name} on {source_node} sends large packets.\n\
+         Route it to a LunaLux receiver on a jumbo network, or turn large packets off.",
+        listing_name(&receiver.label, &receiver.description).0,
+        takes_sentence(receiver.max_udp),
+    ))
+}
+
+/// What a receiver takes, as a sentence's predicate: "takes standard-size
+/// packets only", or the largest datagram it named.
+fn takes_sentence(max_udp: Option<u32>) -> String {
+    match max_udp {
+        Some(max) if max > lunalux_nmos::STANDARD_UDP_SIZE_LIMIT => {
+            format!("takes packets up to {max} bytes")
+        }
+        _ => "takes standard-size packets only".to_string(),
+    }
+}
+
+/// The sentence a route from a large-packet sender says when its receiver
+/// reports nothing arriving (ADR 0035 decision 7). NMOS cannot see a
+/// switch, and a switch that drops jumbo frames is the likeliest reason.
+pub const NOTHING_ARRIVING_JUMBO: &str =
+    "Nothing is arriving. Check that the switch passes jumbo frames.";
+
+/// Says what kind of thing every source is (N-20).
+///
+/// `known` is what this engine can say for certain, by node key and sender
+/// id: its own node's senders from the keys they were registered under
+/// ([`SourceKind::of_key`]), and every other engine's from its own
+/// `/api/v1/engine` document. `engines` are the node keys of the LunaLux
+/// engines on the Machines list. A sender on a LunaLux node that neither
+/// says — an engine older than this build — is read as a pattern row: the
+/// hover N-23 gave every LunaLux sender, and never clickable. Everything
+/// else is third-party.
+pub fn classify(
+    routing: &mut Routing,
+    known: &HashMap<(String, String), SourceKind>,
+    engines: &[String],
+) {
+    for node in &mut routing.nodes {
+        let engine = node.is_self || engines.contains(&node.key);
+        for device in &mut node.devices {
+            // An engine older than the Machines list names its device
+            // "LunaLux" (`interfaces/engine-api.md`).
+            let lunalux = engine || device.name == "LunaLux";
+            for source in &mut device.sources {
+                source.kind = known
+                    .get(&(node.key.clone(), source.id.clone()))
+                    .copied()
+                    .unwrap_or(if lunalux {
+                        SourceKind::Pattern
+                    } else {
+                        SourceKind::ThirdParty
+                    });
+            }
+        }
+    }
 }
 
 /// What the network calls a sender, by its IS-04 id: its node's label and
@@ -2524,6 +2705,17 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
             })
         })
         .collect();
+    let large: Vec<(String, String)> = routing
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            node.devices
+                .iter()
+                .flat_map(|device| &device.sources)
+                .filter(|source| is_large(source.max_udp))
+                .map(move |source| (node.key.clone(), source.id.clone()))
+        })
+        .collect();
     for node in &mut routing.nodes {
         for device in &mut node.devices {
             for destination in &mut device.destinations {
@@ -2534,6 +2726,19 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
                     continue;
                 }
                 if destination.signal_by == Some(SignalBy::Receiver) {
+                    // ADR 0035 decision 7: the receiver says nothing is
+                    // arriving, from a sender whose packets a switch may
+                    // be dropping. A reason the receiver gave comes first.
+                    let jumbo = match (&destination.source_node, &destination.source_id) {
+                        (Some(from), Some(id)) => large.iter().any(|(n, s)| n == from && s == id),
+                        _ => false,
+                    };
+                    if destination.signal == Some(false)
+                        && destination.signal_reason.is_none()
+                        && jumbo
+                    {
+                        destination.signal_reason = Some(NOTHING_ARRIVING_JUMBO.to_string());
+                    }
                     continue;
                 }
                 destination.signal = match (&destination.source_node, &destination.source_id) {
@@ -2550,6 +2755,12 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
     judge_broken(routing);
 }
 
+/// Whether a declared `MAXUDP` is a large-packet stream's (ADR 0035):
+/// above the standard's 1460.
+pub fn is_large(max_udp: Option<u32>) -> bool {
+    max_udp.is_some_and(|max| max > lunalux_nmos::STANDARD_UDP_SIZE_LIMIT)
+}
+
 /// Says which routes are **broken** (N-12, MV-07): a destination patched
 /// to a sender whose media type it does not list.
 ///
@@ -2560,22 +2771,30 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
 /// still says receiving, and nothing will ever decode. So the row says
 /// broken, and why.
 ///
-/// A receiver that declares nothing takes anything, as at patch time; a
+/// A receiver that declares no media types takes any, as at patch time; a
 /// sender that described no stream, or a source nobody can name, is not
-/// judged.
+/// judged. The same for large packets (N-20): a large-packet sender
+/// patched to a receiver that has not said it takes them is broken, and
+/// says so.
 pub(crate) fn judge_broken(routing: &mut Routing) {
-    let sources: Vec<(String, String, String, String)> = routing
+    struct Sent {
+        node: String,
+        id: String,
+        media_type: Option<String>,
+        max_udp: Option<u32>,
+        name: String,
+    }
+    let sources: Vec<Sent> = routing
         .nodes
         .iter()
         .flat_map(|node| {
             node.devices.iter().flat_map(move |device| {
-                device.sources.iter().filter_map(move |source| {
-                    Some((
-                        node.key.clone(),
-                        source.id.clone(),
-                        source.media_type.clone()?,
-                        format!("{} on {}", source.name, node.label),
-                    ))
+                device.sources.iter().map(move |source| Sent {
+                    node: node.key.clone(),
+                    id: source.id.clone(),
+                    media_type: source.media_type.clone(),
+                    max_udp: source.max_udp,
+                    name: format!("{} on {}", source.name, node.label),
                 })
             })
         })
@@ -2584,29 +2803,44 @@ pub(crate) fn judge_broken(routing: &mut Routing) {
         for device in &mut node.devices {
             for destination in &mut device.destinations {
                 destination.broken = None;
-                if !destination.receiving || destination.media_types.is_empty() {
+                if !destination.receiving {
                     continue;
                 }
                 let (Some(from), Some(id)) = (&destination.source_node, &destination.source_id)
                 else {
                     continue;
                 };
-                let Some((_, _, media_type, name)) = sources
-                    .iter()
-                    .find(|(node, sender, _, _)| node == from && sender == id)
-                else {
+                let Some(sent) = sources.iter().find(|s| &s.node == from && &s.id == id) else {
                     continue;
                 };
-                let takes = destination
-                    .media_types
-                    .iter()
-                    .any(|declared| declared.eq_ignore_ascii_case(media_type));
-                if !takes {
+                let name = &sent.name;
+                if let Some(media_type) = &sent.media_type {
+                    let takes = destination.media_types.is_empty()
+                        || destination
+                            .media_types
+                            .iter()
+                            .any(|declared| declared.eq_ignore_ascii_case(media_type));
+                    if !takes {
+                        destination.broken = Some(format!(
+                            "{name} is {media_type}.\nThis receiver now takes {} only, so nothing \
+                             here can decode it.\nThe route is kept. Unpatch it, or restart the \
+                             receiver with {media_type}.",
+                            destination.media_types.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+                // ADR 0035 decision 5, after the fact: its sender turned
+                // large packets on while this receiver, which has not said
+                // it takes them, was patched to it (a wall's output, say).
+                let cap = destination
+                    .max_udp
+                    .unwrap_or(lunalux_nmos::STANDARD_UDP_SIZE_LIMIT);
+                if is_large(sent.max_udp) && sent.max_udp.unwrap_or(0) > cap {
                     destination.broken = Some(format!(
-                        "{name} is {media_type}.\nThis receiver now takes {} only, so nothing \
-                         here can decode it.\nThe route is kept. Unpatch it, or restart the \
-                         receiver with {media_type}.",
-                        destination.media_types.join(", ")
+                        "{name} sends large packets.\nThis receiver {}, so none of them \
+                         arrive.\nThe route is kept. Unpatch it, or turn large packets off.",
+                        takes_sentence(destination.max_udp)
                     ));
                 }
             }
@@ -2675,6 +2909,12 @@ mod tests {
         /// Senders that refuse a PATCH, with the body they answer 400 —
         /// a wedged converter's answer.
         refusing: Vec<(String, String)>,
+        /// Senders whose transport file declares `MAXUDP=8020` — large
+        /// packets (ADR 0035), by id.
+        jumbo: Vec<String>,
+        /// Receivers that advertise a max_udp cap, by id (ADR 0035
+        /// decision 4). Every other receiver says nothing: 1460.
+        caps: Vec<(String, u32)>,
     }
 
     const DEVICE: &str = "device-0";
@@ -2918,6 +3158,7 @@ mod tests {
             return (200, json, format!("[{listed}]"));
         }
         if path.ends_with("/receivers") {
+            let caps_of = state.lock().unwrap().caps.clone();
             let listed = state
                 .lock()
                 .unwrap()
@@ -2929,9 +3170,19 @@ mod tests {
                     } else {
                         "urn:x-nmos:format:video"
                     };
+                    let caps = caps_of
+                        .iter()
+                        .find(|(held, _)| held == id)
+                        .map(|(_, max)| {
+                            format!(
+                                r#","caps":{{"constraint_sets":[{{"{}":{{"maximum":{max}}}}}]}}"#,
+                                lunalux_nmos::MAX_UDP_CAP
+                            )
+                        })
+                        .unwrap_or_default();
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
-                             "format":"{format}","device_id":"{DEVICE}"}}"#
+                             "format":"{format}","device_id":"{DEVICE}"{caps}}}"#
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2977,6 +3228,11 @@ mod tests {
                             }
                             None => session_sdp_for(&session, group, *port),
                         }
+                    };
+                    let body = if state.jumbo.contains(sender) {
+                        body.replacen("TP=2110TPN;", "TP=2110TPN; MAXUDP=8020;", 1)
+                    } else {
+                        body
                     };
                     (200, "application/sdp", body)
                 }
@@ -3119,6 +3375,113 @@ mod tests {
             routable: true,
             ..Default::default()
         }
+    }
+
+    /// ADR 0035 decision 5, end to end: a large-packet sender is refused
+    /// to a converter (which says nothing, so takes 1460) in words naming
+    /// both ends, and a sender this controller switched on for the route is
+    /// switched off again; the same sender goes to a tile that advertised
+    /// the extended limit.
+    #[test]
+    fn a_large_packet_sender_is_refused_to_a_receiver_that_has_not_said_it_takes_one() {
+        let a = FakeNode::start(
+            "the-brain",
+            FakeState {
+                jumbo: vec!["s1".into()],
+                ..a_sender("s1", "Bars", false, "239.20.20.1", 6000)
+            },
+        );
+        let converter = FakeNode::start(
+            "BMD Unit A",
+            FakeState {
+                receivers: vec![("r1".into(), "SDI 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let wall = FakeNode::start(
+            "prawnstar",
+            FakeState {
+                receivers: vec![("t1".into(), "Tile 1".into())],
+                caps: vec![("t1".into(), 8960)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+
+        let why = patch_between(
+            ("the-brain", &a.client("the-brain")),
+            "s1",
+            ("BMD Unit A", &converter.client("BMD Unit A")),
+            "r1",
+            None,
+        )
+        .expect_err("a converter cannot take large packets");
+        assert!(
+            why.contains("SDI 1 on BMD Unit A takes standard-size packets only."),
+            "{why}"
+        );
+        assert!(
+            why.contains("Bars on the-brain sends large packets."),
+            "{why}"
+        );
+        assert!(!converter.routed("r1").0, "nothing was patched");
+        assert!(!a.sending("s1"), "the sender was left as it was found");
+
+        let patched = patch_between(
+            ("the-brain", &a.client("the-brain")),
+            "s1",
+            ("prawnstar", &wall.client("prawnstar")),
+            "t1",
+            None,
+        )
+        .expect("a tile that takes 8960 takes large packets");
+        assert!(patched.started_sender);
+        assert_eq!(wall.routed("t1"), (true, Some("239.20.20.1:6000".into())));
+
+        // Now sending, it is refused before anything is switched: the
+        // description is read first.
+        let why = patch_between(
+            ("the-brain", &a.client("the-brain")),
+            "s1",
+            ("BMD Unit A", &converter.client("BMD Unit A")),
+            "r1",
+            None,
+        )
+        .expect_err("still refused");
+        assert!(why.contains("sends large packets"), "{why}");
+        assert!(
+            a.sending("s1"),
+            "a sender a tile is watching is not touched"
+        );
+    }
+
+    /// The Connections list says which sources send large packets and what
+    /// each receiver takes, read off the nodes themselves.
+    #[test]
+    fn the_list_carries_each_senders_maxudp_and_each_receivers_cap() {
+        let a = FakeNode::start(
+            "the-brain",
+            FakeState {
+                jumbo: vec!["s1".into()],
+                receivers: vec![
+                    ("r1".into(), "Tile 1".into()),
+                    ("r2".into(), "Tile 2".into()),
+                ],
+                caps: vec![("r1".into(), 8960)],
+                ..a_sender("s1", "Bars", true, "239.20.20.1", 6000)
+            },
+        );
+        let view = read_node(&a.discovered("the-brain"), false);
+        let device = &view.devices[0];
+        assert_eq!(device.sources[0].max_udp, Some(8020));
+        assert!(is_large(device.sources[0].max_udp));
+        let caps: Vec<_> = device
+            .destinations
+            .iter()
+            .map(|d| (d.name.as_str(), d.max_udp))
+            .collect();
+        assert_eq!(caps, [("Tile 1", Some(8960)), ("Tile 2", None)]);
     }
 
     /// The case the sprint exists for: a sender on node A onto a receiver
@@ -3853,6 +4216,7 @@ mod tests {
             signal_by: None,
             signal_reason: None,
             broken: None,
+            max_udp: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
         routing.nodes[0].devices[0].destinations = vec![
@@ -4001,6 +4365,7 @@ mod tests {
             signal_by: None,
             signal_reason: None,
             broken: None,
+            max_udp: None,
         };
         let mut routing = routing_with_an_unattributed_receiver();
         routing.nodes[0].devices[0].destinations = vec![destination];
@@ -4035,6 +4400,7 @@ mod tests {
             device_id: "dev".into(),
             group: None,
             media_types: vec!["video/raw".into()],
+            max_udp: None,
         };
         let why = cannot_decode(
             &converter,
@@ -4074,6 +4440,7 @@ mod tests {
                     role: String::new(),
                 }),
                 media_types: Vec::new(),
+                max_udp: None,
             };
         // Two channels on one device, named so that a name-only reading
         // would have a choice to get wrong, and grouped so that the
@@ -4132,6 +4499,7 @@ mod tests {
             device_id: "machine".into(),
             group: None,
             media_types: Vec::new(),
+            max_udp: None,
         };
         let slot = "A viewer window on this machine.";
         let all = vec![
@@ -4163,6 +4531,7 @@ mod tests {
             device_id: "machine".into(),
             group: None,
             media_types: Vec::new(),
+            max_udp: None,
         };
         let tile = |wall: &str, name: &str| {
             format!("A tile of the LunaLux multiviewer on this machine ({wall}): {name}")
@@ -4876,6 +5245,7 @@ mod tests {
             signal_by: None,
             signal_reason: None,
             broken: None,
+            max_udp: None,
         };
         let node = |key: &str, label: &str, destinations: Vec<DestinationView>| NodeView {
             key: key.into(),
@@ -5168,6 +5538,8 @@ mod tests {
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
                             received_by: Vec::new(),
+                            kind: SourceKind::ThirdParty,
+                            max_udp: None,
                         }],
                         destinations: Vec::new(),
                     }],
@@ -5201,6 +5573,7 @@ mod tests {
                             signal_by: None,
                             signal_reason: None,
                             broken: None,
+                            max_udp: None,
                         }],
                     }],
                 },
@@ -5324,6 +5697,198 @@ mod tests {
     /// A Mac sending, a converter receiving it, and a sender that does not
     /// say where it is sending — so nothing on the wire ties the two
     /// together. The shape of the bench bug UI-03 came from.
+    /// ADR 0035 decision 7: a receiver reporting nothing arriving from a
+    /// large-packet sender says to check the switch; from a standard one
+    /// it says nothing more, and a reason the receiver gave comes first.
+    #[test]
+    fn nothing_arriving_from_a_large_packet_sender_says_check_the_switch() {
+        use lunalux_node_service::ReceiverReport;
+        let mut routing = routing_with_an_unattributed_receiver();
+        let tile = |id: &str| DestinationView {
+            id: id.into(),
+            name: id.into(),
+            also_called: None,
+            essence: "video".into(),
+            receiving: true,
+            listening_to: None,
+            source: Some("Demo on Pattern Mac".into()),
+            source_node: Some("a".into()),
+            source_id: Some("s1".into()),
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+            signal_reason: None,
+            broken: None,
+            max_udp: Some(8960),
+        };
+        routing.nodes[0].devices[0].destinations = vec![tile("t1")];
+        let nothing = ReceiverReport {
+            listening: Some(Duration::from_secs(20)),
+            last_frame_age: Some(Duration::from_millis(2_500)),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let reports = HashMap::from([("t1".to_string(), nothing)]);
+
+        let mut standard = routing.clone();
+        judge_from_receivers(&mut standard, &reports);
+        judge_signal(&mut standard);
+        let t1 = &standard.nodes[0].devices[0].destinations[0];
+        assert_eq!(t1.signal, Some(false));
+        assert_eq!(
+            t1.signal_reason, None,
+            "a standard sender: no switch to blame"
+        );
+
+        routing.nodes[0].devices[0].sources[0].max_udp = Some(8020);
+        judge_from_receivers(&mut routing, &reports);
+        judge_signal(&mut routing);
+        let t1 = &routing.nodes[0].devices[0].destinations[0];
+        assert_eq!(t1.signal, Some(false));
+        assert_eq!(t1.signal_reason.as_deref(), Some(NOTHING_ARRIVING_JUMBO));
+        assert_eq!(
+            NOTHING_ARRIVING_JUMBO,
+            "Nothing is arriving. Check that the switch passes jumbo frames."
+        );
+        // Judged again, as the App does after the controller: still one
+        // sentence, not two.
+        judge_signal(&mut routing);
+        assert_eq!(
+            routing.nodes[0].devices[0].destinations[0]
+                .signal_reason
+                .as_deref(),
+            Some(NOTHING_ARRIVING_JUMBO)
+        );
+    }
+
+    /// N-20: a sender that turned large packets on while a converter was
+    /// patched to it — a wall's output, whose page cannot see its routes —
+    /// leaves that route broken, and saying why; a tile that takes them is
+    /// not.
+    #[test]
+    fn a_route_whose_sender_went_large_under_a_standard_receiver_reads_broken() {
+        let mut routing = routing_with_an_unattributed_receiver();
+        routing.nodes[0].devices[0].sources[0].max_udp = Some(8020);
+        let converter = &mut routing.nodes[1].devices[0].destinations[0];
+        converter.source_node = Some("a".into());
+        converter.source_id = Some("s1".into());
+        let mut tile = converter.clone();
+        tile.id = "t1".into();
+        tile.name = "Tile 1".into();
+        tile.max_udp = Some(8960);
+        routing.nodes[1].devices[0].destinations.push(tile);
+        judge_broken(&mut routing);
+        let rows = &routing.nodes[1].devices[0].destinations;
+        let why = rows[0]
+            .broken
+            .as_deref()
+            .expect("the converter's route is broken");
+        assert!(
+            why.starts_with("Demo on Pattern Mac sends large packets."),
+            "{why}"
+        );
+        assert!(why.contains("takes standard-size packets only"), "{why}");
+        assert_eq!(rows[1].broken, None, "a tile that takes 8960 is fine");
+    }
+
+    /// N-20: every source says what it is. This machine's by the keys its
+    /// node registered them under, another engine's by its own word, an
+    /// older engine's as a pattern row, anything else third-party.
+    #[test]
+    fn every_source_says_what_kind_of_sender_it_is() {
+        assert_eq!(
+            SourceKind::of_key("pattern:Bars"),
+            Some(SourceKind::Pattern)
+        );
+        assert_eq!(
+            SourceKind::of_key("lunalux-multiview:wall2/wall20"),
+            Some(SourceKind::Wall)
+        );
+        assert_eq!(
+            SourceKind::of_key("lunalux-obs:3f2a"),
+            Some(SourceKind::Obs)
+        );
+        assert_eq!(
+            SourceKind::of_key("lunalux-viewer:w1"),
+            Some(SourceKind::Viewer)
+        );
+        assert_eq!(SourceKind::of_key("demo"), None);
+        for kind in [
+            SourceKind::Pattern,
+            SourceKind::Wall,
+            SourceKind::Obs,
+            SourceKind::Viewer,
+            SourceKind::ThirdParty,
+        ] {
+            assert_eq!(SourceKind::parse(kind.as_str()), Some(kind));
+        }
+        assert!(!SourceKind::ThirdParty.is_lunalux());
+        assert!(SourceKind::Wall.is_lunalux());
+
+        let source = |id: &str| SourceView {
+            id: id.into(),
+            name: id.into(),
+            also_called: None,
+            essence: "video".into(),
+            format: None,
+            destination: None,
+            note: None,
+            media_type: None,
+            sending: Some(true),
+            received_by: Vec::new(),
+            kind: SourceKind::ThirdParty,
+            max_udp: None,
+        };
+        let node = |key: &str, is_self: bool, device: &str, ids: &[&str]| NodeView {
+            key: key.into(),
+            label: key.into(),
+            endpoint: String::new(),
+            is_self,
+            reachable: true,
+            can_be_routed: true,
+            note: None,
+            detail: None,
+            devices: vec![DeviceView {
+                id: "d".into(),
+                name: device.into(),
+                sources: ids.iter().map(|id| source(id)).collect(),
+                destinations: Vec::new(),
+            }],
+        };
+        let mut routing = Routing {
+            nodes: vec![
+                node("me", true, "prawnstar", &["row", "wall"]),
+                node("brain", false, "the-brain", &["obs", "unsaid"]),
+                node("old", false, "LunaLux", &["x"]),
+                node("bmd", false, "SDI 1", &["sdi"]),
+            ],
+            ..Routing::default()
+        };
+        let known = HashMap::from([
+            (("me".to_string(), "row".to_string()), SourceKind::Pattern),
+            (("me".to_string(), "wall".to_string()), SourceKind::Wall),
+            (("brain".to_string(), "obs".to_string()), SourceKind::Obs),
+        ]);
+        classify(&mut routing, &known, &["brain".to_string()]);
+        let kinds: Vec<(&str, &str)> = routing
+            .nodes
+            .iter()
+            .flat_map(|n| &n.devices[0].sources)
+            .map(|s| (s.id.as_str(), s.kind.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("row", "pattern"),
+                ("wall", "wall"),
+                ("obs", "obs"),
+                ("unsaid", "pattern"),
+                ("x", "pattern"),
+                ("sdi", "third-party"),
+            ]
+        );
+    }
+
     fn routing_with_an_unattributed_receiver() -> Routing {
         Routing {
             supported: true,
@@ -5352,6 +5917,8 @@ mod tests {
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
                             received_by: Vec::new(),
+                            kind: SourceKind::ThirdParty,
+                            max_udp: None,
                         }],
                         destinations: Vec::new(),
                     }],
@@ -5385,6 +5952,7 @@ mod tests {
                             signal_by: None,
                             signal_reason: None,
                             broken: None,
+                            max_udp: None,
                         }],
                     }],
                 },

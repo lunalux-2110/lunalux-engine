@@ -305,15 +305,16 @@ pub struct DemoRequest {
     /// Also open a viewer window on this Mac, on the same stream — the
     /// full loop the brief calls "the demo worth showing someone".
     pub watch: bool,
-    /// Bytes of RTP payload per datagram, or `None` for
-    /// `lunalux-pattern`'s own default (1208, which fits a 1500-byte MTU).
+    /// "Large packets (LunaLux receivers only)" (ADR 0035 decision 2): an
+    /// 8000-byte payload budget ([`lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET`])
+    /// instead of `lunalux-pattern`'s standard 1208. Off by default, and
+    /// never automatic.
     ///
-    /// The advanced knob TR-05 exists for: raising it is how a jumbo-frame
-    /// bench day is driven from the page instead of from a terminal. It is
-    /// passed straight through — `lunalux-pattern` is what checks it
-    /// against the sending interface's MTU, in one place rather than two,
-    /// and its refusal arrives here in this session's log.
-    pub payload_budget: Option<usize>,
+    /// The machine's MTU is checked twice: the engine refuses it on a
+    /// media interface at 1500 before anything starts (the page greys it
+    /// with the same sentence), and `lunalux-pattern` refuses a datagram
+    /// its interface cannot carry.
+    pub large_packets: bool,
     /// The row's audio, whatever the picture (UI-04). `None` is tone off.
     ///
     /// For the A/V sync test the beeps *are* the audio, so there this is
@@ -480,15 +481,7 @@ impl DemoRequest {
             destination,
             channel,
             watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
-            // Absent, null, or zero all mean "don't say anything about it",
-            // which is what an empty advanced field on the page sends — and
-            // is different from a number, which is an operator deliberately
-            // asking for a datagram size (TR-05).
-            payload_budget: body
-                .get("payload_budget")
-                .and_then(Value::as_u64)
-                .filter(|bytes| *bytes > 0)
-                .map(|bytes| bytes as usize),
+            large_packets: large_packets_on_page(body),
         })
     }
 
@@ -507,7 +500,7 @@ impl DemoRequest {
             "destination": self.destination.map(|d| d.to_string()),
             "channel": self.channel,
             "watch": self.watch,
-            "payload_budget": self.payload_budget,
+            "large_packets": self.large_packets,
         });
         let fields = match &self.pattern {
             PatternRequest::Bars { level } => json!({ "pattern": "bars", "level": level }),
@@ -637,13 +630,12 @@ impl DemoState {
             message: "Starting lunalux-pattern…".to_string(),
             advice: None,
             started_unix_ms: crate::clock::unix_ms(),
-            // A non-default payload budget belongs in the line an
-            // operator reads while the run is going: it is the whole
-            // point of a jumbo bench day, and invisible everywhere else
-            // on the page.
-            pattern: match request.payload_budget {
-                Some(budget) => format!("{} · {budget}-byte payload", request.describe()),
-                None => request.describe(),
+            // Large packets belong in the line an operator reads while the
+            // row runs: only LunaLux receivers on a jumbo network take them.
+            pattern: if request.large_packets {
+                format!("{} · large packets", request.describe())
+            } else {
+                request.describe()
             },
             channel: request.channel.clone(),
             destination: String::new(),
@@ -1710,11 +1702,28 @@ fn pattern_args(
     if request.moving {
         args.push("--moving".to_string());
     }
-    if let Some(budget) = request.payload_budget {
+    if request.large_packets {
         args.push("--payload-budget".to_string());
-        args.push(budget.to_string());
+        args.push(lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET.to_string());
     }
     args
+}
+
+/// Whether a page-shaped request asks for large packets: `large_packets`,
+/// or — in a row remembered before N-20 ([`crate::started`]) — a
+/// `payload_budget` whose datagrams are over the standard's 1460. That
+/// old field was a free number; ADR 0035 has one size, so any such budget
+/// comes back as large packets and anything smaller as standard.
+fn large_packets_on_page(body: &Value) -> bool {
+    if let Some(on) = body.get("large_packets").and_then(Value::as_bool) {
+        return on;
+    }
+    body.get("payload_budget")
+        .and_then(Value::as_u64)
+        .is_some_and(|budget| {
+            // Payload + RTP header + UDP header, as `MAXUDP` counts it.
+            budget + 12 + 8 > u64::from(lunalux_nmos::STANDARD_UDP_SIZE_LIMIT)
+        })
 }
 
 /// Which clock a transport file declares, in the words a row shows beside
@@ -1856,7 +1865,7 @@ mod tests {
             destination: None,
             channel: "SDI 2".into(),
             watch: true,
-            payload_budget: Some(8000),
+            large_packets: true,
             tone: None,
         };
         for pattern in [
@@ -1925,7 +1934,7 @@ mod tests {
             }
         }
         let quiet = DemoRequest {
-            payload_budget: None,
+            large_packets: false,
             tone: None,
             ..base
         };
@@ -1947,7 +1956,7 @@ mod tests {
             destination: None,
             channel: "SDI 1".into(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.21.10.1:5004".parse().unwrap();
@@ -1975,7 +1984,7 @@ mod tests {
             destination: None,
             channel: "SDI 1".into(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
@@ -2011,7 +2020,7 @@ mod tests {
             destination: None,
             channel: "SDI 1".into(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
@@ -2047,7 +2056,7 @@ mod tests {
             destination: None,
             channel: String::new(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
@@ -2120,7 +2129,7 @@ mod tests {
             destination: None,
             channel: String::new(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
@@ -2160,11 +2169,10 @@ mod tests {
         );
     }
 
-    /// The Demo panel's advanced field is the door TR-04's jumbo phases
-    /// are driven through, and a blank one has to leave the sender's own
-    /// default alone rather than send a zero.
+    /// ADR 0035 decision 2: large packets are one size, handed to
+    /// `lunalux-pattern` as its budget only when the row asked for them.
     #[test]
-    fn a_payload_budget_reaches_the_sender_only_when_one_was_asked_for() {
+    fn large_packets_reach_the_sender_as_the_one_budget_only_when_asked_for() {
         let mut request = DemoRequest {
             pattern: PatternRequest::Bars { level: 100 },
             width: 1920,
@@ -2175,7 +2183,7 @@ mod tests {
             destination: None,
             channel: String::new(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         let dest: SocketAddrV4 = "239.20.20.1:6000".parse().unwrap();
@@ -2184,21 +2192,42 @@ mod tests {
         let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1", false);
         assert!(
             !args.iter().any(|a| a == "--payload-budget"),
-            "a blank field must not become a flag: {args:?}"
+            "standard size must not become a flag: {args:?}"
         );
 
-        request.payload_budget = Some(8000);
+        request.large_packets = true;
         let args = pattern_args(&request, dest, sdp, "en5", "test · Pattern 1", false);
         let at = args
             .iter()
             .position(|a| a == "--payload-budget")
-            .expect("the budget reaches lunalux-pattern");
+            .expect("large packets reach lunalux-pattern");
         assert_eq!(args[at + 1], "8000");
 
-        // And the operator can see, while it is running, that this is the
-        // jumbo run rather than an ordinary one.
+        // And the row says so while it runs.
         let state = DemoState::starting(&request);
-        assert!(state.pattern.contains("8000-byte payload"), "{state:?}");
+        assert!(state.pattern.contains("large packets"), "{state:?}");
+    }
+
+    /// A row remembered before N-20 carried a free-number budget. It reads
+    /// back as large packets when its datagrams were over 1460, and as
+    /// standard otherwise; the new field wins when both are there.
+    #[test]
+    fn a_remembered_payload_budget_reads_back_as_large_packets_or_not() {
+        let read = |extra: Value| {
+            let mut body = json!({ "pattern": "bars" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            DemoRequest::from_page(&body, 0).unwrap().large_packets
+        };
+        assert!(!read(json!({})));
+        assert!(read(json!({ "payload_budget": 8000 })));
+        assert!(!read(json!({ "payload_budget": 1208 })));
+        assert!(!read(json!({ "payload_budget": 0 })));
+        assert!(read(json!({ "large_packets": true })));
+        assert!(!read(
+            json!({ "large_packets": false, "payload_budget": 8000 })
+        ));
     }
 
     #[test]
@@ -2276,7 +2305,7 @@ mod tests {
             destination: None,
             channel: String::new(),
             watch: false,
-            payload_budget: None,
+            large_packets: false,
             tone: None,
         };
         Arc::new(DemoHandle {
