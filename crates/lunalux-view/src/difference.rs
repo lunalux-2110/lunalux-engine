@@ -19,12 +19,15 @@
 //! copied on the GPU as they are shown, and the pair subtracted is the
 //! newest frame the two sides **share**:
 //!
-//! - **by RTP timestamp** when the two carry the same one — both streams
-//!   of LAT-01's `pattern latency --codec`, free-running, stamp frame N
-//!   alike; or
-//! - **by LAT-01's frame strip** when they do not (with `--ptp`, the coded
-//!   sender counts from 0, LAT-01's notes): the counter the pattern writes
-//!   as 24 cells above the bottom tenth, read on the GPU and read back.
+//! - **by LAT-01's frame strip** when both carry one: the counter
+//!   `pattern latency` writes as 24 cells above the bottom tenth, read on
+//!   the GPU and read back. It is the frame's content, so it holds when
+//!   the two streams' timestamps do not agree (with `--ptp` the coded
+//!   sender counts from 0, LAT-01's notes) and when a loaded sender has
+//!   slipped one stream against the other (MV-12's first run); or
+//! - **by RTP timestamp** for any other source: two streams of one
+//!   camera stamped on one clock carry the same timestamp for the same
+//!   instant.
 //!
 //! [`pair`] is that choice on plain values.
 //!
@@ -135,7 +138,14 @@ pub(crate) struct FrameKey {
 }
 
 /// The newest pair of frames, one held of each side, that are the same
-/// frame: by RTP timestamp if any pair has one, else by strip.
+/// frame: by strip when both sides carry one, else by RTP timestamp.
+///
+/// **The strip wins when there is one**, because it is the frame's own
+/// content and a timestamp is only where the sender put it. MV-12's first
+/// run found why: under load, `pattern latency --codec` missed a few slots
+/// on one stream and not the other, and from then on equal timestamps were
+/// frames two apart. While either side has no strip read yet, nothing is
+/// paired by strip, and a side whose frames carry none is paired by RTP.
 ///
 /// "Newest" is the pair whose two arrivals are latest together, so a pair
 /// found by one side's newest frame and the other's oldest loses to one
@@ -153,10 +163,12 @@ pub(crate) fn pair(a: &[FrameKey], b: &[FrameKey]) -> Option<(usize, usize, Matc
         }
         best.map(|(i, j, _)| (i, j))
     };
-    if let Some((i, j)) = newest(&|x, y| x.rtp == y.rtp) {
-        return Some((i, j, MatchedBy::Timestamp));
+    let striped = |side: &[FrameKey]| side.iter().any(|key| key.strip.is_some());
+    if striped(a) && striped(b) {
+        return newest(&|x, y| x.strip.is_some() && x.strip == y.strip)
+            .map(|(i, j)| (i, j, MatchedBy::Strip));
     }
-    newest(&|x, y| x.strip.is_some() && x.strip == y.strip).map(|(i, j)| (i, j, MatchedBy::Strip))
+    newest(&|x, y| x.rtp == y.rtp).map(|(i, j)| (i, j, MatchedBy::Timestamp))
 }
 
 /// Luma PSNR of `sse` over `samples`, peak 1023: `None` for no samples,
@@ -926,11 +938,16 @@ mod tests {
         assert_eq!(pair(&c, &d), None);
     }
 
+    /// MV-12's first run: a loaded sender slipped the coded stream two
+    /// slots, so equal timestamps are different frames. The strip says so.
     #[test]
-    fn a_timestamp_match_wins_over_a_newer_strip_match() {
-        let a = [key(1, 100, Some(5)), key(2, 200, Some(6))];
-        let b = [key(1, 100, Some(9)), key(2, 999, Some(6))];
-        assert_eq!(pair(&a, &b), Some((0, 0, MatchedBy::Timestamp)));
+    fn a_strip_match_wins_over_a_timestamp_match() {
+        let raw = [key(1, 3000, Some(100)), key(2, 4500, Some(101))];
+        let coded = [key(1, 3000, Some(98)), key(2, 4500, Some(100))];
+        assert_eq!(pair(&raw, &coded), Some((0, 1, MatchedBy::Strip)));
+        // And while one side's strips are unread, none is paired by strip.
+        let unread = [key(1, 3000, None), key(2, 4500, None)];
+        assert_eq!(pair(&raw, &unread), Some((1, 1, MatchedBy::Timestamp)));
     }
 
     use st2110_core::pgroup::{self, PixelGroup, PGROUP_BYTES};

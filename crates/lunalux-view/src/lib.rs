@@ -65,7 +65,7 @@ pub mod chrome;
 pub mod compose;
 /// MV-12: a tile showing one tile's picture minus another's — the frames
 /// matched, the subtraction on the 10-bit samples, and a PSNR.
-pub mod difference;
+pub(crate) mod difference;
 pub mod gpu;
 /// What each stage of a window's pass costs the GPU (MV-19).
 pub(crate) mod gpu_timing;

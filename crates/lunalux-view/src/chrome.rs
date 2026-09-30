@@ -197,8 +197,7 @@ impl ChromeState {
         }
     }
 
-    /// MV-12: a difference tile's gain, one of
-    /// [`GAINS`](crate::difference::GAINS).
+    /// MV-12: a difference tile's gain: ×1, ×4 or ×16.
     pub fn difference_gain(&self) -> u32 {
         match self.difference_gain.load(Ordering::Relaxed) {
             0 => DEFAULT_DIFFERENCE_GAIN,
@@ -206,8 +205,7 @@ impl ChromeState {
         }
     }
 
-    /// Anything not one of [`GAINS`](crate::difference::GAINS) is
-    /// ignored.
+    /// Anything but 1, 4 or 16 is ignored.
     pub fn set_difference_gain(&self, gain: u32) {
         if crate::difference::GAINS.contains(&gain)
             && self.difference_gain.swap(gain, Ordering::Relaxed) != gain
@@ -313,8 +311,7 @@ pub(crate) enum WindowItem {
     /// Show or hide the window's menu — the MENU button, F1, and the Mac
     /// menu bar's *Show Menu*.
     Menu,
-    /// MV-12: a difference tile's gain, one of
-    /// [`GAINS`](crate::difference::GAINS).
+    /// MV-12: a difference tile's gain: ×1, ×4 or ×16.
     DifferenceGain(u32),
     /// MV-12: a difference tile's PSNR readout, on or off.
     DifferencePsnr,

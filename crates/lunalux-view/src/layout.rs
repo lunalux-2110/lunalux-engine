@@ -80,6 +80,12 @@ use std::path::Path;
 /// declared here.
 pub const MAX_TILES: usize = 64;
 
+/// How much of a `latency-pair` window its two top tiles take (MV-12).
+/// On a 16:9 window a half-width tile this tall letterboxes its 16:9
+/// picture with a bar an eighth of its height beneath, which is where
+/// its UMD goes.
+const PAIR_HEIGHT: f32 = 0.625;
+
 /// How far outside 0..1 a rectangle may stray before it is refused.
 ///
 /// Thirds are the commonest thing a person writes by hand, and
@@ -263,32 +269,44 @@ impl Layout {
     ///
     /// The third tile, `diff`, is `raw − coded` on the same frames:
     /// mid-grey where the codec kept the picture, structure where it spent
-    /// or lost its bits. It is the same size as the other two, so every
-    /// tile is a 16:9 quarter of a 16:9 window.
+    /// or lost its bits.
+    ///
+    /// The pair's tiles are taller than 16:9 on purpose ([`PAIR_HEIGHT`]):
+    /// each picture is letterboxed, and its UMD sits in the black bar
+    /// beneath it rather than over the pattern's ruler and frame strip.
+    /// MV-12's first run had them as 16:9 quarters, and the two-line UMD
+    /// hid the ruler's first steps and the strip's left guard.
     fn latency_pair() -> Self {
-        let rect = |x: f32, y: f32| FracRect {
+        let pair = |x: f32| FracRect {
             x,
-            y,
+            y: 0.0,
             w: 0.5,
-            h: 0.5,
+            h: PAIR_HEIGHT,
         };
         let tiles = vec![
             LayoutTile {
                 key: "raw".to_string(),
                 label: "Uncompressed (2110-20)".to_string(),
-                rect: rect(0.0, 0.0),
+                rect: pair(0.0),
                 difference: None,
             },
             LayoutTile {
                 key: "coded".to_string(),
                 label: "Compressed (2110-22)".to_string(),
-                rect: rect(0.5, 0.0),
+                rect: pair(0.5),
                 difference: None,
             },
             LayoutTile {
                 key: "diff".to_string(),
                 label: "Difference (raw − coded)".to_string(),
-                rect: rect(0.25, 0.5),
+                // 16:9 in a 16:9 window, centred: the difference fills
+                // its tile, so its readout and UMD sit on the picture.
+                rect: FracRect {
+                    x: (1.0 - (1.0 - PAIR_HEIGHT)) / 2.0,
+                    y: PAIR_HEIGHT,
+                    w: 1.0 - PAIR_HEIGHT,
+                    h: 1.0 - PAIR_HEIGHT,
+                },
                 difference: Some(("raw".to_string(), "coded".to_string())),
             },
         ];
@@ -1092,9 +1110,14 @@ mod tests {
         assert_eq!(layout.tiles()[diff].difference(), Some(("raw", "coded")));
         assert_eq!(layout.tiles()[0].difference(), None);
         let (dx, dy, dw, dh) = layout.cell(diff, 1920, 1080);
-        assert_eq!((dw, dh), (960.0, 540.0), "the same size as the pair");
-        assert_eq!(dy, 540.0, "beneath them");
+        let (_, _, pw, ph) = layout.cell(0, 1920, 1080);
+        assert_eq!(dy, ph, "beneath them");
+        assert_eq!(dy + dh, 1080.0, "to the bottom of the window");
         assert_eq!(dx + dw / 2.0, 960.0, "centred");
+        assert_eq!((dw, dh), (720.0, 405.0), "16:9, so the difference fills it");
+        // The pair's pictures are letterboxed, with a bar beneath each for
+        // its UMD: a 16:9 picture the tile's width is shorter than the tile.
+        assert!(pw * 9.0 / 16.0 + 60.0 <= ph, "{pw}x{ph}");
         // Two streams fill raw and coded; the difference takes none.
         let composition = Composition::in_order(layout.clone(), 3);
         assert_eq!(composition.stream_in_tile(0), Some(0));
