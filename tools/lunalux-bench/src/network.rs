@@ -385,10 +385,15 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
         // What is attached to this engine's node service — OBS, walls,
         // Viewer — and how many nodes each holds. OBS keeps its own UI
         // (ADR 0033); this is where it shows on the network.
+        // Each says which build it is (N-18): `version` its own, `library`
+        // the LunaLux Library it linked — `null` from an app that did not
+        // say, which Machines reads as "unknown".
         "attached": app.node_service().attachments().iter().map(|a| json!({
             "app": a.app,
             "instance": a.instance,
             "nodes": a.resources.len(),
+            "version": a.version,
+            "library": a.library,
         })).collect::<Vec<_>>(),
         "utilization": app.node_service().utilization(),
         "site_token_set": !config.bench.site_token.is_empty(),

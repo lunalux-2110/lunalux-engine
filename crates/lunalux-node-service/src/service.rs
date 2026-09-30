@@ -147,6 +147,12 @@ struct Attachment {
     /// apps — and Bench's own `viewer:`/`sender:` keys — cannot collide.
     namespace: String,
     instance: String,
+    /// The app's own build, as it said at attach (N-18). `None` from an
+    /// app older than the `version` line.
+    version: Option<String>,
+    /// The LunaLux Library build the app linked, as it said at attach
+    /// (N-18) — what a host compares with its own to call an app stale.
+    library: Option<String>,
     expires: Instant,
     resources: Vec<(String, Kind)>,
     /// Activations this client has not collected yet, newest per resource.
@@ -491,6 +497,10 @@ impl Service {
             return ServiceResponse::refused("say which application is attaching (`app`)");
         };
         let instance = wire::optional_text(body, "instance").unwrap_or_else(|| "-".to_string());
+        // Both optional: an app older than N-18 says neither, and is
+        // attached exactly as before — its build is simply unknown.
+        let version = wire::optional_text(body, "version").map(|v| v.trim().to_string());
+        let library = wire::optional_text(body, "library").map(|v| v.trim().to_string());
         let namespace = namespace_of(&app);
         let announced = namespace.clone();
 
@@ -515,6 +525,8 @@ impl Service {
             app,
             namespace,
             instance,
+            version,
+            library,
             expires,
             resources: Vec::new(),
             pending: Vec::new(),
@@ -900,6 +912,8 @@ impl Service {
             .map(|attachment| AttachmentSummary {
                 app: attachment.app.clone(),
                 instance: attachment.instance.clone(),
+                version: attachment.version.clone(),
+                library: attachment.library.clone(),
                 resources: attachment
                     .resources
                     .iter()
@@ -1105,6 +1119,12 @@ pub struct AttachmentSummary {
     pub app: String,
     /// Which instance of it — a pid or a uuid, the app's own choice.
     pub instance: String,
+    /// The app's own build, as it said at attach (N-18); `None` when it
+    /// did not say.
+    pub version: Option<String>,
+    /// The LunaLux Library build it linked (N-18); `None` when it did not
+    /// say. For an app built in this workspace it is `version` again.
+    pub library: Option<String>,
     /// The node keys this app registered, prefix and all.
     pub resources: Vec<String>,
     /// How long it has left before its lease runs out, if it says nothing
@@ -1297,6 +1317,48 @@ mod tests {
         service.set_host_version("v0.3.0-144-gd6fddb4\n");
         let after = post(&service, wire::ATTACH, body);
         assert_eq!(after.body["version"], "v0.3.0-144-gd6fddb4");
+    }
+
+    /// N-18: an app says which build it is at attach, and the host reads
+    /// it back per attachment. An app older than the line says nothing and
+    /// is attached exactly as before, its build unknown.
+    #[test]
+    fn an_attachment_says_which_build_the_app_is() {
+        let service = service();
+        let told = post(
+            &service,
+            wire::ATTACH,
+            json!({
+                "app": "lunalux-obs",
+                "instance": "1",
+                "version": "v0.3.1-12-gabc1234\n",
+                "library": "v0.3.1-40-gdef5678",
+            }),
+        );
+        assert_eq!(told.status, 200, "{:?}", told.body);
+        let old = post(
+            &service,
+            wire::ATTACH,
+            json!({ "app": "lunalux-obs", "instance": "2", "version": "" }),
+        );
+        assert_eq!(old.status, 200, "{:?}", old.body);
+
+        let builds: Vec<_> = service
+            .attachments()
+            .into_iter()
+            .map(|a| (a.instance, a.version, a.library))
+            .collect();
+        assert_eq!(
+            builds,
+            vec![
+                (
+                    "1".to_string(),
+                    Some("v0.3.1-12-gabc1234".to_string()),
+                    Some("v0.3.1-40-gdef5678".to_string())
+                ),
+                ("2".to_string(), None, None),
+            ]
+        );
     }
 
     /// TOOL-06: the host measures, the service answers — with nothing

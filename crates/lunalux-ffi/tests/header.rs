@@ -190,6 +190,11 @@ fn every_entry_point_stops_a_panic() {
              one line deeper, not missing",
         ),
         (
+            "lunalux_node_attach",
+            "its whole body is the `lunalux_node_attach_as` call that does the guarding \
+             (N-18) — the guard is one line deeper, not missing",
+        ),
+        (
             "lunalux_audio_receiver_info",
             "copies a `Copy` struct read off the config at open; no allocation and \
              nothing fallible between the null checks and the write",
@@ -367,6 +372,10 @@ fn the_surface_is_the_documented_one() {
         // rather than `LlReceiver`, since the two are unrelated types.
         // Recorded in the brief's SESSION-NOTES.
         "lunalux_node_receiver_report_audio",
+        // N-18: attach saying which build this app is — the OBS plugin's
+        // own — so the engine's Machines page shows it. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_node_attach_as",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

@@ -753,7 +753,7 @@ typedef struct {
   /**
    * Where codec plugins are looked for. Null or empty is this user's own
    * codec directory (`~/Library/Application Support/LunaLux/codecs` on a
-   * Mac). Ignored for an uncompressed sender.
+   * Mac, `~/.local/share/lunalux/codecs` on Linux). Ignored for an uncompressed sender.
    */
   const char *codec_dir;
   /**
@@ -1403,6 +1403,10 @@ const char *lunalux_last_error(void);
  * service is on, or **0 to read this machine's settings**, which is what
  * every real consumer passes.
  *
+ * The app tells the service which build it is as this library's own
+ * (`lunalux_version()`); a host with a build of its own says so with
+ * [`lunalux_node_attach_as`] instead (N-18).
+ *
  * Returns null only if the attachment could not be started at all (a
  * panic, or a string that is not UTF-8). **It does not return null because
  * nothing is listening**: with no service on this machine the app simply
@@ -1414,6 +1418,26 @@ const char *lunalux_last_error(void);
  * `app` and `instance` must be null or NUL-terminated C strings.
  */
 LlNode *lunalux_node_attach(const char *app, const char *instance, uint16_t port);
+
+/**
+ * [`lunalux_node_attach`], saying which build this app is (N-18) — the
+ * OBS plugin's own `git describe` — so the engine's Machines page can
+ * show it. `version` null or empty is this library's build, which is what
+ * [`lunalux_node_attach`] sends.
+ *
+ * The library's build is told as well, whatever `version` says: it is
+ * what the engine compares with its own to call an app stale, since an
+ * app's own build (from its own repository) never matches the engine's.
+ *
+ * # Safety
+ *
+ * `app`, `instance` and `version` must be null or NUL-terminated C
+ * strings.
+ */
+LlNode *lunalux_node_attach_as(const char *app,
+                               const char *instance,
+                               const char *version,
+                               uint16_t port);
 
 /**
  * Give the lease back and stop this app's threads.
