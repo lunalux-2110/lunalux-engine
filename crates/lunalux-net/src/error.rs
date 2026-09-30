@@ -83,8 +83,12 @@ pub enum NetError {
     /// [`crate::spawn_rx_with`] was told to use the BPF receive path and
     /// could not. Only ever returned for
     /// [`crate::ReceivePathPreference::Bpf`] — the default preference
-    /// falls back to the socket path instead and reports the same reason
-    /// through [`crate::RxReceiver::receive_path_note`].
+    /// falls back to the socket path instead. On Darwin that fallback
+    /// reports the same reason through
+    /// [`crate::RxReceiver::receive_path_note`]; off Darwin it is not a
+    /// fallback at all (the socket path is that platform's receive path,
+    /// ADR 0012 amended), so nothing is given up and
+    /// `receive_path_note` stays `None` (R-48).
     #[error("the BPF receive path is unavailable: {reason}")]
     BpfUnavailable { reason: String },
 
