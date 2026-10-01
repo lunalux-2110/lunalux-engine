@@ -1,0 +1,18 @@
+== runs-before-stop-receiving
+main-r1-4                         decoder behind 6; lost 0; slow decodes: start-up 4 (worst 101 ms), steady 2, teardown 4 (worst 50 ms)
+branch-r1-4                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 2 (worst 34 ms)
+main-r2-4                         decoder behind 4; lost 0; slow decodes: start-up 4 (worst 96 ms), steady 0, teardown 0
+branch-r2-4                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 4 (worst 34 ms)
+main-r1-8                         decoder behind 12; lost 0; slow decodes: start-up 4 (worst 105 ms), steady 0, teardown 8 (worst 44 ms)
+branch-r1-8                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 8 (worst 38 ms)
+main-r2-8                         decoder behind 16; lost 0; slow decodes: start-up 8 (worst 109 ms), steady 0, teardown 8 (worst 43 ms)
+branch-r2-8                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 8 (worst 25 ms)
+== runs
+main-r1-4                         decoder behind 8; lost 0; slow decodes: start-up 4 (worst 96 ms), steady 2, teardown 4 (worst 42 ms)
+branch-r1-4                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 0
+main-r2-4                         decoder behind 12; lost 0; slow decodes: start-up 4 (worst 111 ms), steady 1, teardown 4 (worst 39 ms)
+branch-r2-4                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 0
+main-r1-8                         decoder behind 12; lost 0; slow decodes: start-up 8 (worst 100 ms), steady 0, teardown 8 (worst 28 ms)
+branch-r1-8                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 0
+main-r2-8                         decoder behind 12; lost 0; slow decodes: start-up 8 (worst 102 ms), steady 2, teardown 8 (worst 46 ms)
+branch-r2-8                       decoder behind 0; lost 0; slow decodes: start-up 0, steady 0, teardown 0

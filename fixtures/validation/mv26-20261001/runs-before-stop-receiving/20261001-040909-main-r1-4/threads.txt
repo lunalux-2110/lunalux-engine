@@ -1,0 +1,81 @@
+    TID CLS RTPRIO COMMAND
+1915597  TS      - lunalux-multivi
+1915604  TS      - lunalux-log
+1915611  FF     30 lunalux-rx
+1915612  FF     30 lunalux-rx
+1915613  FF     30 lunalux-rx
+1915614  FF     30 lunalux-rx
+1915616  FF     30 lunalux-rx
+1915617  FF     30 lunalux-rx
+1915618  FF     30 lunalux-rx
+1915619  FF     30 lunalux-rx
+1915620  FF     30 lunalux-rx
+1915621  FF     30 lunalux-rx
+1915622  FF     30 lunalux-rx
+1915623  FF     30 lunalux-rx
+1915624  FF     30 lunalux-rx
+1915625  FF     30 lunalux-rx
+1915626  FF     30 lunalux-rx
+1915627  FF     30 lunalux-rx
+1915628  FF     30 lunalux-rx
+1915629  FF     30 lunalux-rx
+1915630  FF     30 lunalux-rx
+1915631  FF     30 lunalux-rx
+1915637  FF     30 lunalux-rx
+1915638  FF     30 lunalux-rx
+1915639  FF     30 lunalux-rx
+1915640  FF     30 lunalux-rx
+1915641  FF     30 lunalux-rx
+1915642  FF     30 lunalux-rx
+1915643  FF     30 lunalux-rx
+1915644  FF     30 lunalux-rx
+1915645  FF     30 lunalux-rx
+1915646  FF     30 lunalux-rx
+1915647  FF     30 lunalux-rx
+1915648  FF     30 lunalux-rx
+1915649  FF     30 lunalux-rx
+1915650  FF     30 lunalux-rx
+1915651  FF     30 lunalux-rx
+1915652  FF     30 lunalux-rx
+1915653  FF     30 lunalux-rx
+1915654  FF     30 lunalux-rx
+1915655  FF     30 lunalux-rx
+1915656  FF     30 lunalux-rx
+1915661  TS      - lunalux-multivi
+1915663  TS      - lunalux-multivi
+1915664  TS      - [vkcf] Analysis
+1915666  TS      - [vkrt] Analysis
+1915667  TS      - [vkps] Update
+1915672  TS      - lunalux-multivi
+1915673  TS      - cuda-EvtHandlr
+1915674  TS      - cuda-EvtHandlr
+1915675  TS      - lunalux-multivi
+1915677  TS      - [vkcf] Analysis
+1915679  TS      - [vkrt] Analysis
+1915680  TS      - [vkps] Update
+1915682  TS      - lunalux-multivi
+1915683  FF     22 lunalux-coded-d
+1915684  FF     25 lunalux-coded-r
+1915685  FF     22 lunalux-coded-d
+1915686  FF     25 lunalux-coded-r
+1915687  FF     22 lunalux-coded-d
+1915688  FF     25 lunalux-coded-r
+1915689  FF     22 lunalux-coded-d
+1915690  FF     25 lunalux-coded-r
+1915691  TS      - lunalux-multivi
+1915692  TS      - termination
+1915693  TS      - lunalux-multivi
+1915694  TS      - lunalux-multivi
+1915695  TS      - lunalux-multivi
+1915696  TS      - lunalux-multivi
+1915697  TS      - lunalux-multivi
+1915698  TS      - lunalux-multivi
+1915699  TS      - lunalux-multivi
+1915700  TS      - lunalux-multivi
+1915701  TS      - lunalux-retire
+1915724  TS      - [vkcf] Analysis
+1915726  TS      - [vkrt] Analysis
+1915727  TS      - [vkps] Update
+1915729  TS      - lunalux-multivi
+1915730  TS      - smithay-clipboa
+1915731  TS      - viewer-render
