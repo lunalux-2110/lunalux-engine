@@ -2721,10 +2721,11 @@ fn start_rx_thread(
     let (to_thread, control_rx) = mpsc::sync_channel::<Control>((config.flow_headroom * 2).max(1));
     let loop_stats = Arc::new(RxLoopStats::default());
     let thread_loop_stats = Arc::clone(&loop_stats);
-    // The RX thread reports its own scheduling back before it starts
-    // receiving, so `thread_policy` is exact from the moment the spawn
+    // The RX thread reports its own scheduling back once it is ready to
+    // receive, so `thread_policy` is exact from the moment the spawn
     // returns rather than eventually-correct. One rendezvous at startup,
-    // never touched again — this is not the hot path.
+    // never touched again — this is not the hot path. See [`Ready`] for
+    // why it waits for the loop's scratch as well.
     let (policy_tx, policy_rx) = mpsc::sync_channel::<Option<ThreadReservation>>(1);
     // Only the BPF backend (macOS) reads this back out of the closure below;
     // off Darwin, `Backend` has no `Bpf` variant to pass it to.
@@ -2742,7 +2743,10 @@ fn start_rx_thread(
             // at default priority, which still receives correctly — it is
             // just easier for a busy machine to starve. What is actually
             // in force is read back and published for `thread_policy`.
-            let _ = policy_tx.send(crate::sys::elevate_receive_thread(flows));
+            let ready = Ready {
+                to_spawner: policy_tx,
+                policy: crate::sys::elevate_receive_thread(flows),
+            };
             match backend {
                 Backend::Sockets(sockets) => rx_loop(
                     sockets,
@@ -2754,6 +2758,7 @@ fn start_rx_thread(
                     watch,
                     control_rx,
                     burst,
+                    ready,
                 ),
                 #[cfg(target_os = "macos")]
                 Backend::Bpf(taps) => bpf_rx_loop(
@@ -2766,6 +2771,7 @@ fn start_rx_thread(
                     &thread_loop_stats,
                     watch,
                     control_rx,
+                    ready,
                 ),
             }
         })
@@ -2782,6 +2788,34 @@ fn start_rx_thread(
         thread_policy,
         loop_stats,
     })
+}
+
+/// The RX thread's word to [`start_rx_thread`] that it is ready to
+/// receive, carrying the scheduling it got.
+///
+/// **Sent after the loop's scratch is allocated, not before** (TEST-06).
+/// A receive loop allocates once, as it starts: its poll set, its batch
+/// headers, a discard buffer, its join watch — eight allocations on the
+/// socket path. When the spawn returned as soon as the priority was read
+/// back, those eight could land whenever the thread next ran. A reader
+/// carrying a flow is pushed through them by its first packet. A reader
+/// parked for a join (LX-13, one per headroom slot) has no packet to push
+/// it, and under a loaded gate on the-brain its eight landed in the middle
+/// of a steady state that allocates nothing, "on a worker thread at
+/// packet 9". So the spawn returns only once every reader, parked or
+/// not, has allocated everything it ever will.
+struct Ready {
+    to_spawner: mpsc::SyncSender<Option<ThreadReservation>>,
+    policy: Option<ThreadReservation>,
+}
+
+impl Ready {
+    /// Say so. Called once, between a loop's setup and its first poll.
+    fn announce(self) {
+        // A send error means the spawner is gone; the loop still runs
+        // until its consumers are, as it always has.
+        let _ = self.to_spawner.send(self.policy);
+    }
 }
 
 /// What the RX thread reads from.
@@ -3088,6 +3122,7 @@ fn rx_loop(
     mut watch: LinkWatch,
     control: mpsc::Receiver<Control>,
     burst: usize,
+    ready: Ready,
 ) {
     // A flow that joins takes a slot in these, so they are sized for the
     // headroom the sink was: a `Vec` that moved while `poller` held
@@ -3132,6 +3167,8 @@ fn rx_loop(
     // its capacity, so the hot path never allocates.
     let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
     let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
+    // Everything this thread will allocate is allocated.
+    ready.announce();
 
     // One clock read per pass carried forward, so instrumenting the loop
     // costs two `Instant::now()` calls per pass rather than three: the
@@ -4058,6 +4095,7 @@ fn bpf_rx_loop(
     loop_stats: &RxLoopStats,
     mut watch: LinkWatch,
     control: mpsc::Receiver<Control>,
+    ready: Ready,
 ) {
     // `unicast` is never touched again: it is held to the end of this
     // function because closing it would make this host answer the sender
@@ -4116,6 +4154,8 @@ fn bpf_rx_loop(
     // kernel's 10 ms `BIOCSRTIMEOUT` backstop: once, at the start of a
     // stream, not on every burst.
     let mut idle_rounds = BPF_PACED_ROUNDS_AFTER_TRAFFIC;
+    // Everything this thread will allocate is allocated.
+    ready.announce();
 
     let mut mark = Instant::now();
     while !waker.is_signalled() && !sink.is_disconnected() {

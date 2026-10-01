@@ -140,6 +140,14 @@ static PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// bookkeeping inside the allocator must not allocate.
 const WITNESSES: usize = 8;
 static WITNESS_AT: [AtomicU64; WITNESSES] = [const { AtomicU64::new(0) }; WITNESSES];
+/// What each witness asked for, in bytes. A size names the buffer: a
+/// failure that says "1500 bytes" has already said "the discard buffer".
+static WITNESS_SIZE: [AtomicUsize; WITNESSES] = [const { AtomicUsize::new(0) }; WITNESSES];
+/// Which thread made each witness, by kernel thread id where there is one
+/// (TEST-06). Every RX reader is named `lunalux-rx`, so a name cannot
+/// tell the reader carrying a flow from one parked for a join; the id can,
+/// against the ids [`thread_ids`] lists in the failure.
+static WITNESS_THREAD: [AtomicU64; WITNESSES] = [const { AtomicU64::new(0) }; WITNESSES];
 static WITNESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -261,8 +269,44 @@ const WORKER_THREAD_PREFIX: &[u8] = b"lunalux-";
 /// to be true.
 const LOG_WRITER_THREAD: &[u8] = b"lunalux-log";
 
-/// Charge one allocation to whichever side of the line made it.
-fn note_allocation() {
+/// The calling thread's kernel id on Linux, where `/proc` can name it back;
+/// its `pthread_t` elsewhere. Allocation-free either way.
+fn kernel_thread_id() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `gettid` takes no arguments and cannot fail.
+        (unsafe { libc::gettid() }) as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        this_thread() as u64
+    }
+}
+
+/// Every thread in this process as `id name`, read from `/proc` — what a
+/// witness's thread id is matched against. Called after disarming, so it
+/// may allocate. Empty off Linux.
+fn thread_ids() -> Vec<String> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    let mut ids: Vec<(u64, String)> = tasks
+        .flatten()
+        .filter_map(|task| {
+            let id = task.file_name().to_str()?.parse().ok()?;
+            let name = std::fs::read_to_string(task.path().join("comm")).ok()?;
+            Some((id, name.trim().to_string()))
+        })
+        .collect();
+    ids.sort();
+    ids.into_iter()
+        .map(|(id, name)| format!("{id} {name}"))
+        .collect()
+}
+
+/// Charge one allocation of `size` bytes to whichever side of the line
+/// made it.
+fn note_allocation(size: usize) {
     if !ARMED.load(Ordering::Relaxed) {
         return;
     }
@@ -290,6 +334,8 @@ fn note_allocation() {
     let slot = WITNESS_COUNT.fetch_add(1, Ordering::Relaxed);
     if slot < WITNESSES {
         WITNESS_AT[slot].store(PROGRESS.load(Ordering::Relaxed), Ordering::Relaxed);
+        WITNESS_SIZE[slot].store(size, Ordering::Relaxed);
+        WITNESS_THREAD[slot].store(kernel_thread_id(), Ordering::Relaxed);
     }
 }
 
@@ -300,17 +346,17 @@ struct CountingAllocator;
 // [`note_allocation`], which allocates nothing itself.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         System.alloc(layout)
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note_allocation();
+        note_allocation(layout.size());
         System.alloc_zeroed(layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        note_allocation();
+        note_allocation(new_size);
         System.realloc(ptr, layout, new_size)
     }
 
@@ -345,8 +391,18 @@ fn disarm() -> Measured {
         on_worker: ON_WORKER.load(Ordering::Relaxed),
         off_path: OFF_PATH.load(Ordering::Relaxed),
         witnesses: (0..seen)
-            .map(|i| WITNESS_AT[i].load(Ordering::Relaxed))
+            .map(|i| Witness {
+                packet: WITNESS_AT[i].load(Ordering::Relaxed),
+                bytes: WITNESS_SIZE[i].load(Ordering::Relaxed),
+                thread: WITNESS_THREAD[i].load(Ordering::Relaxed),
+            })
             .collect(),
+        // Only a failure is read against the list, so only a failure pays for it.
+        threads: if on_path > 0 {
+            thread_ids()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -360,19 +416,44 @@ struct Measured {
     /// Allocations by libtest's threads during the same window. Context,
     /// not a verdict.
     off_path: u64,
-    /// Where in the run the first [`WITNESSES`] on-path allocations
-    /// landed, as a count of packets already completed.
-    witnesses: Vec<u64>,
+    /// The first [`WITNESSES`] on-path allocations: where in the run, how
+    /// big, and by which thread.
+    witnesses: Vec<Witness>,
+    /// The process's threads as `id name`, for reading `witnesses` against.
+    threads: Vec<String>,
+}
+
+/// One on-path allocation, kept so a failure can say what it was.
+struct Witness {
+    /// Packets already completed when it was made.
+    packet: u64,
+    bytes: usize,
+    /// [`kernel_thread_id`] of the thread that made it.
+    thread: u64,
+}
+
+impl std::fmt::Debug for Witness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "packet {}: {} B on {}",
+            self.packet, self.bytes, self.thread
+        )
+    }
 }
 
 impl std::fmt::Display for Measured {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} on-path allocations ({} of them on a worker thread; at packets {:?}), {} \
+            "{} on-path allocations ({} of them on a worker thread; {:?}), {} \
              elsewhere in the process (libtest's own threads, not evidence about the hot path)",
             self.on_path, self.on_worker, self.witnesses, self.off_path
-        )
+        )?;
+        if self.on_path > 0 && !self.threads.is_empty() {
+            write!(f, "; threads {:?}", self.threads)?;
+        }
+        Ok(())
     }
 }
 
@@ -563,6 +644,62 @@ fn steady_state_fanout_allocates_nothing() {
 /// pacer built before the first boundary; everything else it touches was
 /// allocated by `spawn_tx`. Anything that allocates here allocates 259,000
 /// times a second on a real 1080p60 sender.
+/// **TEST-06: a spawn returns with every reader's scratch allocated** —
+/// the parked ones included.
+///
+/// A receive loop allocates once, as it starts (eight allocations on the
+/// socket path: its poll set, batch headers, a discard buffer, its join
+/// watch). Until TEST-06 the spawn returned as soon as each thread had
+/// reported its priority, so those eight landed whenever the thread next
+/// ran. A reader carrying a flow is pushed through them by its first
+/// packet, before any window here opens. A reader parked for a join
+/// (LX-13: one per headroom slot on Linux) has no packet to push it, and
+/// under a loaded gate on the-brain its eight landed inside
+/// [`a_flow_joining_mid_stream_allocates_nothing_on_the_rx_thread`]'s
+/// window, at packet 9. That test can only catch it by luck; this one arms
+/// the moment the spawn returns, with nothing arriving, and waits. Before
+/// the fix it saw 3–6 of a parked reader's allocations on every run on
+/// the-brain, and a shared reader's 8 on the Mac.
+#[test]
+fn every_reader_has_allocated_before_its_spawn_returns() {
+    let _serialized = measurement_guard();
+
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let first = RxSocket::bind(
+        &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .with_interface(InterfaceSelector::Name(loopback_interface_name())),
+    )
+    .expect("bind");
+
+    // Three slots of headroom: on Linux, three readers that only a join
+    // would ever wake.
+    let (thread, flows) = spawn_rx_flows(
+        vec![first],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64)
+            .with_path(ReceivePathPreference::Socket)
+            .with_flow_headroom(3),
+    )
+    .expect("spawn rx");
+    arm();
+    // Long enough for a reader the spawn did not wait for to finish
+    // starting, many times over; short of the link watch's first look,
+    // which a quiet reader makes after a second.
+    std::thread::sleep(Duration::from_millis(50));
+    let measured = disarm();
+
+    let readers = thread.reader_count();
+    drop(flows);
+    let _ = thread.shutdown();
+    assert_eq!(
+        measured.on_worker, 0,
+        "{measured} after a spawn of {readers} reader(s) returned, with nothing arriving — a \
+         reader was still allocating its scratch after its spawn said it was ready"
+    );
+}
+
 /// **MV-03: a flow joining mid-stream must not make the RX thread
 /// allocate.**
 ///
