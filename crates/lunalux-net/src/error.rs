@@ -154,6 +154,22 @@ pub enum NetError {
     #[error("the RX thread has not yet applied the patches already sent to it; retry")]
     FlowControlBusy,
 
+    /// A join named a flow this thread already receives, with different
+    /// SSM sources (MV-28).
+    ///
+    /// One flow on a thread is one stream with one membership, and its
+    /// consumers all see what that membership accepted; quietly adding
+    /// this one would show it another source's packets. Two source sets on
+    /// one destination are two RX threads.
+    #[error(
+        "{destination} is already being received here from {running:?}; a join from {wanted:?} on the same destination would see those sources' packets, not its own — receive it on its own RX thread"
+    )]
+    FlowJoinSourcesDiffer {
+        destination: std::net::SocketAddrV4,
+        running: Vec<std::net::Ipv4Addr>,
+        wanted: Vec<std::net::Ipv4Addr>,
+    },
+
     /// A leave named a flow this thread does not have.
     #[error("this RX thread has no flow {flow}")]
     NoSuchFlow { flow: u16 },

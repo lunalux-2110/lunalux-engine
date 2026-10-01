@@ -1063,33 +1063,36 @@ impl Waker {
 /// alternative — a shared queue that N consumers race for — would have
 /// cost a lock on the hot path, which the conventions forbid outright.
 struct Sink {
-    /// A `Vec` rather than a boxed slice because MV-03 lets a flow join a
-    /// *running* thread. Its capacity is reserved once, at spawn, from
-    /// [`RxConfig::flow_headroom`] — so a join places a lane by index and
-    /// never reallocates, and a join past the headroom is refused by name
-    /// instead of moving every lane while packets are arriving.
-    lanes: Vec<Lane>,
-    /// Where each flow's consumers live in `lanes`: `(start, count)`
-    /// indexed by [`FlowId`], so a flow's lanes are always one contiguous
-    /// run and the hot path reaches them with a slice rather than a
-    /// search. Empty in the one-lane shape, where every flow shares
-    /// `lanes[0]`.
+    /// Each flow's consumers, indexed by [`FlowId`] (less `base`): one
+    /// `Vec` per flow, so the hot path reaches a flow's consumers with one
+    /// index and a slice rather than a search. In the one-lane shape there
+    /// is a single entry, and every flow shares its one lane.
     ///
-    /// A retired flow keeps its run: the slot is reused by the next join
-    /// of the same width, and never compacted. Compacting would renumber
-    /// every [`FlowId`] above it, and a `FlowId` is what a route, a
-    /// session and a caller's handle all agree on — renumbering mid-run
-    /// would misroute packets to the wrong tile, which is a worse bug
-    /// than a few bytes of unused lane.
-    flows: Vec<(u16, u16)>,
+    /// A `Vec` of them rather than one run per flow in a single `Vec`
+    /// because a running flow can **gain and lose consumers** (MV-28): a
+    /// second tile patched to a source a tile already shows. Each flow's
+    /// lanes are their own allocation, so widening one is a move into a
+    /// `Vec` the caller already sized, and nothing else shifts.
+    ///
+    /// The outer capacity is reserved once, at spawn, from
+    /// [`RxConfig::flow_headroom`] (MV-03): a join places a flow by index
+    /// and never reallocates, and a join past the headroom is refused by
+    /// name instead of moving every flow while packets are arriving.
+    ///
+    /// A retired flow keeps its entry until the next join into its slot
+    /// replaces it, and is never compacted. Compacting would renumber every
+    /// [`FlowId`] above it, and a `FlowId` is what a route, a session and a
+    /// caller's handle all agree on — renumbering mid-run would misroute
+    /// packets to the wrong tile.
+    flows: Vec<Vec<Lane>>,
     /// Counters that belong to the *thread* or the *tap* rather than to
     /// any one flow: `recv_errors`, `packets_ignored_flow`,
     /// `drops_bpf_kernel`, and the truncation a BPF snaplen clipped before
     /// there was a flow to blame. In the one-lane shape this is the same
-    /// object as `lanes[0].stats`, which is what keeps the M2-01 snapshot
-    /// bit-for-bit unchanged.
+    /// object as the one lane's stats, which is what keeps the M2-01
+    /// snapshot bit-for-bit unchanged.
     shared: Arc<RxStats>,
-    /// Whether `flows` says which lanes a [`FlowId`] belongs to.
+    /// Whether `flows` is indexed by [`FlowId`], or is the one shared lane.
     demuxed: bool,
     /// The [`FlowId`] that `flows[0]` describes (LX-13). Zero for a sink
     /// that serves every slot of its thread; a per-flow reader's sink
@@ -1174,11 +1177,10 @@ impl Sink {
     /// had.
     fn shared_lane(queue: spsc::Producer<RxPacket>, stats: Arc<RxStats>) -> Self {
         Self {
-            lanes: vec![Lane {
+            flows: vec![vec![Lane {
                 queue,
                 stats: Arc::clone(&stats),
-            }],
-            flows: Vec::new(),
+            }]],
             shared: stats,
             demuxed: false,
             base: 0,
@@ -1190,41 +1192,21 @@ impl Sink {
     }
 
     /// One queue and one set of counters per *consumer*, with `flows`
-    /// saying which consumers each [`FlowId`] feeds, plus the thread-level
-    /// counters no flow owns.
-    fn per_flow(
-        lanes: Vec<Lane>,
-        flows: Vec<(u16, u16)>,
-        shared: Arc<RxStats>,
-        growable: bool,
-    ) -> Self {
-        // **No lanes is legal since RX-01**, and only then: a thread
+    /// holding each [`FlowId`]'s consumers, plus the thread-level counters
+    /// no flow owns.
+    fn per_flow(flows: Vec<Vec<Lane>>, shared: Arc<RxStats>, growable: bool) -> Self {
+        // **No flows is legal since RX-01**, and only then: a thread
         // opened with an empty socket set is a wall waiting to be routed
-        // to, and its first lane arrives with the first join. What used
-        // to be asserted here — that there is somewhere to deliver — was
-        // a true statement about every caller before that one, and it is
-        // the wrong shape now.
+        // to, and its first lane arrives with the first join.
         //
-        // The invariant that survives is stronger and holds for the empty
-        // thread too: the runs in `flows` tile `lanes` exactly, so a
-        // packet placed for any flow lands on lanes that exist. A sink
-        // that failed this would deliver one flow's packets into another
-        // flow's queue, which is the bug class MV-03's reserved slots
-        // exist to make unspellable.
-        debug_assert_eq!(
-            lanes.len(),
-            flows
-                .iter()
-                .map(|(_, count)| *count as usize)
-                .sum::<usize>(),
-            "every lane belongs to exactly one flow's run"
-        );
+        // What does hold for every thread, the empty one included: a flow
+        // that exists has someone to deliver to. A flow with no consumer
+        // would place packets into nothing.
         debug_assert!(
-            flows.iter().all(|(_, count)| *count > 0),
+            flows.iter().all(|lanes| !lanes.is_empty()),
             "a flow with no consumer would receive into nothing"
         );
         Self {
-            lanes,
             flows,
             shared,
             demuxed: true,
@@ -1247,62 +1229,100 @@ impl Sink {
         flow.0.wrapping_sub(self.base) as usize
     }
 
+    /// How many flow slots this sink can ever hold: the ones it opened
+    /// with plus the headroom reserved for joins.
+    fn slot_capacity(&self) -> usize {
+        self.flows.capacity()
+    }
+
     /// Put a joining flow's consumers into their slot (MV-03).
     ///
-    /// Either into a run a retired flow left behind — the patch case, and
+    /// Either into a slot a retired flow left behind — the patch case, and
     /// why nothing grows when a wall is routed all afternoon — or onto the
     /// end, within the capacity reserved at spawn. Called on the RX thread
-    /// between poll passes, never with a packet in hand.
+    /// between poll passes, never with a packet in hand. The retired
+    /// flow's lanes are dropped here; their queues' consumers are long
+    /// gone.
     fn admit(&mut self, slot: FlowId, lanes: Vec<Lane>) {
         debug_assert!(
             self.demuxed,
             "a shared-lane sink has no flows to admit into"
         );
         let index = self.local(slot);
-        match self.flows.get(index).copied() {
-            // Reusing a retired run: same width by construction — the
-            // control side only offers a slot whose width matches.
-            Some((start, count)) => {
-                debug_assert_eq!(count as usize, lanes.len(), "a slot of a different width");
-                for (offset, lane) in lanes.into_iter().enumerate() {
-                    self.lanes[start as usize + offset] = lane;
-                }
-            }
+        match self.flows.get_mut(index) {
+            Some(retired) => *retired = lanes,
             None => {
                 debug_assert_eq!(index, self.flows.len(), "flows are appended in order");
-                let start = self.lanes.len() as u16;
-                let count = lanes.len() as u16;
                 debug_assert!(
-                    self.lanes.len() + lanes.len() <= self.lanes.capacity(),
-                    "a join past the reserved headroom would reallocate the lanes under the                      hot path"
+                    self.flows.len() < self.flows.capacity(),
+                    "a join past the reserved headroom would reallocate the flows under the \
+                     hot path"
                 );
-                self.lanes.extend(lanes);
-                self.flows.push((start, count));
+                self.flows.push(lanes);
             }
         }
     }
 
-    /// Every consumer of one flow. Never empty.
+    /// Give a running flow one more consumer (MV-28): a second tile
+    /// patched to a source a tile already shows.
+    ///
+    /// `room` was allocated on the caller's thread with space for every
+    /// consumer the flow will have once this one is in, so the flow's
+    /// lanes are *moved* into it — the RX thread allocates nothing, and
+    /// the consumers already reading are the very same lanes, in the same
+    /// order, with the same queues and counters. A flow that is not there
+    /// (it left while this was in flight) takes nobody: the lane is
+    /// dropped and its reader sees a disconnected queue.
+    fn add_consumer(&mut self, slot: FlowId, lane: Lane, mut room: Vec<Lane>) {
+        let index = self.local(slot);
+        let Some(lanes) = self.flows.get_mut(index) else {
+            return;
+        };
+        debug_assert!(
+            room.is_empty() && room.capacity() > lanes.len(),
+            "the caller sizes the room for every consumer, this one included"
+        );
+        room.append(lanes);
+        room.push(lane);
+        *lanes = room;
+    }
+
+    /// Take one consumer off a running flow (MV-28), leaving the others
+    /// delivering. `stats` names it: every consumer has its own.
+    ///
+    /// The control side never sends this for a flow's last consumer —
+    /// that is a leave, which retires the slot — so a flow keeps someone
+    /// to deliver to. Dropping the lane here only decrements a count or
+    /// frees memory; nothing is allocated.
+    fn remove_consumer(&mut self, slot: FlowId, stats: &Arc<RxStats>) {
+        let index = self.local(slot);
+        if let Some(lanes) = self.flows.get_mut(index) {
+            if lanes.len() > 1 {
+                if let Some(at) = lanes
+                    .iter()
+                    .position(|lane| Arc::ptr_eq(&lane.stats, stats))
+                {
+                    lanes.remove(at);
+                }
+            }
+        }
+    }
+
+    /// Every consumer of one flow. Never empty for a flow that exists.
     #[inline]
     fn lanes_of(&self, flow: FlowId) -> &[Lane] {
         if !self.demuxed {
-            return &self.lanes[..1];
+            return &self.flows[0];
         }
         debug_assert!(
             self.local(flow) < self.flows.len(),
             "a FlowId outside the flow set"
         );
-        // A `FlowId` is the index of its socket within the set this thread
-        // was given, so this cannot miss by construction. Falling back
-        // rather than indexing keeps a future caller's bug a misrouted
-        // packet instead of a dead RX thread.
-        match self.flows.get(self.local(flow)) {
-            Some(&(start, count)) => {
-                let start = start as usize;
-                &self.lanes[start..start + count as usize]
-            }
-            None => &self.lanes[..1],
-        }
+        // A `FlowId` is the index of its slot, so this cannot miss by
+        // construction. Nothing rather than a panic if it ever does: a
+        // future caller's bug is then a counted, ignored packet instead of
+        // a dead RX thread.
+        self.flows.get(self.local(flow)).map_or(&[], Vec::as_slice)
     }
 
     /// Counters for one flow — one set per consumer of it. Every
@@ -1352,8 +1372,9 @@ impl Sink {
         // splitting from the back rather than the front means the
         // single-consumer path never even looks at the copy branch.
         let Some((owner, extra)) = lanes.split_last() else {
-            // Unreachable: `lanes_of` never returns an empty slice, and a
-            // flow with no consumer is refused before the thread exists.
+            // Unreachable: a flow with no consumer is refused before the
+            // thread exists, and its last consumer leaving retires the
+            // slot (and its route) rather than emptying it (MV-28).
             // Counted anyway rather than returned silently — rule 3 has no
             // exception for a branch we believe cannot be taken.
             debug_assert!(false, "a flow with no lane to deliver into");
@@ -1406,9 +1427,8 @@ impl Sink {
     /// first pass and stopped before any patch could reach it. "Everyone
     /// has hung up" requires that someone was there.
     fn is_disconnected(&self) -> bool {
-        !self.growable
-            && !self.lanes.is_empty()
-            && self.lanes.iter().all(|lane| lane.queue.is_disconnected())
+        let mut lanes = self.flows.iter().flatten().peekable();
+        !self.growable && lanes.peek().is_some() && lanes.all(|lane| lane.queue.is_disconnected())
     }
 }
 
@@ -1434,6 +1454,20 @@ impl Sink {
 enum Control {
     Join(Box<JoinRequest>),
     Leave(FlowId),
+    /// One more consumer of a running flow (MV-28).
+    AddConsumer(Box<ConsumerJoin>),
+    /// One consumer off a running flow that keeps others (MV-28), named
+    /// by its counters.
+    RemoveConsumer(FlowId, Arc<RxStats>),
+}
+
+/// A consumer joining a flow that is already running (MV-28).
+struct ConsumerJoin {
+    slot: FlowId,
+    lane: Lane,
+    /// Empty, with room for every consumer the flow has once this one is
+    /// in: allocated on the caller's thread so the RX thread only moves.
+    room: Vec<Lane>,
 }
 
 /// Everything a joining flow needs, built by the caller.
@@ -1620,6 +1654,17 @@ impl Drop for RxReceiver {
     }
 }
 
+/// One consumer of a flow on an [`RxThread`] (MV-28).
+///
+/// A flow can feed several consumers — one camera on two tiles of a wall
+/// is one arriving stream and two readers of it — and each can stop on
+/// its own. A [`FlowId`] names the stream; this names the reader, so
+/// [`RxThread::leave_consumer`] can take one tile off a source and leave
+/// the other tile on it untouched. Unique within its thread for the
+/// thread's life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConsumerId(u32);
+
 /// One flow's consumer end of a shared RX thread ([`spawn_rx_flows`]) —
 /// and, when a stream was fanned out ([`spawn_rx_fanout`]), one *of* that
 /// flow's consumers.
@@ -1634,6 +1679,7 @@ impl Drop for RxReceiver {
 #[derive(Debug)]
 pub struct RxFlow {
     flow: FlowId,
+    consumer: ConsumerId,
     queue: spsc::Consumer<RxPacket>,
     stats: Arc<RxStats>,
     shared: Arc<RxStats>,
@@ -1646,6 +1692,12 @@ impl RxFlow {
     /// carries.
     pub fn flow(&self) -> FlowId {
         self.flow
+    }
+
+    /// Which of the flow's consumers this is — what
+    /// [`RxThread::leave_consumer`] takes to stop this one alone (MV-28).
+    pub fn consumer(&self) -> ConsumerId {
+        self.consumer
     }
 
     /// Take the next packet of this flow, or `None` if none is queued.
@@ -1697,8 +1749,10 @@ pub struct RxThread {
     shared: Arc<RxStats>,
     /// One entry per flow, holding that flow's *consumers'* counters —
     /// usually one, several when a stream was fanned out
-    /// ([`spawn_rx_fanout`]).
-    flows: Vec<Vec<Arc<RxStats>>>,
+    /// ([`spawn_rx_fanout`]) or a second tile joined it (MV-28).
+    flows: Vec<Vec<(ConsumerId, Arc<RxStats>)>>,
+    /// The next [`ConsumerId`] to hand out.
+    next_consumer: u32,
     /// The threads reading this one's sockets (LX-13): exactly one, or —
     /// with [`RxReaders::PerFlow`] on the socket path — one per flow slot,
     /// indexed by [`FlowId`], **the headroom's slots included**. Every
@@ -1735,6 +1789,11 @@ struct FlowControl {
     /// Slots that exist at all, retired or not — the ceiling `headroom`
     /// is measured against.
     slots: usize,
+    /// What each slot is receiving, indexed by [`FlowId`]; `None` once
+    /// retired. How a join recognises a flow already on the thread, so a
+    /// second tile on one source becomes a second consumer of its flow
+    /// rather than a second flow (MV-28).
+    live: Vec<Option<FlowKey>>,
     /// How many more slots may ever be created.
     headroom: usize,
     /// The per-tap filter state, so a join can compile the tap's new
@@ -1785,6 +1844,39 @@ pub struct FlowJoin {
     pub interface: InterfaceSelector,
     /// Sources for a source-specific join; empty for any-source.
     pub sources: Vec<Ipv4Addr>,
+}
+
+/// What a running flow receives, as a join compares it (MV-28): the
+/// interface, destination and port that are [`flow_key`]'s — the BPF
+/// demux's own key, so "the same flow" means one thing everywhere — and
+/// the sources an SSM join accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowKey {
+    interface: String,
+    destination: Ipv4Addr,
+    port: u16,
+    sources: Vec<Ipv4Addr>,
+}
+
+impl FlowKey {
+    fn of(socket: &RxSocket) -> Self {
+        let (interface, destination, port) = flow_key(socket);
+        Self {
+            interface: interface.to_string(),
+            destination,
+            port,
+            sources: socket.sources.clone(),
+        }
+    }
+
+    /// Whether a join for `bind` on `interface` would receive this flow.
+    /// An ephemeral port (zero) is never the same flow as anything.
+    fn receives(&self, interface: &str, bind: SocketAddrV4) -> bool {
+        bind.port() != 0
+            && self.port == bind.port()
+            && self.destination == *bind.ip()
+            && self.interface == interface
+    }
 }
 
 impl RxThread {
@@ -1865,7 +1957,7 @@ impl RxThread {
         self.flows
             .iter()
             .flatten()
-            .fold(self.shared.snapshot(), |total, consumer| {
+            .fold(self.shared.snapshot(), |total, (_, consumer)| {
                 add_snapshots(total, consumer.snapshot())
             })
     }
@@ -1885,7 +1977,7 @@ impl RxThread {
         self.flows.get(flow.0 as usize).map(|consumers| {
             consumers
                 .iter()
-                .fold(RxStatsSnapshot::default(), |total, consumer| {
+                .fold(RxStatsSnapshot::default(), |total, (_, consumer)| {
                     add_snapshots(total, consumer.snapshot())
                 })
         })
@@ -1924,10 +2016,45 @@ impl RxThread {
     ///   per flow costs (37.6% loss); a caller that needs another
     ///   interface needs another thread.
     /// - The thread has stopped.
+    /// - The flow is already on this thread with a different set of SSM
+    ///   sources (see below).
+    ///
+    /// # A flow that is already here (MV-28)
+    ///
+    /// Joining a flow this thread already receives — the same interface,
+    /// destination and port — does not open a second one. The returned
+    /// handle is **one more consumer of the running flow**: it spends no
+    /// slot, binds nothing, and the consumers already reading are not
+    /// touched. That is one source on two tiles of a wall, and it is the
+    /// only shape that works: the BPF demux stops at the first route for a
+    /// key, so a second route would never receive (V-05), and a second
+    /// unicast bind is refused or load-balanced. [`RxThread::leave_consumer`]
+    /// is the other half.
     pub fn join_flow(&mut self, join: &FlowJoin) -> Result<RxFlow, NetError> {
         let control = self.control.as_mut().ok_or(NetError::FlowJoinUnsupported)?;
         if !self.running {
             return Err(NetError::FlowJoinAfterShutdown);
+        }
+
+        // Resolved before anything is bound, so a flow that is already
+        // here never sees a second socket on its port — on Linux a second
+        // unicast bind with `SO_REUSEPORT` would take some of its
+        // datagrams for as long as it lived.
+        let interface = join.interface.resolve()?;
+        let running = control.live.iter().position(|key| {
+            key.as_ref()
+                .is_some_and(|key| key.receives(&interface.name, join.bind))
+        });
+        if let Some(slot) = running {
+            let key = control.live[slot].as_ref().expect("found above");
+            if key.sources != join.sources {
+                return Err(NetError::FlowJoinSourcesDiffer {
+                    destination: join.bind,
+                    running: key.sources.clone(),
+                    wanted: join.sources.clone(),
+                });
+            }
+            return self.add_consumer(FlowId(slot as u16));
         }
 
         // A retired slot before a new one: this is what makes a wall that
@@ -1949,6 +2076,7 @@ impl RxThread {
             reuse_port: true,
         };
         let socket = RxSocket::bind(&socket_config)?;
+        let key = FlowKey::of(&socket);
         let link = LinkWatch::new(
             &link_targets(std::slice::from_ref(&socket)),
             InterfaceSource::Machine,
@@ -1984,22 +2112,27 @@ impl RxThread {
 
         // Bookkeeping only after the send succeeded, so a failed patch
         // leaves no slot half-claimed.
+        let id = ConsumerId(self.next_consumer);
+        self.next_consumer += 1;
         match reuse {
             Some(_) => {
                 control.free.remove(0);
-                self.flows[slot.0 as usize] = vec![Arc::clone(&stats)];
+                control.live[slot.0 as usize] = Some(key);
+                self.flows[slot.0 as usize] = vec![(id, Arc::clone(&stats))];
                 self.links[slot.0 as usize] = link.clone();
             }
             None => {
                 control.slots += 1;
                 control.headroom -= 1;
-                self.flows.push(vec![Arc::clone(&stats)]);
+                control.live.push(Some(key));
+                self.flows.push(vec![(id, Arc::clone(&stats))]);
                 self.links.push(link.clone());
             }
         }
 
         Ok(RxFlow {
             flow: slot,
+            consumer: id,
             queue: consumer,
             stats,
             shared: Arc::clone(&self.shared),
@@ -2023,6 +2156,10 @@ impl RxThread {
     /// reading, and the thread keeps filtering, copying and counting a
     /// stream nobody wants. This is how a flow actually stops costing
     /// anything.
+    ///
+    /// It retires the flow for **every** consumer of it. A tile leaving a
+    /// source another tile still shows is [`RxThread::leave_consumer`]
+    /// (MV-28), which comes here only for the last of them.
     pub fn leave_flow(&mut self, flow: FlowId) -> Result<(), NetError> {
         let control = self.control.as_mut().ok_or(NetError::FlowJoinUnsupported)?;
         if (flow.0 as usize) >= control.slots {
@@ -2045,7 +2182,93 @@ impl RxThread {
             })?;
         reader.waker.nudge();
         control.free.push(flow);
+        control.live[flow.0 as usize] = None;
         Ok(())
+    }
+
+    /// **Take one consumer off a flow, leaving the flow's other consumers
+    /// receiving** (MV-28).
+    ///
+    /// The leave a tile wants: with one source on two tiles, unpatching
+    /// one must not disturb the other (MV-03). When `consumer` is the
+    /// flow's last, this *is* [`RxThread::leave_flow`] — the route, the
+    /// filter's interest and the membership go, and the slot is retired
+    /// for the next join. Otherwise only that consumer's queue stops being
+    /// fed, and the flow, its socket or route, and every other reader of
+    /// it carry on exactly as they were.
+    ///
+    /// Like `leave_flow`, saying it twice is not an error.
+    pub fn leave_consumer(&mut self, flow: FlowId, consumer: ConsumerId) -> Result<(), NetError> {
+        let control = self.control.as_ref().ok_or(NetError::FlowJoinUnsupported)?;
+        let index = flow.0 as usize;
+        if index >= control.slots {
+            return Err(NetError::NoSuchFlow { flow: flow.0 });
+        }
+        if control.free.contains(&flow) {
+            return Ok(());
+        }
+        let Some(at) = self.flows[index].iter().position(|(id, _)| *id == consumer) else {
+            return Ok(());
+        };
+        if self.flows[index].len() == 1 {
+            return self.leave_flow(flow);
+        }
+        let stats = Arc::clone(&self.flows[index][at].1);
+        let reader =
+            reader_of(&self.readers, self.per_flow, flow).ok_or(NetError::FlowJoinAfterShutdown)?;
+        reader
+            .to_thread
+            .try_send(Control::RemoveConsumer(flow, stats))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
+        reader.waker.nudge();
+        self.flows[index].remove(at);
+        Ok(())
+    }
+
+    /// One more consumer of the running flow in `slot` (MV-28): the half
+    /// of [`RxThread::join_flow`] for a flow that is already here.
+    ///
+    /// Everything is built here — the queue, the counters, and the `Vec`
+    /// the flow's lanes will move into — so the RX thread allocates
+    /// nothing. No socket, no route, no filter: the flow already has them.
+    fn add_consumer(&mut self, slot: FlowId) -> Result<RxFlow, NetError> {
+        let control = self.control.as_ref().ok_or(NetError::FlowJoinUnsupported)?;
+        let index = slot.0 as usize;
+        let (producer, consumer) = spsc::channel::<RxPacket>(control.queue_capacity);
+        let stats = Arc::new(RxStats::default());
+        let join = ConsumerJoin {
+            slot,
+            lane: Lane {
+                queue: producer,
+                stats: Arc::clone(&stats),
+            },
+            room: Vec::with_capacity(self.flows[index].len() + 1),
+        };
+        let reader =
+            reader_of(&self.readers, self.per_flow, slot).ok_or(NetError::FlowJoinAfterShutdown)?;
+        reader
+            .to_thread
+            .try_send(Control::AddConsumer(Box::new(join)))
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => NetError::FlowControlBusy,
+                mpsc::TrySendError::Disconnected(_) => NetError::FlowJoinAfterShutdown,
+            })?;
+        reader.waker.nudge();
+
+        let id = ConsumerId(self.next_consumer);
+        self.next_consumer += 1;
+        self.flows[index].push((id, Arc::clone(&stats)));
+        Ok(RxFlow {
+            flow: slot,
+            consumer: id,
+            queue: consumer,
+            stats,
+            shared: Arc::clone(&self.shared),
+            link: self.links[index].clone(),
+        })
     }
 
     /// Whether this thread can take a live join at all, and how many more
@@ -2373,42 +2596,46 @@ fn spawn_rx_fanout_inner(
         .first()
         .map(RxSocket::recv_buffer_bytes)
         .unwrap_or(DEFAULT_RECV_BUFFER_BYTES);
+    // What each flow receives, for a later join to recognise (MV-28).
+    let keys: Vec<FlowKey> = sockets.iter().map(FlowKey::of).collect();
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
-    let lane_count: usize = consumers.iter().sum();
     // **Reserved once, here, for the whole life of the thread** (MV-03).
-    // A live join places a lane by index into this capacity; growing past
-    // it would move every lane while the RX thread is reading them, which
-    // is why `join_flow` refuses instead. One consumer per joining flow,
-    // because a flow that joins is a tile, and a fanned-out tile is two
-    // consumers of a flow that already exists.
-    let mut lanes = Vec::with_capacity(lane_count + config.flow_headroom);
-    let mut ranges = Vec::with_capacity(flow_count + config.flow_headroom);
+    // A live join places a flow by index into this capacity; growing past
+    // it would move every flow while the RX thread is reading them, which
+    // is why `join_flow` refuses instead. A flow's own consumers are a
+    // `Vec` of their own, so a second tile on a running flow (MV-28)
+    // widens that one and spends no slot.
+    let mut flow_lanes: Vec<Vec<Lane>> = Vec::with_capacity(flow_count + config.flow_headroom);
     let mut flows: Vec<Vec<RxFlow>> = Vec::with_capacity(flow_count);
-    let mut flow_stats: Vec<Vec<Arc<RxStats>>> = Vec::with_capacity(flow_count);
+    let mut flow_stats: Vec<Vec<(ConsumerId, Arc<RxStats>)>> = Vec::with_capacity(flow_count);
     let shared = Arc::new(RxStats::default());
+    let mut next_consumer: u32 = 0;
     for (index, link) in links.iter().enumerate().take(flow_count) {
         let wanted = consumers[index];
-        let start = lanes.len() as u16;
+        let mut lanes = Vec::with_capacity(wanted);
         let mut of_this_flow = Vec::with_capacity(wanted);
         let mut stats_of_this_flow = Vec::with_capacity(wanted);
         for _ in 0..wanted {
             let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
             let stats = Arc::new(RxStats::default());
+            let id = ConsumerId(next_consumer);
+            next_consumer += 1;
             lanes.push(Lane {
                 queue: producer,
                 stats: Arc::clone(&stats),
             });
-            stats_of_this_flow.push(Arc::clone(&stats));
+            stats_of_this_flow.push((id, Arc::clone(&stats)));
             of_this_flow.push(RxFlow {
                 flow: FlowId(index as u16),
+                consumer: id,
                 queue: consumer,
                 stats,
                 shared: Arc::clone(&shared),
                 link: link.clone(),
             });
         }
-        ranges.push((start, wanted as u16));
+        flow_lanes.push(lanes);
         flow_stats.push(stats_of_this_flow);
         flows.push(of_this_flow);
     }
@@ -2444,19 +2671,17 @@ fn spawn_rx_fanout_inner(
                 // datagrams were discarded for want of a buffer.
                 burst: (pool.capacity() / slots.max(1)).clamp(1, RECV_BURST),
             };
-            let mut lanes = lanes.into_iter();
             let mut readers = Vec::with_capacity(slots);
-            for (index, (socket, (_, width))) in sockets.into_iter().zip(ranges).enumerate() {
-                let run: Vec<Lane> = lanes.by_ref().take(width as usize).collect();
-                readers.push(spawn.start(FlowId(index as u16), run, Some(socket))?);
+            for (index, (socket, lanes)) in sockets.into_iter().zip(flow_lanes).enumerate() {
+                readers.push(spawn.start(FlowId(index as u16), lanes, Some(socket))?);
             }
             for index in flow_count..slots {
-                readers.push(spawn.start(FlowId(index as u16), Vec::with_capacity(1), None)?);
+                readers.push(spawn.start(FlowId(index as u16), Vec::new(), None)?);
             }
             (readers, true)
         }
         backend => {
-            let sink = Sink::per_flow(lanes, ranges, Arc::clone(&shared), growable);
+            let sink = Sink::per_flow(flow_lanes, Arc::clone(&shared), growable);
             (
                 vec![start_rx_thread(
                     backend, pool, timebase, sink, config, watch, RECV_BURST,
@@ -2476,6 +2701,7 @@ fn spawn_rx_fanout_inner(
         FlowControl {
             free: Vec::with_capacity(config.flow_headroom),
             slots: flow_count,
+            live: keys.into_iter().map(Some).collect(),
             headroom: config.flow_headroom,
             #[cfg(target_os = "macos")]
             taps: plan,
@@ -2488,6 +2714,7 @@ fn spawn_rx_fanout_inner(
         RxThread {
             shared,
             flows: flow_stats,
+            next_consumer,
             readers,
             per_flow,
             running: true,
@@ -2670,14 +2897,12 @@ impl ReaderSpawn<'_> {
         lanes: Vec<Lane>,
         socket: Option<RxSocket>,
     ) -> Result<StartedThread, NetError> {
-        let width = lanes.len() as u16;
-        let runs = if width == 0 {
-            Vec::with_capacity(1)
-        } else {
-            vec![(0, width)]
-        };
-        let sink =
-            Sink::per_flow(lanes, runs, Arc::clone(self.shared), self.growable).based_at(slot);
+        // One slot, filled now or by the first join into it.
+        let mut flows = Vec::with_capacity(1);
+        if !lanes.is_empty() {
+            flows.push(lanes);
+        }
+        let sink = Sink::per_flow(flows, Arc::clone(self.shared), self.growable).based_at(slot);
         let watch = LinkWatch::new(self.targets, self.interfaces.clone(), Instant::now());
         start_rx_thread(
             Backend::Sockets(socket.into_iter().collect()),
@@ -3027,6 +3252,11 @@ fn apply_control(
                 poller.set_slot(slot, None);
                 joins.left(slot);
             }
+            Control::AddConsumer(join) => {
+                let join = *join;
+                sink.add_consumer(join.slot, join.lane, join.room);
+            }
+            Control::RemoveConsumer(flow, stats) => sink.remove_consumer(flow, &stats),
         }
     }
 }
@@ -3107,6 +3337,11 @@ fn apply_bpf_control(
                 }
                 joins.left(sink.local(flow));
             }
+            Control::AddConsumer(join) => {
+                let join = *join;
+                sink.add_consumer(join.slot, join.lane, join.room);
+            }
+            Control::RemoveConsumer(flow, stats) => sink.remove_consumer(flow, &stats),
         }
     }
 }
@@ -3128,12 +3363,12 @@ fn rx_loop(
     // headroom the sink was: a `Vec` that moved while `poller` held
     // indices into it would poll the wrong descriptors.
     let mut sockets: Vec<Option<RxSocket>> = {
-        let mut held = Vec::with_capacity(sink.lanes.capacity());
+        let mut held = Vec::with_capacity(sink.slot_capacity());
         held.extend(sockets.into_iter().map(Some));
         held
     };
     let mut sink = sink;
-    let headroom = sink.lanes.capacity();
+    let headroom = sink.slot_capacity();
     // R-50: every multicast flow is followed from its join until its first
     // packet, and joined again if a second passes with nothing.
     let mut joins = JoinWatch::new(
@@ -4117,12 +4352,12 @@ fn bpf_rx_loop(
     // Routes and memberships grow by live join, so they are sized once for
     // the headroom the sink was — a `Vec` that moved while the demux was
     // walking it is not a risk worth taking for a few bytes.
-    routes.reserve(sink.lanes.capacity().saturating_sub(routes.len()));
-    memberships.reserve(sink.lanes.capacity().saturating_sub(memberships.len()));
+    routes.reserve(sink.slot_capacity().saturating_sub(routes.len()));
+    memberships.reserve(sink.slot_capacity().saturating_sub(memberships.len()));
     // R-50: every multicast flow is followed from its join until its first
     // packet, and joined again if a second passes with nothing.
     let mut joins = JoinWatch::new(
-        sink.lanes.capacity().max(routes.len()),
+        sink.slot_capacity().max(routes.len()),
         routes
             .iter()
             .filter(|route| route.dst_ip.is_multicast())
