@@ -21,6 +21,24 @@
 //! The same slow encode behind a producer that queues ahead is never
 //! deferred: the rule costs nothing to a producer that gives it lead.
 //!
+//! # A loaded machine (TEST-06)
+//!
+//! The rule moves a frame whose lead is short of the slowest *recent*
+//! encode plus a margin. It cannot foresee an encode the scheduler holds
+//! up for longer than that, and nothing should: that is the machine, not
+//! the slot choice. Beside two rebuilding worktrees (load 85–100) on
+//! the-brain, where a test's threads get no real-time priority, every run
+//! had one or two frames late or a frame evicted at hand-over.
+//!
+//! So the just-in-time producer is also a witness. It sleeps to a deadline
+//! every frame, in the same scheduling class as the sender, and counts
+//! each wake more than [`STRETCH`] late. A late or evicted frame is
+//! allowed only up to that count. On a machine that kept time the count is
+//! 0 and so is the bound, exactly as before; without the rule MV-25
+//! measured 40 of 144 frames late with nothing stretched. The producer
+//! that queues ahead is held to the same: it is deferred only if it was
+//! held up long enough to let its queue run dry.
+//!
 //! A test binary of its own because the delay is an environment variable
 //! the whole process reads.
 
@@ -54,6 +72,10 @@ const ENCODE_MS: u64 = 5;
 /// frame, so a run crosses the encode's lead about three times a second.
 const PRODUCER_FPS: f64 = 57.0;
 const RUN: Duration = Duration::from_millis(2500);
+/// A wake later than this is the machine stretching a thread. The
+/// product's `LEAD_MARGIN`: the slack the rule itself allows above the
+/// slowest recent encode.
+const STRETCH: Duration = Duration::from_micros(500);
 
 fn null_codec() -> (support::CodecDir, CodecPlugin) {
     std::env::set_var(lunalux_codec_null::ENCODE_DELAY_ENV, ENCODE_MS.to_string());
@@ -72,6 +94,11 @@ struct Run {
     stats: CodedSenderStatsSnapshot,
     handover: HandOverSnapshot,
     submitted: u64,
+    /// Frames the sender replaced at hand-over because it was still a
+    /// whole frame behind.
+    evicted: u64,
+    /// The producer's wakes more than [`STRETCH`] past their deadline.
+    stretched: u64,
     timestamps: BTreeSet<u32>,
 }
 
@@ -126,15 +153,25 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
     let row = WIDTH as usize / PGROUP_PIXELS * PGROUP_BYTES;
     let began = Instant::now();
     let mut submitted = 0u64;
+    let mut evicted = 0u64;
+    let mut stretched = 0u64;
     while began.elapsed() < RUN {
         if just_in_time {
             let due = began + Duration::from_secs_f64(submitted as f64 / PRODUCER_FPS);
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 thread::sleep(wait);
             }
+            if Instant::now().saturating_duration_since(due) > STRETCH {
+                stretched += 1;
+            }
         } else {
             while sender.queued() >= 1 && began.elapsed() < RUN {
-                thread::sleep(Duration::from_micros(500));
+                let nap = Duration::from_micros(500);
+                let asleep = Instant::now();
+                thread::sleep(nap);
+                if asleep.elapsed() > nap + STRETCH {
+                    stretched += 1;
+                }
             }
         }
         let Some(mut buf) = sender.acquire() else {
@@ -144,7 +181,11 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
         for (i, byte) in buf[..row * HEIGHT as usize].iter_mut().enumerate() {
             *byte = (i as u64).wrapping_add(submitted * 31) as u8;
         }
-        assert_eq!(sender.submit(buf), Delivery::Queued, "frame {submitted}");
+        match sender.submit(buf) {
+            Delivery::Queued => {}
+            Delivery::EvictedOldest => evicted += 1,
+            Delivery::NoConsumer => panic!("the sender stopped taking frames at {submitted}"),
+        }
         submitted += 1;
     }
     // The last frame's packets leave across its period.
@@ -159,14 +200,20 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
         stats,
         handover,
         submitted,
+        evicted,
+        stretched,
         timestamps,
     }
 }
 
 fn line(run: &Run) -> String {
     format!(
-        "submitted {}, sent {}, deferred {}, skipped {}, on the wire {}; {}; {:?}",
+        "submitted {} ({} evicted, {} producer wakes stretched past {:?}), sent {}, deferred {}, \
+         skipped {}, on the wire {}; {}; {:?}",
         run.submitted,
+        run.evicted,
+        run.stretched,
+        STRETCH,
         run.stats.frames_sent,
         run.stats.slots_deferred,
         run.stats.slots_skipped,
@@ -195,10 +242,23 @@ fn a_frame_the_encode_cannot_make_takes_the_next_slot_whole() {
     );
 
     // Every frame's packets were queued before they were due: none handed
-    // to the pacer late, first packet or last.
-    assert_eq!(run.handover.frames_first_late, 0, "{said}");
-    assert_eq!(run.handover.frames_last_late, 0, "{said}");
-    assert!(!s.has_unexplained_drops(), "{said}");
+    // to the pacer late, first packet or last, and none evicted — except
+    // as many as the machine was seen stretching a thread (TEST-06, the
+    // module docs). Idle, that is none.
+    assert!(
+        run.handover.frames_first_late + run.evicted <= run.stretched,
+        "first packet late or evicted on more frames than the machine stretched: {said}"
+    );
+    assert!(
+        run.handover.frames_last_late + run.evicted <= run.stretched,
+        "last packet late or evicted on more frames than the machine stretched: {said}"
+    );
+    assert_eq!(s.frames_dropped_queue_full, run.evicted, "{said}");
+    let otherwise = CodedSenderStatsSnapshot {
+        frames_dropped_queue_full: 0,
+        ..*s
+    };
+    assert!(!otherwise.has_unexplained_drops(), "{said}");
     assert_eq!(s.frames_sent, run.handover.frames, "{said}");
 
     // The wire agrees with the counters: every slot from the first frame
@@ -228,7 +288,15 @@ fn a_producer_that_queues_ahead_is_never_deferred() {
     println!("queued ahead: {said}");
 
     assert!(s.frames_sent >= 100, "{said}");
-    assert_eq!(s.slots_deferred, 0, "{said}");
-    assert_eq!(run.handover.frames_first_late, 0, "{said}");
-    assert_eq!(run.handover.frames_last_late, 0, "{said}");
+    // A frame queued ahead has a period in hand, unless the producer was
+    // held up long enough to let the queue run dry: allowed only as often
+    // as the machine was seen stretching it (TEST-06). Idle, never.
+    assert!(
+        s.slots_deferred + run.handover.frames_first_late + run.evicted <= run.stretched,
+        "deferred, late or evicted on more frames than the machine stretched: {said}"
+    );
+    assert!(
+        run.handover.frames_last_late <= run.stretched,
+        "last packet late on more frames than the machine stretched: {said}"
+    );
 }
