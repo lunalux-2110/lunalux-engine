@@ -69,7 +69,7 @@
 //!   [`Viewer::finish`] tears down when the render thread reports
 //!   [`FromRender::Stopped`], or when [`STOP_GRACE`] says it never will.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -1336,12 +1336,26 @@ impl Viewer {
         // The instance is built with the event loop's display handle
         // because GLES/Wayland needs it to present; on Metal and Vulkan it
         // is unused but harmless.
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-                event_loop.owned_display_handle(),
-            ))
-            .with_env(),
-        );
+        //
+        // **One instance for the process, never dropped** (C-16, MV-26).
+        // The Vulkan loader loads the driver with a process's first
+        // instance and unloads it with its last; on the-brain's NVIDIA
+        // driver, from the 19th load only llvmpipe is listed. An instance
+        // per window let a Viewer whose last window closed and reopened
+        // 18 times render on llvmpipe without a word. Winit allows one
+        // event loop a process, so the first window's display handle is
+        // every window's.
+        static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+        let instance = INSTANCE
+            .get_or_init(|| {
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                        event_loop.owned_display_handle(),
+                    ))
+                    .with_env(),
+                )
+            })
+            .clone();
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| format!("creating a surface for the window: {e}"))?;
