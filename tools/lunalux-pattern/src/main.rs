@@ -13,6 +13,7 @@ mod color;
 mod compressed;
 mod ident;
 mod image;
+mod in_use;
 mod latency;
 mod overlay;
 mod parent_watch;
@@ -291,7 +292,8 @@ fn parse_depth(s: &str) -> Result<u32, String> {
 #[derive(Args)]
 struct ToneSendOpts {
     /// Destination: a multicast group or a unicast address, with port.
-    /// Defaults to the first group of the settings file's send range.
+    /// Defaults to the first group of the settings file's send range that
+    /// no sender on this machine already uses.
     #[arg(long)]
     dest: Option<SocketAddrV4>,
     /// Where to write the generated SDP: a file path, or `-` for stdout.
@@ -385,6 +387,42 @@ impl NmosOpts {
             interface,
             port: settings.bench_port(self.node_service_port),
         }))
+    }
+}
+
+/// Where this run sends (P-08): `--dest` as given — said once when another
+/// sender on this machine already sends to that group — or else the first
+/// group of the send range that nothing here sends to. See [`in_use`].
+fn destination(
+    settings: &Config,
+    flag: Option<SocketAddrV4>,
+    nmos: &NmosOpts,
+    twin: bool,
+) -> SocketAddrV4 {
+    let engine = settings.bench_port(nmos.node_service_port);
+    match flag {
+        // Under `--no-nmos` this stream's place on the node, if it has one,
+        // is its launcher's: Settings registers each row's sender at the
+        // row's group, then starts the pattern there with `--no-nmos`.
+        // Asked, the engine would name this very stream as the other one.
+        Some(dest) if nmos.no_nmos => dest,
+        Some(dest) => {
+            let senders = in_use::ask(engine).unwrap_or_default();
+            if let Some(line) = in_use::sharing(dest, &senders) {
+                lunalux_log::say!("{line}");
+            }
+            dest
+        }
+        None => match in_use::ask(engine) {
+            Some(senders) => {
+                let (dest, line) = in_use::choose(&settings.send.groups, &senders, twin);
+                if let Some(line) = line {
+                    lunalux_log::say!("{line}");
+                }
+                dest
+            }
+            None => settings.send_destination(None),
+        },
     }
 }
 
@@ -526,7 +564,8 @@ struct SendOpts {
     #[arg(long)]
     rate: u32,
     /// Destination: a multicast group or a unicast address, with port.
-    /// Defaults to the first group of the settings file's send range.
+    /// Defaults to the first group of the settings file's send range that
+    /// no sender on this machine already uses.
     #[arg(long)]
     dest: Option<SocketAddrV4>,
     /// Where to write the generated SDP: a file path, or `-` for stdout.
@@ -1134,8 +1173,11 @@ fn run_send(
     mut timing: StartupTiming,
 ) -> Result<ExitCode, String> {
     let format = VideoFormat::ycbcr422_10(Colorimetry::Bt709);
+    // `--codec`'s twin takes the next group unless told otherwise, so a
+    // chosen default must leave that one clear too.
+    let twin = send.codec.is_some() && send.codec_dest.is_none();
     let mut config = SenderConfig::new(
-        settings.send_destination(send.dest),
+        destination(settings, send.dest, &send.nmos, twin),
         format,
         width,
         height,
@@ -1668,7 +1710,7 @@ fn run_tone(
     settings_path: &Path,
     mut timing: StartupTiming,
 ) -> Result<ExitCode, String> {
-    let destination = settings.send_destination(send.dest);
+    let destination = destination(settings, send.dest, &send.nmos, false);
     let audio = audio_opts.config(destination)?;
     let tone = Tone::new(&audio.format, freq, amplitude)?;
     let format = audio.format;
