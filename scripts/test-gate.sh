@@ -117,7 +117,7 @@ load_now() {
 }
 
 # The per-test kill, read from the profile so the summary cannot drift from
-# it: `slow-timeout = { period = "12s", terminate-after = 3 }`.
+# it: `slow-timeout = { period = "16s", terminate-after = 3 }`.
 test_kill_after() {
     local line period after
     line=$(grep -m1 '^slow-timeout' .config/nextest.toml 2>/dev/null) || return 0
