@@ -322,7 +322,19 @@ const SNAPSHOT_WARMUP: std::time::Duration = std::time::Duration::from_millis(25
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(parent_pid) = cli.watch_parent {
-        lunalux_view::parent_watch::watch(parent_pid);
+        if viewer_app(&cli) {
+            // LunaLux Viewer has a clean quit, and windows on the node to
+            // take off before it exits (P-08): its parent going is a quit,
+            // as a signal is (MV-27's `watch_and_quit`). The signals are
+            // held first, while this is still one thread, so the watcher
+            // thread is not one a `SIGTERM` could kill the process through.
+            lunalux_view::termination::hold_termination_signals();
+            lunalux_view::parent_watch::watch_and_quit("viewer-dev", parent_pid);
+        } else {
+            // A dev viewer has neither: nothing on the node, no quit of its
+            // own for a signal to ask for. `_exit` (P-07) is its quit.
+            lunalux_view::parent_watch::watch(parent_pid);
+        }
     }
     let outcome = run(cli);
     // Closed here rather than left to the process exiting, so the file an

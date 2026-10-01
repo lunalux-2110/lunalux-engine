@@ -37,9 +37,10 @@
 //!
 //! # What following it down means
 //!
-//! [`watch`] ends the process at once with `_exit` — viewer-dev's P-07
-//! path. [`watch_and_quit`] is for a tool with a clean quit of its own
-//! (the wall): the parent going is treated as a termination signal, so
+//! [`watch`] ends the process at once with `_exit` — P-07's path, for the
+//! dev viewer, which has nothing on the node. [`watch_and_quit`] is for a
+//! tool with a clean quit of its own (the wall; LunaLux Viewer since P-08):
+//! the parent going is treated as a termination signal, so
 //! the tool leaves the network exactly as `systemctl stop` makes it
 //! (MV-24) — its outputs stop, its tiles and outputs leave the node, then
 //! it exits — instead of leaving them claiming to be there for their

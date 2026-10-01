@@ -47,3 +47,10 @@ lunalux-codec-host.workspace = true
 lunalux-sdp.workspace = true
 tiny_http.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+# P-08's parent-watch test hosts a real node and registration service on
+# loopback, and checks a Viewer whose parent died took its windows off it —
+# the shape the wall's `termination.rs` uses. A workspace crate, not a new
+# external dependency.
+lunalux-nmos-node.workspace = true
