@@ -575,7 +575,7 @@ fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
     if let Some(parent_pid) = cli.watch_parent {
-        lunalux_view::parent_watch::watch(parent_pid);
+        lunalux_view::parent_watch::watch_and_quit("lunalux-multiview", parent_pid);
     }
     let typed = typed_arguments(&matches);
     let outcome = run(cli, &typed);

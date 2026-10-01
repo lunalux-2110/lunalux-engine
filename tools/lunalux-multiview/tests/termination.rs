@@ -242,12 +242,10 @@ fn until_ready_or_gone(
     panic!("waited eight seconds for {what}: {transcript:?}");
 }
 
-/// **MV-24's acceptance**: a wall with an output on, `SIGTERM`, exit 0
-/// within 2 s, off the node.
-#[test]
-fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
-    let hosted = Hosted::start();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
+/// Starts a wall with an output on and its tiles on `hosted`'s node, plus
+/// `extra` flags, with its stderr arriving line by line on the receiver.
+fn start_wall(hosted: &Hosted, extra: &[&str]) -> (Running, mpsc::Receiver<String>) {
+    let child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
         .args([
             "--layout",
             "2x2",
@@ -264,12 +262,13 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
             &codec_dir().display().to_string(),
             "--node-service-port",
             &hosted.port.to_string(),
-            // Far longer than this test needs: the run must still be alive
-            // when SIGTERM reaches it, or what is measured is a natural
-            // exit rather than the signal path.
+            // Far longer than any test here needs: the run must still be
+            // alive when it is told to stop, or what is measured is a
+            // natural exit rather than the path under test.
             "--duration",
             "300",
         ])
+        .args(extra)
         // No `--no-nmos`: this run's tiles register over the node service
         // too, so both halves of the acceptance ("its outputs and tiles are
         // gone from Connections") are on the node to be watched leaving it.
@@ -281,7 +280,8 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the multiviewer binary runs");
-    let stderr = child.stderr.take().expect("piped");
+    let mut running = Running(child);
+    let stderr = running.0.stderr.take().expect("piped");
     let (tx, said) = mpsc::channel();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -292,50 +292,62 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
             let _ = tx.send(line);
         }
     });
-    let mut running = Running(child);
-    let mut transcript = Vec::new();
+    (running, said)
+}
 
-    if !until_ready_or_gone(
+/// Waits for the wall's output and its four tiles (and their sound) to be
+/// on the node: `false` for [`NO_DISPLAY`], as [`until_ready_or_gone`].
+fn until_on_the_node(
+    hosted: &Hosted,
+    running: &mut Running,
+    said: &mpsc::Receiver<String>,
+    transcript: &mut Vec<String>,
+) -> bool {
+    until_ready_or_gone(
         "the wall's output to appear in the node's IS-04",
-        &mut running,
-        &said,
-        &mut transcript,
+        running,
+        said,
+        transcript,
         || hosted.advertised_sender(SENDER_LABEL).is_some(),
-    ) || !until_ready_or_gone(
+    ) && until_ready_or_gone(
         "the wall's four tiles to appear in the node's IS-04",
-        &mut running,
-        &said,
-        &mut transcript,
+        running,
+        said,
+        transcript,
         || hosted.tiles().len() == 4 && hosted.sounds().len() == 4,
-    ) {
-        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
-        return;
-    }
+    )
+}
 
-    // SAFETY: a signal to a child this test started and still owns.
-    let asked = Instant::now();
-    unsafe { libc::kill(running.0.id() as libc::pid_t, libc::SIGTERM) };
-
+/// Waits up to 5 s for the wall to exit, then asserts it left with 0
+/// within 2 s of `asked` and took its output, tiles and sound off the
+/// node. `false` for [`NO_DISPLAY`].
+fn quit_cleanly_within_two_seconds(
+    why: &str,
+    asked: Instant,
+    hosted: &Hosted,
+    running: &mut Running,
+    said: &mpsc::Receiver<String>,
+    transcript: &mut Vec<String>,
+) -> bool {
     let status = loop {
-        drain(&said, &mut transcript);
+        drain(said, transcript);
         if let Some(status) = running.0.try_wait().expect("waitable") {
             break status;
         }
         assert!(
             asked.elapsed() < Duration::from_secs(5),
-            "the wall did not exit within 5 s of SIGTERM: {transcript:?}"
+            "the wall did not exit within 5 s of {why}: {transcript:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
     let took = asked.elapsed();
     std::thread::sleep(Duration::from_millis(200));
-    drain(&said, &mut transcript);
-    if no_display(&transcript) {
+    drain(said, transcript);
+    if no_display(transcript) {
         // The event loop failed on its own, in the same window as the
-        // signal — this machine was never going to prove the window half
+        // stop — this machine was never going to prove the window half
         // of this test either way (see `NO_DISPLAY`'s doc comment).
-        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
-        return;
+        return false;
     }
     assert!(
         status.success(),
@@ -343,7 +355,7 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
     );
     assert!(
         took <= Duration::from_secs(2),
-        "the wall took {took:?} to exit after SIGTERM, past the 2 s the acceptance asks for"
+        "the wall took {took:?} to exit after {why}, past the 2 s the acceptance asks for"
     );
 
     // Off the node — a clean quit deregisters immediately, unlike
@@ -362,5 +374,89 @@ fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
         hosted.sounds().is_empty(),
         "the tiles' sound receivers are still on the node after it quit: {:?}",
         hosted.sounds()
+    );
+    true
+}
+
+/// **MV-24's acceptance**: a wall with an output on, `SIGTERM`, exit 0
+/// within 2 s, off the node.
+#[test]
+fn sigterm_is_a_clean_quit_off_the_node_within_two_seconds() {
+    let hosted = Hosted::start();
+    let (mut running, said) = start_wall(&hosted, &[]);
+    let mut transcript = Vec::new();
+
+    if !until_on_the_node(&hosted, &mut running, &said, &mut transcript) {
+        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
+        return;
+    }
+
+    // SAFETY: a signal to a child this test started and still owns.
+    let asked = Instant::now();
+    unsafe { libc::kill(running.0.id() as libc::pid_t, libc::SIGTERM) };
+
+    if !quit_cleanly_within_two_seconds(
+        "SIGTERM",
+        asked,
+        &hosted,
+        &mut running,
+        &said,
+        &mut transcript,
+    ) {
+        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
+    }
+}
+
+/// **MV-27's acceptance**: a wall started `--watch-parent` of a process
+/// that then dies leaves the node and exits within 2 s, as on a signal —
+/// on Linux (a pidfd) as on macOS (`kqueue`). The parent is a `sleep`
+/// this test owns, standing in for an engine stopped by hand; the wall is
+/// headless, as the engine starts it (MV-14), so a box with no display
+/// proves this too.
+#[test]
+fn a_wall_quits_cleanly_when_the_process_it_watches_dies() {
+    let hosted = Hosted::start();
+    let mut parent = Command::new("sleep")
+        .arg("300")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sleep runs");
+    let parent_pid = parent.id().to_string();
+    let (mut running, said) = start_wall(&hosted, &["--headless", "--watch-parent", &parent_pid]);
+    let mut transcript = Vec::new();
+
+    let on = until_on_the_node(&hosted, &mut running, &said, &mut transcript);
+    if !on {
+        let _ = parent.kill();
+        let _ = parent.wait();
+        eprintln!("SKIPPED: this machine cannot run a wall: {transcript:?}");
+        return;
+    }
+
+    // `kill -9`: the engine gets no say in it, the shape the watch is for.
+    // Not reaped yet on purpose — the watch must fire on the exit, not on
+    // whoever collects the zombie.
+    let asked = Instant::now();
+    parent.kill().expect("the stand-in parent can be killed");
+
+    let quit = quit_cleanly_within_two_seconds(
+        "its parent dying",
+        asked,
+        &hosted,
+        &mut running,
+        &said,
+        &mut transcript,
+    );
+    let _ = parent.wait();
+    assert!(
+        quit,
+        "a headless wall should never need a display: {transcript:?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|line| line.contains(&format!("parent process {parent_pid} exited"))),
+        "the wall quit, but not because it saw its parent go: {transcript:?}"
     );
 }
