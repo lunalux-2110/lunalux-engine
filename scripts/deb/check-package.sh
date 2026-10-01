@@ -47,6 +47,15 @@ sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
 if systemd-analyze --user verify "$W/lunalux-bench.service" 2>&1 | grep -F "$W/"; then
     fail "the unit does not verify"
 fi
+# MV-14: the headless system service, as an instance for the account
+# building this.
+sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
+    "$R/usr/lib/systemd/system/lunalux-headless@.service" >"$W/lunalux-headless@.service"
+cp "$W/lunalux-headless@.service" "$W/lunalux-headless@$(id -un).service"
+if systemd-analyze verify "$W/lunalux-headless@$(id -un).service" 2>&1 | grep -F "$W/"; then
+    fail "the headless unit does not verify"
+fi
+bash -n "$R/usr/bin/lunalux-headless" || fail "lunalux-headless does not parse"
 udevadm verify "$R/usr/lib/udev/rules.d/70-lunalux-ptp.rules" >/dev/null ||
     fail "the udev rule does not verify"
 if command -v desktop-file-validate >/dev/null 2>&1; then

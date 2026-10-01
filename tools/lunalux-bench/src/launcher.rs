@@ -35,6 +35,10 @@ pub enum Binary {
     /// `.pkg` ships this as a plain executable in `/usr/local/bin`, the
     /// `.deb` in `/usr/bin`.
     Pattern,
+    /// `lunalux-multiview`: what a headless engine starts its walls with
+    /// (MV-14). The `.pkg` ships it as `LunaLux Multiview.app`, the `.deb`
+    /// as `/usr/bin/lunalux-multiview`.
+    Multiview,
 }
 
 /// Which operator package's layout the fixed system paths come from. A
@@ -66,6 +70,10 @@ pub(crate) fn operator_package() -> &'static str {
 /// window this machine starts inherits Bench's environment, so a Bench with
 /// no display can say so before it tries. macOS has no equivalent: its
 /// window server is the login session, not a variable.
+///
+/// MV-14: on a **headless** engine that is the machine's role, not a
+/// mistake, and the sentence says so instead of sending the operator to an
+/// app grid the machine may not have.
 pub(crate) fn no_display() -> Option<&'static str> {
     if cfg!(target_os = "macos") {
         return None;
@@ -73,23 +81,47 @@ pub(crate) fn no_display() -> Option<&'static str> {
     no_display_in(
         std::env::var_os("WAYLAND_DISPLAY").as_deref(),
         std::env::var_os("DISPLAY").as_deref(),
+        headless(),
     )
 }
 
-/// [`no_display`] on the two variables it reads, so a test can hand it
-/// both cases without touching this process's environment.
+/// [`no_display`] on the two variables it reads and the role, so a test
+/// can hand it every case without touching this process's environment.
 fn no_display_in(
     wayland: Option<&std::ffi::OsStr>,
     x11: Option<&std::ffi::OsStr>,
+    headless: bool,
 ) -> Option<&'static str> {
     let set = |value: Option<&std::ffi::OsStr>| value.is_some_and(|v| !v.is_empty());
     if set(wayland) || set(x11) {
         return None;
     }
-    Some(
+    Some(if headless {
+        HEADLESS_NO_VIEWER
+    } else {
         "this machine has no display for a viewer. LunaLux Bench is running outside the \
-         desktop session. Open LunaLux Bench from the app grid to run it on the desktop.",
-    )
+         desktop session. Open LunaLux Bench from the app grid to run it on the desktop."
+    })
+}
+
+/// What a headless engine says when asked for a viewer window (MV-14).
+pub const HEADLESS_NO_VIEWER: &str = "this machine runs LunaLux headless. It has no screen \
+     for a viewer window. Its walls send their pictures instead: route a wall's output to a \
+     viewer on another machine.";
+
+/// Whether this engine runs headless (MV-14): started with `--headless`,
+/// on a machine with no desktop. A fact about the whole process, set once
+/// at start and read wherever a window would otherwise be offered.
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make this engine headless (MV-14). Called once, at start.
+pub fn declare_headless() {
+    HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`declare_headless`].
+pub fn headless() -> bool {
+    HEADLESS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Layout {
@@ -121,6 +153,7 @@ impl Binary {
         match self {
             Binary::Viewer => "lunalux-viewer-dev",
             Binary::Pattern => "lunalux-pattern",
+            Binary::Multiview => "lunalux-multiview",
         }
     }
 
@@ -130,6 +163,7 @@ impl Binary {
         match self {
             Binary::Viewer => "viewer-dev",
             Binary::Pattern => "lunalux-pattern",
+            Binary::Multiview => "lunalux-multiview",
         }
     }
 
@@ -138,6 +172,7 @@ impl Binary {
         match self {
             Binary::Viewer => "the viewer",
             Binary::Pattern => "the pattern sender",
+            Binary::Multiview => "the multiviewer",
         }
     }
 
@@ -154,6 +189,13 @@ impl Binary {
             },
             Binary::Pattern => InstallShape::CliTool {
                 exe_name: "lunalux-pattern",
+            },
+            Binary::Multiview if layout == Layout::Deb => InstallShape::CliTool {
+                exe_name: "lunalux-multiview",
+            },
+            Binary::Multiview => InstallShape::AppBundle {
+                app_name: "LunaLux Multiview.app",
+                exe_name: "lunalux-multiview",
             },
         }
     }
@@ -657,14 +699,44 @@ mod tests {
     #[test]
     fn a_bench_with_neither_display_variable_has_no_display_for_a_viewer() {
         use std::ffi::OsStr;
-        let why = no_display_in(None, None).expect("nothing to open a window on");
+        let why = no_display_in(None, None, false).expect("nothing to open a window on");
         assert!(
             why.starts_with("this machine has no display for a viewer"),
             "{why}"
         );
-        assert!(no_display_in(Some(OsStr::new("")), Some(OsStr::new(""))).is_some());
-        assert_eq!(no_display_in(Some(OsStr::new("wayland-0")), None), None);
-        assert_eq!(no_display_in(None, Some(OsStr::new(":0"))), None);
+        assert!(no_display_in(Some(OsStr::new("")), Some(OsStr::new("")), false).is_some());
+        assert_eq!(
+            no_display_in(Some(OsStr::new("wayland-0")), None, false),
+            None
+        );
+        assert_eq!(no_display_in(None, Some(OsStr::new(":0")), false), None);
+    }
+
+    /// MV-14: a headless engine has no display on purpose, and says that —
+    /// never "open LunaLux Bench from the app grid" on a machine with none.
+    #[test]
+    fn a_headless_engine_says_it_is_headless_rather_than_outside_its_desktop() {
+        let why = no_display_in(None, None, true).expect("no display, by role");
+        assert_eq!(why, HEADLESS_NO_VIEWER);
+        assert!(!why.contains("app grid"), "{why}");
+        assert_eq!(
+            no_display_in(None, Some(std::ffi::OsStr::new(":0")), true),
+            None,
+            "a headless engine that does have a display may still open a viewer"
+        );
+    }
+
+    /// MV-14: the multiviewer is found where each package puts it.
+    #[test]
+    fn the_multiviewer_is_found_where_each_package_puts_it() {
+        assert_eq!(
+            Binary::Multiview.system_path(Layout::Deb),
+            PathBuf::from("/usr/bin/lunalux-multiview")
+        );
+        assert_eq!(
+            Binary::Multiview.system_path(Layout::Pkg),
+            PathBuf::from("/Applications/LunaLux Multiview.app/Contents/MacOS/lunalux-multiview")
+        );
     }
 
     /// V-06: *Open Viewer* opens an installed Viewer through its bundle,

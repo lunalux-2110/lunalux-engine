@@ -301,6 +301,14 @@ struct Cli {
     #[arg(long)]
     fullscreen: bool,
 
+    /// Run with no window and no display (MV-14): the wall exists as its
+    /// outputs and its tiles on NMOS, and is seen through its page's
+    /// snapshot. What a headless machine runs — LunaLux starts each of its
+    /// walls this way when it has no desktop. A wall made headless starts
+    /// with the machine.
+    #[arg(long)]
+    headless: bool,
+
     /// Do not advertise the tiles over NMOS. The manual door is unaffected.
     /// The outputs are not covered: each has its own `--no-resend*-nmos`.
     #[arg(long)]
@@ -589,13 +597,16 @@ fn main() -> ExitCode {
 /// Flags that say nothing about what the wall is, so giving only these
 /// still opens a saved wall — `--config` above all, which is how a test
 /// gets a machine of its own.
-const HOUSEKEEPING: [&str; 6] = [
+const HOUSEKEEPING: [&str; 7] = [
     "config",
     "log",
     "watch_parent",
     "claim_wait",
     "node_service_port",
     "codec_dir",
+    // How the wall is shown, not what it is: a headless launch with
+    // nothing else is a saved wall, as the engine starts one (MV-14).
+    "headless",
 ];
 
 /// Which flags were typed, as opposed to left at their defaults: a flag
@@ -645,7 +656,13 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // Which wall, and what it is for this run.
     let (mut wall_settings, saved) = if as_saved {
         let store = WallStore::beside(&settings.path);
-        let (on_disk, lock, created) = open_saved(&store, cli.wall.as_deref(), &cli)?;
+        let (mut on_disk, lock, created) = open_saved(&store, cli.wall.as_deref(), &cli)?;
+        // A wall made on a headless machine starts with it (MV-14): there
+        // is no icon there to open it from, and the engine starts the
+        // walls that say so.
+        if created && cli.headless {
+            on_disk.open_at_login = true;
+        }
         let mut running = on_disk.clone();
         running
             .apply(&overrides(&cli, &given, true)?, Unknown::Refuse)
@@ -834,6 +851,8 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             resend30_idle: cli.resend30_idle,
             config_path: settings.path.clone(),
             reopen,
+            headless: cli.headless,
+            watch_parent: cli.watch_parent,
         },
         outputs_must_start: !as_saved,
     })?;
@@ -867,7 +886,17 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
 
     let menu = control.menu();
     let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
-    let report = app::run(
+    // MV-14: the same wall either way; headless only has no window.
+    let run = if cli.headless {
+        lunalux_log::say!(
+            "lunalux-multiview: headless — no window; the wall is its outputs, and its page \
+             shows a snapshot"
+        );
+        app::run_headless
+    } else {
+        app::run
+    };
+    let report = run(
         sources,
         app::RunOptions {
             duration,
@@ -1251,6 +1280,11 @@ fn reopen_args(cli: &Cli, id: Option<&str>) -> Vec<String> {
     }
     if let Some(port) = cli.node_service_port {
         args.extend(["--node-service-port".to_string(), port.to_string()]);
+    }
+    // A headless wall restarts headless (MV-14): it has no display to come
+    // back on.
+    if cli.headless {
+        args.push("--headless".to_string());
     }
     args
 }

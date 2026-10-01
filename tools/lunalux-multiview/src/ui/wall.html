@@ -96,8 +96,8 @@
       <label class="check"><input type="checkbox" id="umd-name"> Name line</label>
       <label class="check"><input type="checkbox" id="umd-address"> Address line</label>
       <label class="check"><input type="checkbox" id="stats"> Debug stats</label>
-      <label class="check"><input type="checkbox" id="fullscreen"> Fullscreen</label>
-      <label class="check"><input type="checkbox" id="open_at_login"> Open at login</label>
+      <label class="check" id="fullscreen-box"><input type="checkbox" id="fullscreen"> Fullscreen</label>
+      <label class="check"><input type="checkbox" id="open_at_login"> <span id="open_at_login-words">Open at login</span></label>
     </div>
     <div class="row">
       <span class="dim">Rate</span>
@@ -107,6 +107,17 @@
     </div>
     <div class="problem" id="wall-problem"></div>
     <div class="note small dim" id="wall-note"></div>
+  </details>
+
+  <details class="panel" id="p-picture">
+    <summary>Picture</summary>
+    <div class="row">
+      <button id="look">Look</button>
+      <span class="small dim" id="picture-note">What the wall shows now, labels and cards included.</span>
+    </div>
+    <img id="picture" alt="The wall, as it is now" hidden
+         style="display:block; max-width:100%; margin-top:8px; border:1px solid var(--edge)">
+    <div class="problem" id="picture-problem"></div>
   </details>
 
   <details class="panel" open id="p-tiles">
@@ -346,7 +357,7 @@ function render(next) {
     `${wall.tiles.length} tiles · ${showing} showing a picture` +
     (w.rate === "half" ? " · half rate" : "") +
     (outs.length ? ` · ${outs.join(" · ")}` : "") +
-    (wall.window.open ? "" : " · window opening");
+    (wall.window.headless ? " · headless" : wall.window.open ? "" : " · window opening");
 
   // Wall.
   if (!dirty.has("wall")) $("name").value = w.name;
@@ -361,10 +372,20 @@ function render(next) {
     ? "Every other frame of each tile. Outputs on auto send 30 fps."
     : "Every frame. Half is cooler on a fanless Mac.";
   $("fullscreen").checked = wall.window.fullscreen;
+  // MV-14: a headless wall has no window to fill a screen with, and LunaLux
+  // starts it with the machine rather than at a login.
+  const headless = !!wall.window.headless;
+  $("fullscreen-box").hidden = headless;
+  $("open_at_login-words").textContent = headless ? "Start with this machine" : "Open at login";
   $("open_at_login").checked = w.open_at_login;
   $("open_at_login").disabled = !wall.saved;
   const notes = [];
-  if (w.open_at_login && !wall.open_at_login_installed) notes.push("Open at login is on, but its login item is missing.");
+  if (headless) notes.push("Headless: this wall has no window.\nIt is its outputs. Look at it under Picture.");
+  if (!headless && w.open_at_login && !wall.open_at_login_installed) notes.push("Open at login is on, but its login item is missing.");
+  if (headless && !$("p-picture").dataset.opened) {
+    $("p-picture").open = true;
+    $("p-picture").dataset.opened = "1";
+  }
   if (wall.this_run_differs_from_saved.length) notes.push(
     `This run was opened with command-line flags for: ${wall.this_run_differs_from_saved.join(", ")}.\nThe saved wall keeps its own values.`);
   $("wall-note").textContent = notes.join("\n");
@@ -534,6 +555,18 @@ function outputPatch(key) {
   out.large_packets = get("large_packets").checked;
   return out;
 }
+
+// MV-14: the picture is drawn when asked for, never on a timer.
+$("look").addEventListener("click", () => {
+  const picture = $("picture");
+  $("picture-problem").textContent = "";
+  picture.onload = () => { picture.hidden = false; };
+  picture.onerror = () => {
+    picture.hidden = true;
+    $("picture-problem").textContent = "The wall did not send a picture. Try again in a moment.";
+  };
+  picture.src = `api/v1/wall/snapshot?at=${Date.now()}`;
+});
 
 // Switches apply the moment they are clicked.
 for (const id of ["labels", "stats", "fullscreen", "open_at_login"]) {

@@ -12,7 +12,8 @@
 # goes wrong is said in a dialog (zenity, as the viewer does), falling back
 # to a desktop notification and then stderr.
 #
-# LX-07: Bench runs inside the desktop session. On the bench day of
+# LX-07: Bench runs inside the desktop session (unless the machine runs
+# LunaLux headless — MV-14 — which the launcher leaves running). On the bench day of
 # 2026-09-26 a Bench started over ssh (no WAYLAND_DISPLAY, no DISPLAY)
 # held the port, accepted routes and could open no viewer. This launcher
 # runs on the desktop, so it has the display: it hands it to the user
@@ -104,7 +105,13 @@ See what it said:
 
 wait_for_page || not_answering
 
-if [ "${#display_vars[@]}" -gt 0 ] && [[ "$(get /api/status)" == *'"has_display":false'* ]]; then
+# MV-14: an engine run headless (`lunalux-headless on`) has no display on
+# purpose, and its walls are running from it. It is never replaced: the
+# page opens on it as it is.
+status="$(get /api/status)"
+if [[ "$status" == *'"headless":true'* ]]; then
+    :
+elif [ "${#display_vars[@]}" -gt 0 ] && [[ "$status" == *'"has_display":false'* ]]; then
     # A Bench that cannot open a window, and this launcher is on a desktop
     # that can: replace it with the service's.
     get /api/shutdown >/dev/null

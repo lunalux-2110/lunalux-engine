@@ -1247,6 +1247,18 @@ impl App {
     /// beside this call, because both the CLI and the `.app` call this and
     /// R-23 is what happens when one of them is left to remember a second
     /// call.
+    /// Start this machine's walls and keep them up (MV-14): what a headless
+    /// engine does in place of an operator opening them. See
+    /// [`crate::walls`].
+    pub fn keep_walls_up(self: &Arc<Self>) -> std::io::Result<()> {
+        crate::walls::keep_up(
+            Arc::clone(&self.launcher),
+            self.config_path(),
+            self.config().bench.port,
+        )
+        .map(drop)
+    }
+
     pub fn spawn_status_poller(self: &Arc<Self>) {
         crate::utilization::spawn(Arc::clone(self));
         let app = Arc::clone(self);

@@ -21,6 +21,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
 | Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
 | Bench at login | The Mac's login item. | `lunalux-bench.service`, a systemd **user** service, enabled for every account. |
+| LunaLux at boot, with no desktop | A headless box (MV-14): no login to start the user service. | `lunalux-headless@.service`, a systemd **system** service. Off until `sudo lunalux-headless on`; see `docs/headless.md`. |
 
 ## Files
 
@@ -28,6 +29,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 |---|---|
 | `postinst`, `prerm`, `postrm` | `DEBIAN/` — `maint-common.sh` is pasted into each at `#LUNALUX_COMMON#` |
 | `lunalux-bench.service` | `/usr/lib/systemd/user/` |
+| (printed by `lunalux-headless unit /usr/bin/lunalux-bench`) | `/usr/lib/systemd/system/lunalux-headless@.service` |
 | `70-lunalux-ptp.rules` | `/usr/lib/udev/rules.d/` |
 | `60-lunalux.conf` | `/usr/lib/sysctl.d/` |
 

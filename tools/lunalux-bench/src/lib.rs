@@ -82,6 +82,7 @@ pub mod verdict;
 // V-06: LunaLux Viewer from the engine's side — its page, and the
 // one-time move of the old viewer slots into its windows.
 pub mod viewer_app;
+pub mod walls;
 pub mod watch;
 
 /// The exact build this binary came from (`build.rs`: `git describe --tags

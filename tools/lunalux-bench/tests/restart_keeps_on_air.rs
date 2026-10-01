@@ -75,6 +75,7 @@ impl ProcessLauncher for FakeLauncher {
         let mut launched = self.0.lock().unwrap();
         match binary {
             Binary::Viewer => panic!("Bench opens no viewer windows for routes (V-06)"),
+            Binary::Multiview => panic!("only a headless engine starts walls (MV-14)"),
             Binary::Pattern if launched.refuse_patterns => {
                 return Err("lunalux-pattern is not installed on this machine".to_string());
             }

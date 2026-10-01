@@ -372,6 +372,25 @@ impl ResizeStress {
 /// for each it opens — so a [`Patcher`] exists before its window does.
 type WindowKey = u64;
 
+/// How a thread that is not the event loop's reaches it: winit's proxy
+/// for a window, or a plain channel for a headless wall (MV-14), whose
+/// "event loop" is [`run_headless`]'s and has no display to be woken by.
+#[derive(Clone)]
+enum Proxy {
+    Loop(EventLoopProxy<HostEvent>),
+    Headless(std::sync::mpsc::Sender<HostEvent>),
+}
+
+impl Proxy {
+    /// `Err` once the loop has gone.
+    fn send_event(&self, event: HostEvent) -> Result<(), ()> {
+        match self {
+            Proxy::Loop(proxy) => proxy.send_event(event).map_err(|_| ()),
+            Proxy::Headless(sender) => sender.send(event).map_err(|_| ()),
+        }
+    }
+}
+
 /// What reaches the event loop from a thread that is not it.
 ///
 /// One event loop, many windows (V-06, MV-15): winit allows one loop per
@@ -415,6 +434,8 @@ enum UserEvent {
     /// A [`Patcher`] wants the window brought to the front (V-06: a second
     /// click on Viewer's icon).
     Raise,
+    /// A [`WindowHandle`] wants what the window shows, as a PNG (MV-14).
+    SnapshotPng(std::sync::mpsc::Sender<Result<Vec<u8>, String>>),
 }
 
 /// A new set of streams for a window that is already open, and where they
@@ -440,7 +461,7 @@ pub struct Rebind {
 /// either (MV-16). Only a patched tile waits for its first frame.
 #[derive(Clone)]
 pub struct Patcher {
-    proxy: EventLoopProxy<HostEvent>,
+    proxy: Proxy,
     /// Which window this patches (V-06).
     key: WindowKey,
     /// What the wall is showing right now, so a patch can be computed
@@ -522,7 +543,7 @@ impl Patcher {
 /// patch it may do to it (MV-10). See [`Patcher::window`].
 #[derive(Clone)]
 pub struct WindowHandle {
-    proxy: EventLoopProxy<HostEvent>,
+    proxy: Proxy,
     key: WindowKey,
 }
 
@@ -568,6 +589,16 @@ impl WindowHandle {
         self.send(UserEvent::Raise)
     }
 
+    /// What the window shows — its pictures, labels and NO SIGNAL cards —
+    /// as a PNG, drawn on the render thread's next pass (MV-14). How a
+    /// wall's page shows the operator the wall, and the only way to see a
+    /// headless one. `None` once the window has gone; the receiver answers
+    /// within a pass or two, or is dropped if the window closes first.
+    pub fn snapshot(&self) -> Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.send(UserEvent::SnapshotPng(reply)).then_some(answer)
+    }
+
     /// Which window this is, as a [`DeskEvent`] names it (V-06).
     pub fn key(&self) -> DeskKey {
         self.key
@@ -593,7 +624,7 @@ pub fn run(sources: RunningSources, mut options: RunOptions) -> Result<RunReport
     // which ends the process from inside AppKit with no chance to ask and
     // none to take the tiles off the node — so a wall goes without it.
     let event_loop = event_loop(options.wall.is_some())?;
-    let proxy = event_loop.create_proxy();
+    let proxy = Proxy::Loop(event_loop.create_proxy());
     let (retire, retirement) = retirement()?;
     let on_start = options.on_start.take();
     let app_id = options
@@ -638,6 +669,79 @@ pub fn run(sources: RunningSources, mut options: RunOptions) -> Result<RunReport
     // Every path that stops the loop (`Viewer::finish`) already built
     // this; the fallback is only for the startup-error exit above, which
     // returns before reaching here, and is otherwise dead but harmless.
+    Ok(final_report.unwrap_or_default())
+}
+
+/// [`run`] with no window (MV-14): the same wall — its render thread, its
+/// outputs, its patches, its words, its snapshots — on a machine with no
+/// display. Returns the same report when the wall is closed: through a
+/// [`WindowHandle::close`], or `options.duration` running out.
+///
+/// No winit at all, because winit cannot start without a display: this
+/// thread is the event loop instead, and every [`Patcher`] and
+/// [`WindowHandle`] reaches it down a channel. Everything a window would
+/// do on this thread is done the same way here, by the same code, except
+/// what only a window can do (input, fullscreen, the pointer, a title),
+/// which a headless wall has no use for. The render thread composes at its
+/// outputs' rate rather than a display's, since there is no vsync to
+/// present at.
+///
+/// Options that only mean something on screen — `fullscreen`, `position`,
+/// `resize_stress`, `measure_input_latency`, `close_as_if_clicked` — are
+/// accepted and do nothing. `size` is the snapshot's raster
+/// ([`HEADLESS_PICTURE`] when `None`).
+pub fn run_headless(sources: RunningSources, mut options: RunOptions) -> Result<RunReport, String> {
+    let (events, inbox) = std::sync::mpsc::channel::<HostEvent>();
+    let (retire, retirement) = retirement()?;
+    let on_start = options.on_start.take();
+    options.measure_input_latency = false;
+    options.resize_stress = None;
+    options.close_as_if_clicked = None;
+    let mut viewer = Viewer::new(
+        ONLY_WINDOW,
+        sources,
+        options,
+        Proxy::Headless(events),
+        retire,
+        false,
+    );
+    if let Some(on_start) = on_start {
+        on_start(viewer.patcher());
+    }
+    if let Err(error) = viewer.open_headless() {
+        viewer.finish();
+        drop(viewer);
+        let _ = retirement.join();
+        return Err(error);
+    }
+    while !viewer.finished {
+        let now = Instant::now();
+        // The same housekeeping a window's loop does between events, and
+        // the same answer to when it next wants waking. `None` only once
+        // the render thread has been collected, so a short nap is enough.
+        let wake = viewer
+            .about_to_wait(now)
+            .unwrap_or(now + OVERLAY_FALLBACK_INTERVAL);
+        if viewer.finished {
+            break;
+        }
+        match inbox.recv_timeout(wake.saturating_duration_since(now)) {
+            Ok(HostEvent::Window(_, event)) => viewer.user_event(event),
+            Ok(HostEvent::Quit) => viewer.begin_shutdown(),
+            // One wall, never a desk, and no menu bar to choose from.
+            Ok(HostEvent::Open(_, pending)) => drop(pending),
+            #[cfg(target_os = "macos")]
+            Ok(HostEvent::MenuBar(_)) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // The viewer holds a sender itself, so the channel cannot
+            // close under it; were it to, nothing could reach the wall
+            // again, and the only thing left to do is close it.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => viewer.begin_shutdown(),
+        }
+    }
+    let final_report = viewer.final_report.take();
+    drop(viewer);
+    let _ = retirement.join();
     Ok(final_report.unwrap_or_default())
 }
 
@@ -695,7 +799,7 @@ pub struct DeskOptions {
 /// goes.
 #[derive(Clone)]
 pub struct Desk {
-    proxy: EventLoopProxy<HostEvent>,
+    proxy: Proxy,
     next: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -751,7 +855,7 @@ pub fn run_desk(options: DeskOptions) -> Result<(), String> {
     // Every desk window is an operator's window with a menu of its own, so
     // winit's menu — whose ⌘Q cannot ask — is off, as for a wall.
     let event_loop = event_loop(true)?;
-    let proxy = event_loop.create_proxy();
+    let proxy = Proxy::Loop(event_loop.create_proxy());
     let (retire, retirement) = retirement()?;
     let desk = Desk {
         proxy: proxy.clone(),
@@ -961,11 +1065,38 @@ struct WindowUi {
     egui_state: egui_winit::State,
 }
 
+/// A headless wall's stand-in for [`WindowUi`] (MV-14): no window and no
+/// input, only a screen of a fixed size for the overlay to be laid out on
+/// — what a snapshot of the wall shows.
+struct HeadlessUi {
+    egui_context: egui::Context,
+    /// In pixels, at one pixel a point.
+    size: (u32, u32),
+}
+
+impl HeadlessUi {
+    /// A pass's input: the screen, and nothing anybody did on it.
+    fn raw_input(&self) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(self.size.0 as f32, self.size.1 as f32),
+            )),
+            ..Default::default()
+        }
+    }
+}
+
+/// What a headless wall's snapshot is drawn at (MV-14) when nothing says
+/// otherwise: a broadcast raster, rather than a window's size on a screen
+/// the machine does not have.
+pub const HEADLESS_PICTURE: (u32, u32) = (1920, 1080);
+
 struct Viewer {
     /// How the render thread and the input-latency probe reach this
     /// thread. Made before the loop runs, because an `ActiveEventLoop`
     /// cannot hand one out.
-    proxy: EventLoopProxy<HostEvent>,
+    proxy: Proxy,
     /// Which of the loop's windows this is (V-06).
     key: WindowKey,
     /// Whether this window is one of a [`Desk`]'s (V-06): its streams are a
@@ -1029,6 +1160,8 @@ struct Viewer {
     /// the wall's debug block.
     gpu_budget: Arc<Mutex<Option<crate::gpu_timing::GpuBudget>>>,
     window: Option<WindowUi>,
+    /// The headless wall's screen (MV-14), in place of `window`.
+    headless: Option<HeadlessUi>,
     render: Option<RenderThread>,
     show_overlay: bool,
     /// When to close on our own, for a scripted run. Handed to the render
@@ -1126,7 +1259,7 @@ impl Viewer {
         key: WindowKey,
         sources: RunningSources,
         options: RunOptions,
-        proxy: EventLoopProxy<HostEvent>,
+        proxy: Proxy,
         retire: std::sync::mpsc::Sender<Retired>,
         desk: bool,
     ) -> Self {
@@ -1211,6 +1344,7 @@ impl Viewer {
             differences: Arc::new(Mutex::new(Vec::new())),
             gpu_budget: Arc::new(Mutex::new(None)),
             window: None,
+            headless: None,
             render: None,
             // **Hidden on a wall, shown on a viewer** (MV-01's review
             // authorised this; MV-03 takes it). The stats overlay is
@@ -1398,36 +1532,12 @@ impl Viewer {
             None,
         );
 
-        let proxy = self.proxy.clone();
-        let key = self.key;
-        let render = RenderThread::spawn(RenderSetup {
-            window: Arc::clone(&window),
+        let render = self.spawn_render(
+            Some(Arc::clone(&window)),
             gpu,
-            surface,
+            Some(surface),
             surface_config,
-            sources: Arc::clone(
-                self.sources
-                    .as_ref()
-                    .ok_or("the streams were shut down before the window opened")?,
-            ),
-            composition: Arc::clone(&self.composition),
-            views: std::mem::take(&mut self.views),
-            snapshot: self.snapshot.take(),
-            deadline: self.deadline,
-            display: Arc::clone(&self.display),
-            differences: Arc::clone(&self.differences),
-            gpu_budget: Arc::clone(&self.gpu_budget),
-            chrome: self
-                .wall
-                .as_ref()
-                .map(|wall| Arc::clone(&wall.chrome.state)),
-            notify: Box::new(move |event| {
-                proxy
-                    .send_event(HostEvent::Window(key, UserEvent::Render(event)))
-                    .is_ok()
-            }),
-            walls: std::mem::take(&mut self.walls),
-        })?;
+        )?;
         self.first_frame_by = self
             .on_first_frame
             .is_some()
@@ -1464,6 +1574,94 @@ impl Viewer {
         Ok(())
     }
 
+    /// Open the wall with no window (MV-14): a GPU device with no surface,
+    /// and the render thread composing into the wall's outputs at their
+    /// own rate. No display is needed, so this is what a headless box —
+    /// a blade, a machine with its desktop stopped — runs.
+    ///
+    /// The overlay is still laid out, on a screen of
+    /// [`HEADLESS_PICTURE`] (or the remembered size), because the UMDs and
+    /// NO SIGNAL cards a snapshot shows are the overlay, and the words
+    /// burnt into the outputs are laid out beside it.
+    fn open_headless(&mut self) -> Result<(), String> {
+        let gpu = GpuContext::headless().map_err(|e| e.to_string())?;
+        lunalux_log::say!("viewer-dev: rendering headless on {}", gpu.describe());
+        let (width, height) = self.size.unwrap_or(HEADLESS_PICTURE);
+        let (width, height) = (width.max(1), height.max(1));
+        // Not a surface's: what a snapshot is drawn at. The same 8-bit,
+        // non-sRGB container a window's surface is chosen to be, so a
+        // snapshot here is the same picture a window's would be.
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+        };
+        let render = self.spawn_render(None, gpu, None, surface_config)?;
+        // MV-26: a headless wall's tiles start after its first pass, as a
+        // window's do after its first present.
+        self.first_frame_by = self
+            .on_first_frame
+            .is_some()
+            .then(|| Instant::now() + FIRST_FRAME_PATIENCE);
+        if let Some(wall) = self.wall.as_mut() {
+            wall.chrome.state.set_fullscreen(self.fullscreen);
+            wall.opened_at = Instant::now();
+        }
+        self.headless = Some(HeadlessUi {
+            egui_context: egui::Context::default(),
+            size: (width, height),
+        });
+        self.render = Some(render);
+        Ok(())
+    }
+
+    /// Start the render thread on this device, for a window (`window` and
+    /// `surface` given) or headless (neither).
+    fn spawn_render(
+        &mut self,
+        window: Option<Arc<Window>>,
+        gpu: GpuContext,
+        surface: Option<wgpu::Surface<'static>>,
+        surface_config: wgpu::SurfaceConfiguration,
+    ) -> Result<RenderThread, String> {
+        let proxy = self.proxy.clone();
+        let key = self.key;
+        RenderThread::spawn(RenderSetup {
+            window,
+            gpu,
+            surface,
+            surface_config,
+            sources: Arc::clone(
+                self.sources
+                    .as_ref()
+                    .ok_or("the streams were shut down before the window opened")?,
+            ),
+            composition: Arc::clone(&self.composition),
+            views: std::mem::take(&mut self.views),
+            snapshot: self.snapshot.take(),
+            deadline: self.deadline,
+            display: Arc::clone(&self.display),
+            differences: Arc::clone(&self.differences),
+            gpu_budget: Arc::clone(&self.gpu_budget),
+            chrome: self
+                .wall
+                .as_ref()
+                .map(|wall| Arc::clone(&wall.chrome.state)),
+            notify: Box::new(move |event| {
+                proxy
+                    .send_event(HostEvent::Window(key, UserEvent::Render(event)))
+                    .is_ok()
+            }),
+            walls: std::mem::take(&mut self.walls),
+        })
+    }
+
     /// Lay the overlay out and hand it to the render thread.
     ///
     /// Pure CPU work — a few hundred microseconds of text — and no call in
@@ -1472,6 +1670,7 @@ impl Viewer {
     fn send_overlay(&mut self) {
         let Viewer {
             window,
+            headless,
             render,
             display,
             differences,
@@ -1491,13 +1690,21 @@ impl Viewer {
             quit_lines,
             ..
         } = self;
-        let (Some(ui), Some(render), Some(sources)) =
-            (window.as_mut(), render.as_ref(), sources.as_deref())
-        else {
+        let (Some(render), Some(sources)) = (render.as_ref(), sources.as_deref()) else {
             return;
         };
-        let raw_input = ui.egui_state.take_egui_input(&ui.window);
-        ui.egui_context.begin_pass(raw_input);
+        // A window's overlay is laid out against the window and what was
+        // done on it; a headless wall's against a screen of its own, with
+        // nothing done on it (MV-14).
+        let (context, raw_input) = match (window.as_mut(), headless.as_ref()) {
+            (Some(ui), _) => (
+                ui.egui_context.clone(),
+                ui.egui_state.take_egui_input(&ui.window),
+            ),
+            (None, Some(headless)) => (headless.egui_context.clone(), headless.raw_input()),
+            (None, None) => return,
+        };
+        context.begin_pass(raw_input);
         // Cloned out from under the lock rather than held across the
         // layout: the render thread publishes into it once a pass, and
         // nothing here is worth making it wait for.
@@ -1519,7 +1726,7 @@ impl Viewer {
         // on the window and on the wire.
         let heard = wall.as_ref().and_then(|wall| wall.chrome.state.monitored());
         if *show_overlay {
-            draw_overlay(&ui.egui_context, sources, &shown, now);
+            draw_overlay(&context, sources, &shown, now);
         }
         // The no-signal card is state, not statistics: it draws whether or
         // not the overlay is hidden, because a silent black window is the
@@ -1555,7 +1762,7 @@ impl Viewer {
                 _ => None,
             };
             draw_tiles(
-                &ui.egui_context,
+                &context,
                 sources,
                 &shown,
                 &subtracted,
@@ -1574,7 +1781,7 @@ impl Viewer {
             // A window's own notes (V-06: a viewer window is a one-tile
             // wall): what cannot be done here and why, over the top.
             if !notes.is_empty() {
-                draw_notes(&ui.egui_context, notes);
+                draw_notes(&context, notes);
             }
             // MV-19: with the debug block on, what the GPU spent on this
             // window's passes in the last second, stage by stage.
@@ -1584,12 +1791,12 @@ impl Viewer {
                     Err(poisoned) => *poisoned.into_inner(),
                 };
                 if let Some(budget) = budget {
-                    draw_gpu_budget(&ui.egui_context, &budget.debug_lines());
+                    draw_gpu_budget(&context, &budget.debug_lines());
                 }
             }
         } else {
             draw_no_signal(
-                &ui.egui_context,
+                &context,
                 sources,
                 &shown,
                 &Placard {
@@ -1607,7 +1814,7 @@ impl Viewer {
                 Some(_) => "Name the new window",
                 None => "Name this viewer",
             };
-            match draw_name_field(&ui.egui_context, heading, &mut field.typed) {
+            match draw_name_field(&context, heading, &mut field.typed) {
                 NameField::Editing => {}
                 NameField::Cancelled => *naming = None,
                 NameField::Done => {
@@ -1635,12 +1842,15 @@ impl Viewer {
             }
         }
         // The wall's MENU button, its menu and its quit prompt go over
-        // everything else.
-        if let Some(wall) = wall.as_mut() {
+        // everything else — on a window. A headless wall (MV-14) has no
+        // pointer to press them with, and its snapshot is the wall, not a
+        // window's furniture.
+        let windowed = window.is_some();
+        if let Some(wall) = wall.as_mut().filter(|_| windowed) {
             use crate::chrome::{MenuChoice, WindowItem};
             wall.button_rect = None;
             if wall.button_shown(now) {
-                let (clicked, rect) = crate::chrome::draw_menu_button(&ui.egui_context, wall.menu);
+                let (clicked, rect) = crate::chrome::draw_menu_button(&context, wall.menu);
                 wall.button_rect = Some(rect);
                 if clicked {
                     wall.pending.push(MenuChoice::Window(WindowItem::Menu));
@@ -1651,7 +1861,7 @@ impl Viewer {
                 let items = wall.chrome.menu.items();
                 let header = title.as_deref().unwrap_or("LunaLux Multiview");
                 let (chosen, rect) = crate::chrome::draw_menu(
-                    &ui.egui_context,
+                    &context,
                     header,
                     &wall.chrome.state,
                     &items,
@@ -1665,7 +1875,7 @@ impl Viewer {
                 );
                 wall.menu_rect = Some(rect);
                 // A click anywhere else on the wall puts the menu away.
-                let click = ui.egui_context.input(|input| {
+                let click = context.input(|input| {
                     input
                         .pointer
                         .primary_clicked()
@@ -1685,7 +1895,7 @@ impl Viewer {
                 // sound — the tool decides what that means (a second click
                 // on the tile being heard silences it). A click that opens
                 // the menu is the button's, not a tile's.
-                let click = ui.egui_context.input(|input| {
+                let click = context.input(|input| {
                     input
                         .pointer
                         .primary_clicked()
@@ -1695,7 +1905,7 @@ impl Viewer {
                 let on_button = |at: egui::Pos2| wall.button_rect.is_some_and(|b| b.contains(at));
                 if let Some(key) = click
                     .filter(|at| !on_button(*at))
-                    .and_then(|at| tile_at(composition, ui.egui_context.viewport_rect(), at))
+                    .and_then(|at| tile_at(composition, context.viewport_rect(), at))
                 {
                     wall.pending.push(MenuChoice::Tool(format!(
                         "{}{key}",
@@ -1708,7 +1918,7 @@ impl Viewer {
                 let lines = quit_lines
                     .clone()
                     .unwrap_or_else(|| crate::chrome::quit_prompt(name, sources.len()));
-                match crate::chrome::draw_quit_confirm(&ui.egui_context, &lines) {
+                match crate::chrome::draw_quit_confirm(&context, &lines) {
                     Some(true) => {
                         wall.confirm_quit = false;
                         wall.pending.push(crate::chrome::MenuChoice::Window(
@@ -1720,11 +1930,13 @@ impl Viewer {
                 }
             }
         }
-        let output = ui.egui_context.end_pass();
-        ui.egui_state
-            .handle_platform_output(&ui.window, output.platform_output);
-        let pixels_per_point = ui.egui_context.pixels_per_point();
-        let primitives = ui.egui_context.tessellate(output.shapes, pixels_per_point);
+        let output = context.end_pass();
+        if let Some(ui) = window.as_mut() {
+            ui.egui_state
+                .handle_platform_output(&ui.window, output.platform_output);
+        }
+        let pixels_per_point = context.pixels_per_point();
+        let primitives = context.tessellate(output.shapes, pixels_per_point);
         render.send(ToRender::Overlay {
             primitives,
             pixels_per_point,
@@ -2029,6 +2241,7 @@ impl Viewer {
                 .collect(),
         });
         self.window = None;
+        self.headless = None;
         self.finished = true;
     }
 }
@@ -2406,6 +2619,12 @@ impl Viewer {
                     ui.window.focus_window();
                 }
             }
+            UserEvent::SnapshotPng(reply) => match self.render.as_ref() {
+                Some(render) => render.send(ToRender::SnapshotPng(reply)),
+                None => {
+                    let _ = reply.send(Err("the wall is not open".to_string()));
+                }
+            },
             UserEvent::Walls(sinks) => {
                 // The words are laid out at whatever rasters the wall is
                 // now re-sent at (MV-09).
@@ -2613,7 +2832,7 @@ impl Viewer {
 /// the last window closes, and each window closing on its own is said to
 /// the tool as a [`DeskEvent`].
 struct Host {
-    proxy: EventLoopProxy<HostEvent>,
+    proxy: Proxy,
     retire: std::sync::mpsc::Sender<Retired>,
     app_id: String,
     /// What the operator calls a desk, for its quit prompt.
@@ -2648,7 +2867,7 @@ struct Host {
 
 impl Host {
     fn new(
-        proxy: EventLoopProxy<HostEvent>,
+        proxy: Proxy,
         retire: std::sync::mpsc::Sender<Retired>,
         app_id: String,
         on_event: Option<Box<dyn Fn(DeskEvent) + Send>>,

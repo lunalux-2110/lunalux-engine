@@ -101,6 +101,17 @@ pub struct Context {
     /// This executable and the arguments to reopen this wall with, for
     /// the page's "Restart the wall".
     pub reopen: Vec<String>,
+    /// Whether the wall runs with no window (MV-14). Its "open at login"
+    /// is then the engine's to act on — it starts the wall with the
+    /// machine — and no login item is written for a desktop it has not
+    /// got.
+    pub headless: bool,
+    /// Whose wall this is, when it was started to stop with its starter
+    /// (`--watch-parent`: an engine keeping a headless machine's walls,
+    /// MV-14). Restart hands it on, so the wall that takes this one's place
+    /// stops with the engine too. Never written into a login item, where a
+    /// process id would be stale by the next login.
+    pub watch_parent: Option<u32>,
 }
 
 /// A saved wall's disk half: where it lives, what the file says, and the
@@ -136,6 +147,9 @@ pub enum Command {
     Apply(Value, Sender<Result<Value, String>>),
     Restart(Sender<Result<Value, String>>),
     Sdp(&'static str, Sender<Option<String>>),
+    /// The window, for a snapshot of it (MV-14). Handed out rather than
+    /// asked for here, so the control thread never waits for a pass.
+    Snapshot(Sender<Option<WindowHandle>>),
     Menu(String),
     /// The window is open; this is how to reach it.
     Window(WindowHandle),
@@ -189,6 +203,24 @@ impl Handle {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Command::Sdp(which, tx)).ok()?;
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
+    /// What the wall shows, as a PNG (MV-14): its page's picture of it, and
+    /// the only one a headless wall has.
+    pub fn snapshot(&self) -> Result<Vec<u8>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Command::Snapshot(tx))
+            .map_err(|_| "the wall is closing".to_string())?;
+        let window = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the wall did not answer in time".to_string())?
+            .ok_or_else(|| "the wall is still opening".to_string())?;
+        window
+            .snapshot()
+            .ok_or_else(|| "the wall is closing".to_string())?
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the wall did not draw a snapshot in time".to_string())?
     }
 
     /// A handle nothing answers, and the other end of it — for a test of
@@ -441,6 +473,9 @@ impl Controller {
                         _ => None,
                     };
                     let _ = reply.send(sdp);
+                }
+                Ok(Command::Snapshot(reply)) => {
+                    let _ = reply.send(self.patcher.clone());
                 }
                 Ok(Command::Menu(id)) => self.menu_choice(&id),
                 Ok(Command::Window(patcher)) => {
@@ -705,6 +740,11 @@ impl Controller {
         let mut next = self.settings.clone();
         let changed = next.apply(&patch, Unknown::Refuse)?;
         if changed.is_empty() {
+            // Nothing changes in this run, but the file may still differ:
+            // a value this run's command line set (`--page-port`), now
+            // chosen on the page, is the operator deciding, and is kept.
+            // Before MV-14 it was dropped without a word.
+            self.save(&patch);
             return Ok(());
         }
 
@@ -912,6 +952,9 @@ impl Controller {
             .args(&self.context.reopen[1..])
             .arg("--claim-wait")
             .arg("10");
+        if let Some(parent) = self.context.watch_parent {
+            command.arg("--watch-parent").arg(parent.to_string());
+        }
         // The new process holds the termination signals itself, first thing
         // in its own `main` — releasing them here only returns it to the
         // ordinary, unheld state until it does (MV-24).
@@ -1201,6 +1244,12 @@ impl Controller {
         let Some(id) = self.settings.id.as_deref() else {
             return Ok(());
         };
+        // MV-14: a headless wall is started by the engine, with the
+        // machine; a login item would open it on a desktop it has not got.
+        // One left from a desktop run stays until the wall next runs there.
+        if self.context.headless {
+            return Ok(());
+        }
         crate::autostart::set(
             id,
             &self.settings.name,
@@ -1261,6 +1310,8 @@ impl Controller {
             })),
             "window": {
                 "open": self.patcher.is_some(),
+                // MV-14: no window at all; the wall is its outputs.
+                "headless": self.context.headless,
                 "fullscreen": self.chrome.fullscreen(),
                 "title": self.wall.title(),
             },

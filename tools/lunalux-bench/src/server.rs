@@ -1072,6 +1072,10 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // launcher reads it to replace a Bench started outside the desktop
         // session (`scripts/assets/linux/lunalux-bench-open`).
         "has_display": crate::launcher::no_display().is_none(),
+        // MV-14: no display on purpose — a headless engine, whose walls
+        // start with the machine. The launcher leaves such an engine be,
+        // and Settings says so rather than calling it a mistake.
+        "headless": crate::launcher::headless(),
         // R-43: what quitting this engine would take off the air, for the
         // question "Quit LunaLux" asks first (the Mac's menu-bar item and
         // LunaLux Settings' own Quit LunaLux…, and the Linux window's).

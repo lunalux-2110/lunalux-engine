@@ -1672,6 +1672,7 @@ dependencies = [
  "lunalux-stream",
  "lunalux-timebase",
  "lunalux-view",
+ "png",
  "serde_json",
  "st2110-core",
  "tiny_http",

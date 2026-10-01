@@ -161,6 +161,16 @@ start_service() {
             user_systemctl "$account" try-restart "$LUNALUX_UNIT" 2>/dev/null || true
         fi
     done
+    # MV-14: LunaLux run headless (`lunalux-headless on`), onto the new
+    # binary. Never turned on here: a machine is made headless by hand.
+    [ -d /run/systemd/system ] || return 0
+    systemctl daemon-reload 2>/dev/null || true
+    for wanted in /etc/systemd/system/multi-user.target.wants/lunalux-headless@*.service; do
+        [ -e "$wanted" ] || [ -L "$wanted" ] || continue
+        if systemctl try-restart "${wanted##*/}" 2>/dev/null; then
+            say "LunaLux is running headless (${wanted##*/})."
+        fi
+    done
 }
 
 case "$1" in

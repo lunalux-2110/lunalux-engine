@@ -134,6 +134,10 @@ pub enum ToRender {
     },
     /// The `s` key: write another snapshot.
     Snapshot,
+    /// What the window shows, as a PNG, for whoever asked (MV-14: a
+    /// wall's page, where a headless wall's picture is seen). Answered on
+    /// the next pass, picture or not.
+    SnapshotPng(Sender<Result<Vec<u8>, String>>),
     /// Finish the pass in flight and stop.
     Stop,
 }
@@ -189,10 +193,15 @@ impl Drop for Textures {
 /// thread, because a `winit` window and a `wgpu` surface for it can only
 /// be made there; used from the render thread afterwards, which is what
 /// `wgpu`'s `Send` types and winit's `Arc<Window>` are for.
+///
+/// **A headless wall has neither** (MV-14): `window` and `surface` are
+/// `None`, and `surface_config` only describes the picture a snapshot
+/// draws — its size and format. Nothing is presented, so nothing paces the
+/// passes but their deadlines; the wall exists as its outputs.
 pub struct RenderSetup {
-    pub window: Arc<Window>,
+    pub window: Option<Arc<Window>>,
     pub gpu: GpuContext,
-    pub surface: wgpu::Surface<'static>,
+    pub surface: Option<wgpu::Surface<'static>>,
     pub surface_config: wgpu::SurfaceConfiguration,
     pub sources: Arc<RunningSources>,
     /// Where each stream's picture goes (MV-01). A window with no layout
@@ -352,8 +361,9 @@ fn render_thread(
     };
 
     let mut run_log = crate::runlog::RunLog::new(Instant::now());
-    // When the next pass is due at half rate (MV-20); `None` at full rate,
-    // where vsync paces the loop.
+    // When the next pass is due at half rate (MV-20), or always on a
+    // headless wall (MV-14); `None` at full rate, where vsync paces the
+    // loop.
     let mut next_pass: Option<Instant> = None;
 
     // The window thread has nothing to draw yet; ask before the first
@@ -464,8 +474,8 @@ fn render_thread(
     // going away with the thread: `Textures` makes that safe wherever it
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
-    let window = Arc::clone(&state.window);
-    stopped(counters, &notify, views, state, Some(window), sources)
+    let window = state.window.clone();
+    stopped(counters, &notify, views, state, window, sources)
 }
 
 /// [`WindowState::window_period`] on plain values: `None` at full rate.
@@ -477,6 +487,21 @@ fn window_period(
     if stride <= 1 {
         return None;
     }
+    Some(paced_period(stride, rates, outputs))
+}
+
+/// How long a pass takes when the loop keeps its own time rather than
+/// presenting at vsync: at half rate (MV-20), and on a headless wall at
+/// every rate (MV-14), which has no vsync to present at.
+///
+/// `stride` of the fastest tile's frame period, never slower than
+/// [`SLOWEST_WINDOW_PERIOD`], and never slower than an output that sends
+/// faster — an output is composed on a pass.
+fn paced_period(
+    stride: u32,
+    rates: impl IntoIterator<Item = lunalux_sdp::model::Rational>,
+    outputs: impl IntoIterator<Item = Option<Duration>>,
+) -> Duration {
     let fastest = rates
         .into_iter()
         .filter(|rate| rate.num > 0 && rate.den > 0)
@@ -484,11 +509,11 @@ fn window_period(
         .min()
         // A wall with nothing on it, or nothing declared: a 60 Hz one.
         .unwrap_or(Duration::from_nanos(16_666_667));
-    let mut period = (fastest * stride).min(SLOWEST_WINDOW_PERIOD);
+    let mut period = (fastest * stride.max(1)).min(SLOWEST_WINDOW_PERIOD);
     for output in outputs.into_iter().flatten() {
         period = period.min(output);
     }
-    Some(period)
+    period
 }
 
 /// For each stream of `fresh`, where the very same stream was in `old`
@@ -727,9 +752,12 @@ struct Blit {
 /// Everything the render thread owns: the surface, the device, one tile
 /// per stream, and the geometry egui last handed over.
 struct WindowState {
-    window: Arc<Window>,
+    /// `None` on a headless wall (MV-14), with `surface`.
+    window: Option<Arc<Window>>,
     gpu: GpuContext,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
+    /// The surface's configuration, or on a headless wall the size and
+    /// format a snapshot is drawn at.
     surface_config: wgpu::SurfaceConfiguration,
     /// One per stream, in the same order.
     tiles: Vec<Tile>,
@@ -773,6 +801,8 @@ struct WindowState {
     differences: Vec<DifferenceTile>,
     difference_pass: DifferencePass,
     difference_display: Vec<DifferenceDisplay>,
+    /// PNG snapshots asked for since the last pass (MV-14).
+    png_wanted: Vec<Sender<Result<Vec<u8>, String>>>,
 }
 
 /// The wall's words on this thread: their own egui renderer — their own
@@ -925,9 +955,9 @@ impl WallWords {
 
 impl WindowState {
     fn new(
-        window: Arc<Window>,
+        window: Option<Arc<Window>>,
         gpu: GpuContext,
-        surface: wgpu::Surface<'static>,
+        surface: Option<wgpu::Surface<'static>>,
         surface_config: wgpu::SurfaceConfiguration,
         composition: Arc<Composition>,
         streams: usize,
@@ -1004,6 +1034,7 @@ impl WindowState {
             differences,
             difference_pass,
             difference_display: Vec::new(),
+            png_wanted: Vec::new(),
         })
     }
 
@@ -1132,6 +1163,7 @@ impl WindowState {
                         snapshot.retrigger();
                     }
                 }
+                Ok(ToRender::SnapshotPng(reply)) => self.png_wanted.push(reply),
                 Ok(ToRender::Stop) => return true,
                 // The window thread has gone without saying so, which
                 // means the process is on its way out: stop.
@@ -1208,8 +1240,9 @@ impl WindowState {
         }
         self.surface_config.width = width;
         self.surface_config.height = height;
-        self.surface
-            .configure(&self.gpu.device, &self.surface_config);
+        if let Some(surface) = self.surface.as_ref() {
+            surface.configure(&self.gpu.device, &self.surface_config);
+        }
     }
 
     /// Whether any tile holds a picture — what `--snapshot` waits for.
@@ -1306,9 +1339,40 @@ impl WindowState {
             }
             snapshot.mark_taken();
         }
+        if !self.png_wanted.is_empty() {
+            let png = self.snapshot_png();
+            for reply in self.png_wanted.drain(..) {
+                let _ = reply.send(png.clone());
+            }
+        }
 
+        // A headless wall (MV-14) has nothing to present: its picture is
+        // its outputs, composed above, and its snapshots.
+        if self.surface.is_some() {
+            self.present();
+        } else {
+            // MV-26 starts a wall's tiles on its first presented pass; a
+            // headless pass has drawn everything it ever will by now.
+            self.presented += 1;
+        }
+
+        // Releases happen after the paint that might still have referenced
+        // them, and on every outcome above — including the ones with
+        // nothing to paint into, whose primitives referenced nothing new.
+        for id in self.freed.drain(..) {
+            self.egui_renderer.free_texture(&id);
+        }
+        self.timer.end_frame(&self.gpu.device, &self.gpu.queue);
+    }
+
+    /// Paint the window and present it. Only for a window: a headless wall
+    /// has no surface.
+    fn present(&mut self) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
         use wgpu::CurrentSurfaceTexture as Acquired;
-        match self.surface.get_current_texture() {
+        match surface.get_current_texture() {
             Acquired::Success(frame) | Acquired::Suboptimal(frame) => {
                 self.no_drawable = false;
                 let view = frame
@@ -1327,7 +1391,9 @@ impl WindowState {
                 self.gpu
                     .queue
                     .submit(egui_jobs.into_iter().chain([encoder.finish()]));
-                self.window.pre_present_notify();
+                if let Some(window) = self.window.as_ref() {
+                    window.pre_present_notify();
+                }
                 self.gpu.queue.present(frame);
                 self.presented += 1;
             }
@@ -1335,8 +1401,7 @@ impl WindowState {
             // changes; reconfiguring and skipping this pass is the whole
             // recovery.
             Acquired::Lost | Acquired::Outdated => {
-                self.surface
-                    .configure(&self.gpu.device, &self.surface_config);
+                surface.configure(&self.gpu.device, &self.surface_config);
             }
             // No drawable: another window is over this one, it is
             // minimised, or the compositor simply did not produce one in
@@ -1351,14 +1416,6 @@ impl WindowState {
                 );
             }
         };
-
-        // Releases happen after the paint that might still have referenced
-        // them, and on every outcome above — including the ones with
-        // nothing to paint into, whose primitives referenced nothing new.
-        for id in self.freed.drain(..) {
-            self.egui_renderer.free_texture(&id);
-        }
-        self.timer.end_frame(&self.gpu.device, &self.gpu.queue);
     }
 
     /// MV-12: hold the frames the difference tiles read that were shown
@@ -1450,17 +1507,21 @@ impl WindowState {
     /// [`SLOWEST_WINDOW_PERIOD`], and never slower than an output that
     /// sends faster: an output's own fps wins, and it is composed on a
     /// pass.
+    ///
+    /// A headless wall (MV-14) always keeps its own time: there is no
+    /// vsync to present at, so a pass is due at its outputs' rate — or,
+    /// with none on, its fastest tile's.
     fn window_period(&self, stride: u32, sources: &RunningSources) -> Option<Duration> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let outputs: Vec<Option<Duration>> =
             self.resends.iter().map(Resend::frame_period).collect();
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let outputs: Vec<Option<Duration>> = Vec::new();
-        window_period(
-            stride,
-            sources.streams().iter().map(|stream| stream.frame_rate()),
-            outputs,
-        )
+        let rates = sources.streams().iter().map(|stream| stream.frame_rate());
+        if self.surface.is_none() {
+            return Some(paced_period(stride, rates, outputs));
+        }
+        window_period(stride, rates, outputs)
     }
 
     /// Compose each wall into its re-send's next frame, if there is one.
@@ -1687,6 +1748,19 @@ impl WindowState {
 
     /// Draw the scene into a texture of its own and write it out as a PNG.
     fn render_snapshot(&mut self, path: &Path) -> Result<(), String> {
+        let capture = self.capture_scene();
+        crate::snapshot::write_png(&self.gpu.device, &capture, path)
+    }
+
+    /// The same picture as [`Self::render_snapshot`], as PNG bytes.
+    fn snapshot_png(&mut self) -> Result<Vec<u8>, String> {
+        let capture = self.capture_scene();
+        crate::snapshot::encode_png(&self.gpu.device, &capture)
+    }
+
+    /// Draw the scene into a texture of its own and copy it out, on its
+    /// way to a PNG.
+    fn capture_scene(&mut self) -> crate::snapshot::Capture {
         let (width, height) = (self.surface_config.width, self.surface_config.height);
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewer snapshot target"),
@@ -1718,8 +1792,7 @@ impl WindowState {
         self.gpu
             .queue
             .submit(egui_jobs.into_iter().chain([encoder.finish()]));
-
-        crate::snapshot::write_png(&self.gpu.device, &capture, path)
+        capture
     }
 
     /// Upload the current overlay's geometry for a paint into one target.

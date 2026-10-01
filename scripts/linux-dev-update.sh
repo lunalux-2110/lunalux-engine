@@ -299,6 +299,10 @@ if [ "${1:-}" = "setup" ]; then
     else
         say "  Bench service  (not installed)"
     fi
+    headless_unit="lunalux-headless@$(id -un).service"
+    if [ "$(systemctl is-enabled "$headless_unit" 2>/dev/null)" = enabled ]; then
+        say "  Headless: on ($(systemctl is-active "$headless_unit" 2>/dev/null)) - sudo lunalux-headless off to stop"
+    fi
     say ""
     say "Nothing was changed. Run without 'setup' to update."
     exit 0
@@ -495,6 +499,11 @@ if [ -d "$ASSETS" ]; then
     chmod +x "$BIN_DIR/.lunalux-settings-window.new"
     mv -f "$BIN_DIR/.lunalux-settings-window.new" "$BIN_DIR/lunalux-settings-window"
     say "    lunalux-settings-window (to $BIN_DIR)"
+    # MV-14: running this build headless, at boot (`sudo lunalux-headless on`).
+    cp "$ASSETS/lunalux-headless" "$BIN_DIR/.lunalux-headless.new"
+    chmod +x "$BIN_DIR/.lunalux-headless.new"
+    mv -f "$BIN_DIR/.lunalux-headless.new" "$BIN_DIR/lunalux-headless"
+    say "    lunalux-headless (to $BIN_DIR)"
 fi
 
 # ------------------------------------------------------------------ codecs
@@ -558,6 +567,16 @@ if [ -f "$TEMPLATE" ] && command -v systemctl >/dev/null 2>&1; then
             fi
         fi
     fi
+fi
+
+# MV-14: this account's engine may run headless, as a system service this
+# script cannot restart (systemctl needs root): say so, with the command.
+headless_unit="lunalux-headless@$(id -un).service"
+if command -v systemctl >/dev/null 2>&1 &&
+    systemctl is-active --quiet "$headless_unit" 2>/dev/null; then
+    say ""
+    say "LunaLux runs headless here ($headless_unit), still on the old build."
+    say "    Move it onto this one: sudo systemctl restart $headless_unit"
 fi
 
 say ""
