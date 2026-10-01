@@ -253,9 +253,9 @@ fn codecs() -> (support::CodecDir, CodecPlugin) {
 /// saw it rise by 1 to 40 frames while damage, loss and no-buffer drops
 /// stayed 0 in every one: the harness falling behind, not the tile. The
 /// one way a patch *could* make a neighbour drop frames for its consumer
-/// is to cut that consumer off.
-/// [`run_for`] counts what each consumer collects, and the tests require
-/// every untouched tile's consumer to collect frames after the patch.
+/// is to cut that consumer off, so [`until_collected`] asks every
+/// untouched tile's consumer to collect a frame after the patch — with a
+/// hang guard's patience, not a rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Undisturbed {
     damaged: u64,
@@ -313,6 +313,30 @@ fn wait_until_running(sources: &RunningSources, what: &str) {
         assert!(
             Instant::now() < deadline,
             "{what}: a tile never delivered a frame, so nothing here measures a patch"
+        );
+    }
+}
+
+/// Drain until each of `tiles` has handed its consumer a frame. As
+/// generous as [`wait_until_running`], for the same reason: this asks
+/// whether a consumer is still connected, not how fast a loaded machine
+/// delivers.
+fn until_collected(sources: &RunningSources, tiles: &[usize], what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut collected = vec![0u64; sources.streams().len()];
+    loop {
+        for (total, got) in collected
+            .iter_mut()
+            .zip(run_for(sources, Duration::from_millis(50)))
+        {
+            *total += got;
+        }
+        if tiles.iter().all(|&tile| collected[tile] > 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: a consumer collected nothing in 15 s ({collected:?} by tile)"
         );
     }
 }
@@ -431,7 +455,7 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
     assert_one_tap(&after_patch, "after a compressed patch");
 
     wait_until_running(&after_patch, "after the compressed patch");
-    let collected = run_for(&after_patch, Duration::from_millis(400));
+    run_for(&after_patch, Duration::from_millis(400));
 
     let after: Vec<Undisturbed> = after_patch
         .streams()
@@ -449,11 +473,12 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
             frames_after[tile] > frames_before[tile],
             "raw tile {tile} stopped delivering across a patch of the compressed tile"
         );
-        assert!(
-            collected[tile] > 0,
-            "raw tile {tile}'s consumer collected nothing after a patch of the compressed tile"
-        );
     }
+    until_collected(
+        &after_patch,
+        &[0, 1],
+        "the raw tiles after a patch of the compressed tile",
+    );
     assert!(
         frames_after[2] > 0,
         "the patched compressed tile never showed its new stream"
@@ -480,7 +505,7 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
     assert_one_tap(&after_raw, "after a raw patch beside a compressed tile");
 
     wait_until_running(&after_raw, "after the raw patch");
-    let collected = run_for(&after_raw, Duration::from_millis(400));
+    run_for(&after_raw, Duration::from_millis(400));
 
     assert_eq!(
         undisturbed(&after_raw.streams()[2]),
@@ -491,9 +516,10 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
         frames(&after_raw.streams()[2]) > coded_frames_before,
         "the compressed tile stopped delivering when a raw tile was patched"
     );
-    assert!(
-        collected[2] > 0,
-        "the compressed tile's consumer collected nothing after a raw tile was patched"
+    until_collected(
+        &after_raw,
+        &[2],
+        "the compressed tile after a raw tile was patched",
     );
 
     eprintln!(
@@ -546,7 +572,7 @@ fn patching_one_compressed_tile_leaves_another_compressed_one_undisturbed() {
     assert_one_tap(&patched, "after a coded-beside-coded patch");
 
     wait_until_running(&patched, "after the patch");
-    let collected = run_for(&patched, Duration::from_millis(400));
+    run_for(&patched, Duration::from_millis(400));
 
     assert_eq!(
         undisturbed(&patched.streams()[1]),
@@ -557,9 +583,10 @@ fn patching_one_compressed_tile_leaves_another_compressed_one_undisturbed() {
         frames(&patched.streams()[1]) > frames_before,
         "a compressed tile stopped delivering when its compressed neighbour was patched"
     );
-    assert!(
-        collected[1] > 0,
-        "a compressed tile's consumer collected nothing after its compressed neighbour was patched"
+    until_collected(
+        &patched,
+        &[1],
+        "a compressed tile after its compressed neighbour was patched",
     );
     assert!(
         frames(&patched.streams()[2]) > 0,
