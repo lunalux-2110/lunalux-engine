@@ -1,0 +1,174 @@
+#!/bin/bash
+# lunalux-headless: run LunaLux on a machine with no desktop (MV-14).
+#
+#   sudo lunalux-headless on [ACCOUNT]    start LunaLux at boot, headless, for ACCOUNT
+#   sudo lunalux-headless off [ACCOUNT]   back to LunaLux starting at a desktop login
+#   lunalux-headless status [ACCOUNT]     what is set, and what is running
+#   lunalux-headless unit BENCH           print the systemd unit, for BENCH
+#
+# ACCOUNT is whose settings and walls LunaLux runs on: the one that ran
+# sudo, by default. On a desktop, LunaLux starts at login (a systemd *user*
+# service, LX-06). A blade in a rack, or a Linux box with its desktop
+# stopped, has no login: `on` makes LunaLux a systemd *system* service,
+# `lunalux-headless@ACCOUNT`, started at boot. The engine then starts the
+# account's saved walls with no window — every wall set to start with the
+# machine, or wall 1 on an account with none — and keeps them up. They are
+# configured from LunaLux Settings on any other machine (ADR 0033).
+#
+# Installed beside `lunalux-bench` by both installs: /usr/bin by the .deb,
+# ~/.local/bin by linux-dev-update.sh. Each runs its own build: the .deb's
+# unit is in /usr/lib/systemd/system; a source build's is written to
+# /etc/systemd/system, pointed at the lunalux-bench beside this script.
+#
+# This script is the one place the unit is written down: `build-deb.sh`
+# ships what `unit /usr/bin/lunalux-bench` prints.
+set -euo pipefail
+
+SELF_DIR="$(dirname "$(readlink -f "$0")")"
+BENCH="$SELF_DIR/lunalux-bench"
+TEMPLATE=lunalux-headless@.service
+PACKAGED_UNIT="/usr/lib/systemd/system/$TEMPLATE"
+WRITTEN_UNIT="/etc/systemd/system/$TEMPLATE"
+# Says a unit in /etc is this script's to replace or remove.
+MARK="# Written by lunalux-headless"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'lunalux-headless: %s\n' "$*" >&2; exit 1; }
+
+unit() {
+    local bench="$1"
+    cat <<UNIT
+# LunaLux on a headless machine (MV-14): the engine at boot, with no
+# desktop and no login, for the account named after the @. It starts that
+# account's walls with no window and keeps them up. Turned on and off with
+# \`lunalux-headless on|off\`; nothing enables it by itself.
+#
+# The desktop's own LunaLux (lunalux-bench.service, a user service) does
+# not start while this one runs for the same account.
+
+[Unit]
+Description=LunaLux, headless, for %i
+Documentation=https://github.com/lunalux-2110/lunalux-engine
+# The media network up before the walls join and send on it; discovery
+# running before the node advertises.
+Wants=network-online.target avahi-daemon.service
+After=network-online.target avahi-daemon.service
+
+[Service]
+# The account's own settings, walls, results and groups (\`clock\` for the
+# PTP device). The engine's file capabilities apply as at a desktop.
+User=%i
+ExecStart=$bench --headless
+WorkingDirectory=~
+Restart=on-failure
+RestartSec=5
+# The default KillMode (control-group): the walls the engine started stop
+# with it, and come back with it.
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+account_of() {
+    local account="${1:-${SUDO_USER:-$(id -un)}}"
+    getent passwd "$account" >/dev/null || die "there is no account called $account"
+    [ "$account" != root ] || die "name the account LunaLux runs as: lunalux-headless on <account>"
+    printf '%s' "$account"
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "this changes a system service; run it with sudo: sudo lunalux-headless $*"
+}
+
+# Which unit file this install uses: the package's when this script is the
+# package's and the package shipped one; otherwise one written for the
+# build beside this script.
+install_unit() {
+    if [ "$SELF_DIR" = /usr/bin ] && [ -f "$PACKAGED_UNIT" ]; then
+        if [ -f "$WRITTEN_UNIT" ] && grep -qF "$MARK" "$WRITTEN_UNIT"; then
+            rm -f "$WRITTEN_UNIT"
+        fi
+        return
+    fi
+    [ -x "$BENCH" ] || die "no lunalux-bench beside this script ($BENCH)"
+    if [ -f "$WRITTEN_UNIT" ] && ! grep -qF "$MARK" "$WRITTEN_UNIT"; then
+        die "$WRITTEN_UNIT is not this script's; leaving it alone"
+    fi
+    {
+        say "$MARK for $BENCH; re-written by every \`on\`."
+        unit "$BENCH"
+    } >"$WRITTEN_UNIT.new"
+    mv -f "$WRITTEN_UNIT.new" "$WRITTEN_UNIT"
+    say "Wrote $WRITTEN_UNIT, for $BENCH."
+}
+
+# The page's address, as ACCOUNT's settings give it.
+page() {
+    if [ "$(id -u)" -eq 0 ]; then
+        sudo -u "$1" -H "$BENCH" --check 2>/dev/null || true
+    else
+        "$BENCH" --check 2>/dev/null || true
+    fi
+}
+
+case "${1:-status}" in
+    unit)
+        [ $# -eq 2 ] || die "usage: lunalux-headless unit /path/to/lunalux-bench"
+        unit "$2"
+        ;;
+    on)
+        need_root on
+        account=$(account_of "${2:-}")
+        instance="lunalux-headless@$account.service"
+        install_unit
+        # The desktop's LunaLux holds the page's port; it steps aside.
+        if systemctl --user --machine="$account@" is-active --quiet lunalux-bench.service 2>/dev/null; then
+            systemctl --user --machine="$account@" stop lunalux-bench.service 2>/dev/null || true
+            say "Stopped the desktop's LunaLux for $account."
+        fi
+        systemctl daemon-reload
+        systemctl enable --now "$instance"
+        say "LunaLux runs headless for $account, now and at every boot."
+        say "Its walls start with the machine. Configure them from LunaLux Settings"
+        say "on another machine, under Machines."
+        url=$(page "$account")
+        [ -z "$url" ] || say "This machine's page: $url"
+        ;;
+    off)
+        need_root off
+        account=$(account_of "${2:-}")
+        instance="lunalux-headless@$account.service"
+        systemctl disable --now "$instance" 2>/dev/null || true
+        say "LunaLux no longer runs headless for $account."
+        # The last account off: a unit this script wrote goes too.
+        if [ -f "$WRITTEN_UNIT" ] && grep -qF "$MARK" "$WRITTEN_UNIT" &&
+            ! ls /etc/systemd/system/multi-user.target.wants/lunalux-headless@*.service >/dev/null 2>&1; then
+            rm -f "$WRITTEN_UNIT"
+            systemctl daemon-reload
+        fi
+        say "It starts at $account's next desktop login, as before."
+        ;;
+    status)
+        account=$(account_of "${2:-}")
+        instance="lunalux-headless@$account.service"
+        enabled=$(systemctl is-enabled "$instance" 2>/dev/null || true)
+        active=$(systemctl is-active "$instance" 2>/dev/null || true)
+        case "$enabled" in
+            enabled) say "Headless for $account: on ($active)." ;;
+            *) say "Headless for $account: off." ;;
+        esac
+        if [ "$active" = active ]; then
+            systemctl show -p ActiveEnterTimestamp --value "$instance" | sed 's/^/  running since /'
+            url=$(page "$account")
+            [ -z "$url" ] || say "  page: $url"
+            say "  log: journalctl -u $instance"
+        fi
+        ;;
+    -h | --help | help)
+        sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        die "unknown command '$1' (on, off, status, unit)"
+        ;;
+esac

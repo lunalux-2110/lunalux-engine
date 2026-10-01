@@ -24,6 +24,10 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+# MV-14: a machine LunaLux runs headless for this account
+# (`lunalux-headless on`) already has its engine, started at boot; a
+# desktop login there does not start a second one for the same port.
+ExecCondition=/bin/sh -c '! systemctl is-active --quiet lunalux-headless@%u.service'
 ExecStart=/usr/bin/lunalux-bench
 # Home, so results never land in whatever directory the manager started
 # in. Bench looks for a repository's fixtures/validation above its

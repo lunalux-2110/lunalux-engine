@@ -24,6 +24,13 @@ stop_everything() {
         fi
     done
     systemctl --global disable "$LUNALUX_UNIT" >/dev/null 2>&1 || true
+    # MV-14: LunaLux run headless, for each account it was turned on for.
+    for wanted in /etc/systemd/system/multi-user.target.wants/lunalux-headless@*.service; do
+        [ -e "$wanted" ] || [ -L "$wanted" ] || continue
+        instance="${wanted##*/}"
+        systemctl disable --now "$instance" >/dev/null 2>&1 || true
+        say "Stopped LunaLux running headless ($instance), and its walls."
+    done
 
     # Anything still running from /usr/bin, whoever started it: a viewer
     # opened from the app grid, a probe in a terminal. SIGTERM first so an

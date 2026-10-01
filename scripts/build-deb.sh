@@ -14,6 +14,8 @@
 #                             lunalux-pattern, lunalux-bench-open,
 #                             lunalux-settings-window
 #   /usr/lib/systemd/user/    lunalux-bench.service (the login item)
+#   /usr/lib/systemd/system/  lunalux-headless@.service (MV-14: at boot, no
+#                             desktop; off until `lunalux-headless on`)
 #   /usr/lib/udev/rules.d/    70-lunalux-ptp.rules
 #   /usr/lib/sysctl.d/        60-lunalux.conf (LX-13: the receive-buffer ceiling)
 #   /usr/share/applications/  Bench, Viewer, Multiviewer launchers
@@ -126,7 +128,7 @@ cargo build --release "${BUILT[@]/#/--bin=}"
 
 echo "==> staging $ROOT"
 rm -rf "$ROOT"
-mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/lib/systemd/user" \
+mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/lib/systemd/user" "$ROOT/usr/lib/systemd/system" \
     "$ROOT/usr/lib/udev/rules.d" "$ROOT/usr/lib/sysctl.d" "$ROOT/usr/share/applications" \
     "$ROOT/usr/share/doc/lunalux"
 
@@ -140,6 +142,12 @@ install -m 0755 scripts/assets/linux/lunalux-bench-open "$ROOT/usr/bin/"
 # R-43: LunaLux Settings' window (GTK 4 + WebKitGTK, through PyGObject).
 install -m 0755 scripts/assets/linux/lunalux-settings-window "$ROOT/usr/bin/"
 install -m 0644 scripts/deb/lunalux-bench.service "$ROOT/usr/lib/systemd/user/"
+# MV-14: a headless machine's engine. The helper is where the unit is
+# written down, so the package ships what it prints for /usr/bin.
+install -m 0755 scripts/assets/linux/lunalux-headless "$ROOT/usr/bin/"
+scripts/assets/linux/lunalux-headless unit /usr/bin/lunalux-bench \
+    >"$ROOT/usr/lib/systemd/system/lunalux-headless@.service"
+chmod 0644 "$ROOT/usr/lib/systemd/system/lunalux-headless@.service"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
 install -m 0644 scripts/deb/60-lunalux.conf "$ROOT/usr/lib/sysctl.d/"
 

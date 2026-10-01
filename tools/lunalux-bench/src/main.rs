@@ -76,6 +76,13 @@ struct Cli {
     /// form of the Settings page's process panel (P-03).
     #[arg(long)]
     ps: bool,
+
+    /// Run as a headless machine (MV-14): no desktop, on purpose. The
+    /// machine's walls are started here, headless, and kept up — each
+    /// saved wall that starts with the machine, or wall 1 on a machine
+    /// with none. What the systemd system service runs on a blade.
+    #[arg(long)]
+    headless: bool,
 }
 
 fn main() -> ExitCode {
@@ -89,6 +96,9 @@ fn main() -> ExitCode {
 
     if cli.ps {
         return print_ps();
+    }
+    if cli.headless {
+        lunalux_bench::launcher::declare_headless();
     }
 
     // The one tool that *creates* the settings file: it is the one an
@@ -185,6 +195,12 @@ fn main() -> ExitCode {
         None => println!("  interface not set yet — choose one in Settings"),
     }
     println!("  results   {}", config.bench.results.display());
+    if cli.headless {
+        println!(
+            "  headless  walls start with the machine, from {}",
+            lunalux_bench::walls::walls_dir(&path).display()
+        );
+    }
     // Time is a machine-level fact now, so it is printed beside the other
     // machine-level facts rather than left to a log (ADR 0030 §8: making
     // PTP's state legible is product value, not decoration).
@@ -221,6 +237,14 @@ fn main() -> ExitCode {
     println!("  open http://{addr}");
     println!();
     println!("{}", app.status().headline);
+
+    // MV-14: after NMOS, so a wall's tiles and outputs register with a
+    // node service that is already up.
+    if cli.headless {
+        if let Err(e) = app.keep_walls_up() {
+            lunalux_log::say!("lunalux-bench: could not start the walls: {e}");
+        }
+    }
 
     let outcome = serve(app, addr);
     drop(registry_advertisement);
@@ -316,6 +340,7 @@ mod tests {
             check: false,
             print_settings: false,
             ps: false,
+            headless: false,
         }
     }
 

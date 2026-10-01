@@ -99,6 +99,8 @@ impl ProcessLauncher for FakeLauncher {
                     killed: false,
                 }))
             }
+            // Only a headless engine starts walls (MV-14); this one is not.
+            Binary::Multiview => Err("this smoke test starts no wall".to_string()),
             Binary::Viewer => {
                 self.viewer_spawned.fetch_add(1, Ordering::Relaxed);
                 if let Some(snapshot) = arg_value(args, "--snapshot") {

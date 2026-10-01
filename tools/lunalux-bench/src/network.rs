@@ -376,6 +376,8 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
         "machine": crate::node::tab_name(&config),
         "label": app.machine_label(),
         "version": crate::VERSION,
+        // MV-14: a machine with no desktop, whose walls are its outputs.
+        "headless": crate::launcher::headless(),
         "node_id": own_node_id(app),
         "ptp": (ptp.status == 200).then_some(ptp.body),
         "on_air": { "sending": on_air.sending, "receiving": on_air.receiving },

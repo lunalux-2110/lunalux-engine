@@ -570,6 +570,9 @@
 <header>
   <h1>LunaLux Bench</h1>
   <span class="mode hidden" id="mode-badge"></span>
+  <!-- MV-14: a machine with no desktop, on purpose. Said once, here. -->
+  <span class="mode hidden" id="headless-badge"
+        title="No desktop on this machine. Its walls start with it and send their pictures. Configure them from here.">Headless</span>
   <div class="where" id="where"></div>
   <div class="where" id="build"></div>
   <!-- R-22: a test keeps measuring even while another tab is open, so
@@ -733,7 +736,9 @@
     <h2>Viewer</h2>
     <div class="panel" id="viewer-card">
       <p class="advice">Viewer windows are made in LunaLux Viewer.</p>
-      <div class="row">
+      <p class="advice hidden" id="viewer-headless">This machine is headless. It has no screen for a viewer window.<br>
+        Its walls send their pictures. Route a wall to a viewer on another machine.</p>
+      <div class="row" id="viewer-buttons">
         <button class="go" id="viewer-open">Open Viewer</button>
         <a class="button" id="viewer-settings" href="#viewer"
            target="_blank" rel="noopener">Viewer settings</a>
@@ -2539,6 +2544,10 @@ function renderStatus(status) {
   // commits shares (R-02: this is what tells a stale bench apart from the
   // one an operator just started).
   $('build').textContent = `build ${status.version}`;
+  // MV-14: no display here is the machine's role, not a fault.
+  $('headless-badge').classList.toggle('hidden', !status.headless);
+  $('viewer-headless').classList.toggle('hidden', !status.headless);
+  $('viewer-buttons').classList.toggle('hidden', !!status.headless);
   $('status-headline').textContent = status.headline;
   show($('status-advice'), status.advice);
   show($('status-detail'), status.detail);
@@ -4006,6 +4015,8 @@ function renderMachines(data) {
     const e = m.engine;
     // Open only what is answering: a refusal is said in the row instead.
     const name = `<b>${escapeHtml(m.label)}</b>` +
+      // MV-14: a machine with no desktop, whose walls are its outputs.
+      (e && e.headless ? ' <span class="tag">headless</span>' : '') +
       (m.is_self ? ' <span class="tag">this machine</span>'
                  : (e && !m.problem) ? `<a class="open" href="${base}">Open</a>` : '');
     if (!e || (m.problem && !m.is_self)) {
