@@ -245,6 +245,13 @@ pub fn run(
             "probe live: rx thread: ordinary priority (no real-time class granted)"
         ),
     }
+    // LX-15: the decode thread has its own rung, below the session's.
+    match receiver.decode_thread_policy() {
+        Some(p) => lunalux_log::say!("probe live: decode thread: {p}"),
+        None => lunalux_log::say!(
+            "probe live: decode thread: ordinary priority (no real-time class granted)"
+        ),
+    }
 
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));

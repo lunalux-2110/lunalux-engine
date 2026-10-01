@@ -1,0 +1,5 @@
+machine: the-brain, 7.0.0-34-generic; gpu: NVIDIA RTX A6000, 595.91.07
+tiles: 12 4K compressed (4x4), from 2 flow(s), round-robin; 20 s; label main-standard-rep
+binary: /home/engineer/.local/bin/lunalux-multiview; codecs: /home/engineer/.local/share/lunalux/codecs
+flows: 239.20.10.1/64 239.20.10.2/64 
+wall exit: 0

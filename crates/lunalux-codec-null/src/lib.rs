@@ -261,6 +261,17 @@ pub const DECODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_DECODE_DELAY_MS";
 /// Unset (the default) sleeps not at all.
 pub const ENCODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_ENCODE_DELAY_MS";
 
+/// Environment variable naming a number of milliseconds the **first**
+/// decode `finish` of each instance sleeps before it returns.
+///
+/// The sixth test seam, and it exists for **LX-15**: a Vulkan decoder's
+/// first frame costs 110–200 ms (pipelines built, GPU frames imported)
+/// where every later one costs a few, and frames pass the hand-off while
+/// it does. The engine warms each decoder before its socket opens, and
+/// this is how a test stands up a decoder that needs warming. Unset (the
+/// default) sleeps not at all.
+pub const FIRST_DECODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_FIRST_DECODE_DELAY_MS";
+
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
     static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -292,6 +303,9 @@ struct Instance {
     /// True when the decoder's buffer needs clearing to [`FILL`] before
     /// the next packet lands in it.
     needs_clear: bool,
+    /// True until the first decode `finish` has returned. See
+    /// [`FIRST_DECODE_DELAY_ENV`].
+    cold: bool,
     /// NUL-terminated, so `last_error` can hand out a pointer into it.
     error: Vec<u8>,
 }
@@ -326,6 +340,7 @@ impl Instance {
             buffer: vec![FILL; capacity],
             packets: 0,
             needs_clear: true,
+            cold: true,
             error: b"no error\0".to_vec(),
         })
     }
@@ -380,6 +395,11 @@ fn planar_required() -> bool {
 /// See [`DECODE_DELAY_ENV`].
 fn decode_delay() -> Option<std::time::Duration> {
     delay_from(DECODE_DELAY_ENV)
+}
+
+/// See [`FIRST_DECODE_DELAY_ENV`].
+fn first_decode_delay() -> Option<std::time::Duration> {
+    delay_from(FIRST_DECODE_DELAY_ENV)
 }
 
 /// See [`ENCODE_DELAY_ENV`].
@@ -983,6 +1003,11 @@ unsafe extern "C" fn decode_finish(instance: *mut c_void, frame_out: *mut Frame)
         );
     }
     state.needs_clear = true;
+    if std::mem::take(&mut state.cold) {
+        if let Some(delay) = first_decode_delay() {
+            std::thread::sleep(delay);
+        }
+    }
     if let Some(delay) = decode_delay() {
         std::thread::sleep(delay);
     }

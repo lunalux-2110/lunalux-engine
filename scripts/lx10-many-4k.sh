@@ -20,7 +20,12 @@
 # counter — a whole frame, never a packet), and the decode's mean and worst
 # with how long frames waited for it. Beside it: the GPU's clocks and
 # utilisation once a second, and the kernel's UDP receive-buffer drops for
-# the run. Everything lands in ~/lunalux/scratch/lx10/runs/<stamp>-<label>/.
+# the run. Everything lands in ~/lunalux/scratch/lx10/runs/<stamp>-<label>/
+# (or under $RUNS).
+#
+# Since LX-15 it also reads every thread's scheduling class 8 s in (`ps -L`)
+# and prints them by name: the decode threads (`lunalux-coded-d…`) should
+# read FF 22, below the sessions' FF 25 and the readers' FF 30.
 #
 # Holds the machine's gate lock for the run (scripts/lib-gate-lock.sh), so a
 # gate on this box waits instead of loading every core under it.
@@ -112,6 +117,14 @@ try:
           f"graphics clock {sum(clock) / len(clock):.0f} MHz mean, {min(clock)}-{max(clock)} over {len(rows)} s")
 except (OSError, ValueError, IndexError, ZeroDivisionError):
     pass
+try:
+    from collections import Counter
+    rows = [l.split(None, 3) for l in open(f"{out}/threads.txt").read().splitlines()[1:] if l.strip()]
+    seen = Counter((r[3].rstrip("-0123456789"), r[1], r[2]) for r in rows if len(r) == 4)
+    print("  threads 8 s in (name, class, rtprio): " + "; ".join(
+        f"{name} {cls} {prio} x{n}" for (name, cls, prio), n in sorted(seen.items()) if cls != "TS"))
+except (OSError, IndexError):
+    pass
 EOF
 }
 
@@ -132,7 +145,7 @@ source "$(dirname "$0")/lib-gate-lock.sh"
 gate_lock_acquire
 echo "lx10-many-4k.sh (a $TILES-tile measurement) since $(date +%T)" > "$GATE_LOCK_INFO" 2>/dev/null
 
-OUT="$HOME/lunalux/scratch/lx10/runs/$(date +%Y%m%d-%H%M%S)${LABEL:+-$LABEL}-$TILES"
+OUT="${RUNS:-$HOME/lunalux/scratch/lx10/runs}/$(date +%Y%m%d-%H%M%S)${LABEL:+-$LABEL}-$TILES"
 mkdir -p "$OUT"
 ARGS=(--layout "$LAYOUT" --no-nmos --iface "$IFACE" --duration "$DURATION"
       --codec-dir "$CODEC_DIR" --log "$OUT/wall.jsonl")
@@ -152,7 +165,12 @@ nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr --format=csv,noheader
 SMI=$!
 cat /proc/net/snmp > "$OUT/before-snmp.txt"
 head -1 /proc/stat > "$OUT/before-stat.txt"
-timeout $((DURATION + 60)) "$BIN/lunalux-multiview" "${ARGS[@]}" > "$OUT/wall.txt" 2>&1
+timeout $((DURATION + 60)) "$BIN/lunalux-multiview" "${ARGS[@]}" > "$OUT/wall.txt" 2>&1 &
+TIMEOUT=$!
+sleep 8
+WALL=$(pgrep -P "$TIMEOUT" | head -1)
+[ -n "$WALL" ] && ps -L -o tid,cls,rtprio,comm -p "$WALL" > "$OUT/threads.txt" 2>/dev/null
+wait "$TIMEOUT"
 echo "wall exit: $?" >> "$OUT/run.txt"
 cat /proc/net/snmp > "$OUT/after-snmp.txt"
 head -1 /proc/stat > "$OUT/after-stat.txt"

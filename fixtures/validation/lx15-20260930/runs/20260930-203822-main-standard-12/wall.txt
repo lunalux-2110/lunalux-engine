@@ -1,0 +1,55 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+multiview: logging this run to /home/engineer/lunalux/scratch/lx15/runs/20260930-203822-main-standard-12/wall.jsonl
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+viewer-dev: codec loaded: PyroWave (Vulkan) (pyrowave) 0.4.0 — video/pyrowave [/home/engineer/.local/share/lunalux/codecs/lunalux-codec-pyrowave.so]
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.1:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+viewer-dev: GPU ms/frame: tiles 2.23 · window 0.18 = 2.41, 14 % of the GPU at 59.6 passes/s (1141 of 1143 passes timed)
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1193 frames ok, 0 damaged, 30 dropped (30 consumer, 0 no buffer); 861543 packets placed, 0 lost in 0 events; rx 861635 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.77 ms mean, 195.18 worst; waited 3.66 ms mean, 49.42 worst; 29 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1035 / repeated 124 / skipped 125; upload 0.00 ms copy + 0.23 ms submit (worst 0.00 / 6.46) over 1035 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1163 frames ok, 171 damaged, 32 dropped (32 consumer, 0 no buffer); 3194645 packets placed, 131805 lost in 0 events; rx 3195216 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 11.17 ms mean, 188.27 worst; waited 11.95 ms mean, 49.46 worst; 59 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 946 / repeated 213 / skipped 182; upload 0.00 ms copy + 0.17 ms submit (worst 0.00 / 6.25) over 946 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1200 frames ok, 0 damaged, 38 dropped (38 consumer, 0 no buffer); 864804 packets placed, 0 lost in 0 events; rx 865372 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.65 ms mean, 194.35 worst; waited 4.45 ms mean, 49.56 worst; 26 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1033 / repeated 126 / skipped 126; upload 0.00 ms copy + 0.14 ms submit (worst 0.00 / 5.31) over 1033 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1169 frames ok, 2 damaged, 32 dropped (32 consumer, 0 no buffer); 3334109 packets placed, 462 lost in 0 events; rx 3336467 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.91 ms mean, 193.85 worst; waited 11.61 ms mean, 49.72 worst; 56 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 952 / repeated 207 / skipped 182; upload 0.00 ms copy + 0.14 ms submit (worst 0.00 / 6.25) over 952 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1197 frames ok, 0 damaged, 35 dropped (35 consumer, 0 no buffer); 866197 packets placed, 0 lost in 0 events; rx 866323 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.84 ms mean, 197.88 worst; waited 5.04 ms mean, 48.48 worst; 31 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1004 / repeated 155 / skipped 155; upload 0.00 ms copy + 0.16 ms submit (worst 0.00 / 10.29) over 1004 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1168 frames ok, 93 damaged, 33 dropped (33 consumer, 0 no buffer); 3268523 packets placed, 67792 lost in 0 events; rx 3269802 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 11.07 ms mean, 193.23 worst; waited 12.44 ms mean, 50.25 worst; 58 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 955 / repeated 204 / skipped 177; upload 0.00 ms copy + 0.15 ms submit (worst 0.00 / 5.07) over 955 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1203 frames ok, 0 damaged, 40 dropped (40 consumer, 0 no buffer); 865062 packets placed, 0 lost in 0 events; rx 865825 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.59 ms mean, 192.21 worst; waited 3.14 ms mean, 49.99 worst; 24 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1019 / repeated 140 / skipped 141; upload 0.00 ms copy + 0.13 ms submit (worst 0.00 / 5.56) over 1019 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1173 frames ok, 0 damaged, 37 dropped (37 consumer, 0 no buffer); 3334946 packets placed, 0 lost in 0 events; rx 3335077 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.84 ms mean, 192.98 worst; waited 11.96 ms mean, 55.80 worst; 52 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 962 / repeated 197 / skipped 171; upload 0.00 ms copy + 0.14 ms submit (worst 0.00 / 5.86) over 962 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1200 frames ok, 0 damaged, 37 dropped (37 consumer, 0 no buffer); 864391 packets placed, 0 lost in 0 events; rx 864662 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.69 ms mean, 197.70 worst; waited 3.74 ms mean, 47.61 worst; 26 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1004 / repeated 155 / skipped 156; upload 0.00 ms copy + 0.15 ms submit (worst 0.00 / 6.52) over 1004 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1172 frames ok, 0 damaged, 32 dropped (32 consumer, 0 no buffer); 3329289 packets placed, 0 lost in 0 events; rx 3330499 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.81 ms mean, 192.13 worst; waited 12.40 ms mean, 50.14 worst; 51 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 959 / repeated 200 / skipped 178; upload 0.00 ms copy + 0.17 ms submit (worst 0.00 / 6.79) over 959 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1199 frames ok, 0 damaged, 37 dropped (37 consumer, 0 no buffer); 862991 packets placed, 0 lost in 0 events; rx 863586 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 10.62 ms mean, 191.81 worst; waited 4.27 ms mean, 49.35 worst; 25 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 987 / repeated 172 / skipped 172; upload 0.00 ms copy + 0.15 ms submit (worst 0.00 / 6.44) over 987 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1162 frames ok, 22 damaged, 31 dropped (31 consumer, 0 no buffer); 3305563 packets placed, 15030 lost in 0 events; rx 3308104 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 11.09 ms mean, 192.15 worst; waited 12.71 ms mean, 49.96 worst; 58 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 943 / repeated 216 / skipped 185; upload 0.00 ms copy + 0.13 ms submit (worst 0.00 / 5.28) over 943 frames

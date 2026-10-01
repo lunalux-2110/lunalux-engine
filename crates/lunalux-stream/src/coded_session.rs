@@ -63,7 +63,9 @@ use lunalux_codec_host::{CodecPlugin, Decoder};
 
 use crate::coded_decode::{self, Decode, DecodeFeed, FrameFacts, Output};
 use crate::planar_stage::PlanarStage;
-use lunalux_net::{reserve_receive_thread, FlowId, RxPacket, ThreadReservation};
+use lunalux_net::{
+    reserve_decode_thread, reserve_receive_thread, FlowId, RxPacket, ThreadReservation,
+};
 use lunalux_timebase::MediaTime;
 use st2110_core::coded::{self, UnitAssembler};
 use st2110_core::reassemble::{
@@ -146,6 +148,9 @@ pub struct CodedReceiverSession {
     /// has stopped and every frame handed to it is decoded.
     decode_thread: Option<JoinHandle<()>>,
     thread_policy: Option<ThreadReservation>,
+    /// What the decode thread runs under (LX-15). Read back, never the
+    /// request.
+    decode_thread_policy: Option<ThreadReservation>,
 }
 
 /// Everything a compressed receiver needs before its first packet, built
@@ -160,6 +165,12 @@ pub struct CodedReceiverSession {
 /// that had lost nothing. Preparing first means a session's socket opens
 /// on a decoder that is ready, and a codec or a GPU that refuses is heard
 /// before anything has been joined.
+///
+/// **Ready means warm, too** (LX-15). A Vulkan decoder that exists still
+/// spent 110–200 ms on its first frame — pipelines, and each GPU frame's
+/// first import — while 2–9 frames per tile passed it (LX-10). So the
+/// decoder is also run once, empty, into every frame it will write
+/// ([`coded_decode::warm_up`]) before this is handed back.
 pub(crate) struct PreparedCodedReceiver {
     config: CodedReceiverConfig,
     decoder: Decoder,
@@ -179,7 +190,7 @@ impl PreparedCodedReceiver {
 
         // The decoder before anything else, so a codec that refuses this
         // geometry is heard synchronously and in its own words.
-        let decoder = plugin
+        let mut decoder = plugin
             .decoder(config.codec_config())
             .map_err(|source| StreamError::Codec { source })?;
 
@@ -237,7 +248,7 @@ impl PreparedCodedReceiver {
 
         // Allocated here, where a failure is a session that does not start
         // rather than a stream that stops.
-        let stage = PlanarStage::new(
+        let mut stage = PlanarStage::new(
             config.width,
             config.height,
             // A decoder fills these planes and the session packs them
@@ -250,6 +261,10 @@ impl PreparedCodedReceiver {
             // exists to avoid. See `planar_stage`'s module docs.
             config.frame_chroma() == config.chroma,
         )?;
+
+        // Last, so every frame it warms is the one it will decode into.
+        coded_decode::warm_up(&mut decoder, &mut stage, &output, &config)
+            .map_err(|source| StreamError::Codec { source })?;
         Ok(Self {
             config,
             decoder,
@@ -293,6 +308,8 @@ impl CodedReceiverSession {
         let (feed, decode_queue) = coded_decode::handoff(config.frame_queue_capacity);
         let (payload_type, max_coded_unit_bytes) =
             (config.payload_type, config.max_coded_unit_bytes);
+        let (decode_period, decode_computation) =
+            coded_decode::decode_reservation(&config, matches!(output, Output::Gpu { .. }));
         let decode = Decode {
             decoder,
             stage,
@@ -300,10 +317,17 @@ impl CodedReceiverSession {
             stats: Arc::clone(&stats),
             config,
         };
+        let (decode_policy_tx, decode_policy_rx) =
+            mpsc::sync_channel::<Option<ThreadReservation>>(1);
         let decode_thread = thread::Builder::new()
             .name(format!("lunalux-coded-dec-{}", id.0))
-            .spawn(move || coded_decode::run(decode, decode_queue))
+            .spawn(move || {
+                let _ =
+                    decode_policy_tx.send(reserve_decode_thread(decode_period, decode_computation));
+                coded_decode::run(decode, decode_queue)
+            })
             .map_err(|source| StreamError::SpawnSessionThread { source })?;
+        let decode_thread_policy = decode_policy_rx.recv().unwrap_or(None);
 
         let core = Core {
             source,
@@ -346,6 +370,7 @@ impl CodedReceiverSession {
                 thread: Some(thread),
                 decode_thread: Some(decode_thread),
                 thread_policy,
+                decode_thread_policy,
             },
             frames_rx,
             gpu_rx,
@@ -375,6 +400,13 @@ impl CodedReceiverSession {
     /// The real-time reservation in force on this session's thread.
     pub fn thread_policy(&self) -> Option<ThreadReservation> {
         self.thread_policy
+    }
+
+    /// The real-time class in force on this session's decode thread
+    /// (LX-15): `SCHED_FIFO` 22 on Linux, a reservation on macOS, `None` at
+    /// ordinary priority.
+    pub fn decode_thread_policy(&self) -> Option<ThreadReservation> {
+        self.decode_thread_policy
     }
 
     /// Whether the session is still running: its session thread, or its
