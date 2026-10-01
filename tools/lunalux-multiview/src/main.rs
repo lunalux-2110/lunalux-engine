@@ -734,23 +734,28 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // a set of streams plays of itself (the first stream's own `m=audio`,
     // M5-01b's rule for a window of several) is not started. A wall opened
     // with `--no-nmos` has no tile sounds and keeps that rule.
+    // **The tiles start after the window's first frame** (MV-26). The
+    // window's GPU device and its first pipelines stall every decoder
+    // working while they come up (LX-15: ~90 ms, then ~37 ms — 2–3 frames
+    // dropped per 4K tile, on every wall that opened with its tiles live).
+    // So the window opens on an empty set, and the tiles are started the
+    // ordinary way once it has drawn (`tiles::start_tiles`).
+    let hold = !specs.is_empty();
+    let opening: &[SourceSpec] = if hold { &[] } else { &specs };
     let sources = match cli.no_nmos {
-        true => source::start_growable(&specs, room, iface.as_deref())?,
-        false => source::start_growable_without_sound(&specs, room, iface.as_deref())?,
+        true => source::start_growable(opening, room, iface.as_deref())?,
+        false => source::start_growable_without_sound(opening, room, iface.as_deref())?,
     };
-    for stream in sources.streams() {
-        lunalux_log::say!("lunalux-multiview: {}", stream.description());
-    }
-    // One tap for the whole wall, so one line: which device, and the
+    // One line per stream, and one for the tap: which device, and the
     // kernel buffer it was granted against what its flows wanted (R-44).
-    // The number a loss investigation starts from, in the run's own log.
-    if let Some(note) = sources
-        .streams()
-        .iter()
-        .find_map(|stream| stream.receiver()?.receive_path_note())
-    {
-        lunalux_log::say!("lunalux-multiview: {note}");
+    // A held wall says them as its tiles start.
+    if !hold {
+        tiles::say_streams(&sources);
     }
+    let composition = match hold {
+        true => wall.compose(&vec![None; filled.len()])?.1,
+        false => composition,
+    };
 
     // The tiles go on the machine's node before the window opens, so a
     // controller can route to a wall that is still starting up rather than
@@ -856,6 +861,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     }
 
     let menu = control.menu();
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel::<()>();
     let report = app::run(
         sources,
         app::RunOptions {
@@ -872,12 +878,29 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             on_start: Some({
                 let to_patch_thread = node.as_ref().map(tiles::Node::patcher_sender);
                 let to_control = control.handle();
+                // MV-26: with no node, a thread of its own opens the held
+                // tiles; with one, its patch thread does (one patcher).
+                let opener =
+                    (hold && node.is_none()).then(|| (wall.clone(), filled.clone(), opened_rx));
                 Box::new(move |patcher: app::Patcher| {
                     to_control.window_opened(patcher.window());
                     if let Some(to_patch_thread) = to_patch_thread {
                         let _ = to_patch_thread.send(patcher);
+                    } else if let Some((wall, filled, opened)) = opener {
+                        tiles::open_after_first_frame(wall, filled, room, patcher, opened);
                     }
                 }) as Box<dyn FnOnce(app::Patcher) + Send>
+            }),
+            on_first_frame: hold.then(|| {
+                let changer = node.as_ref().map(tiles::Node::changer);
+                Box::new(move || match changer {
+                    Some(changer) => {
+                        let _ = changer.send(tiles::Change::Open { room });
+                    }
+                    None => {
+                        let _ = opened_tx.send(());
+                    }
+                }) as Box<dyn FnOnce() + Send>
             }),
             walls,
             wall: Some(WallChrome {
