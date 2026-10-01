@@ -125,6 +125,13 @@ pub fn record(
 
 /// Map the captured buffer and write it out as an 8-bit RGB PNG.
 pub fn write_png(device: &wgpu::Device, capture: &Capture, path: &Path) -> Result<(), String> {
+    let png = encode_png(device, capture)?;
+    std::fs::write(path, png).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// Map the captured buffer and encode it as an 8-bit RGB PNG, in memory —
+/// what a wall's page serves (MV-14: a headless wall's only picture).
+pub fn encode_png(device: &wgpu::Device, capture: &Capture) -> Result<Vec<u8>, String> {
     capture
         .buffer
         .slice(..)
@@ -156,16 +163,15 @@ pub fn write_png(device: &wgpu::Device, capture: &Capture, path: &Path) -> Resul
     drop(mapped);
     capture.buffer.unmap();
 
-    let file =
-        std::fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
-    let mut encoder =
-        png::Encoder::new(std::io::BufWriter::new(file), capture.width, capture.height);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, capture.width, capture.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder
         .write_header()
         .and_then(|mut w| w.write_image_data(&rgb))
-        .map_err(|e| format!("writing {}: {e}", path.display()))
+        .map_err(|e| format!("encoding the snapshot: {e}"))?;
+    Ok(png)
 }
 
 #[cfg(test)]

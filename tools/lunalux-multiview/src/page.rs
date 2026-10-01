@@ -151,6 +151,7 @@ fn respond(handle: &Handle, mut request: Request) {
             Ok(wall) => json_reply(request, 200, &wall),
             Err(problem) => json_reply(request, 400, &json!({ "error": problem })),
         },
+        (Method::Get, "/api/v1/wall/snapshot") => snapshot(request, handle.snapshot()),
         (Method::Get, "/api/v1/wall/sdp/resend") => sdp(request, handle.sdp("resend")),
         (Method::Get, "/api/v1/wall/sdp/resend20") => sdp(request, handle.sdp("resend20")),
         (Method::Get, "/api/v1/wall/sdp/resend30") => sdp(request, handle.sdp("resend30")),
@@ -185,6 +186,20 @@ fn json_reply(request: Request, status: u16, value: &Value) {
         .with_header(header("Cache-Control", "no-store"))
         .with_status_code(status);
     let _ = request.respond(response);
+}
+
+/// What the wall shows, as a PNG (MV-14) — or why not, as JSON.
+fn snapshot(request: Request, png: Result<Vec<u8>, String>) {
+    match png {
+        Ok(png) => {
+            let _ = request.respond(
+                Response::from_data(png)
+                    .with_header(header("Content-Type", "image/png"))
+                    .with_header(header("Cache-Control", "no-store")),
+            );
+        }
+        Err(problem) => json_reply(request, 503, &json!({ "error": problem })),
+    }
 }
 
 fn sdp(request: Request, sdp: Option<String>) {
