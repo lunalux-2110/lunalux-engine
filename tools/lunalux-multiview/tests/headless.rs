@@ -256,6 +256,24 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     )
 }
 
+/// How many pixels inside `(x, y, w, h)` of an 8-bit RGB PNG are not black.
+fn lit_pixels(png: &[u8], (x0, y0, w, h): (usize, usize, usize, usize)) -> usize {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let frame = reader.next_frame(&mut pixels).expect("a frame");
+    let stride = frame.line_size;
+    let channels = frame.color_type.samples();
+    (y0..y0 + h)
+        .flat_map(|y| (x0..x0 + w).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let at = y * stride + x * channels;
+            pixels[at..at + 3].iter().any(|&v| v > 16)
+        })
+        .count()
+}
+
 /// Whether anything in `dir` (or below it) names wall `id` — a login item
 /// a headless wall must not have written.
 fn mentions(dir: &Path, needle: &str) -> bool {
@@ -402,6 +420,16 @@ fn a_headless_wall_sends_shows_its_picture_and_quits_off_the_node() {
         Some(lunalux_view::app::HEADLESS_PICTURE),
         "a headless wall's picture is a broadcast raster"
     );
+    // The wall, not a window's furniture: no MENU button top-left, which
+    // a window shows for its first thirty seconds (MV-17) and a headless
+    // wall has no pointer for. With nothing routed, that corner is black.
+    // Found by driving the engine's wall, whose first picture had one.
+    let lit = lit_pixels(&png, (0, 0, 200, 60));
+    assert_eq!(
+        lit, 0,
+        "a headless wall's picture has {lit} lit pixels in its top-left corner, where a \
+         window's MENU button goes"
+    );
 
     // No login item: the engine starts a headless wall, not a desktop.
     assert!(
@@ -442,4 +470,187 @@ fn a_headless_wall_sends_shows_its_picture_and_quits_off_the_node() {
         hosted.tiles().is_empty(),
         "the wall's tiles are still on the node after it quit"
     );
+}
+
+/// The command line of every process whose own includes `needle`.
+fn command_lines_with(needle: &str) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "args="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(needle) && !line.contains("ps -axww"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// **A wall the engine started stops with the engine, even after its page
+/// restarted it** (MV-14). The engine starts each wall `--watch-parent
+/// <engine>`; the page's Restart starts the wall's successor itself, and
+/// before MV-14 the successor was nobody's — found by driving a headless
+/// engine, whose restarted wall outlived it.
+#[test]
+fn a_restarted_wall_still_stops_with_whoever_started_it() {
+    let hosted = Hosted::start();
+    let scratch = Scratch::new();
+    let home = scratch.0.join("home");
+    std::fs::create_dir_all(&home).expect("a home of its own");
+    let config = scratch.0.join("config.toml");
+    let page_port = free_port();
+    // The engine, played by a process that does nothing but stay up.
+    let mut engine = Running(
+        Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("a stand-in engine"),
+    );
+    let engine_pid = engine.0.id();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
+        .args([
+            "--wall",
+            "1",
+            "--headless",
+            "--config",
+            &config.display().to_string(),
+            "--page-port",
+            &page_port.to_string(),
+            "--node-service-port",
+            &hosted.port.to_string(),
+            "--watch-parent",
+            &engine_pid.to_string(),
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the multiviewer binary runs");
+    let stderr = child.stderr.take().expect("piped");
+    let (tx, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = tx.send(line);
+        }
+    });
+    let mut running = Running(child);
+    let mut transcript = Vec::new();
+    until(
+        "the wall's page",
+        &mut running,
+        &said,
+        &mut transcript,
+        || wall(page_port).is_some_and(|w| w["window"]["open"] == true),
+    );
+
+    // The page's port, saved (a typed `--page-port` lasts one run, MV-10),
+    // so the wall comes back where this test looks for it.
+    let mut stream = TcpStream::connect(("127.0.0.1", page_port)).expect("the page");
+    let body = format!("{{\"page_port\":{page_port}}}");
+    write!(
+        stream,
+        "PATCH /api/v1/wall HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("asked");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    // Restart, as the page's button does.
+    let mut stream = TcpStream::connect(("127.0.0.1", page_port)).expect("the page");
+    write!(
+        stream,
+        "POST /api/v1/wall/restart HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .expect("asked");
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    // The first wall goes; its successor comes up on the same page.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while running.0.try_wait().expect("waitable").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the first wall did not hand over"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let successor = loop {
+        let lines = command_lines_with(&config.display().to_string());
+        if let Some(line) = lines.first() {
+            if wall(page_port).is_some_and(|w| w["window"]["open"] == true) {
+                break line.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the wall did not come back after Restart: {:#?} {:?}",
+            {
+                drain(&said, &mut transcript);
+                &transcript
+            },
+            command_lines_with(&config.display().to_string())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let pid_of = |line: &str| -> Option<u32> {
+        let out = Command::new("pgrep")
+            .args(["-f", &config.display().to_string()])
+            .output()
+            .ok()?;
+        let _ = line;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    // Whatever happens below, the successor is not left behind.
+    struct Pid(Option<u32>);
+    impl Drop for Pid {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: a signal to a process this test caused to start.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+    }
+    let successor_pid = Pid(pid_of(&successor));
+    assert!(
+        successor.contains(&format!("--watch-parent {engine_pid}")),
+        "the restarted wall should still follow its engine: {successor}"
+    );
+    assert!(
+        successor.contains("--headless"),
+        "the restarted wall should still be headless: {successor}"
+    );
+
+    // Where the watch is enforced (P-03's kqueue), the engine going takes
+    // the restarted wall with it.
+    if cfg!(target_os = "macos") {
+        let _ = engine.0.kill();
+        let _ = engine.0.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !command_lines_with(&config.display().to_string()).is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the restarted wall outlived its engine"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    drop(successor_pid);
+    drop(engine);
 }

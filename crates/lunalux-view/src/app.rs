@@ -1794,8 +1794,11 @@ impl Viewer {
             }
         }
         // The wall's MENU button, its menu and its quit prompt go over
-        // everything else.
-        if let Some(wall) = wall.as_mut() {
+        // everything else — on a window. A headless wall (MV-14) has no
+        // pointer to press them with, and its snapshot is the wall, not a
+        // window's furniture.
+        let windowed = window.is_some();
+        if let Some(wall) = wall.as_mut().filter(|_| windowed) {
             use crate::chrome::{MenuChoice, WindowItem};
             wall.button_rect = None;
             if wall.button_shown(now) {

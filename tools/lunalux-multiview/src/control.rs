@@ -106,6 +106,12 @@ pub struct Context {
     /// machine — and no login item is written for a desktop it has not
     /// got.
     pub headless: bool,
+    /// Whose wall this is, when it was started to stop with its starter
+    /// (`--watch-parent`: an engine keeping a headless machine's walls,
+    /// MV-14). Restart hands it on, so the wall that takes this one's place
+    /// stops with the engine too. Never written into a login item, where a
+    /// process id would be stale by the next login.
+    pub watch_parent: Option<u32>,
 }
 
 /// A saved wall's disk half: where it lives, what the file says, and the
@@ -734,6 +740,11 @@ impl Controller {
         let mut next = self.settings.clone();
         let changed = next.apply(&patch, Unknown::Refuse)?;
         if changed.is_empty() {
+            // Nothing changes in this run, but the file may still differ:
+            // a value this run's command line set (`--page-port`), now
+            // chosen on the page, is the operator deciding, and is kept.
+            // Before MV-14 it was dropped without a word.
+            self.save(&patch);
             return Ok(());
         }
 
@@ -941,6 +952,9 @@ impl Controller {
             .args(&self.context.reopen[1..])
             .arg("--claim-wait")
             .arg("10");
+        if let Some(parent) = self.context.watch_parent {
+            command.arg("--watch-parent").arg(parent.to_string());
+        }
         // The new process holds the termination signals itself, first thing
         // in its own `main` — releasing them here only returns it to the
         // ordinary, unheld state until it does (MV-24).

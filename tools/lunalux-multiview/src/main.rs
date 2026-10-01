@@ -847,6 +847,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             config_path: settings.path.clone(),
             reopen,
             headless: cli.headless,
+            watch_parent: cli.watch_parent,
         },
         outputs_must_start: !as_saved,
     })?;
