@@ -1181,14 +1181,13 @@ typedef struct {
    */
   uint64_t frames_taken;
   /**
-   * **How long a frame waited in this sender's queue, in frame periods,
-   * ×1000** (LAT-02): the mean number of frames still queued behind a
-   * frame when the sender took it. A host that hands over one frame a
-   * period, against a sender that sends one a slot, leaves whatever
-   * backlog there is where it is, so this is the queue's whole share of
-   * the latency. 0 is a producer handing frames over just in time.
+   * **How long a frame waited in this sender's queue**, mean,
+   * nanoseconds (LAT-02): from the host handing it over to the sender's
+   * thread taking it. A host that hands over one frame a period, against
+   * a sender that sends one a slot, leaves whatever backlog there is
+   * where it is, so this is the queue's whole share of the latency.
    */
-  uint64_t queue_wait_frames_x1000;
+  uint64_t queue_wait_mean_ns;
   /**
    * Mean time from the sender taking a frame to the slot its first
    * packet leaves in, nanoseconds (LAT-02; MV-22's lead). It holds a

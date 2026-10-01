@@ -122,7 +122,7 @@ use st2110_core::VIDEO_RTP_CLOCK_HZ;
 use crate::audio_source::AudioSource;
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
-use crate::handover::FrameHandOver;
+use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::FrameReceiver;
 use crate::rtcp::{self, SenderReport};
 use crate::sender_config::{AudioConfig, SenderConfig};
@@ -768,7 +768,7 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             core.publish_tx_stats();
             continue;
         }
-        let Some(frame) = core.frames.recv_timeout(SUBMIT_POLL) else {
+        let Some(taken) = core.frames.recv_timeout_waited(SUBMIT_POLL) else {
             // Nothing to send. If the producer has gone entirely, so have
             // we; otherwise keep the grid honest and wait.
             if !core.frames.is_connected() {
@@ -777,9 +777,8 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             core.publish_tx_stats();
             continue;
         };
-        // LAT-02: what is still queued behind it is how long it waited.
-        let backlog = core.frames.queued();
-        core.send_frame(frame.data, backlog);
+        let queueing = Queueing::of_parts(taken.waited, taken.behind);
+        core.send_frame(taken.frame.data, queueing);
         core.publish_tx_stats();
         // Policy: a frame that was in flight when the stop flag went up is
         // finished, not truncated, and counted as the lifecycle artifact
@@ -880,7 +879,7 @@ impl Core {
     }
 
     /// Packetize one frame onto the grid and hand it to the pacer.
-    fn send_frame(&mut self, data: FrameBuf, backlog: usize) {
+    fn send_frame(&mut self, data: FrameBuf, queueing: Queueing) {
         let now = self.timebase.now();
         self.follow_steps();
         let epoch = match self.epoch {
@@ -1023,7 +1022,8 @@ impl Core {
                 first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
                 last_behind_ns: self.timebase.now().0 - last_depart.0,
                 backpressure_ns: self.backpressure_ns,
-                backlog: backlog.min(u32::MAX as usize) as u32,
+                backlog: queueing.behind,
+                queued_ns: queueing.waited_ns,
             },
             self.tx.late_threshold_ns(),
         );

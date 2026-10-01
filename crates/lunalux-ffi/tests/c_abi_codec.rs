@@ -395,12 +395,11 @@ fn a_frame_crosses_st2110_22_through_both_halves_of_the_abi_unchanged() {
         "a packed producer is unpacked: {tx:?}"
     );
     // LAT-02: what the sender's thread saw when it took each frame crosses
-    // too. Every frame sent was taken, ahead of its slot; the queue figure
-    // is a mean, and one frame handed over every 16 ms leaves at most a
-    // frame or so behind any of them.
+    // too. Every frame sent was taken, ahead of its slot, after some time
+    // in the queue — the queue's own stamp, so never zero.
     assert!(tx.frames_taken >= tx.frames_sent, "{tx:?}");
     assert!(tx.lead_mean_ns > 0, "{tx:?}");
-    assert!(tx.queue_wait_frames_x1000 < 2000, "{tx:?}");
+    assert!(tx.queue_wait_mean_ns > 0, "{tx:?}");
     let mut rx = LlReceiverStats::default();
     // SAFETY: as above.
     assert_eq!(unsafe { lunalux_receiver_stats(receiver, &mut rx) }, LL_OK);

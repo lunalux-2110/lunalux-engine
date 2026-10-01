@@ -17,13 +17,13 @@
 //! clock readings: one when it takes a frame, one when the frame's last
 //! packet is queued. Two clock reads a frame, never one a packet.
 //!
-//! **And how long the frame waited before that** (LAT-02): how many frames
-//! were still queued behind it when it was taken. A producer that hands over
-//! one frame a period and a sender that takes one a slot leave a backlog
-//! exactly where it is — nothing between two equal rates drains it — so a
-//! frame with `k` behind it was handed over about `k` frame periods before
-//! it was taken. The mean of that is the queue's share of the latency, in
-//! frames, with no second clock and no stamp on the frame.
+//! **And how long the frame waited before that** (LAT-02): how long it sat
+//! in the sender's queue, from the queue's own stamp
+//! ([`crate::queue::FrameReceiver::recv_timeout_waited`]), and how many
+//! frames were queued behind it. A producer that hands over one frame a
+//! period and a sender that takes one a slot leave a backlog exactly where
+//! it is — nothing between two equal rates drains it — so this is the
+//! queue's whole share of the latency.
 //!
 //! A function of the machine and the producer, not of the stream, so it is
 //! read apart from the stream snapshot — the pacer's rule (sender_stats.rs).
@@ -54,6 +54,8 @@ pub(crate) struct HandOver {
     backpressure_ns_total: AtomicU64,
     /// Summed frames still queued behind each frame when it was taken.
     backlog_total: AtomicU64,
+    /// Summed time each frame sat in the queue, nanoseconds.
+    queued_ns_total: AtomicU64,
 }
 
 impl Default for HandOver {
@@ -69,6 +71,24 @@ impl Default for HandOver {
             last_late_ns_max: AtomicU64::new(0),
             backpressure_ns_total: AtomicU64::new(0),
             backlog_total: AtomicU64::new(0),
+            queued_ns_total: AtomicU64::new(0),
+        }
+    }
+}
+
+/// How a frame waited in a sender's queue before the session thread took
+/// it (LAT-02).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Queueing {
+    pub waited_ns: u64,
+    pub behind: u32,
+}
+
+impl Queueing {
+    pub(crate) fn of_parts(waited: std::time::Duration, behind: usize) -> Self {
+        Self {
+            waited_ns: waited.as_nanos().min(u128::from(u64::MAX)) as u64,
+            behind: behind.min(u32::MAX as usize) as u32,
         }
     }
 }
@@ -89,6 +109,8 @@ pub(crate) struct FrameHandOver {
     pub backpressure_ns: u64,
     /// Frames still queued behind this one when it was taken (LAT-02).
     pub backlog: u32,
+    /// How long it sat in the queue before it was taken (LAT-02).
+    pub queued_ns: u64,
 }
 
 impl HandOver {
@@ -116,6 +138,7 @@ impl HandOver {
             .fetch_add(frame.backpressure_ns, relaxed);
         self.backlog_total
             .fetch_add(u64::from(frame.backlog), relaxed);
+        self.queued_ns_total.fetch_add(frame.queued_ns, relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> HandOverSnapshot {
@@ -135,6 +158,7 @@ impl HandOver {
             last_late_ns_max: get(&self.last_late_ns_max),
             backpressure_ns_total: get(&self.backpressure_ns_total),
             backlog_total: get(&self.backlog_total),
+            queued_ns_total: get(&self.queued_ns_total),
         }
     }
 }
@@ -173,6 +197,9 @@ pub struct HandOverSnapshot {
     /// (LAT-02). Over `frames`, the queue's share of the latency in frame
     /// periods — see the module docs.
     pub backlog_total: u64,
+    /// Summed time each frame sat in the queue before it was taken,
+    /// nanoseconds (LAT-02).
+    pub queued_ns_total: u64,
 }
 
 impl HandOverSnapshot {
@@ -184,8 +211,16 @@ impl HandOverSnapshot {
         }
     }
 
-    /// Mean frames queued behind a frame when it was taken: how many frame
-    /// periods it waited in the queue (LAT-02).
+    /// Mean time a frame sat in the queue before it was taken,
+    /// milliseconds (LAT-02).
+    pub fn queued_mean_ms(&self) -> f64 {
+        match self.frames {
+            0 => 0.0,
+            n => self.queued_ns_total as f64 / n as f64 / 1e6,
+        }
+    }
+
+    /// Mean frames queued behind a frame when it was taken (LAT-02).
     pub fn backlog_mean(&self) -> f64 {
         match self.frames {
             0 => 0.0,
@@ -198,8 +233,8 @@ impl HandOverSnapshot {
         format!(
             "hand-over: {} frames, lead to slot {:.3} ms mean / {:.3} min, {} within a burst \
              of their slot, {} after their slot; first packet queued late on {}, last on {} \
-             (worst {:.3} ms); {:.1} ms waiting on the queue; {:.2} frames queued behind \
-             each when taken",
+             (worst {:.3} ms); {:.1} ms waiting on the queue; queued {:.3} ms mean with \
+             {:.2} frames behind each when taken",
             self.frames,
             self.lead_mean_ms(),
             self.lead_ns_min as f64 / 1e6,
@@ -209,6 +244,7 @@ impl HandOverSnapshot {
             self.frames_last_late,
             self.last_late_ns_max as f64 / 1e6,
             self.backpressure_ns_total as f64 / 1e6,
+            self.queued_mean_ms(),
             self.backlog_mean(),
         )
     }
@@ -229,6 +265,7 @@ mod tests {
             last_behind_ns,
             backpressure_ns: 10,
             backlog: 3,
+            queued_ns: 1_000_000,
         };
         handover.record(frame(4_000_000, -5), 1_000_000);
         handover.record(frame(500_000, 2_000_000), 1_000_000);
@@ -242,6 +279,7 @@ mod tests {
         assert!((s.lead_mean_ms() - 2.25).abs() < 1e-9);
         assert_eq!(s.backlog_total, 6);
         assert!((s.backlog_mean() - 3.0).abs() < 1e-9);
+        assert!((s.queued_mean_ms() - 1.0).abs() < 1e-9);
         assert!(s.line().contains("2 frames"), "{}", s.line());
     }
 }

@@ -631,13 +631,12 @@ pub struct LlSenderStats {
     /// Frames the sender's thread took and placed on its grid — what the
     /// two figures below are means over (LAT-02).
     pub frames_taken: u64,
-    /// **How long a frame waited in this sender's queue, in frame periods,
-    /// ×1000** (LAT-02): the mean number of frames still queued behind a
-    /// frame when the sender took it. A host that hands over one frame a
-    /// period, against a sender that sends one a slot, leaves whatever
-    /// backlog there is where it is, so this is the queue's whole share of
-    /// the latency. 0 is a producer handing frames over just in time.
-    pub queue_wait_frames_x1000: u64,
+    /// **How long a frame waited in this sender's queue**, mean,
+    /// nanoseconds (LAT-02): from the host handing it over to the sender's
+    /// thread taking it. A host that hands over one frame a period, against
+    /// a sender that sends one a slot, leaves whatever backlog there is
+    /// where it is, so this is the queue's whole share of the latency.
+    pub queue_wait_mean_ns: u64,
     /// Mean time from the sender taking a frame to the slot its first
     /// packet leaves in, nanoseconds (LAT-02; MV-22's lead). It holds a
     /// compressed sender's encode, and the wait for the slot after it.
@@ -1448,9 +1447,8 @@ fn video_stats(video: &Video) -> LlSenderStats {
 fn taken(handover: lunalux_stream::HandOverSnapshot) -> LlSenderStats {
     LlSenderStats {
         frames_taken: handover.frames,
-        queue_wait_frames_x1000: handover
-            .backlog_total
-            .saturating_mul(1000)
+        queue_wait_mean_ns: handover
+            .queued_ns_total
             .checked_div(handover.frames)
             .unwrap_or(0),
         lead_mean_ns: handover
