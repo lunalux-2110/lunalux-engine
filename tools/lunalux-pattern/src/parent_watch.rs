@@ -1,8 +1,7 @@
 //! Dies with its parent (P-03): when this binary is started with
 //! `--watch-parent <pid>` (as `lunalux-bench`'s own launcher always does —
 //! see `lunalux-bench`'s `launcher.rs`), a background thread here watches
-//! that pid via `kqueue`'s `EVFILT_PROC`/`NOTE_EXIT` and exits this process
-//! the moment it is gone.
+//! that pid and follows it down the moment it is gone.
 //!
 //! This is the closing half of the ledger P-03 was opened over: a
 //! Bench-launched `lunalux-pattern` was found still sending to an inactive
@@ -18,11 +17,22 @@
 //! line before its exit whenever the parent died holding the read end of
 //! this process's stderr. See `say` and `hard_exit` below.
 //!
-//! # Why watch, not a process group
+//! # How the parent is watched
 //!
-//! macOS has no equivalent of Linux's `PR_SET_PDEATHSIG` (a parent-side
-//! call the child makes to be signalled automatically on the parent's
-//! exit). The two remaining shapes are:
+//! The shape of `lunalux-view`'s `parent_watch` (MV-27), kept as this
+//! binary's own copy (P-03: one per binary rather than a shared crate for
+//! two consumers).
+//!
+//! - **macOS and the BSDs:** `kqueue`'s `EVFILT_PROC`/`NOTE_EXIT`.
+//! - **Linux (P-08):** a pidfd (`pidfd_open(2)`, Linux 5.3), which
+//!   `poll(2)` reports readable once that process has exited. Not
+//!   `PR_SET_PDEATHSIG`: that fires when the *thread* that forked this
+//!   process ends, not the process the flag names.
+//!
+//! Either way it is the pid itself that is watched, never "whoever
+//! started me".
+//!
+//! # Why watch, not a process group
 //!
 //! - **A process group, with a monitor.** Put every launched child in
 //!   Bench's process group and have something send `killpg` when the
@@ -34,27 +44,83 @@
 //!   third, standing process — one more thing that itself must never be
 //!   orphaned, which is the exact problem this brief exists to close, not
 //!   move sideways.
-//! - **`kqueue`/`EVFILT_PROC`, from the child.** The child already has the
-//!   parent's pid (it was told at spawn); it registers a kernel-level
+//! - **A kernel watch on the pid, from the child.** The child already has
+//!   the parent's pid (it was told at spawn); it registers a kernel-level
 //!   watch on that specific pid and blocks until the kernel says the pid
 //!   is gone — which fires on *any* exit path, crash included, with no
-//!   cooperation needed from the parent and no third process. This is the
-//!   BSD idiom for "watch a pid you are not the kernel's registered parent
-//!   of" (this process *is* Bench's direct child, but `waitpid` is not
-//!   available to a process for anyone but its own children, and even if
-//!   it were, waiting is not what a still-running child needs to do with
-//!   its own event loop). Chosen for exactly that: no extra process, no
-//!   signal cooperation required of the thing that might be crashing.
+//!   cooperation needed from the parent and no third process. Chosen for
+//!   exactly that: no extra process, no signal cooperation required of
+//!   the thing that might be crashing.
+//!
+//! # What following it down means
+//!
+//! It depends on whether this run is on the machine's node.
+//!
+//! - **Not advertised** (`--no-nmos` — every pattern Settings launches —
+//!   or a run still starting): `_exit` at once, P-07's path. There is
+//!   nothing on the node to give back.
+//! - **Advertised** (P-08): the parent going is a stop, exactly as a first
+//!   `SIGTERM` is (`stop_signal`): the frame loop ends, the pattern leaves
+//!   the node, the session shuts down — with `stop_signal::DEADLINE`
+//!   behind it. `_exit` would have left it on the node claiming to send
+//!   for a lease after it went quiet.
 
-/// Spawns the watcher thread on the BSD-family kernels `kqueue`'s
-/// `EVFILT_PROC` exists on — which is every target this project's
-/// `sys/darwin.rs`-style code already special-cases macOS for.
-///
-/// Written as a pair rather than as a runtime flag around one body: the
-/// spawn names [`run`], which does not exist off these platforms, so the
-/// two halves genuinely are two functions and saying so is clearer than a
-/// `cfg` in the middle of one (the same reason `lunalux-net`'s
-/// `build_join_request` is a pair).
+/// Watches `parent_pid` and follows it down the moment it is gone: a
+/// clean stop for an advertised run, `_exit` for any other (see the
+/// module docs).
+pub fn watch(parent_pid: u32) {
+    std::thread::Builder::new()
+        .name("watch-parent".into())
+        .spawn(move || run(parent_pid))
+        .expect("a thread to watch the parent process");
+}
+
+/// What watching the parent came to.
+enum Watched {
+    /// It exited.
+    Gone,
+    /// It could not be watched — most likely it was already gone by the
+    /// time this thread ran (`ESRCH`). Waiting for an event that can
+    /// never arrive would strand this process exactly like the bug this
+    /// module exists to close, so this is followed like [`Watched::Gone`].
+    Unwatchable,
+    /// This machine gave no way to watch at all (no `kqueue`, a kernel
+    /// with no `pidfd_open`). No watch is safer than pretending one
+    /// exists: this process simply behaves as it did before P-03 rather
+    /// than looping on a broken watch.
+    NoWatch,
+}
+
+fn run(parent_pid: u32) {
+    match sys::wait_for_exit(parent_pid) {
+        Watched::Gone => say(&format!(
+            "lunalux-pattern: parent process {parent_pid} exited — following it down\n"
+        )),
+        Watched::Unwatchable => say(&format!(
+            "lunalux-pattern: --watch-parent {parent_pid} could not be watched (it may already \
+             be gone) — exiting rather than risk outliving it unseen\n"
+        )),
+        Watched::NoWatch => {
+            say(&format!(
+                "lunalux-pattern: --watch-parent {parent_pid} cannot be watched on this machine; \
+                 it will not follow its parent down\n"
+            ));
+            return;
+        }
+    }
+    if !crate::stop_signal::installed() {
+        hard_exit(1);
+    }
+    // SAFETY: a signal to this process itself. `kill`, not `raise`: in a
+    // threaded process `raise` signals only the calling thread. The
+    // pattern holds no stop signal on any thread (`stop_signal::
+    // accept_stops`), so whichever thread takes it runs the handler that
+    // asks the frame loop to finish.
+    unsafe {
+        libc::kill(libc::getpid(), libc::SIGTERM);
+    }
+}
+
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -63,27 +129,118 @@
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-pub fn watch(parent_pid: u32) {
-    std::thread::Builder::new()
-        .name("watch-parent".into())
-        .spawn(move || run(parent_pid))
-        .expect("a thread to watch the parent process");
+mod sys {
+    use super::Watched;
+
+    pub(super) fn wait_for_exit(parent_pid: u32) -> Watched {
+        // SAFETY: three raw kqueue calls, the same shape as `lunalux-net`'s
+        // own socket-timestamp FFI (`lunalux-net/src/sys.rs`): every buffer
+        // handed to the kernel is a local, correctly-sized, zero-initialised
+        // struct, and every return value is checked before its contents are
+        // trusted.
+        unsafe {
+            let kq = libc::kqueue();
+            if kq < 0 {
+                return Watched::NoWatch;
+            }
+
+            let mut change: libc::kevent = std::mem::zeroed();
+            change.ident = parent_pid as libc::uintptr_t;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_ADD | libc::EV_ENABLE;
+            change.fflags = libc::NOTE_EXIT;
+
+            // Register-only: 0 as the "events wanted back" count with a
+            // null output buffer, matching `kevent(2)`'s own documented way
+            // to add a filter without also blocking for one.
+            if libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+                return Watched::Unwatchable;
+            }
+
+            let mut event: libc::kevent = std::mem::zeroed();
+            loop {
+                let n = libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
+                if n > 0
+                    && event.filter == libc::EVFILT_PROC
+                    && (event.fflags & libc::NOTE_EXIT) != 0
+                {
+                    return Watched::Gone;
+                }
+                // n <= 0 is a spurious wake (an interrupted syscall) rather
+                // than a real answer; the registration above is level, not
+                // one-shot, so looping straight back to another blocking
+                // call needs no re-arming.
+            }
+        }
+    }
 }
 
-/// The other platforms' parent watch: there is not one (Linux CI, which
-/// this workspace still builds and tests on —
-/// `../lunalux-meta/interfaces/conventions.md`). The flag is still
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod sys {
+    use super::Watched;
+
+    pub(super) fn wait_for_exit(parent_pid: u32) -> Watched {
+        let Ok(pid) = libc::pid_t::try_from(parent_pid) else {
+            return Watched::Unwatchable;
+        };
+        // SAFETY: `pidfd_open` by raw syscall (not every libc this builds
+        // against wraps it) takes a pid and a flags word and returns a new
+        // fd or -1; `poll` is handed one local, initialised `pollfd`. Every
+        // return value is checked before it is trusted.
+        unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint);
+            if fd < 0 {
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    // A kernel older than 5.3, or a sandbox that forbids
+                    // the call.
+                    Some(libc::ENOSYS) | Some(libc::EPERM) => Watched::NoWatch,
+                    _ => Watched::Unwatchable,
+                };
+            }
+            let mut pollfd = libc::pollfd {
+                fd: fd as libc::c_int,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                // A pidfd is readable once its process has exited — a
+                // zombie its parent has not reaped yet included, so this
+                // fires on the exit, not on the reap.
+                let n = libc::poll(&mut pollfd, 1, -1);
+                if n > 0 {
+                    return Watched::Gone;
+                }
+                // n < 0 with `EINTR` is a spurious wake; anything else
+                // means poll itself is broken, and looping on it would
+                // burn a core for nothing.
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return Watched::NoWatch;
+                }
+            }
+        }
+    }
+}
+
+/// The other platforms' parent watch: there is not one. The flag is still
 /// accepted so the same command line `launcher.rs` sends works
-/// everywhere; it simply enforces nothing here yet.
+/// everywhere; it simply enforces nothing here.
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
     target_os = "netbsd",
     target_os = "openbsd",
-    target_os = "dragonfly"
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android"
 )))]
-pub fn watch(_parent_pid: u32) {}
+mod sys {
+    use super::Watched;
+
+    pub(super) fn wait_for_exit(_parent_pid: u32) -> Watched {
+        Watched::NoWatch
+    }
+}
 
 /// Says one line on stderr, through `write(2)` directly, and cannot fail.
 ///
@@ -106,15 +263,6 @@ pub fn watch(_parent_pid: u32) {}
 /// lock, and the one thing this path must never do is wait on state
 /// another thread of a process we have already given up on might hold.
 /// `write(2)` takes nothing and blocks on nothing.
-#[cfg(any(
-    test,
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
 fn say(line: &str) {
     // SAFETY: one `write(2)` to fd 2 of a borrowed slice, with the length
     // taken from that same slice. The result is deliberately dropped: a
@@ -127,8 +275,8 @@ fn say(line: &str) {
 
 /// Leaves this process **now**: `_exit(2)`, not [`std::process::exit`].
 ///
-/// P-07. Both callers below run on the watcher thread, and by the time
-/// either fires the parent is already gone — so there is nothing left
+/// P-07. It runs on the watcher thread, for a run with nothing on the
+/// node, and by the time it does the parent is already gone — so there is nothing left
 /// worth finishing here, and the only thing that matters is that this
 /// process actually stops.
 ///
@@ -154,82 +302,12 @@ fn say(line: &str) {
 /// thread). The only real loss is a partial line still sitting in
 /// `stdout`'s buffer; what this module has to say it says on `stderr`,
 /// which is unbuffered.
-#[cfg(any(
-    test,
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
 fn hard_exit(code: i32) -> ! {
     // SAFETY: `_exit` takes an integer, reads no memory of ours, cannot
     // fail, and never returns. Being callable at any moment, from any
     // thread, whatever the rest of the process is in the middle of, is the
     // whole property this path needs.
     unsafe { libc::_exit(code) }
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-fn run(parent_pid: u32) {
-    // SAFETY: three raw kqueue calls, the same shape as this crate's own
-    // socket-timestamp `recvmsg`/`setsockopt` FFI (`lunalux-net/src/sys.rs`):
-    // every buffer handed to the kernel is a local, correctly-sized,
-    // zero-initialised struct, and every return value is checked before its
-    // contents are trusted.
-    unsafe {
-        let kq = libc::kqueue();
-        if kq < 0 {
-            // No watch is safer than pretending one exists: this process
-            // simply behaves as it did before P-03 rather than looping on
-            // a broken kqueue.
-            return;
-        }
-
-        let mut change: libc::kevent = std::mem::zeroed();
-        change.ident = parent_pid as libc::uintptr_t;
-        change.filter = libc::EVFILT_PROC;
-        change.flags = libc::EV_ADD | libc::EV_ENABLE;
-        change.fflags = libc::NOTE_EXIT;
-
-        // Register-only: 0 as the "events wanted back" count with a null
-        // output buffer, matching `kevent(2)`'s own documented way to add a
-        // filter without also blocking for one.
-        if libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
-            // Most likely ESRCH: the parent is already gone by the time
-            // this thread got scheduled. Waiting for an event that can
-            // never arrive would strand this process exactly like the bug
-            // this module exists to close.
-            say(&format!(
-                "lunalux-pattern: --watch-parent {parent_pid} could not be watched (it may \
-                 already be gone) — exiting rather than risk outliving it unseen\n"
-            ));
-            hard_exit(1);
-        }
-
-        let mut event: libc::kevent = std::mem::zeroed();
-        loop {
-            let n = libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
-            if n > 0 && event.filter == libc::EVFILT_PROC && (event.fflags & libc::NOTE_EXIT) != 0 {
-                say(&format!(
-                    "lunalux-pattern: parent process {parent_pid} exited — following it down\n"
-                ));
-                hard_exit(1);
-            }
-            // n <= 0 is a spurious wake (an interrupted syscall) rather
-            // than a real answer; the registration above is level, not
-            // one-shot, so looping straight back to another blocking call
-            // needs no re-arming.
-        }
-    }
 }
 
 #[cfg(test)]

@@ -5,12 +5,13 @@
 //! pid, so a stand-in process here proves the same thing without needing
 //! a running Bench.
 //!
-//! Kqueue platforms only, the same gate `parent_watch::watch` itself has:
-//! off them the watch is a documented no-op (T-02 made that structural),
-//! so these tests would assert a feature the binary honestly does not
-//! have there. First proven the hard way on the first-ever ubuntu test
-//! run, 2026-09-15.
+//! The platforms `parent_watch` has a watch on — `kqueue`, and Linux's
+//! pidfd since P-08. Off them the watch is a documented no-op (T-02 made
+//! that structural), so these tests would assert a feature the binary
+//! honestly does not have there. First proven the hard way on the
+//! first-ever ubuntu test run, 2026-09-15.
 #![cfg(any(
+    target_os = "linux",
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
@@ -20,8 +21,12 @@
 ))]
 
 use lunalux_ports::free_port;
+use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod common;
+use common::{until, Hosted};
 
 fn pattern_bin() -> &'static str {
     env!("CARGO_BIN_EXE_lunalux-pattern")
@@ -258,4 +263,167 @@ fn a_sender_given_an_already_dead_parent_pid_exits_immediately() {
         "lunalux-pattern (pid {child_pid}) did not exit after being told to watch pid \
          {DEFINITELY_UNUSED_PID}, which was never running"
     );
+}
+
+/// How long an advertised pattern has, from its parent's death, to be off
+/// the node and silent (P-08). `stop_signal::DEADLINE` is the same two
+/// seconds: a stop that takes longer is ended by force.
+const OFF_AND_QUIET_WITHIN: Duration = Duration::from_secs(2);
+
+/// An advertised pattern watching `parent`, sending to `receiver`, with
+/// its output wherever the caller says. On `host`'s node as `label`.
+fn spawn_advertised(
+    host: &Hosted,
+    label: &str,
+    receiver: &UdpSocket,
+    parent: u32,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Child {
+    Command::new(pattern_bin())
+        .env("LUNALUX_CONFIG", no_settings_file())
+        .args(["bars", "--size", "64x36", "--rate", "30"])
+        .args(["--dest", &receiver.local_addr().unwrap().to_string()])
+        .args(["--sdp-out", "-", "--label", label])
+        .args(["--node-service-port", &host.port.to_string()])
+        .args(["--duration", "30", "--overlay", "off"])
+        .args(["--watch-parent", &parent.to_string()])
+        // A stats line every frame rather than every second, so a print
+        // to a dead pipe anywhere near the stop is as likely as it can be.
+        .args(["--interval", "0.001"])
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .expect("spawn lunalux-pattern")
+}
+
+/// Kills `parent`, then answers how long `child` took to exit, and how.
+/// `None` if it was still running ten seconds later.
+fn kill_and_time(
+    parent: &mut Child,
+    child: &mut Child,
+) -> Option<(Duration, std::process::ExitStatus)> {
+    let killed = Instant::now();
+    let _ = parent.kill(); // SIGKILL — a crash, not a quit
+    let _ = parent.wait();
+    let status = exit_status_within(child, Duration::from_secs(10));
+    let took = killed.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    status.map(|status| (took, status))
+}
+
+/// Whether anything arrives on `receiver` within `window`.
+fn hears_anything(receiver: &UdpSocket, window: Duration) -> bool {
+    receiver.set_read_timeout(Some(window)).unwrap();
+    let mut buffer = [0u8; 2048];
+    receiver.recv(&mut buffer).is_ok()
+}
+
+/// What `kill_and_time` came to, checked the same way by both tests below:
+/// a clean stop within two seconds, off the node, nothing on the wire.
+fn assert_off_and_quiet(
+    host: &Hosted,
+    label: &str,
+    receiver: &UdpSocket,
+    outcome: Option<(Duration, std::process::ExitStatus)>,
+) {
+    let Some((took, status)) = outcome else {
+        panic!("the advertised pattern was still running 10 s after its parent was killed");
+    };
+    assert!(
+        status.success(),
+        "the pattern left, but not through its clean stop ({status}) — a stop that leaves \
+         the node exits 0"
+    );
+    assert!(
+        took <= OFF_AND_QUIET_WITHIN,
+        "the pattern took {took:?} to stop after its parent died"
+    );
+    assert!(
+        host.sender(label).is_none(),
+        "the pattern exited still on the node — a controller would read it as sending for a \
+         lease after it went quiet"
+    );
+    // Drain whatever was already queued, then listen: an exited process
+    // sends nothing, and this is the check that it did exit rather than
+    // leave a thread of itself behind.
+    receiver.set_nonblocking(true).unwrap();
+    let mut buffer = [0u8; 2048];
+    while receiver.recv(&mut buffer).is_ok() {}
+    receiver.set_nonblocking(false).unwrap();
+    assert!(
+        !hears_anything(receiver, Duration::from_millis(300)),
+        "packets still arriving after the pattern stopped"
+    );
+}
+
+/// P-08: an advertised pattern — one on the machine's node — follows its
+/// parent down by its clean stop, not `_exit`. `_exit` would leave it on
+/// the node claiming to send for a lease after it went quiet.
+#[test]
+fn an_advertised_sender_leaves_the_node_and_goes_quiet_when_its_parent_dies() {
+    let host = Hosted::start();
+    let label = "Follows its parent";
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("a receiver");
+    let mut parent = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn a stand-in parent process");
+    let mut child = spawn_advertised(
+        &host,
+        label,
+        &receiver,
+        parent.id(),
+        Stdio::null(),
+        Stdio::null(),
+    );
+
+    until("the pattern to appear on the node", || {
+        host.sender(&format!("Rack 3 Mac.{label}")).is_some()
+    });
+    assert!(
+        hears_anything(&receiver, Duration::from_secs(5)),
+        "the pattern never sent anything, so going quiet would prove nothing"
+    );
+
+    let outcome = kill_and_time(&mut parent, &mut child);
+    assert_off_and_quiet(&host, &format!("Rack 3 Mac.{label}"), &receiver, outcome);
+}
+
+/// The same, with the parent Bench is: one holding the read end of the
+/// pattern's stdout and stderr (`cat` here). A print to that dead pipe is
+/// a panic (P-07): the watch's own line must not be one, and nothing the
+/// stop does on its way off the node may print.
+#[test]
+fn an_advertised_sender_leaves_the_node_even_when_its_output_died_with_its_parent() {
+    let host = Hosted::start();
+    let label = "Output died with its parent";
+    let receiver = UdpSocket::bind("127.0.0.1:0").expect("a receiver");
+    let mut parent = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn a stand-in parent that reads its child's output");
+    let sink = std::os::fd::OwnedFd::from(parent.stdin.take().expect("cat's stdin is the pipe"));
+    let stdout = Stdio::from(sink.try_clone().expect("a second handle on the pipe"));
+    let mut child = spawn_advertised(
+        &host,
+        label,
+        &receiver,
+        parent.id(),
+        stdout,
+        Stdio::from(sink),
+    );
+
+    until("the pattern to appear on the node", || {
+        host.sender(&format!("Rack 3 Mac.{label}")).is_some()
+    });
+    assert!(
+        hears_anything(&receiver, Duration::from_secs(5)),
+        "the pattern never sent anything, so going quiet would prove nothing"
+    );
+
+    let outcome = kill_and_time(&mut parent, &mut child);
+    assert_off_and_quiet(&host, &format!("Rack 3 Mac.{label}"), &receiver, outcome);
 }

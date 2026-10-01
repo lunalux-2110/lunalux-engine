@@ -39,6 +39,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Set once the handlers are in place, not when installing begins: a
+/// signal sent on its say-so must never meet the default action.
+static HANDLING: AtomicBool = AtomicBool::new(false);
 static STAGE: AtomicU8 = AtomicU8::new(Stage::Starting as u8);
 
 /// The signals that stop a run.
@@ -143,7 +147,6 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// [`DEADLINE`] that follows it. Safe to call more than once: a run with a
 /// compressed twin advertises twice.
 pub fn install() {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -157,9 +160,17 @@ pub fn install() {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
+    HANDLING.store(true, Ordering::Release);
     let _ = std::thread::Builder::new()
         .name("stop-deadline".into())
         .spawn(|| enforce_deadline(DEADLINE));
+}
+
+/// Whether a signal is a clean stop for this run — it is advertising —
+/// rather than its default action. The parent watch asks, to choose
+/// between this stop and `_exit` (P-08).
+pub fn installed() -> bool {
+    HANDLING.load(Ordering::Acquire)
 }
 
 /// Waits for a stop to be asked for, then gives the run `deadline` to end.
