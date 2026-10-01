@@ -48,6 +48,18 @@ use lunalux_stream::{
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+/// Sets the stop flag when dropped, so a panic inside `thread::scope` still
+/// stops the producer: the scope joins every thread before it re-raises a
+/// panic, and a producer nobody stops is a test that never ends (TEST-07:
+/// `c_abi_audio` held a gate for 17 minutes at 102 % CPU that way).
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The CLAUDE.md cap on a bench run, and what the M4-02 brief asks for.
 /// Longer soak runs are the owner's call, never a session's.
 const ACCEPTANCE_SECS: u64 = 45;
@@ -262,6 +274,7 @@ fn run_loopback(config: SenderConfig, duration: Duration) -> Run {
     let mut first_number = u64::MAX;
     let mut last_number = 0u64;
     let submitted = thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         let producer = scope.spawn(|| produce(&sender, &producer_stop, queue_capacity));
 
         // This thread is the consumer, running at the same time as the
@@ -521,6 +534,7 @@ fn sender_reports_arrive_on_the_paired_port() {
     let stop = Arc::new(AtomicBool::new(false));
     let producer_stop = Arc::clone(&stop);
     let (packet, len) = thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&sender, &producer_stop, 2));
         let mut buf = [0u8; 1500];
         let deadline = Instant::now() + Duration::from_secs(3);
