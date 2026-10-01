@@ -130,11 +130,14 @@ const IDLE_SLEEP: Duration = Duration::from_micros(200);
 const STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
-/// Sized when this thread ran the decoder too (C-01 measured ~1 ms per
-/// 1080p frame). Since LX-10 the decoder has its own thread and this one
-/// only reassembles, so on macOS the claim is generous; it is left as it
-/// was because the Mac's scheduling was not what LX-10 measured.
-const RESERVATION_COMPUTATION: Duration = Duration::from_micros(400);
+/// The uncompressed receive session's claim (MV-26), for a thread that
+/// carries a fiftieth of its packet rate. It was 400 µs, sized when this
+/// thread ran the decoder too (C-01: ~1 ms per 1080p frame); since LX-10 it
+/// only reassembles. Measured on lab-brat (M1) as CPU time at 4K60
+/// PyroWave, large packets: 1.1–1.6 % of a core per tile in a 4-tile wall,
+/// 8.2 % under `probe live` — 5.5–41 µs of every 500. The old claim was
+/// 80 % of a core per tile.
+const RESERVATION_COMPUTATION: Duration = Duration::from_micros(100);
 
 /// A running compressed receiver session.
 #[derive(Debug)]

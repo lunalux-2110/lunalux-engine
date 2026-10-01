@@ -349,23 +349,28 @@ pub(crate) fn warm_up(
 
 /// The decode thread's Mach reservation on macOS (LX-15), as `(period,
 /// computation)` in nanoseconds: the stream's frame period, and the
-/// measured decode time for this many pixels down this path, with
-/// headroom. Linux ignores both and uses `SCHED_FIFO` 22.
+/// measured CPU time a decode takes for this many pixels down this path,
+/// with headroom. Linux ignores both and uses `SCHED_FIFO` 22.
 ///
-/// # Measured, not guessed
+/// # Measured, not guessed — and CPU time, not wall clock (MV-26)
 ///
-/// PyroWave on Metal, the one compressed codec this engine ships:
+/// A reservation's `computation` is CPU time the thread needs each period.
+/// LX-15 sized it from wall-clock decode time, and a GPU decode spends
+/// most of that blocked on the GPU: on lab-brat (M1), a 4-tile 4K60
+/// PyroWave wall's decode thread measured **6.76 ms a frame by the clock
+/// and 0.19 ms of CPU**, and `probe live` on the same stream 0.90 ms of
+/// CPU. The old figure claimed 8.3 ms of every 16.7 — half a core per
+/// tile, two cores for a 4-tile wall — for a thread using 1–5 % of one.
 ///
-/// | Path | 1080p | 2160p | Where |
-/// |---|---|---|---|
-/// | GPU frames (IOSurface) | 1.38 ms | 6.1 ms | LX-09, V-06 |
-/// | host planes + pack (M1) | 8.7 + 3.2 ms | — | LX-09 |
+/// | Path | 2160p | Where |
+/// |---|---|---|
+/// | GPU frames (IOSurface), CPU time | 0.19–0.90 ms | MV-26, lab-brat |
+/// | host planes + pack (M1), wall clock | 11.9 ms at 1080p | LX-09 |
 ///
-/// About 0.74 ms per megapixel into GPU frames at both sizes, and 5.7 ms
-/// per megapixel through host planes and the pack. Those are wall-clock
-/// decode times, and a GPU decode spends much of that blocked on the GPU,
-/// so the declaration errs high — ADR 0009 asks for a measured figure, and
-/// this is the one there is.
+/// So 110 µs of CPU per megapixel into GPU frames (the higher of the two,
+/// rounded up). The host-plane path has not been measured as CPU time; it
+/// keeps LX-09's wall-clock figure, and since its unpack and pack run on
+/// the CPU it is the nearer of the two to being right.
 ///
 /// # The guards
 ///
@@ -376,8 +381,8 @@ pub(crate) fn warm_up(
 /// period, and a decoder that needs more than half its period is the
 /// bottleneck, which a larger claim does not rescue.
 pub(crate) fn decode_reservation(config: &CodedReceiverConfig, gpu: bool) -> (u64, u64) {
-    /// Into GPU frames: 6.1 ms / 8.29 Mpx (V-06), 1.38 ms / 2.07 Mpx (LX-09).
-    const GPU_NS_PER_MPIXEL: u64 = 740_000;
+    /// Into GPU frames, CPU time: 0.90 ms / 8.29 Mpx (MV-26, lab-brat).
+    const GPU_NS_PER_MPIXEL: u64 = 110_000;
     /// Into host planes, then packed: 11.9 ms / 2.07 Mpx on the M1 (LX-09).
     const PACKED_NS_PER_MPIXEL: u64 = 5_740_000;
     const HEADROOM_NUMER: u64 = 3;
@@ -644,20 +649,21 @@ mod tests {
         CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable")
     }
 
-    /// The macOS declaration at the sizes it was measured at (LX-15).
-    /// Pinned so a retune has to change the numbers here and say why.
+    /// The macOS declaration at the sizes it was measured at (LX-15,
+    /// MV-26). Pinned so a retune has to change the numbers here and say
+    /// why.
     #[test]
     fn the_decode_reservation_is_the_measured_time_with_headroom() {
-        // 1080p60 into GPU frames: 2.07 Mpx x 0.74 ms = 1.53 ms, x1.5.
+        // 1080p60 into GPU frames: 2.07 Mpx x 110 µs of CPU, x1.5.
         assert_eq!(
             decode_reservation(&pyrowave(1920, 1080, 60), true),
-            (16_666_666, 2_301_696)
+            (16_666_666, 342_144)
         );
-        // 4K60 into GPU frames: 6.1 ms measured, x1.5 = 9.2 ms, which is
-        // more than half a 16.7 ms period, so half the period.
+        // 4K60 into GPU frames: 8.29 Mpx x 110 µs = 0.91 ms, x1.5 = 1.37
+        // ms — where LX-15's wall-clock figure claimed half the period.
         assert_eq!(
             decode_reservation(&pyrowave(3840, 2160, 60), true),
-            (16_666_666, 8_333_333)
+            (16_666_666, 1_368_576)
         );
         // 1080p60 through host planes and the pack: past half the period.
         assert_eq!(
