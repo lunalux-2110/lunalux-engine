@@ -356,7 +356,11 @@ mod tests {
         let first = rx.recv_timeout_waited(Duration::ZERO).unwrap();
         assert_eq!(first.frame.index, 0);
         assert_eq!(first.behind, 2);
-        assert!(first.waited >= Duration::from_millis(5), "{:?}", first.waited);
+        assert!(
+            first.waited >= Duration::from_millis(5),
+            "{:?}",
+            first.waited
+        );
         let second = rx.recv_timeout_waited(Duration::ZERO).unwrap();
         assert_eq!((second.frame.index, second.behind), (1, 1));
         assert!(second.waited < first.waited);
