@@ -1,0 +1,21 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+viewer-dev: rendering headless on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (10.0.0.155).
+lunalux-multiview: tile Tile 1 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 2 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 3 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 4 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 2.27 = 2.27, 14 % of the GPU at 60.0 passes/s (1975 of 1996 passes timed)
+lunalux-multiview: [prawnstar · Gradient] 1634 frames ok, 381 damaged, 8 dropped (7 consumer, 0 no buffer); 8519249 packets placed, 186914 lost in 542 events; rx 8523023 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1874 / repeated 131 / skipped 132; upload 2.05 ms copy + 0.19 ms submit (worst 5.48 / 2.28) over 1874 frames
+lunalux-multiview: [prawnstar · Gradient] 1634 frames ok, 381 damaged, 7 dropped (6 consumer, 0 no buffer); 8519249 packets placed, 186914 lost in 542 events; rx 8523068 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 2005 / repeated 0 / skipped 2; upload 1.91 ms copy + 0.12 ms submit (worst 5.95 / 2.54) over 2005 frames
+lunalux-multiview: [prawnstar · Gradient] 1634 frames ok, 381 damaged, 7 dropped (6 consumer, 0 no buffer); 8519294 packets placed, 186914 lost in 542 events; rx 8523215 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 2005 / repeated 0 / skipped 2; upload 1.88 ms copy + 0.11 ms submit (worst 4.01 / 2.13) over 2005 frames
+lunalux-multiview: [prawnstar · Gradient] 1634 frames ok, 381 damaged, 7 dropped (6 consumer, 0 no buffer); 8519519 packets placed, 186914 lost in 542 events; rx 8523286 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1976 / repeated 29 / skipped 31; upload 1.88 ms copy + 0.10 ms submit (worst 4.02 / 1.97) over 1976 frames

@@ -1,0 +1,36 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+viewer-dev: rendering headless on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (10.0.0.155).
+lunalux-multiview: tile Tile 1 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 2 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 3 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 4 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+lunalux-multiview: tile Tile 1 ← prawnstar · Gradient (pyrowave) (239.21.30.29:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 2 ← prawnstar · Gradient (pyrowave) (239.21.30.29:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 3 ← prawnstar · Gradient (pyrowave) (239.21.30.29:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 4 ← prawnstar · Gradient (pyrowave) (239.21.30.29:5028 · 10.0.0.100)
+viewer-dev: codec loaded: PyroWave (Vulkan) (pyrowave) 0.4.0 — video/pyrowave [/home/engineer/.local/share/lunalux/codecs/lunalux-codec-pyrowave.so]
+multiview: took off the wall — prawnstar · Gradient, prawnstar · Gradient, prawnstar · Gradient, prawnstar · Gradient
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 4
+multiview: prawnstar · Gradient left the wall — 63765 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 63743 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 63787 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 63923 packets, 0 lost, 0 damaged frames
+viewer-dev: GPU ms/frame: tiles 1.61 = 1.61, 10 % of the GPU at 60.0 passes/s (1955 of 2000 passes timed)
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] 1972 frames ok, 0 damaged, 1 dropped (1 consumer, 0 no buffer); 477016 packets placed, 0 lost in 0 events; rx 477080 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] decode 2.68 ms mean, 10.93 worst; waited 0.03 ms mean, 0.07 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] shown 1933 / repeated 35 / skipped 36; upload 0.00 ms copy + 0.18 ms submit (worst 0.00 / 2.79) over 1933 frames
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] 1971 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 476781 packets placed, 0 lost in 0 events; rx 476972 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] decode 2.70 ms mean, 12.92 worst; waited 0.03 ms mean, 0.07 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] shown 1861 / repeated 107 / skipped 108; upload 0.00 ms copy + 0.09 ms submit (worst 0.00 / 2.83) over 1861 frames
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] 1970 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 476544 packets placed, 0 lost in 0 events; rx 476702 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] decode 2.72 ms mean, 10.78 worst; waited 0.03 ms mean, 0.19 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] shown 1968 / repeated 0 / skipped 0; upload 0.00 ms copy + 0.08 ms submit (worst 0.00 / 2.68) over 1968 frames
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] 1969 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 476307 packets placed, 0 lost in 0 events; rx 476490 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] decode 2.69 ms mean, 16.56 worst; waited 0.02 ms mean, 0.27 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [prawnstar · Gradient (pyrowave)] shown 1966 / repeated 0 / skipped 0; upload 0.00 ms copy + 0.08 ms submit (worst 0.00 / 2.70) over 1966 frames

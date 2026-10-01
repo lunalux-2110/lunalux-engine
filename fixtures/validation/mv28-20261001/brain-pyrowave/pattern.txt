@@ -1,0 +1,19 @@
+pattern: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.dylib]
+pattern: sending 1920x1080@60 to 239.21.30.28:5028 as 'prawnstar · Gradient'
+pattern: + the same frames compressed, pyrowave at 4 bpp, to 239.21.30.29:5028 as 'prawnstar · Gradient (pyrowave)' (SDP: runs/brain-pyrowave/raw-pyrowave.sdp)
+[    5.00s] prawnstar · Gradient: frames 301 sent / 0 dropped / 0 skipped | packets 1300320 queued, 1570786560 bytes | tx 1295372 sent, 0 late, 0 drops, 54.0/syscall | rtcp 5 sent, 0 dropped
+[    5.00s] prawnstar · Gradient (pyrowave): frames 300 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.6 Mbps, 241 packets/frame | unpack 2.14 ms, encode 5.74 ms (worst 10.66)
+[   10.00s] prawnstar · Gradient: frames 601 sent / 0 dropped / 0 skipped | packets 2596320 queued, 3136354560 bytes | tx 2591377 sent, 5 late, 0 drops, 54.0/syscall | rtcp 10 sent, 0 dropped
+[   10.00s] prawnstar · Gradient (pyrowave): frames 600 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 105.8 Mbps, 239 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)
+[   15.00s] prawnstar · Gradient: frames 901 sent / 0 dropped / 0 skipped | packets 3892320 queued, 4701922560 bytes | tx 3887382 sent, 6 late, 0 drops, 54.0/syscall | rtcp 15 sent, 0 dropped
+[   15.00s] prawnstar · Gradient (pyrowave): frames 900 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 107.1 Mbps, 242 packets/frame | unpack 2.14 ms, encode 5.78 ms (worst 17.66)
+[   20.02s] prawnstar · Gradient: frames 1202 sent / 0 dropped / 0 skipped | packets 5192640 queued, 6272709120 bytes | tx 5187655 sent, 11 late, 0 drops, 54.0/syscall | rtcp 21 sent, 0 dropped
+[   20.02s] prawnstar · Gradient (pyrowave): frames 1201 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.2 Mbps, 240 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)
+[   25.04s] prawnstar · Gradient: frames 1503 sent / 0 dropped / 0 skipped | packets 6492960 queued, 7843495680 bytes | tx 6488071 sent, 13 late, 0 drops, 54.0/syscall | rtcp 26 sent, 0 dropped
+[   25.04s] prawnstar · Gradient (pyrowave): frames 1502 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.8 Mbps, 241 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)
+[   30.04s] prawnstar · Gradient: frames 1803 sent / 0 dropped / 0 skipped | packets 7788960 queued, 9409063680 bytes | tx 7784076 sent, 15 late, 0 drops, 54.0/syscall | rtcp 31 sent, 0 dropped
+[   30.04s] prawnstar · Gradient (pyrowave): frames 1802 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.6 Mbps, 241 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)
+[   35.05s] prawnstar · Gradient: frames 2104 sent / 0 dropped / 0 skipped | packets 9089280 queued, 10979850240 bytes | tx 9084363 sent, 16 late, 0 drops, 54.0/syscall | rtcp 36 sent, 0 dropped
+[   35.05s] prawnstar · Gradient (pyrowave): frames 2103 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.5 Mbps, 241 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)
+[   40.05s] prawnstar · Gradient: frames 2404 sent / 0 dropped / 0 skipped | packets 10385280 queued, 12545418240 bytes | tx 10380304 sent, 558 late, 0 drops, 54.0/syscall | rtcp 41 sent, 0 dropped
+[   40.05s] prawnstar · Gradient (pyrowave): frames 2403 sent / 0 refused / 0 dropped / 0 skipped / 0 deferred | 106.8 Mbps, 241 packets/frame | unpack 2.14 ms, encode 5.77 ms (worst 17.66)

@@ -1,0 +1,24 @@
+MV-28 acceptance, 2026-10-01. One lunalux-pattern gradient on prawnstar (1920x1080@60,
+--moving), raw to 239.21.30.28:5028 and PyroWave (4 bpp) to 239.21.30.29:5028 from the same
+frames. A 2x2 wall routed over IS-05 (PATCH to each tile's receiver on that machine's node).
+mv28-run.py is the driver. 34 s walls, 44 s runs. Per-tile closing lines in each wall.txt.
+
+lab-brat (M1 mini, en0, BPF tap /dev/bpf0), this branch (37de0bb):
+  raw/        4 tiles: 2007 frames ok each, 0 damaged, 0 lost, 0 rx drops, 0 kernel-tap drops
+  pyrowave/   4 tiles: 1988-1989 frames ok, 0 damaged, 0 lost, 0 drops; decode 3.7 ms mean,
+              0 frames dropped decoder-behind
+the-brain (ens6, socket path, a reader per flow), headless:
+  brain-pyrowave/         branch, 4 tiles: 1969-1972 ok, 0 lost; UdpRcvbufErrors +0
+  brain-raw-1tile-b/      branch, 1 tile:  2030 ok, 0 lost; UdpRcvbufErrors +0
+  brain-raw/              branch, 4 tiles: 1634 ok, 381 damaged, 186,914 lost (2.2%), identical
+                          on every tile (lost before the fan-out); rcvbuf not measured
+  brain-raw-1tile/        branch, 4 tiles (the node restored all four routes; not 1 tile):
+                          910 ok, 1120 damaged, 652,120 lost (8%); UdpRcvbufErrors +650,932
+  brain-raw-4tile-main/   main 7dfb08b, 4 tiles (tile 1 restored, 2-4 patched: a socket each):
+                          177,661 lost on three tiles, 1,907,643 (28%) on one;
+                          UdpRcvbufErrors +1,729,982
+=> raw 1080p60, one source on four tiles, overruns the-brain's socket buffers on both main
+   and the branch; one tile is clean. Not caused by MV-28; recorded for the architect.
+
+Not kept: raw-1 (aborted, driver bug), raw-2 (collided with the owner's Bench "Pattern 1",
+which sends to 239.21.10.1:5004 from the same machine — the default send group).

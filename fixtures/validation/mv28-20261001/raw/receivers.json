@@ -1,0 +1,122 @@
+[
+ {
+  "caps": {
+   "constraint_sets": [
+    {
+     "urn:x-lunalux:cap:transport:max_udp": {
+      "maximum": 8960
+     }
+    }
+   ],
+   "media_types": [
+    "video/raw",
+    "video/pyrowave"
+   ]
+  },
+  "description": "A tile of the LunaLux multiviewer on this machine (LunaLux Multiviewer \u2014 2x2): Tile 1",
+  "device_id": "eeabef23-7def-4956-ac55-ce6c0b4cd921",
+  "format": "urn:x-nmos:format:video",
+  "id": "54a1ee87-6f48-406c-90fd-b6d78cdd2978",
+  "interface_bindings": [
+   "en0"
+  ],
+  "label": "multiview.Tile 1",
+  "subscription": {
+   "active": true,
+   "sender_id": null
+  },
+  "tags": {},
+  "transport": "urn:x-nmos:transport:rtp.mcast",
+  "version": "1790859744:218076000"
+ },
+ {
+  "caps": {
+   "constraint_sets": [
+    {
+     "urn:x-lunalux:cap:transport:max_udp": {
+      "maximum": 8960
+     }
+    }
+   ],
+   "media_types": [
+    "video/raw",
+    "video/pyrowave"
+   ]
+  },
+  "description": "A tile of the LunaLux multiviewer on this machine (LunaLux Multiviewer \u2014 2x2): Tile 2",
+  "device_id": "eeabef23-7def-4956-ac55-ce6c0b4cd921",
+  "format": "urn:x-nmos:format:video",
+  "id": "28b69f44-f68d-4d75-b53f-50c32b4a697b",
+  "interface_bindings": [
+   "en0"
+  ],
+  "label": "multiview.Tile 2",
+  "subscription": {
+   "active": true,
+   "sender_id": null
+  },
+  "tags": {},
+  "transport": "urn:x-nmos:transport:rtp.mcast",
+  "version": "1790859744:220201000"
+ },
+ {
+  "caps": {
+   "constraint_sets": [
+    {
+     "urn:x-lunalux:cap:transport:max_udp": {
+      "maximum": 8960
+     }
+    }
+   ],
+   "media_types": [
+    "video/raw",
+    "video/pyrowave"
+   ]
+  },
+  "description": "A tile of the LunaLux multiviewer on this machine (LunaLux Multiviewer \u2014 2x2): Tile 3",
+  "device_id": "eeabef23-7def-4956-ac55-ce6c0b4cd921",
+  "format": "urn:x-nmos:format:video",
+  "id": "475e1343-ba7f-451f-a025-9e96f49390d0",
+  "interface_bindings": [
+   "en0"
+  ],
+  "label": "multiview.Tile 3",
+  "subscription": {
+   "active": true,
+   "sender_id": null
+  },
+  "tags": {},
+  "transport": "urn:x-nmos:transport:rtp.mcast",
+  "version": "1790859744:222275000"
+ },
+ {
+  "caps": {
+   "constraint_sets": [
+    {
+     "urn:x-lunalux:cap:transport:max_udp": {
+      "maximum": 8960
+     }
+    }
+   ],
+   "media_types": [
+    "video/raw",
+    "video/pyrowave"
+   ]
+  },
+  "description": "A tile of the LunaLux multiviewer on this machine (LunaLux Multiviewer \u2014 2x2): Tile 4",
+  "device_id": "eeabef23-7def-4956-ac55-ce6c0b4cd921",
+  "format": "urn:x-nmos:format:video",
+  "id": "e26822ed-5770-4fcc-b371-519e19e56e5b",
+  "interface_bindings": [
+   "en0"
+  ],
+  "label": "multiview.Tile 4",
+  "subscription": {
+   "active": true,
+   "sender_id": null
+  },
+  "tags": {},
+  "transport": "urn:x-nmos:transport:rtp.mcast",
+  "version": "1790859744:224334000"
+ }
+]
