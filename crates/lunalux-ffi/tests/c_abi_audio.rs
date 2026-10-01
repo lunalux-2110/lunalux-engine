@@ -34,6 +34,18 @@ use lunalux_stream::{AudioConfig, AudioSource, Delivery, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+/// Sets the stop flag when dropped, so a panic inside `thread::scope` still
+/// stops the producer: the scope joins every thread before it re-raises a
+/// panic, and a producer nobody stops is a test that never ends (TEST-07:
+/// `c_abi_audio` held a gate for 17 minutes at 102 % CPU that way).
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
 const FPS: u32 = 30;
@@ -174,6 +186,7 @@ fn sound_arrives_whole_and_lines_up_with_the_picture() {
     let mut audio_delays: Vec<i64> = Vec::new();
 
     thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&source.sender, &stop));
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(4) {

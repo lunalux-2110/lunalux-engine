@@ -31,6 +31,18 @@ use lunalux_stream::{Delivery, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+/// Sets the stop flag when dropped, so a panic inside `thread::scope` still
+/// stops the producer: the scope joins every thread before it re-raises a
+/// panic, and a producer nobody stops is a test that never ends (TEST-07:
+/// `c_abi_audio` held a gate for 17 minutes at 102 % CPU that way).
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Small enough to be quick, large enough to cross several packets per
 /// frame and exercise reassembly rather than a single-datagram special
 /// case.
@@ -250,6 +262,7 @@ fn frames_cross_the_c_abi_and_arrive_intact() {
     let mut damaged = 0u32;
 
     thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&source.sender, &producer_stop));
 
         let deadline = Instant::now() + PATIENCE;
@@ -350,6 +363,7 @@ fn newest_wins_reports_what_it_skipped() {
     let mut previous: Option<u64> = None;
 
     thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&source.sender, &producer_stop));
 
         let deadline = Instant::now() + PATIENCE;
@@ -692,6 +706,7 @@ fn releasing_a_frame_twice_is_a_no_op() {
     let stop = Arc::new(AtomicBool::new(false));
     let producer_stop = Arc::clone(&stop);
     thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&source.sender, &producer_stop));
 
         let mut frame = empty_frame();
@@ -747,6 +762,7 @@ fn handles_may_be_freed_in_any_order() {
     let mut frame = empty_frame();
 
     thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(|| produce(&source.sender, &producer_stop));
         let deadline = Instant::now() + PATIENCE;
         loop {

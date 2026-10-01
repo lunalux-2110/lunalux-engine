@@ -45,6 +45,18 @@ use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::AudioFormat;
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+/// Sets the stop flag when dropped, so a panic inside `thread::scope` still
+/// stops the producer: the scope joins every thread before it re-raises a
+/// panic, and a producer nobody stops is a test that never ends (TEST-07:
+/// `c_abi_audio` held a gate for 17 minutes at 102 % CPU that way).
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The brief's acceptance duration — and the project's cap on any run a
 /// session starts unattended, which is the same number.
 ///
@@ -275,6 +287,7 @@ fn run_loopback(
     let stop = AtomicBool::new(false);
     let started = Instant::now();
     let (whole_run, steady) = std::thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         // The video essence needs a producer; the audio essence is pulled
         // from its generator by the session thread and needs none.
         let producer = scope.spawn(|| {
@@ -725,6 +738,7 @@ fn run_fallback(duration: Duration, warmup: Duration) -> AvSyncSnapshot {
     let stop = AtomicBool::new(false);
     let started = Instant::now();
     let snapshot = std::thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         let producer = scope.spawn(|| {
             let mut number = 0u64;
             while !stop.load(Ordering::Acquire) {
