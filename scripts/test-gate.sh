@@ -102,6 +102,32 @@ if [ "${TARGET_KB:-0}" -gt 20000000 ]; then
     echo "test-gate: target/ is $((TARGET_KB / 1048576))GB — a 'cargo clean' is cheaper than the slowdown it causes (T-01)." >&2
 fi
 
+# TEST-07: "under load" as a number. The 1-minute load average, beside the
+# number of hardware threads it is shared among, at the start and the end.
+load_now() {
+    local load threads
+    if [ -r /proc/loadavg ]; then
+        load=$(cut -d' ' -f1 /proc/loadavg)
+        threads=$(nproc 2>/dev/null || echo '?')
+    else
+        load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')
+        threads=$(sysctl -n hw.logicalcpu 2>/dev/null || echo '?')
+    fi
+    echo "${load:-?} on ${threads} threads"
+}
+
+# The per-test kill, read from the profile so the summary cannot drift from
+# it: `slow-timeout = { period = "12s", terminate-after = 3 }`.
+test_kill_after() {
+    local line period after
+    line=$(grep -m1 '^slow-timeout' .config/nextest.toml 2>/dev/null) || return 0
+    period=$(echo "$line" | sed -n 's/.*period *= *"\([0-9]*\)s".*/\1/p')
+    after=$(echo "$line" | sed -n 's/.*terminate-after *= *\([0-9]*\).*/\1/p')
+    [ -n "$period" ] && [ -n "$after" ] && echo $((period * after))
+}
+
+GATE_LOAD_START=$(load_now)
+echo "==> load average (1 min) at start: $GATE_LOAD_START"
 GATE_T0=$(date +%s)
 STATUS=0
 
@@ -126,7 +152,13 @@ cargo test --doc --workspace --all-features --no-fail-fast || STATUS=$?
 
 GATE_T1=$(date +%s)
 GATE_ELAPSED=$((GATE_T1 - GATE_T0))
-echo "==> gate wall clock: ${GATE_ELAPSED}s"
+GATE_KILL=$(test_kill_after)
+if command -v cargo-nextest >/dev/null 2>&1 && [ -n "$GATE_KILL" ]; then
+    GATE_KILL_NOTE="a test still running after ${GATE_KILL}s is killed and reported (nextest slow-timeout)"
+else
+    GATE_KILL_NOTE="no per-test timeout (plain cargo test): a hung test holds this gate"
+fi
+echo "==> gate wall clock: ${GATE_ELAPSED}s; load (1 min) ${GATE_LOAD_START} at start, $(load_now) at end; ${GATE_KILL_NOTE}"
 # Nominal is ~20s warm / ~130s cold on the dev Mac. Way past cold-run
 # territory means the environment is fighting you — say so rather than
 # letting the number scroll away (the owner watched 20-40 minute runs
