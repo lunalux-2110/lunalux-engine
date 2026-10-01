@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lunalux_net::{
-    list_interfaces, spawn_rx, spawn_rx_fanout, BufferPool, FlowId, InterfaceSelector, ReceivePath,
-    RxConfig, RxLink, RxLinkSnapshot, RxLoopSnapshot, RxSocket, RxSocketConfig, RxThread, SendPath,
-    ThreadReservation, TxPacerSnapshot,
+    list_interfaces, spawn_rx, spawn_rx_fanout, BufferPool, ConsumerId, FlowId, InterfaceSelector,
+    ReceivePath, RxConfig, RxLink, RxLinkSnapshot, RxLoopSnapshot, RxSocket, RxSocketConfig,
+    RxThread, SendPath, ThreadReservation, TxPacerSnapshot,
 };
 use lunalux_sdp::StreamDescription;
 use lunalux_timebase::{MediaTime, TimeBase};
@@ -74,6 +74,10 @@ pub struct Receiver {
     /// `None` on a thread that was not opened growable, where there is no
     /// slot machinery to take part in.
     flow: Option<FlowId>,
+    /// Which consumer of that flow this session is (MV-28). One source on
+    /// two tiles is one flow with two consumers, and a tile leaving takes
+    /// only its own off — the flow's slot goes back only with its last.
+    consumer: Option<ConsumerId>,
 }
 
 impl Receiver {
@@ -709,6 +713,9 @@ pub struct CodedReceiver {
     /// `None` for a session on its own socket, where there is no slot
     /// machinery to take part in — exactly as [`Receiver::flow`] means it.
     flow: Option<FlowId>,
+    /// Which consumer of that flow this session is (MV-28), as
+    /// `Receiver`'s.
+    consumer: Option<ConsumerId>,
     /// The interface watch for this session's stream (C-07).
     ///
     /// The `RxFlow` a coded join returns has carried this since MV-03,
@@ -1188,6 +1195,7 @@ impl Engine {
                 .next()
                 .expect("one consumer was requested per config");
             let id = flow.flow();
+            let consumer = flow.consumer();
             let link = flow.link();
             let mut receiver = self.add_receiver_with_source(config, flow, id)?;
             receiver.receive_path = receive_path;
@@ -1197,6 +1205,7 @@ impl Engine {
             // slot to give back and claiming one would be a lie a later
             // `leave_receiver` would act on.
             receiver.flow = (headroom > 0).then_some(id);
+            receiver.consumer = (headroom > 0).then_some(consumer);
             receivers.push(receiver);
         }
         Ok((group, receivers))
@@ -1244,12 +1253,14 @@ impl Engine {
             sources: socket.sources,
         })?;
         let id = flow.flow();
+        let consumer = flow.consumer();
         let link = flow.link();
         let mut receiver = self.add_receiver_with_source(config, flow, id)?;
         receiver.receive_path = group.receive_path;
         receiver.receive_path_note = group.receive_path_note.clone();
         receiver.link = link;
         receiver.flow = Some(id);
+        receiver.consumer = Some(consumer);
         Ok(receiver)
     }
 
@@ -1279,12 +1290,15 @@ impl Engine {
             .rx_threads
             .get_mut(group.thread)
             .ok_or(StreamError::NoSuchRxGroup)?;
-        rx_thread.leave_flow(flow)?;
+        leave(rx_thread, flow, receiver.consumer)?;
         Ok(final_stats)
     }
 
     /// How many more flows this group can take, or `None` if it was not
     /// opened growable.
+    ///
+    /// A tile on a source another tile already shows spends none of it
+    /// (MV-28): it is one more consumer of that flow.
     pub fn join_headroom(&self, group: &RxGroup) -> Option<usize> {
         self.rx_threads
             .get(group.thread)
@@ -1322,6 +1336,7 @@ impl Engine {
             thread_policy,
             link: None,
             flow: None,
+            consumer: None,
         })
     }
 
@@ -1615,6 +1630,7 @@ impl Engine {
             rx_thread_policy: None,
             decode_thread_policy,
             flow: None,
+            consumer: None,
             // Filled in by `join_coded_receiver` for a session on a shared
             // thread; a session on its own socket has no flow to read a
             // link off, the same as `flow` above.
@@ -1685,6 +1701,7 @@ impl Engine {
             sources: socket.sources,
         })?;
         let id = flow.flow();
+        let consumer = flow.consumer();
         let link = flow.link();
         let rx_thread_policy = self.rx_threads[group.thread].thread_policy();
         let mut receiver = self.start_coded_receiver(prepared, flow, id)?;
@@ -1692,6 +1709,7 @@ impl Engine {
         receiver.rx_thread_policy = rx_thread_policy;
         receiver.link = link;
         receiver.flow = Some(id);
+        receiver.consumer = Some(consumer);
         Ok(receiver)
     }
 
@@ -1721,7 +1739,7 @@ impl Engine {
             .rx_threads
             .get_mut(group.thread)
             .ok_or(StreamError::NoSuchRxGroup)?;
-        rx_thread.leave_flow(flow)?;
+        leave(rx_thread, flow, receiver.consumer)?;
         Ok(final_stats)
     }
 
@@ -2142,6 +2160,20 @@ impl Drop for Engine {
     }
 }
 
+/// Take one tile's consumer off its flow (MV-28): the flow, its slot and
+/// every other tile on the same source stay unless this was the last.
+/// A receiver from before consumers were named leaves the whole flow, as
+/// it always did.
+fn leave(
+    rx_thread: &mut RxThread,
+    flow: FlowId,
+    consumer: Option<ConsumerId>,
+) -> Result<(), lunalux_net::NetError> {
+    match consumer {
+        Some(consumer) => rx_thread.leave_consumer(flow, consumer),
+        None => rx_thread.leave_flow(flow),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

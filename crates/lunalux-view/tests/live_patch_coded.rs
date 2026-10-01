@@ -11,7 +11,10 @@
 //! - patching the compressed tile disturbs no raw neighbour;
 //! - patching a raw tile disturbs no compressed neighbour;
 //! - patching one compressed tile disturbs no *other* compressed tile;
-//! - ten alternating patches leak neither a session nor a slot.
+//! - ten alternating patches leak neither a session nor a slot;
+//! - one source on two tiles — or all four of a 2×2 — delivers to every
+//!   one of them, raw or compressed, at startup or patched in, and taking
+//!   one tile off it leaves the others alone (MV-28).
 //!
 //! **The method is MV-03's, deliberately unchanged**: identity first
 //! (`Arc::ptr_eq` on the tiles that were not named, before any counter is
@@ -47,6 +50,7 @@ use lunalux_sdp::model::Rational;
 use lunalux_stream::{CodedSenderConfig, Delivery, Engine};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use lunalux_view::source::{self, RunningSource, RunningSources, SdpInput, SourceSpec};
+use lunalux_view::synthetic::{self, SyntheticSender};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 /// Small and slow, for MV-03's reason: this measures whether a patch
@@ -878,4 +882,339 @@ fn an_all_empty_wall_takes_its_first_routed_stream() {
     eprintln!("  empty wall: routed in ({frames} frames), out, and in again — one tap throughout");
 
     again.shutdown();
+}
+
+// ---------------------------------------------------------------------
+// MV-28: one source on two tiles
+// ---------------------------------------------------------------------
+
+/// An **uncompressed** live source on loopback that several tiles can all
+/// name — a [`SyntheticSender`] aimed at a free port, described by its own
+/// SDP. A `SourceSpec::Synthetic` will not do here: each one starts a
+/// generator of its own, so two of them are two sources however alike.
+struct RawSource {
+    _generator: SyntheticSender,
+    sdp: String,
+    port: u16,
+}
+
+impl RawSource {
+    fn start() -> Self {
+        let port = synthetic::free_port().expect("a free port");
+        let generator =
+            SyntheticSender::spawn(port, WIDTH, HEIGHT, FPS, 0.0).expect("the raw sender starts");
+        Self {
+            sdp: generator.sdp(),
+            _generator: generator,
+            port,
+        }
+    }
+
+    fn spec_on(&self, iface: &str) -> SourceSpec {
+        SourceSpec::Live {
+            sdp: Some(SdpInput {
+                what: format!("the raw sender on port {}", self.port),
+                text: self.sdp.clone(),
+                name: None,
+            }),
+            addr: None,
+            port: None,
+            width: None,
+            height: None,
+            payload_type: None,
+            iface: Some(iface.to_string()),
+            codec_dir: None,
+        }
+    }
+}
+
+/// Every tile of `wall` names the same flow of its one RX thread: one
+/// source, one flow, a consumer per tile — not a flow per tile, which on a
+/// BPF tap is a second route that never receives (MV-26's finding).
+fn assert_one_flow(wall: &RunningSources, tiles: &[usize], what: &str) {
+    assert_eq!(wall.rx_thread_count(), 1, "{what}: one tap");
+    let flows: Vec<_> = tiles
+        .iter()
+        .map(|&tile| wall.streams()[tile].flow())
+        .collect();
+    assert!(
+        flows[0].is_some() && flows.iter().all(|flow| *flow == flows[0]),
+        "{what}: the tiles of one source are on flows {flows:?} — one flow with a consumer per \
+         tile is the only shape every tile receives on"
+    );
+}
+
+/// Where a test's wall receives, and whether its tiles' damage counters
+/// can be read as "undisturbed".
+#[derive(Clone, Copy)]
+struct Wall<'a> {
+    /// Tiles the wall opens with ahead of the ones under test — a raw
+    /// tile on the socket path is what gives a wall that names no
+    /// interface its shared thread (MV-05's arrangement).
+    anchor: &'a [SourceSpec],
+    iface: Option<&'a str>,
+    /// False for a compressed stream on `lo0`'s tap, which damages about
+    /// one frame in three on `main` with no tile beside it and no RX drop
+    /// counter moving (found in MV-28, recorded for the architect): its
+    /// counters move whatever a neighbour does, so there delivery is all
+    /// that is checked. The packet-level gap check for the tap is
+    /// `lunalux-net`'s `live_fan_out`.
+    counters_mean_something: bool,
+}
+
+/// **The brief's test**: a source patched to tile 1, then to tile 2 — both
+/// deliver, and tile 1 never notices; tile 1 is routed elsewhere — tile 2
+/// never notices. Then the wall comes back to its headroom.
+fn a_source_patched_onto_a_second_tile_reaches_both(
+    wall_on: Wall<'_>,
+    source: &SourceSpec,
+    elsewhere: &SourceSpec,
+    what: &str,
+) {
+    let with = |tiles: &[SourceSpec]| -> Vec<SourceSpec> {
+        wall_on.anchor.iter().chain(tiles).cloned().collect()
+    };
+    let (t1, t2) = (wall_on.anchor.len(), wall_on.anchor.len() + 1);
+    let strict = wall_on.counters_mean_something;
+
+    let wall = source::start_growable(&with(&[]), 4, wall_on.iface).expect("a wall opens");
+    let headroom = wall.join_headroom();
+
+    let one = wall
+        .patch(&with(std::slice::from_ref(source)))
+        .expect("tile 1 is routed");
+    wait_until_running(&one, &format!("{what}: tile 1 alone"));
+    run_for(&one, Duration::from_millis(300));
+    let headroom_with_one = one.join_headroom();
+    let tile1 = Arc::clone(&one.streams()[t1]);
+    let tile1_before = undisturbed(&tile1);
+    let tile1_frames = frames(&tile1);
+
+    // **Tile 2 is routed to the same source.**
+    let patched_at = Instant::now();
+    let two = one
+        .patch(&with(&[source.clone(), source.clone()]))
+        .expect("tile 2 is routed to the source tile 1 shows");
+    let join_took = patched_at.elapsed();
+    assert!(
+        Arc::ptr_eq(&tile1, &two.streams()[t1]),
+        "{what}: tile 1 was rebuilt when tile 2 was routed to its source"
+    );
+    assert_one_flow(&two, &[t1, t2], &format!("{what}: two tiles"));
+    assert_eq!(
+        two.join_headroom(),
+        headroom_with_one,
+        "{what}: a second tile on a running source spends no slot"
+    );
+
+    wait_until_running(&two, &format!("{what}: two tiles"));
+    until_collected(&two, &[t1, t2], &format!("{what}: both tiles"));
+    run_for(&two, Duration::from_millis(400));
+    if strict {
+        assert_eq!(
+            undisturbed(&two.streams()[t1]),
+            tile1_before,
+            "{what}: tile 1 was disturbed when tile 2 joined its source"
+        );
+    }
+    assert!(
+        frames(&two.streams()[t1]) > tile1_frames,
+        "{what}: tile 1 stopped delivering when tile 2 joined its source"
+    );
+    let tile2_at_join = frames(&two.streams()[t2]);
+    run_for(&two, Duration::from_millis(300));
+    assert!(
+        frames(&two.streams()[t2]) > tile2_at_join,
+        "{what}: tile 2 delivered a frame and then stopped — MV-26's 236 frames, then 0"
+    );
+
+    // **Tile 1 is routed away.** Tile 2 must not notice.
+    let tile2 = Arc::clone(&two.streams()[t2]);
+    let tile2_before = undisturbed(&tile2);
+    let tile2_frames = frames(&tile2);
+    let moved = two
+        .patch(&with(&[elsewhere.clone(), source.clone()]))
+        .expect("tile 1 is routed elsewhere");
+    assert!(
+        Arc::ptr_eq(&tile2, &moved.streams()[t2]),
+        "{what}: tile 2 was rebuilt when tile 1 left their source"
+    );
+    wait_until_running(&moved, &format!("{what}: tile 1 moved"));
+    until_collected(&moved, &[t2], &format!("{what}: tile 2 after tile 1 left"));
+    run_for(&moved, Duration::from_millis(400));
+    if strict {
+        assert_eq!(
+            undisturbed(&moved.streams()[t2]),
+            tile2_before,
+            "{what}: tile 2 was disturbed when tile 1 left their source (MV-03)"
+        );
+    }
+    assert!(
+        frames(&moved.streams()[t2]) > tile2_frames,
+        "{what}: tile 2 stopped delivering when tile 1 left their source"
+    );
+
+    eprintln!(
+        "  {what}: tile 2 joined tile 1's source in {:.3} ms; tile 1 {} -> {} frames across it; \
+         tile 2 {} -> {} frames across tile 1 leaving",
+        join_took.as_secs_f64() * 1000.0,
+        tile1_frames,
+        frames(&tile1),
+        tile2_frames,
+        frames(&moved.streams()[t2]),
+    );
+
+    let emptied = moved.patch(&with(&[])).expect("the wall is emptied");
+    assert_eq!(emptied.session_count(), wall_on.anchor.len());
+    assert_eq!(
+        emptied.join_headroom(),
+        headroom,
+        "{what}: the wall did not come back to its headroom"
+    );
+    emptied.shutdown();
+}
+
+/// **The acceptance's shape, on loopback**: a 2×2 wall that opens with one
+/// source on all four tiles delivers on every one — and unpatching one of
+/// them leaves the other three running, the same sessions.
+fn a_wall_opened_with_one_source_on_four_tiles_shows_it_on_all(
+    wall_on: Wall<'_>,
+    source: &SourceSpec,
+    what: &str,
+) {
+    let with = |count: usize| -> Vec<SourceSpec> {
+        wall_on
+            .anchor
+            .iter()
+            .cloned()
+            .chain(std::iter::repeat_n(source.clone(), count))
+            .collect()
+    };
+    let first = wall_on.anchor.len();
+    let tiles: Vec<usize> = (first..first + 4).collect();
+
+    let wall = source::start_growable(&with(4), 4, wall_on.iface).expect("a 2×2 wall opens");
+    wait_until_running(&wall, &format!("{what}: one source on four tiles"));
+    until_collected(&wall, &tiles, &format!("{what}: all four tiles"));
+    assert_one_flow(&wall, &tiles, &format!("{what}: four tiles"));
+
+    run_for(&wall, Duration::from_millis(300));
+    let kept: Vec<Arc<RunningSource>> = wall.streams()[first..first + 3].to_vec();
+    let before: Vec<Undisturbed> = kept.iter().map(|s| undisturbed(s)).collect();
+    let frames_before: Vec<u64> = kept.iter().map(|s| frames(s)).collect();
+
+    // One tile is unpatched; by position, the fourth session goes.
+    let three = wall.patch(&with(3)).expect("one tile of four is unpatched");
+    for (tile, stream) in kept.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(stream, &three.streams()[first + tile]),
+            "{what}: tile {tile} was rebuilt when another tile left the source"
+        );
+    }
+    until_collected(&three, &tiles[..3], &format!("{what}: three tiles left"));
+    run_for(&three, Duration::from_millis(400));
+    for (tile, stream) in kept.iter().enumerate() {
+        if wall_on.counters_mean_something {
+            assert_eq!(
+                undisturbed(stream),
+                before[tile],
+                "{what}: tile {tile} was disturbed when another tile left the source"
+            );
+        }
+        assert!(
+            frames(stream) > frames_before[tile],
+            "{what}: tile {tile} stopped delivering when another tile left the source"
+        );
+    }
+    eprintln!(
+        "  {what}: four tiles on one flow, frames {:?}; three after one left, frames {:?}",
+        frames_before,
+        kept.iter().map(|s| frames(s)).collect::<Vec<_>>(),
+    );
+    three.shutdown();
+}
+
+/// On `lo0`'s tap where this host can open one — the backend MV-26 found
+/// the bug on — and on the socket path otherwise.
+const ON_THE_TAP: Wall<'static> = Wall {
+    anchor: &[],
+    iface: Some(LOOPBACK),
+    counters_mean_something: true,
+};
+
+#[test]
+fn a_raw_source_patched_onto_a_second_tile_reaches_both() {
+    let source = RawSource::start();
+    let elsewhere = RawSource::start();
+    a_source_patched_onto_a_second_tile_reaches_both(
+        ON_THE_TAP,
+        &source.spec_on(LOOPBACK),
+        &elsewhere.spec_on(LOOPBACK),
+        "raw",
+    );
+}
+
+#[test]
+fn a_wall_opened_with_one_raw_source_on_four_tiles_shows_it_on_all() {
+    let source = RawSource::start();
+    a_wall_opened_with_one_source_on_four_tiles_shows_it_on_all(
+        ON_THE_TAP,
+        &source.spec_on(LOOPBACK),
+        "raw",
+    );
+}
+
+#[test]
+fn a_compressed_source_patched_onto_a_second_tile_reaches_both() {
+    let (dir, plugin) = codecs();
+    let source = CodedSource::start(dir.path(), &plugin, "mv28-source");
+    let elsewhere = CodedSource::start(dir.path(), &plugin, "mv28-elsewhere");
+    let anchor = [raw(0)];
+    let on_sockets = Wall {
+        anchor: &anchor,
+        iface: None,
+        counters_mean_something: true,
+    };
+    a_source_patched_onto_a_second_tile_reaches_both(
+        on_sockets,
+        &source.spec(),
+        &elsewhere.spec(),
+        "compressed",
+    );
+    let on_the_tap = Wall {
+        counters_mean_something: false,
+        ..ON_THE_TAP
+    };
+    a_source_patched_onto_a_second_tile_reaches_both(
+        on_the_tap,
+        &source.spec_on(LOOPBACK),
+        &elsewhere.spec_on(LOOPBACK),
+        "compressed on the tap",
+    );
+}
+
+#[test]
+fn a_wall_opened_with_one_compressed_source_on_four_tiles_shows_it_on_all() {
+    let (dir, plugin) = codecs();
+    let source = CodedSource::start(dir.path(), &plugin, "mv28-four");
+    let anchor = [raw(0)];
+    let on_sockets = Wall {
+        anchor: &anchor,
+        iface: None,
+        counters_mean_something: true,
+    };
+    a_wall_opened_with_one_source_on_four_tiles_shows_it_on_all(
+        on_sockets,
+        &source.spec(),
+        "compressed",
+    );
+    let on_the_tap = Wall {
+        counters_mean_something: false,
+        ..ON_THE_TAP
+    };
+    a_wall_opened_with_one_source_on_four_tiles_shows_it_on_all(
+        on_the_tap,
+        &source.spec_on(LOOPBACK),
+        "compressed on the tap",
+    );
 }
