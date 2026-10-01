@@ -41,12 +41,28 @@
 //! capacity, so steady state allocates nothing. The one lock is taken twice
 //! a frame, never per packet — the frame queue's own argument
 //! (`queue`'s module docs) for why that is allowed here.
+//!
+//! # Warm before the first frame (LX-15)
+//!
+//! LX-10 measured every Vulkan decoder's first frame at 110–200 ms — its
+//! pipelines are built and each GPU frame imported on first use — and 2–9
+//! frames per tile passed the hand-off while it did. [`warm_up`] pays that
+//! before the receiver's socket opens: one empty `finish` into every frame
+//! the decoder will write. The ABI makes that call legal (a frame no packet
+//! arrived for comes back filled deterministically), so it needs nothing
+//! from the codec but the contract it already keeps.
+//!
+//! # Priority (LX-15)
+//!
+//! The decode thread asks for [`lunalux_net::reserve_decode_thread`]:
+//! `SCHED_FIFO` 22 on Linux, below the session feeding it and above the
+//! pacers; on macOS a reservation of [`decode_reservation`]'s size.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lunalux_codec_host::{CodecFrameMut, Decoder};
+use lunalux_codec_host::{CodecError, CodecFrameMut, Decoder};
 use lunalux_timebase::MediaTime;
 
 use crate::coded_config::CodedReceiverConfig;
@@ -265,6 +281,116 @@ pub(crate) struct Decode {
     pub(crate) output: Output,
     pub(crate) stats: Arc<CodedSessionStats>,
     pub(crate) config: CodedReceiverConfig,
+}
+
+/// Warm `decoder` before its socket opens (LX-15): one empty `finish` into
+/// every frame it will write, so its first real frame costs an ordinary
+/// decode. Returns how long it took.
+///
+/// **Every** frame, not one: on the GPU path each pool frame is a buffer
+/// the plugin imports on first use and caches (the PyroWave Vulkan
+/// plugin's import cache is keyed per buffer), so warming one frame would
+/// leave the next few first frames cold. A packed receiver writes only its
+/// stage, so that is the one it warms.
+///
+/// What an empty `finish` warms is the codec's business. PyroWave on
+/// Vulkan decodes its empty decoder into a GPU frame through the same
+/// pipelines as any other decode — exactly the warm-up wanted. Into host
+/// planes, and on Metal, it writes its fill on the CPU and warms nothing
+/// on the GPU; LX-10's stall was measured on the former, and it is cheap
+/// to call either way.
+///
+/// A refusal is the codec refusing a frame of the shape every real frame
+/// will have, so it is an error here, heard before anything is joined —
+/// [`PreparedCodedReceiver`](crate::coded_session::PreparedCodedReceiver)'s
+/// whole purpose.
+pub(crate) fn warm_up(
+    decoder: &mut Decoder,
+    stage: &mut PlanarStage,
+    output: &Output,
+    config: &CodedReceiverConfig,
+) -> Result<Duration, CodecError> {
+    let began = Instant::now();
+    let (width, height, depth) = (config.width, config.height, config.frame_depth());
+    match output {
+        Output::Packed { .. } => {
+            let mut view = stage.write_view();
+            decoder.finish(&mut CodecFrameMut {
+                width,
+                height,
+                chroma: config.frame_chroma(),
+                depth,
+                storage: view.storage(),
+            })?;
+        }
+        Output::Gpu { pool, .. } => {
+            // Held all at once, so each `acquire` is a different frame.
+            let mut frames: Vec<_> = std::iter::from_fn(|| pool.acquire()).collect();
+            for planes in &mut frames {
+                let mut view = planes.stage_mut().write_view();
+                decoder.finish(&mut CodecFrameMut {
+                    width,
+                    height,
+                    chroma: config.chroma,
+                    depth,
+                    storage: view.storage(),
+                })?;
+            }
+        }
+    }
+    Ok(began.elapsed())
+}
+
+/// The decode thread's Mach reservation on macOS (LX-15), as `(period,
+/// computation)` in nanoseconds: the stream's frame period, and the
+/// measured decode time for this many pixels down this path, with
+/// headroom. Linux ignores both and uses `SCHED_FIFO` 22.
+///
+/// # Measured, not guessed
+///
+/// PyroWave on Metal, the one compressed codec this engine ships:
+///
+/// | Path | 1080p | 2160p | Where |
+/// |---|---|---|---|
+/// | GPU frames (IOSurface) | 1.38 ms | 6.1 ms | LX-09, V-06 |
+/// | host planes + pack (M1) | 8.7 + 3.2 ms | — | LX-09 |
+///
+/// About 0.74 ms per megapixel into GPU frames at both sizes, and 5.7 ms
+/// per megapixel through host planes and the pack. Those are wall-clock
+/// decode times, and a GPU decode spends much of that blocked on the GPU,
+/// so the declaration errs high — ADR 0009 asks for a measured figure, and
+/// this is the one there is.
+///
+/// # The guards
+///
+/// [`HEADROOM_NUMER`]/[`HEADROOM_DENOM`] over the measured mean, as the
+/// receive thread's (`lunalux-net`'s `receive_computation_ns`). Clamped to
+/// the kernel's 50 µs floor and to half the period (and the kernel's 50 ms
+/// ceiling): `constraint` is twice `computation` (ADR 0009) and must fit a
+/// period, and a decoder that needs more than half its period is the
+/// bottleneck, which a larger claim does not rescue.
+pub(crate) fn decode_reservation(config: &CodedReceiverConfig, gpu: bool) -> (u64, u64) {
+    /// Into GPU frames: 6.1 ms / 8.29 Mpx (V-06), 1.38 ms / 2.07 Mpx (LX-09).
+    const GPU_NS_PER_MPIXEL: u64 = 740_000;
+    /// Into host planes, then packed: 11.9 ms / 2.07 Mpx on the M1 (LX-09).
+    const PACKED_NS_PER_MPIXEL: u64 = 5_740_000;
+    const HEADROOM_NUMER: u64 = 3;
+    const HEADROOM_DENOM: u64 = 2;
+    const KERNEL_MIN_NS: u64 = 50_000;
+    const KERNEL_MAX_NS: u64 = 50_000_000;
+
+    let rate = config.frame_rate;
+    let period = (1_000_000_000u128 * rate.den.max(1) as u128 / rate.num.max(1) as u128) as u64;
+    let per_mpixel = if gpu {
+        GPU_NS_PER_MPIXEL
+    } else {
+        PACKED_NS_PER_MPIXEL
+    };
+    let pixels = config.width as u64 * config.height as u64;
+    let measured = pixels * per_mpixel / 1_000_000;
+    let with_headroom = measured * HEADROOM_NUMER / HEADROOM_DENOM;
+    let ceiling = (period / 2).clamp(KERNEL_MIN_NS, KERNEL_MAX_NS);
+    (period, with_headroom.clamp(KERNEL_MIN_NS, ceiling))
 }
 
 /// The decode thread body: decode every frame handed over, in order, until
@@ -488,6 +614,49 @@ mod tests {
             missing: 0,
             at_teardown: false,
         }
+    }
+
+    /// A PyroWave description at `width`×`height` and `rate` frames a
+    /// second.
+    fn pyrowave(width: u32, height: u32, rate: u32) -> CodedReceiverConfig {
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 10.0.0.2\r\ns=t\r\nt=0 0\r\n\
+             m=video 5004 RTP/AVP 97\r\nc=IN IP4 239.10.10.7/255\r\n\
+             a=rtpmap:97 pyrowave/90000\r\n\
+             a=fmtp:97 sampling=YCbCr-4:2:2; depth=10; width={width}; height={height}; \
+             exactframerate={rate}\r\n"
+        );
+        let parsed = lunalux_sdp::parse(&sdp).expect("the description parses");
+        CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable")
+    }
+
+    /// The macOS declaration at the sizes it was measured at (LX-15).
+    /// Pinned so a retune has to change the numbers here and say why.
+    #[test]
+    fn the_decode_reservation_is_the_measured_time_with_headroom() {
+        // 1080p60 into GPU frames: 2.07 Mpx x 0.74 ms = 1.53 ms, x1.5.
+        assert_eq!(
+            decode_reservation(&pyrowave(1920, 1080, 60), true),
+            (16_666_666, 2_301_696)
+        );
+        // 4K60 into GPU frames: 6.1 ms measured, x1.5 = 9.2 ms, which is
+        // more than half a 16.7 ms period, so half the period.
+        assert_eq!(
+            decode_reservation(&pyrowave(3840, 2160, 60), true),
+            (16_666_666, 8_333_333)
+        );
+        // 1080p60 through host planes and the pack: past half the period.
+        assert_eq!(
+            decode_reservation(&pyrowave(1920, 1080, 60), false).1,
+            8_333_333
+        );
+        // A tiny frame still asks for the kernel's floor, never less.
+        assert_eq!(decode_reservation(&pyrowave(64, 32, 60), true).1, 50_000);
+        // A slow stream's ceiling is the kernel's 50 ms, not half of 1 s.
+        assert_eq!(
+            decode_reservation(&pyrowave(3840, 2160, 1), false).1,
+            50_000_000
+        );
     }
 
     #[test]

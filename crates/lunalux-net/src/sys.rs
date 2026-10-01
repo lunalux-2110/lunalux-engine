@@ -2193,6 +2193,15 @@ pub(crate) const RX_LOOP_FIFO_PRIORITY: i32 = 30;
 #[cfg(target_os = "linux")]
 pub(crate) const RX_SESSION_FIFO_PRIORITY: i32 = 25;
 
+/// A compressed receiver's decode thread's FIFO priority on Linux (LX-15):
+/// below the session that feeds it, for the RX loop's reason — the
+/// hand-off between them is the decode thread's to drain, and the session
+/// filling it must never wait behind a decode. Above the pacers, because a
+/// decode that falls behind costs a whole frame (LX-10) and, on a box that
+/// receives and sends, receiving outranks sending (LX-13).
+#[cfg(target_os = "linux")]
+pub(crate) const RX_DECODE_FIFO_PRIORITY: i32 = 22;
+
 /// A sender's pacer's FIFO priority on Linux (LX-14): below both receive
 /// priorities, so a box that receives and sends at once never lets its
 /// sending cost it packets on the way in (LX-13: a wall on the-brain loses
@@ -2293,6 +2302,29 @@ pub fn reserve_receive_thread(period_ns: u64, computation_ns: u64) -> Option<Thr
     }
 }
 
+/// The real-time treatment for a compressed receiver's **decode** thread
+/// (LX-15): the Mach reservation on Darwin — [`reserve_realtime`],
+/// unchanged, sized by the caller from the measured decode time — and
+/// `SCHED_FIFO` at [`RX_DECODE_FIFO_PRIORITY`] on Linux, between the
+/// session that feeds it and the pacers.
+///
+/// A decode thread blocks on its hand-off between frames and, on a GPU
+/// path, on the GPU within one, so it yields every period while it keeps
+/// up — the condition both classes demand. Refused without `CAP_SYS_NICE`
+/// or an `RLIMIT_RTPRIO`, and then `None`: the thread decodes at ordinary
+/// priority, as it did until LX-15.
+pub fn reserve_decode_thread(period_ns: u64, computation_ns: u64) -> Option<ThreadReservation> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (period_ns, computation_ns);
+        request_fifo(RX_DECODE_FIFO_PRIORITY)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reserve_realtime(period_ns, computation_ns)
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_priority_tests {
     use super::*;
@@ -2304,7 +2336,8 @@ mod linux_priority_tests {
     fn senders_rank_below_receivers_and_drainers_above_feeders() {
         const {
             assert!(TX_FEEDER_FIFO_PRIORITY < TX_PACER_FIFO_PRIORITY);
-            assert!(TX_PACER_FIFO_PRIORITY < RX_SESSION_FIFO_PRIORITY);
+            assert!(TX_PACER_FIFO_PRIORITY < RX_DECODE_FIFO_PRIORITY);
+            assert!(RX_DECODE_FIFO_PRIORITY < RX_SESSION_FIFO_PRIORITY);
             assert!(RX_SESSION_FIFO_PRIORITY < RX_LOOP_FIFO_PRIORITY);
             assert!(TX_FEEDER_FIFO_PRIORITY >= 1);
         }
@@ -2324,6 +2357,10 @@ mod linux_priority_tests {
             (
                 || reserve_realtime(500_000, 100_000),
                 TX_FEEDER_FIFO_PRIORITY,
+            ),
+            (
+                || reserve_decode_thread(16_666_667, 1_000_000),
+                RX_DECODE_FIFO_PRIORITY,
             ),
         ] {
             let got = std::thread::spawn(ask).join().unwrap();

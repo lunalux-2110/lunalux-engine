@@ -701,6 +701,8 @@ pub struct CodedReceiver {
     thread_policy: Option<ThreadReservation>,
     /// What the RX loop feeding this session is running under (LX-09).
     rx_thread_policy: Option<ThreadReservation>,
+    /// What the decode thread is running under (LX-15).
+    decode_thread_policy: Option<ThreadReservation>,
     /// The flow slot this session holds on a growable shared RX thread,
     /// for [`Engine::leave_coded_receiver`] to give back (MV-05).
     ///
@@ -780,6 +782,15 @@ impl CodedReceiver {
     /// `None` at ordinary priority. Read back, never the request.
     pub fn rx_thread_policy(&self) -> Option<ThreadReservation> {
         self.rx_thread_policy
+    }
+
+    /// The real-time class in force on this session's decode thread
+    /// (LX-15) — `SCHED_FIFO` 22 on Linux, below the session thread and
+    /// above the pacers; a Mach reservation sized from the measured decode
+    /// time on Darwin; `None` at ordinary priority. Read back, never the
+    /// request.
+    pub fn decode_thread_policy(&self) -> Option<ThreadReservation> {
+        self.decode_thread_policy
     }
 
     /// Which flow of a growable shared RX thread this session reads, or
@@ -1590,6 +1601,7 @@ impl Engine {
             crate::coded_session::CodedReceiverSession::start(id, prepared, source, flow)?;
         let stats = session.stats_handle();
         let thread_policy = session.thread_policy();
+        let decode_thread_policy = session.decode_thread_policy();
         self.next_id += 1;
         self.coded_sessions.push(session);
         Ok(CodedReceiver {
@@ -1601,6 +1613,7 @@ impl Engine {
             receive_path: None,
             thread_policy,
             rx_thread_policy: None,
+            decode_thread_policy,
             flow: None,
             // Filled in by `join_coded_receiver` for a session on a shared
             // thread; a session on its own socket has no flow to read a
