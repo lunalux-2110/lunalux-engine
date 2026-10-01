@@ -30,6 +30,18 @@ use lunalux_timebase::{
 };
 use st2110_core::format::{Colorimetry, VideoFormat};
 
+/// Sets the stop flag when dropped, so a panic inside `thread::scope` still
+/// stops the producer: the scope joins every thread before it re-raises a
+/// panic, and a producer nobody stops is a test that never ends (TEST-07:
+/// `c_abi_audio` held a gate for 17 minutes at 102 % CPU that way).
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// What the bench's step looked like: raw host clock (~3.0e15 ns) to
 /// grandmaster time (~1.1e14 ns).
 const A_MONTH_NS: i64 = 2_900_000_000_000_000;
@@ -200,6 +212,7 @@ fn run_through_a_step(
     let stop = Arc::new(AtomicBool::new(false));
     let producer_stop = Arc::clone(&stop);
     let stepped_at = thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         scope.spawn(move || {
             while !producer_stop.load(Ordering::Acquire) {
                 let Some(buf) = sender.acquire() else {
@@ -358,6 +371,7 @@ fn a_compressed_sender_keeps_its_cadence_when_the_clock_steps_back() {
 
     let stop = AtomicBool::new(false);
     let stepped_at = thread::scope(|scope| {
+        let _stop_on_unwind = StopOnDrop(&stop);
         let stop = &stop;
         scope.spawn(move || {
             while !stop.load(Ordering::Acquire) {

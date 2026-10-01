@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use lunalux_net::{
     list_interfaces, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, BufferPool, FlowId, Interface,
-    InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReceiver, RxSocket,
-    RxSocketConfig, RxStatsSnapshot, RxThread,
+    InterfaceSelector, ReceivePathPreference, RxConfig, RxFlow, RxPacket, RxReaders, RxReceiver,
+    RxSocket, RxSocketConfig, RxStatsSnapshot, RxThread,
 };
 use lunalux_timebase::{ClockQuality, MediaTime, SystemTimeBase, TimeBase};
 
@@ -653,6 +653,17 @@ fn unicast_flows(
     queue_capacity: usize,
     count: usize,
 ) -> (RxThread, Vec<RxFlow>, Vec<SocketAddrV4>) {
+    unicast_flows_read_by(pool, queue_capacity, count, RxReaders::Auto)
+}
+
+/// The same, with the readers chosen rather than left to the platform: one
+/// per flow (Linux's default since LX-13) or one shared (Darwin's).
+fn unicast_flows_read_by(
+    pool: &BufferPool,
+    queue_capacity: usize,
+    count: usize,
+    readers: RxReaders,
+) -> (RxThread, Vec<RxFlow>, Vec<SocketAddrV4>) {
     let sockets: Vec<RxSocket> = (0..count)
         .map(|_| {
             RxSocket::bind(&RxSocketConfig::unicast(SocketAddrV4::new(
@@ -668,10 +679,19 @@ fn unicast_flows(
         sockets,
         pool.clone(),
         timebase,
-        &RxConfig::new(queue_capacity).with_path(ReceivePathPreference::Socket),
+        &RxConfig::new(queue_capacity)
+            .with_path(ReceivePathPreference::Socket)
+            .with_readers(readers),
     )
     .expect("spawn rx flows");
     (thread, flows, addrs)
+}
+
+/// Whether `addr` can be bound again, which is to say the socket that held
+/// it is closed. A closed socket has left any group it joined, so nothing
+/// sent there reaches the thread.
+fn port_is_free(addr: SocketAddrV4) -> bool {
+    UdpSocket::bind(addr).is_ok()
 }
 
 /// Wait until the thread has accounted for `expected` datagrams across all
@@ -790,12 +810,17 @@ fn a_stalled_flow_does_not_starve_its_neighbours() {
     }
 }
 
-/// Dropping one flow's handle stops that flow's delivery and nothing else.
-/// The thread ends when the [`RxThread`] does.
+/// One consumer leaving does not stop the others, and with one reader per
+/// flow (LX-13) the abandoned flow's reader **leaves**: its socket closes,
+/// which leaves any group it joined, so nothing sent there reaches the
+/// thread or is counted. The architect's ruling on TEST-06's finding: the
+/// old promise here, "still read off the socket and still counted", was
+/// written for one shared reader, and a per-flow reader that exits at its
+/// next loop check made it a race (3 of 3 failures with a 300 ms pause).
 #[test]
 fn dropping_one_flow_leaves_the_others_running() {
     let pool = BufferPool::new(64, 1500).unwrap();
-    let (thread, mut flows, addrs) = unicast_flows(&pool, 64, 2);
+    let (thread, mut flows, addrs) = unicast_flows_read_by(&pool, 64, 2, RxReaders::PerFlow);
 
     let survivor = flows.pop().expect("two flows");
     drop(flows); // flow 0's consumer goes away
@@ -812,8 +837,48 @@ fn dropping_one_flow_leaves_the_others_running() {
     }
     assert_eq!(seen, 3);
 
-    // Datagrams for the abandoned flow are still read off the socket and
-    // still counted — never silently discarded.
+    // Flow 0's reader has gone and taken its socket with it.
+    let deadline = Instant::now() + SETTLE;
+    while !port_is_free(addrs[0]) {
+        assert!(
+            Instant::now() < deadline,
+            "flow 0's socket is still open {SETTLE:?} after its consumer left"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    send_datagrams(addrs[0], 2, 32);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        thread
+            .flow_stats_snapshot(FlowId(0))
+            .expect("flow 0 exists")
+            .received(),
+        0,
+        "nothing reaches a flow whose reader has left"
+    );
+
+    let total = thread.shutdown();
+    assert_eq!(total.received(), 3, "{total:?}");
+    assert!(!survivor.is_running(), "the thread outlived its owner");
+}
+
+/// With one reader for every flow (Darwin's socket path) the abandoned
+/// flow's socket stays open until the thread ends, and what arrives on it
+/// is still read and counted — never left in the socket buffer, and never
+/// silently discarded. What a shared reader can do; the per-flow test above
+/// is what a reader of its own does.
+#[test]
+fn a_shared_reader_still_counts_a_dropped_flow() {
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let (thread, mut flows, addrs) = unicast_flows_read_by(&pool, 64, 2, RxReaders::Shared);
+
+    let survivor = flows.pop().expect("two flows");
+    drop(flows);
+
+    send_datagrams(addrs[1], 3, 32);
+    wait_for_thread_received(&thread, 3);
+    while survivor.try_recv().is_some() {}
+
     send_datagrams(addrs[0], 2, 32);
     wait_for_thread_received(&thread, 5);
     assert_eq!(
@@ -823,10 +888,7 @@ fn dropping_one_flow_leaves_the_others_running() {
             .received(),
         2
     );
-
-    let total = thread.shutdown();
-    assert_eq!(total.received(), 5, "{total:?}");
-    assert!(!survivor.is_running(), "the thread outlived its owner");
+    assert_eq!(thread.shutdown().received(), 5);
 }
 
 /// The set is validated before any thread exists, exactly as `spawn_rx`'s

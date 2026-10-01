@@ -192,6 +192,10 @@ const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// LunaLux Multiviewer: several ST 2110 streams into a layout, in one
 /// window.
+///
+/// NMOS: `--no-nmos` keeps the tiles off NMOS, not the outputs. Each output
+/// is advertised unless told otherwise: `--no-resend-nmos` (compressed),
+/// `--no-resend20-nmos` (uncompressed), `--no-resend30-nmos` (audio).
 #[derive(Parser)]
 #[command(name = "lunalux-multiview", version)]
 struct Cli {
@@ -298,6 +302,7 @@ struct Cli {
     fullscreen: bool,
 
     /// Do not advertise the tiles over NMOS. The manual door is unaffected.
+    /// The outputs are not covered: each has its own `--no-resend*-nmos`.
     #[arg(long)]
     no_nmos: bool,
 

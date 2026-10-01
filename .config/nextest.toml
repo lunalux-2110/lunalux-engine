@@ -1,3 +1,16 @@
+# TEST-07: no test may hold the gate. A test still running after 48 s is
+# killed and reported as TIMEOUT, and the run carries on: nextest marks it
+# SLOW at every 16 s period and terminates it after the third. The slowest
+# honest test is `lunalux-bench::stays_stopped` at 15.5 s on the-brain (the
+# next, codec_acceptance's named-codec pattern, 10.4-10.9 s on either
+# machine), so this is three times that. It exists because `c_abi_audio`
+# panicked under load and then held a gate for 17 minutes at 102 % CPU
+# (TEST-06): `thread::scope` joined a producer nobody had told to stop. That
+# test is fixed; this is for the next one. `scripts/test-gate.sh` reads
+# these numbers for its summary.
+[profile.default]
+slow-timeout = { period = "16s", terminate-after = 3 }
+
 # Test scheduling: the load-sensitive tests.
 #
 # A small set of tests assert real-time behaviour - two threads keeping
