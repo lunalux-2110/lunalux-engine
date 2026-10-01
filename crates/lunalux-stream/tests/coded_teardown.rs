@@ -363,3 +363,68 @@ fn stopping_the_tiles_receiving_destroys_no_decoder() {
          there"
     );
 }
+
+/// **A session that ends on its own lets its consumer know at once**
+/// (MV-26's review). Keeping the decoder for its engine to destroy kept
+/// the frame senders with it, so every ended session's queue stayed
+/// connected until the engine shut down: a consumer waiting for the end
+/// waited out its own timeout (20 s a session in `coded_lifecycle`). The
+/// decoder alone is kept; the queue disconnects as the session ends, and
+/// the shutdown that destroys the decoder afterwards is prompt too.
+#[test]
+fn a_tile_whose_stream_ends_disconnects_at_once_and_shuts_down_promptly() {
+    const SHORT: u64 = 10;
+    let dir = support::CodecDir::with_null("null");
+    let plugin = CodecRegistry::load_dir(dir.path())
+        .expect("the staged codec directory loads")
+        .find_by_id("null")
+        .expect("the null codec loads")
+        .clone();
+    std::env::set_var(
+        lunalux_codec_null::DESTROY_DELAY_ENV,
+        DESTROY_MS.to_string(),
+    );
+    let (sdp, mut datagrams) = capture(&plugin);
+    datagrams.retain(|(frame, _)| *frame < SHORT);
+
+    let parsed = lunalux_sdp::parse(&sdp).expect("the sender's SDP parses");
+    let config =
+        CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let opened = Arc::new(Mutex::new(None));
+    let (source, taken) = paced(&datagrams, &opened);
+    let queue = engine
+        .add_coded_receiver_with_source(config, source, FlowId(0), &plugin)
+        .expect("a compressed session starts")
+        .into_frames();
+
+    // The stream lasts SHORT × FRAME_GAP (100 ms); a second is generous.
+    *opened.lock().unwrap() = Some(Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while queue.is_connected() && Instant::now() < deadline {
+        while queue.try_recv().is_some() {}
+        thread::sleep(Duration::from_millis(2));
+    }
+    let disconnected = !queue.is_connected();
+    let began = Instant::now();
+    engine.shutdown();
+    let shutting = began.elapsed();
+    drop(engine);
+    drop(dir);
+
+    assert_eq!(
+        taken.load(Ordering::Relaxed),
+        datagrams.len() as u64,
+        "the session did not take the whole stream"
+    );
+    assert!(
+        disconnected,
+        "the stream ended but the frame queue was still connected a second after it opened: \
+         the ended session held its senders until the engine shut down"
+    );
+    assert!(
+        shutting < Duration::from_secs(1),
+        "shutting down one ended compressed session took {shutting:?}"
+    );
+}
