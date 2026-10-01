@@ -637,9 +637,11 @@ fn a_restarted_wall_still_stops_with_whoever_started_it() {
         "the restarted wall should still be headless: {successor}"
     );
 
-    // Where the watch is enforced (P-03's kqueue), the engine going takes
-    // the restarted wall with it.
-    if cfg!(target_os = "macos") {
+    // Where the watch is enforced (P-03's kqueue, MV-27's pidfd), the
+    // engine going takes the restarted wall with it — though the process
+    // that started it was its predecessor, long gone, which is what a
+    // watch on "whoever started me" would have followed instead.
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         let _ = engine.0.kill();
         let _ = engine.0.wait();
         let deadline = Instant::now() + Duration::from_secs(5);

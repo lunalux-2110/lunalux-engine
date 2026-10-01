@@ -10,11 +10,12 @@
 //! anything about watching a parent.
 
 //!
-//! Kqueue platforms only, matching `parent_watch::watch`'s own gate —
-//! off them the watch is a documented no-op and these tests would
-//! assert a feature the binary does not have there (T-02 / the
-//! first-ever ubuntu test run, 2026-09-15).
+//! The platforms `parent_watch` has a watch on — `kqueue`, and Linux's
+//! pidfd since MV-27. Off them the watch is a documented no-op and these
+//! tests would assert a feature the binary does not have there (T-02 /
+//! the first-ever ubuntu test run, 2026-09-15).
 #![cfg(any(
+    target_os = "linux",
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
