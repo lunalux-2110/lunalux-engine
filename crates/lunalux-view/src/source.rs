@@ -746,29 +746,32 @@ impl RunningSources {
     /// nothing left to stop.
     pub fn shutdown(&self) -> Vec<SessionStatsSnapshot> {
         let mut engine = self.lock_engine();
-        let finals: Vec<SessionStatsSnapshot> = self
+        // Stopped by id so its counters are final rather than a snapshot
+        // of a session still running.
+        let raw: Vec<Option<SessionStatsSnapshot>> = self
             .streams
             .iter()
             .map(|stream| match &stream.feed {
-                // Stopped by id so its counters are final rather than a
-                // snapshot of a session still running.
-                Feed::Raw(receiver) => engine
-                    .stop_session(receiver.id())
-                    .unwrap_or_else(|| receiver.stats()),
-                // Stopped by id too, since MV-05 gave the coded path its
-                // own `stop_coded_session`. Before, a compressed tile's
-                // "final" counters were a snapshot of a session still
-                // running — close enough to look right and not the same
-                // thing.
-                Feed::Coded(receiver) => engine
-                    .stop_coded_session(receiver.id())
-                    .as_ref()
-                    .map(mapped_coded_stats)
-                    .unwrap_or_else(|| stream.stats()),
+                Feed::Raw(receiver) => Some(
+                    engine
+                        .stop_session(receiver.id())
+                        .unwrap_or_else(|| receiver.stats()),
+                ),
+                Feed::Coded(_) => None,
             })
             .collect();
+        // **The compressed tiles stop together, in the engine's shutdown**
+        // (MV-26): every one told, every one joined, and only then every
+        // decoder destroyed. Stopped here by id, one at a time, each tile
+        // went on receiving through the teardown of the decoders before it
+        // — and a decoder's teardown stalls every other one's GPU work
+        // (LX-15). Their counters are read afterwards, from the handle
+        // that outlives the session, so they are as final as before.
         engine.shutdown();
-        finals
+        raw.into_iter()
+            .zip(&self.streams)
+            .map(|(raw, stream)| raw.unwrap_or_else(|| stream.stats()))
+            .collect()
     }
 
     /// Whether `other` is a snapshot of this same wall — the same engine

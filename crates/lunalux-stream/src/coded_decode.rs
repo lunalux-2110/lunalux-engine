@@ -396,7 +396,14 @@ pub(crate) fn decode_reservation(config: &CodedReceiverConfig, gpu: bool) -> (u6
 /// The decode thread body: decode every frame handed over, in order, until
 /// the session thread has stopped and nothing is left waiting. The frame in
 /// flight at teardown is among them, so it is still delivered flagged.
-pub(crate) fn run(mut decode: Decode, queue: DecodeQueue) {
+///
+/// **Hands the decoder back rather than destroying it** (MV-26). Destroying
+/// a GPU decoder takes the process's GPU lock and stalls every other
+/// decoder still working (LX-15). Whoever joins this thread decides when
+/// the decoder goes: at once for one session stopping on its own, and only
+/// after every session has finished decoding when a whole engine shuts
+/// down.
+pub(crate) fn run(mut decode: Decode, queue: DecodeQueue) -> Decode {
     while let Some(frame) = queue.take() {
         if let Some(facts) = frame.facts {
             decode
@@ -406,6 +413,7 @@ pub(crate) fn run(mut decode: Decode, queue: DecodeQueue) {
         }
         queue.give_back(frame);
     }
+    decode
 }
 
 impl Decode {

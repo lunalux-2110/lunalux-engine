@@ -145,8 +145,9 @@ pub struct CodedReceiverSession {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// The decode thread (LX-10). Ends on its own once the session thread
-    /// has stopped and every frame handed to it is decoded.
-    decode_thread: Option<JoinHandle<()>>,
+    /// has stopped and every frame handed to it is decoded, handing its
+    /// decoder back to whoever joins it (MV-26).
+    decode_thread: Option<JoinHandle<coded_decode::Decode>>,
     thread_policy: Option<ThreadReservation>,
     /// What the decode thread runs under (LX-15). Read back, never the
     /// request.
@@ -412,33 +413,46 @@ impl CodedReceiverSession {
     /// Whether the session is still running: its session thread, or its
     /// decode thread finishing the frames handed to it.
     pub fn is_running(&self) -> bool {
-        [&self.thread, &self.decode_thread]
-            .into_iter()
-            .any(|t| t.as_ref().is_some_and(|t| !t.is_finished()))
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+            || self
+                .decode_thread
+                .as_ref()
+                .is_some_and(|t| !t.is_finished())
     }
 
     /// Stop the session and take its final counters.
     pub fn stop(mut self) -> CodedSessionStatsSnapshot {
-        self.stop_and_join();
+        drop(self.stop_and_join());
         self.stats.snapshot()
     }
 
-    fn stop_and_join(&mut self) {
+    /// Ask the session thread to stop, without waiting for it. The first
+    /// half of an engine's shutdown (MV-26): every session is told before
+    /// any is joined, so no tile is still receiving while another's
+    /// decoder is torn down.
+    pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    /// Stop both threads and hand back the decoder, still alive, for the
+    /// caller to destroy when nothing else is decoding (MV-26). `None`
+    /// once already stopped, or if the decode thread panicked.
+    pub(crate) fn stop_and_join(&mut self) -> Option<coded_decode::Decode> {
+        self.signal_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
         // The session thread dropped its end of the hand-off as it ended,
         // so the decode thread is finishing the last frames and will end.
-        if let Some(thread) = self.decode_thread.take() {
-            let _ = thread.join();
-        }
+        self.decode_thread
+            .take()
+            .and_then(|thread| thread.join().ok())
     }
 }
 
 impl Drop for CodedReceiverSession {
     fn drop(&mut self) {
-        self.stop_and_join();
+        drop(self.stop_and_join());
     }
 }
 

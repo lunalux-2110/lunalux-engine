@@ -272,6 +272,17 @@ pub const ENCODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_ENCODE_DELAY_MS";
 /// default) sleeps not at all.
 pub const FIRST_DECODE_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_FIRST_DECODE_DELAY_MS";
 
+/// Environment variable naming a number of milliseconds every `destroy`
+/// of an instance sleeps before it returns.
+///
+/// The seventh test seam, and it exists for **MV-26**: destroying a Vulkan
+/// decoder takes the process's GPU lock and stalls every other decoder
+/// still working (LX-15: 23 slow decodes at a wall's close). A wall
+/// therefore stops every tile before it destroys any decoder, and this is
+/// how a test makes a destroy slow enough to see whether a neighbour was
+/// still receiving through it. Unset (the default) sleeps not at all.
+pub const DESTROY_DELAY_ENV: &str = "LUNALUX_NULL_CODEC_DESTROY_DELAY_MS";
+
 thread_local! {
     /// The reason the last create failed, for `last_error(NULL)`.
     static GLOBAL_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -400,6 +411,11 @@ fn decode_delay() -> Option<std::time::Duration> {
 /// See [`FIRST_DECODE_DELAY_ENV`].
 fn first_decode_delay() -> Option<std::time::Duration> {
     delay_from(FIRST_DECODE_DELAY_ENV)
+}
+
+/// See [`DESTROY_DELAY_ENV`].
+fn destroy_delay() -> Option<std::time::Duration> {
+    delay_from(DESTROY_DELAY_ENV)
 }
 
 /// See [`ENCODE_DELAY_ENV`].
@@ -817,6 +833,9 @@ unsafe extern "C" fn destroy(instance: *mut c_void) {
     if instance.is_null() {
         // The ABI requires destroy to tolerate null as a no-op.
         return;
+    }
+    if let Some(delay) = destroy_delay() {
+        std::thread::sleep(delay);
     }
     // SAFETY: the caller's contract — our own `Box`, handed back once.
     drop(unsafe { Box::from_raw(instance.cast::<Instance>()) });
