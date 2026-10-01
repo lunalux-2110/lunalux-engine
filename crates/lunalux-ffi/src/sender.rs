@@ -621,6 +621,27 @@ pub struct LlSenderStats {
     /// Frames the codec refused to encode. A health signal: something is
     /// wrong with the frame, the codec or the configuration.
     pub frames_dropped_encode: u64,
+
+    /// Slots a compressed sender left empty because the frame for it came
+    /// with less lead than its encode needs, and sent in the next slot,
+    /// whole and on time (MV-25). Each one is a frame period of latency on
+    /// the frame that moved. Zero on an uncompressed sender, which needs no
+    /// lead.
+    pub slots_deferred: u64,
+    /// Frames the sender's thread took and placed on its grid — what the
+    /// two figures below are means over (LAT-02).
+    pub frames_taken: u64,
+    /// **How long a frame waited in this sender's queue, in frame periods,
+    /// ×1000** (LAT-02): the mean number of frames still queued behind a
+    /// frame when the sender took it. A host that hands over one frame a
+    /// period, against a sender that sends one a slot, leaves whatever
+    /// backlog there is where it is, so this is the queue's whole share of
+    /// the latency. 0 is a producer handing frames over just in time.
+    pub queue_wait_frames_x1000: u64,
+    /// Mean time from the sender taking a frame to the slot its first
+    /// packet leaves in, nanoseconds (LAT-02; MV-22's lead). It holds a
+    /// compressed sender's encode, and the wait for the slot after it.
+    pub lead_mean_ns: u64,
 }
 
 /// What a compressed sender's encoder did in one interval (OBS-10) — the
@@ -1391,7 +1412,7 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 packets_late: snapshot.tx.packets_late,
                 late_ns_max: snapshot.tx.late_ns_max,
                 drops_send_blocked: snapshot.tx.drops_send_blocked,
-                ..LlSenderStats::default()
+                ..taken(sender.handover())
             }
         }
         Video::Coded {
@@ -1416,9 +1437,27 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 encode_worst_ns: snapshot.encode.worst_ns,
                 unpack_mean_ns: snapshot.unpack.mean_ns,
                 frames_dropped_encode: snapshot.frames_dropped_encode,
-                ..LlSenderStats::default()
+                slots_deferred: snapshot.slots_deferred,
+                ..taken(sender.handover())
             }
         }
+    }
+}
+
+/// The LAT-02 figures, out of a sender's MV-22 hand-over record.
+fn taken(handover: lunalux_stream::HandOverSnapshot) -> LlSenderStats {
+    LlSenderStats {
+        frames_taken: handover.frames,
+        queue_wait_frames_x1000: handover
+            .backlog_total
+            .saturating_mul(1000)
+            .checked_div(handover.frames)
+            .unwrap_or(0),
+        lead_mean_ns: handover
+            .lead_ns_total
+            .checked_div(handover.frames)
+            .unwrap_or(0),
+        ..LlSenderStats::default()
     }
 }
 

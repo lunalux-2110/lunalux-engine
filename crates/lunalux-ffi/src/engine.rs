@@ -163,6 +163,43 @@ pub unsafe extern "C" fn lunalux_engine_free(engine: *mut LlEngine) {
     clear_error();
 }
 
+/// This engine's clock, now, in nanoseconds (LAT-02).
+///
+/// The clock every stamp this engine hands out is on —
+/// [`LlVideoFrame::arrival_ns`](crate::receiver::LlVideoFrame) among them.
+/// Its origin is arbitrary, so a reading means nothing alone; what it is
+/// for is relating those stamps to a host's own clock. Read the host clock,
+/// this, and the host clock again, and the offset between the two clocks is
+/// known to within the gap — which is how a host measures how long a frame
+/// took from its first packet to the host's own hands.
+///
+/// Writes the reading to `*out` and returns [`LL_OK`](crate::error::LL_OK).
+///
+/// # Safety
+///
+/// `engine` must be a live handle from [`lunalux_engine_new`] or
+/// [`lunalux_engine_new_on_host_clock`]; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_engine_now_ns(engine: *const LlEngine, out: *mut i64) -> i32 {
+    if engine.is_null() {
+        return null_arg("engine");
+    }
+    if out.is_null() {
+        return null_arg("out");
+    }
+    // SAFETY: checked non-null; the caller guarantees liveness.
+    let handle = unsafe { &*engine };
+    match guard::catch(|| lock(&handle.inner).timebase().now().0) {
+        Ok(now) => {
+            clear_error();
+            // SAFETY: `out` checked non-null above.
+            unsafe { *out = now };
+            crate::error::LL_OK
+        }
+        Err(message) => set_error(LL_ERR_PANIC, message),
+    }
+}
+
 /// Free a string this library returned (`lunalux_interface_list`).
 ///
 /// # Safety

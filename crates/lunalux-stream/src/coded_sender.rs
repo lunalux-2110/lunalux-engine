@@ -602,7 +602,12 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             continue;
         }
         match core.intake.recv(SUBMIT_POLL) {
-            Waited::Frame(frame) => core.send_frame(frame),
+            Waited::Frame(frame) => {
+                // LAT-02: what is still queued behind it is how long it
+                // waited.
+                let backlog = core.intake.queued();
+                core.send_frame(frame, backlog)
+            }
             Waited::Nothing => {
                 // Idle, and the pacer is still sending what the last frame
                 // queued: refresh the mirror here too, or a producer that
@@ -653,6 +658,14 @@ impl Intake {
                 None if !frames.is_connected() => Waited::Disconnected,
                 None => Waited::Nothing,
             },
+        }
+    }
+
+    /// Frames waiting, not counting one just taken.
+    fn queued(&self) -> usize {
+        match self {
+            Intake::Packed { frames, .. } => frames.queued(),
+            Intake::Planar { frames } => frames.queued(),
         }
     }
 
@@ -711,7 +724,7 @@ impl Core {
     }
 
     /// Encode one frame, packetize it onto the grid, hand it to the pacer.
-    fn send_frame(&mut self, arrived: Arrived) {
+    fn send_frame(&mut self, arrived: Arrived, backlog: usize) {
         let now = self.timebase.now();
         let steps = self.timebase.steps();
         // MV-25: the first frame is encoded before its grid is placed, so
@@ -898,6 +911,7 @@ impl Core {
                 first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
                 last_behind_ns: self.timebase.now().0 - last_depart.0,
                 backpressure_ns: waited_ns,
+                backlog: backlog.min(u32::MAX as usize) as u32,
             },
             self.tx.late_threshold_ns(),
         );

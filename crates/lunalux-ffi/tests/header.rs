@@ -376,6 +376,10 @@ fn the_surface_is_the_documented_one() {
         // own — so the engine's Machines page shows it. Recorded in the
         // brief's SESSION-NOTES.
         "lunalux_node_attach_as",
+        // LAT-02: the engine's clock, read — so a host can put a frame's
+        // `arrival_ns` on its own clock and say how long the frame took
+        // to reach it. Recorded in the brief's SESSION-NOTES.
+        "lunalux_engine_now_ns",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

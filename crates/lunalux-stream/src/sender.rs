@@ -777,7 +777,9 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             core.publish_tx_stats();
             continue;
         };
-        core.send_frame(frame.data);
+        // LAT-02: what is still queued behind it is how long it waited.
+        let backlog = core.frames.queued();
+        core.send_frame(frame.data, backlog);
         core.publish_tx_stats();
         // Policy: a frame that was in flight when the stop flag went up is
         // finished, not truncated, and counted as the lifecycle artifact
@@ -878,7 +880,7 @@ impl Core {
     }
 
     /// Packetize one frame onto the grid and hand it to the pacer.
-    fn send_frame(&mut self, data: FrameBuf) {
+    fn send_frame(&mut self, data: FrameBuf, backlog: usize) {
         let now = self.timebase.now();
         self.follow_steps();
         let epoch = match self.epoch {
@@ -1021,6 +1023,7 @@ impl Core {
                 first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
                 last_behind_ns: self.timebase.now().0 - last_depart.0,
                 backpressure_ns: self.backpressure_ns,
+                backlog: backlog.min(u32::MAX as usize) as u32,
             },
             self.tx.late_threshold_ns(),
         );
