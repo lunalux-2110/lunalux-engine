@@ -744,31 +744,60 @@ impl RunningSources {
     /// down at all, and the sessions would be left to the process exit.
     /// Shutting an engine down twice is harmless — the second call finds
     /// nothing left to stop.
+    /// Stop this set's compressed tiles receiving and decoding, without
+    /// destroying their decoders yet (MV-26): what a window does before it
+    /// lets its own GPU state go, since that tear-down stalls every decode
+    /// still working (LX-15 found one slow decode per tile at every
+    /// wall's close). Only this set's tiles: another window of a desk
+    /// sharing the engine (V-06) keeps receiving. The decoders go when
+    /// the sessions are stopped — [`RunningSources::shutdown`], or a desk
+    /// window leaving.
+    ///
+    /// Waits for each tile's current pass and its decoder's last frame,
+    /// a few milliseconds; nothing it waits for waits on the window or
+    /// render thread.
+    pub fn stop_receiving(&self) {
+        let coded: Vec<SessionId> = self
+            .streams
+            .iter()
+            .filter_map(|stream| match &stream.feed {
+                Feed::Coded(receiver) => Some(receiver.id()),
+                Feed::Raw(_) => None,
+            })
+            .collect();
+        if !coded.is_empty() {
+            self.lock_engine().stop_receiving(&coded);
+        }
+    }
+
     pub fn shutdown(&self) -> Vec<SessionStatsSnapshot> {
         let mut engine = self.lock_engine();
-        let finals: Vec<SessionStatsSnapshot> = self
+        // Stopped by id so its counters are final rather than a snapshot
+        // of a session still running.
+        let raw: Vec<Option<SessionStatsSnapshot>> = self
             .streams
             .iter()
             .map(|stream| match &stream.feed {
-                // Stopped by id so its counters are final rather than a
-                // snapshot of a session still running.
-                Feed::Raw(receiver) => engine
-                    .stop_session(receiver.id())
-                    .unwrap_or_else(|| receiver.stats()),
-                // Stopped by id too, since MV-05 gave the coded path its
-                // own `stop_coded_session`. Before, a compressed tile's
-                // "final" counters were a snapshot of a session still
-                // running — close enough to look right and not the same
-                // thing.
-                Feed::Coded(receiver) => engine
-                    .stop_coded_session(receiver.id())
-                    .as_ref()
-                    .map(mapped_coded_stats)
-                    .unwrap_or_else(|| stream.stats()),
+                Feed::Raw(receiver) => Some(
+                    engine
+                        .stop_session(receiver.id())
+                        .unwrap_or_else(|| receiver.stats()),
+                ),
+                Feed::Coded(_) => None,
             })
             .collect();
+        // **The compressed tiles stop together, in the engine's shutdown**
+        // (MV-26): every one told, every one joined, and only then every
+        // decoder destroyed. Stopped here by id, one at a time, each tile
+        // went on receiving through the teardown of the decoders before it
+        // — and a decoder's teardown stalls every other one's GPU work
+        // (LX-15). Their counters are read afterwards, from the handle
+        // that outlives the session, so they are as final as before.
         engine.shutdown();
-        finals
+        raw.into_iter()
+            .zip(&self.streams)
+            .map(|(raw, stream)| raw.unwrap_or_else(|| stream.stats()))
+            .collect()
     }
 
     /// Whether `other` is a snapshot of this same wall — the same engine

@@ -1938,6 +1938,27 @@ impl Engine {
         Some(self.sessions.remove(index).stop())
     }
 
+    /// Stop these compressed receivers receiving and decoding, and keep
+    /// their decoders, idle, until the sessions are stopped or the engine
+    /// shuts down (MV-26). Ids that are not compressed receivers of this
+    /// engine are ignored.
+    ///
+    /// For a window about to tear down its own GPU state: that tear-down
+    /// stalls every decode still working (LX-15), so the tiles stop first.
+    /// Every one is told before any is joined, and joining waits only for
+    /// a session's current pass and its decode thread's last frame.
+    /// Nothing is destroyed here — a decoder's destruction stalls other
+    /// decodes too, which is [`Engine::shutdown`]'s to order.
+    pub fn stop_receiving(&mut self, sessions: &[SessionId]) {
+        let ours = |session: &CodedReceiverSession| sessions.contains(&session.id());
+        for session in self.coded_sessions.iter().filter(|s| ours(s)) {
+            session.signal_stop();
+        }
+        for session in self.coded_sessions.iter_mut().filter(|s| ours(s)) {
+            session.stop_receiving();
+        }
+    }
+
     /// Stop every session this engine owns, receivers and senders alike,
     /// and wait for their threads.
     ///
@@ -1978,7 +1999,24 @@ impl Engine {
         // above. Each drops its encoder instance as it goes, which is what
         // returns the plugin's per-instance resources.
         self.coded_senders.clear();
+        // **Every compressed receiver stops before any decoder is
+        // destroyed** (MV-26). Destroying a GPU decoder takes the process's
+        // GPU lock and stalls every decoder still working: stopped one at a
+        // time, each tile went on receiving and counting through the
+        // teardown of the ones before it (LX-15: 23 decodes over 20 ms in
+        // a 12-tile wall's last 0.1 s). So: all told, all joined — each
+        // decode thread finishing its last frames — and only then all
+        // destroyed, with nothing left to stall.
+        for session in &self.coded_sessions {
+            session.signal_stop();
+        }
+        let decoders: Vec<_> = self
+            .coded_sessions
+            .iter_mut()
+            .filter_map(CodedReceiverSession::stop_and_join)
+            .collect();
         self.coded_sessions.clear();
+        drop(decoders);
         let stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
             .sessions
             .drain(..)

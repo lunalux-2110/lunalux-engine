@@ -149,6 +149,11 @@ pub enum FromRender {
     /// of the streams it replaced. The window thread's cue that the old
     /// set can now be shut down — it holds the last reference to it.
     Rebound,
+    /// The window's first frame has been presented (MV-26): its GPU device
+    /// and pipelines exist and have drawn once. Sent once. The cue for a
+    /// tool to open the streams it held back, so no stream is decoding
+    /// while the renderer's GPU comes up.
+    FirstFrame,
     /// The render thread has stopped and let go of everything it borrowed
     /// — the device, the surface, the window, the sessions — and its
     /// counters are waiting on the channel. Sent once, as the last thing
@@ -355,6 +360,7 @@ fn render_thread(
     // pass rather than after it, so the first picture arrives with its
     // overlay instead of a frame later.
     notify(FromRender::WantOverlay);
+    let mut said_first_frame = false;
 
     loop {
         let stop = state.drain(&messages, &mut snapshot, &mut sources, &mut views, &notify);
@@ -391,6 +397,10 @@ fn render_thread(
         // them. With `--log` off this is one relaxed atomic load per pass.
         run_log.tick(sources.streams(), &views, Instant::now());
         notify(FromRender::WantOverlay);
+        if !said_first_frame && state.presented > 0 {
+            said_first_frame = true;
+            notify(FromRender::FirstFrame);
+        }
 
         // Two things end a run without the user: a non-looping replay
         // running out, and a `--duration` deadline. With several streams
@@ -612,6 +622,9 @@ fn stopped<S>(
     // waiting, or the loop is gone) leaves nobody to receive these; the
     // counters are then simply lost, which is what the timeout chose.
     let _ = counters.send(views);
+    // The tiles stop decoding before the window's GPU goes (MV-26): its
+    // tear-down stalls every decode still working.
+    sources.stop_receiving();
     // The window's GPU device and surface go under the process's GPU lock
     // (LX-12): a decoder starting for a route that arrived as the window
     // closed must not create its instance while this one is torn down.
@@ -738,6 +751,9 @@ struct WindowState {
     /// occluded by another, minimised, or the surface timed out. Cleared on
     /// the next successful acquire.
     no_drawable: bool,
+    /// Frames presented so far (MV-26): the first is what
+    /// [`FromRender::FirstFrame`] reports.
+    presented: u64,
     /// The walls on their way out as streams of their own, one per
     /// re-send the tool asked for. Empty is every caller before MV-02 and
     /// `lunalux-multiview` with neither re-send, and costs nothing.
@@ -979,6 +995,7 @@ impl WindowState {
             pixels_per_point: 1.0,
             freed: Vec::new(),
             no_drawable: false,
+            presented: 0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             words,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1312,6 +1329,7 @@ impl WindowState {
                     .submit(egui_jobs.into_iter().chain([encoder.finish()]));
                 self.window.pre_present_notify();
                 self.gpu.queue.present(frame);
+                self.presented += 1;
             }
             // Lost and outdated surfaces happen on resize and on display
             // changes; reconfiguring and skipping this pass is the whole

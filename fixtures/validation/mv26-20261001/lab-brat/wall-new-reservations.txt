@@ -1,0 +1,38 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M1 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.dylib]
+MV26CPU decode thread reservation: asked 1368576 of 16666666 ns, granted 1368 µs reserved per 16666 µs period (constraint 2737 µs)
+MV26CPU session thread reservation: granted 100 µs reserved per 500 µs period (constraint 200 µs)
+MV26CPU decode thread reservation: asked 1368576 of 16666666 ns, granted 1368 µs reserved per 16666 µs period (constraint 2737 µs)
+MV26CPU session thread reservation: granted 100 µs reserved per 500 µs period (constraint 200 µs)
+MV26CPU decode thread reservation: asked 1368576 of 16666666 ns, granted 1368 µs reserved per 16666 µs period (constraint 2737 µs)
+MV26CPU session thread reservation: granted 100 µs reserved per 500 µs period (constraint 200 µs)
+MV26CPU decode thread reservation: asked 1368576 of 16666666 ns, granted 1368 µs reserved per 16666 µs period (constraint 2737 µs)
+MV26CPU session thread reservation: granted 100 µs reserved per 500 µs period (constraint 200 µs)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-multiview: lunalux multiview — multiview.PGM — live 239.20.10.2:20000 3840x2160 compressed (pyrowave)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 3.24 · window 0.79 = 4.03, 24 % of the GPU at 59.8 passes/s (1140 of 1143 passes timed)
+MV26CPU session thread: cpu 231 ms over 19.7 s = 1.2 % of a core
+MV26CPU decode thread: 0 frames, cpu 0 ms over 19.7 s = 0.01 ms/frame, 0.0 % of a core
+MV26CPU session thread: cpu 230 ms over 19.6 s = 1.2 % of a core
+MV26CPU session thread: cpu 323 ms over 19.7 s = 1.6 % of a core
+MV26CPU session thread: cpu 230 ms over 19.6 s = 1.2 % of a core
+MV26CPU decode thread: 1095 frames, cpu 244 ms over 19.7 s = 0.22 ms/frame, 1.2 % of a core
+MV26CPU decode thread: 0 frames, cpu 0 ms over 19.6 s = 0.00 ms/frame, 0.0 % of a core
+MV26CPU decode thread: 0 frames, cpu 0 ms over 19.6 s = 0.01 ms/frame, 0.0 % of a core
+lunalux-multiview: [lunalux multiview — multiview.PGM] 1095 frames ok, 2 damaged, 2 dropped (2 consumer, 0 no buffer); 111222 packets placed, 233 lost in 0 events; rx 111310 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 7.00 ms mean, 13.77 worst; waited 0.01 ms mean, 1.26 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 1085 / repeated 90 / skipped 7; upload 0.00 ms copy + 0.04 ms submit (worst 0.00 / 0.24) over 1085 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 0 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 0 packets placed, 0 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 0.00 ms mean, 0.00 worst; waited 0.00 ms mean, 0.00 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 0 / repeated 0 / skipped 0; upload -- (no frame has gone up yet) over 0 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 0 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 0 packets placed, 0 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 0.00 ms mean, 0.00 worst; waited 0.00 ms mean, 0.00 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 0 / repeated 0 / skipped 0; upload -- (no frame has gone up yet) over 0 frames
+lunalux-multiview: [lunalux multiview — multiview.PGM] 0 frames ok, 0 damaged, 0 dropped (0 consumer, 0 no buffer); 0 packets placed, 0 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [lunalux multiview — multiview.PGM] decode 0.00 ms mean, 0.00 worst; waited 0.00 ms mean, 0.00 worst; 0 frames dropped, decoder behind
+lunalux-multiview: [lunalux multiview — multiview.PGM] shown 0 / repeated 0 / skipped 0; upload -- (no frame has gone up yet) over 0 frames

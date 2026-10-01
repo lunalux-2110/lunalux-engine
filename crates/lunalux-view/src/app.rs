@@ -69,7 +69,7 @@
 //!   [`Viewer::finish`] tears down when the render thread reports
 //!   [`FromRender::Stopped`], or when [`STOP_GRACE`] says it never will.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -125,6 +125,12 @@ const OVERLAY_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 /// is that run's counters, which is the right price for a window that
 /// always closes.
 const STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// How long after the window opens [`RunOptions::on_first_frame`] waits for
+/// a presented frame before it is called anyway (MV-26). A first frame
+/// takes ~0.3 s on the-brain; a window that has none after this has no
+/// drawable, and the streams held back for it must not wait for ever.
+pub const FIRST_FRAME_PATIENCE: Duration = Duration::from_secs(3);
 
 /// What one stream's completed run measured.
 #[derive(Debug, Default)]
@@ -255,6 +261,17 @@ pub struct RunOptions {
     /// while it is open. The closure should hand it to a thread and come
     /// straight back: it runs on the thread that owes the mouse an answer.
     pub on_start: Option<Box<dyn FnOnce(Patcher) + Send>>,
+    /// Called once, on this thread, when the window's first frame has been
+    /// presented — or, if it never is (a window opened minimised, a
+    /// compositor that gives it nothing to draw into), [`FIRST_FRAME_PATIENCE`]
+    /// after it opened (MV-26).
+    ///
+    /// The cue to open streams a tool held back: the renderer's GPU device
+    /// and its first pipelines stall every decoder working while they come
+    /// up (LX-15: ~90 ms, then ~37 ms, so 2–3 frames dropped per 4K tile at
+    /// every wall's start). Like [`RunOptions::on_start`], it should hand
+    /// the work to a thread and come straight back.
+    pub on_first_frame: Option<Box<dyn FnOnce() + Send>>,
     /// Act as if the window's close button had been clicked, this long
     /// into the run (V-02's `--close-as-if-clicked`).
     ///
@@ -1052,6 +1069,10 @@ struct Viewer {
     /// `None` means either nothing has asked to stop yet, or the teardown
     /// has already run.
     stop_by: Option<Instant>,
+    /// [`RunOptions::on_first_frame`], until it has been called (MV-26).
+    on_first_frame: Option<Box<dyn FnOnce() + Send>>,
+    /// When it is called anyway, if no frame has been presented by then.
+    first_frame_by: Option<Instant>,
     /// Set by [`Viewer::shutdown`] once teardown has actually run. `run`
     /// returns this rather than computing it fresh, so the report always
     /// reflects sessions that were stopped before the window's egui/wgpu
@@ -1120,6 +1141,7 @@ impl Viewer {
             title,
             app_id,
             on_start: _,
+            on_first_frame,
             close_as_if_clicked,
             walls,
             rename,
@@ -1213,6 +1235,8 @@ impl Viewer {
             probe,
             close_at: close_as_if_clicked.map(|d| Instant::now() + d),
             stop_by: None,
+            on_first_frame,
+            first_frame_by: None,
             final_report: None,
             walls,
             notes: Vec::new(),
@@ -1312,12 +1336,26 @@ impl Viewer {
         // The instance is built with the event loop's display handle
         // because GLES/Wayland needs it to present; on Metal and Vulkan it
         // is unused but harmless.
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-                event_loop.owned_display_handle(),
-            ))
-            .with_env(),
-        );
+        //
+        // **One instance for the process, never dropped** (C-16, MV-26).
+        // The Vulkan loader loads the driver with a process's first
+        // instance and unloads it with its last; on the-brain's NVIDIA
+        // driver, from the 19th load only llvmpipe is listed. An instance
+        // per window let a Viewer whose last window closed and reopened
+        // 18 times render on llvmpipe without a word. Winit allows one
+        // event loop a process, so the first window's display handle is
+        // every window's.
+        static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+        let instance = INSTANCE
+            .get_or_init(|| {
+                wgpu::Instance::new(
+                    wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                        event_loop.owned_display_handle(),
+                    ))
+                    .with_env(),
+                )
+            })
+            .clone();
         let surface = instance
             .create_surface(Arc::clone(&window))
             .map_err(|e| format!("creating a surface for the window: {e}"))?;
@@ -1390,6 +1428,10 @@ impl Viewer {
             }),
             walls: std::mem::take(&mut self.walls),
         })?;
+        self.first_frame_by = self
+            .on_first_frame
+            .is_some()
+            .then(|| Instant::now() + FIRST_FRAME_PATIENCE);
 
         self.resize_stress = self.resize_stress_period.map(|period| ResizeStress {
             period,
@@ -1873,6 +1915,15 @@ impl Viewer {
         // purpose. `about_to_wait` closes it when the render thread
         // answers, or when this deadline passes without it.
         self.stop_by = Some(Instant::now() + STOP_GRACE);
+    }
+
+    /// The window has drawn (or given up waiting to): run
+    /// [`RunOptions::on_first_frame`], once (MV-26).
+    fn first_frame(&mut self) {
+        self.first_frame_by = None;
+        if let Some(hook) = self.on_first_frame.take() {
+            hook();
+        }
     }
 
     /// Tear down in a defined order and mark the window finished: the
@@ -2387,6 +2438,7 @@ impl Viewer {
             }
             // The render thread has let go of everything: teardown can
             // run, and the counters are on the channel waiting.
+            UserEvent::Render(FromRender::FirstFrame) => self.first_frame(),
             UserEvent::Render(FromRender::Stopped) => self.finish(),
         }
     }
@@ -2422,6 +2474,13 @@ impl Viewer {
             self.begin_shutdown();
             return self.stop_by;
         }
+        if self.first_frame_by.is_some_and(|by| now >= by) {
+            lunalux_log::say!(
+                "viewer-dev: no frame presented {FIRST_FRAME_PATIENCE:?} after the window opened; \
+                 starting what waited for one anyway"
+            );
+            self.first_frame();
+        }
         if self.wall.is_some() && self.tend_wall(now) {
             return self.stop_by;
         }
@@ -2433,6 +2492,9 @@ impl Viewer {
         let mut wake_at = self.next_overlay;
         if let Some(at) = self.close_at {
             wake_at = wake_at.min(at);
+        }
+        if let Some(by) = self.first_frame_by {
+            wake_at = wake_at.min(by);
         }
         if let Some(wall) = self.wall.as_ref() {
             if !wall.cursor_hidden {

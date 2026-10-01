@@ -325,6 +325,9 @@ pub type Board = Arc<Mutex<Vec<TileStatus>>>;
 pub enum Change {
     /// A new layout, or the same one with tiles renamed.
     Wall(Wall),
+    /// The window has drawn its first frame: start the tiles it opened
+    /// without, with room for this many (MV-26). See [`start_tiles`].
+    Open { room: usize },
 }
 
 /// This wall's tiles, advertised on the machine's node.
@@ -549,9 +552,30 @@ fn patch_loop(
         }
 
         let mut changed = false;
-        while let Ok(Change::Wall(wall)) = changes.try_recv() {
-            relayout(tiles, client, wall);
-            changed = true;
+        let mut open = None;
+        while let Ok(change) = changes.try_recv() {
+            match change {
+                Change::Wall(wall) => {
+                    relayout(tiles, client, wall);
+                    changed = true;
+                }
+                Change::Open { room } => open = Some(room),
+            }
+        }
+        // MV-26: the tiles the window opened without, started now that it
+        // has drawn — and with them anything routed while it was opening.
+        if let Some(room) = open {
+            match start_tiles(&tiles.wall, &tiles.filled, room, false) {
+                Ok((sources, composition)) => {
+                    if !patcher.patch(sources, composition) {
+                        return;
+                    }
+                    changed = false;
+                }
+                Err(problem) => {
+                    lunalux_log::say!("lunalux-multiview: cannot show the wall's tiles — {problem}")
+                }
+            }
         }
 
         let wall = &tiles.wall;
@@ -956,6 +980,78 @@ fn rebuild(
     // An empty set is fine: every tile empty is a wall waiting to be
     // routed to, which a controller clearing the last tile produces.
     Ok((showing.patch(&specs)?, composition))
+}
+
+/// **A wall's tiles start after its window's first frame** (MV-26): the
+/// set the wall would have opened with, started the ordinary way —
+/// streams that share a source share a flow (V-05), the tap opens on the
+/// tiles' own interface, and a `--no-nmos` wall plays its first stream's
+/// sound (`sound`) — and handed to the window as a patch. The empty set the
+/// window opened with is on an engine of its own, which the window shuts
+/// down as it lets go of it.
+pub fn start_tiles(
+    wall: &Wall,
+    filled: &[Option<Tenant>],
+    room: usize,
+    sound: bool,
+) -> Result<(source::RunningSources, Composition), String> {
+    let (specs, composition) = wall.compose(filled)?;
+    let sources = match sound {
+        true => source::start_growable(&specs, room, wall.iface.as_deref())?,
+        false => source::start_growable_without_sound(&specs, room, wall.iface.as_deref())?,
+    };
+    say_streams(&sources);
+    Ok((sources, composition))
+}
+
+/// [`start_tiles`] on a thread of its own once `opened` fires, for a wall
+/// with no node (`--no-nmos`). A wall with a node has its patch thread do
+/// it on [`Change::Open`]: only one thread ever patches a window.
+///
+/// The window's GPU device and first pipelines stall every decoder working
+/// while they come up (LX-15: ~90 ms, then ~37 ms, so 2–3 frames dropped
+/// per 4K tile on every wall that opened with its tiles live).
+pub fn open_after_first_frame(
+    wall: Wall,
+    filled: Vec<Option<Tenant>>,
+    room: usize,
+    patcher: Patcher,
+    opened: Receiver<()>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("lunalux-multiview-open".into())
+        .spawn(move || {
+            if opened.recv().is_err() {
+                // The window closed before it drew: nothing to open into.
+                return;
+            }
+            match start_tiles(&wall, &filled, room, true) {
+                Ok((sources, composition)) => {
+                    patcher.patch(sources, composition);
+                }
+                Err(problem) => {
+                    lunalux_log::say!("lunalux-multiview: cannot show the wall's tiles — {problem}")
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        lunalux_log::say!("lunalux-multiview: no thread to open the tiles on ({e})");
+    }
+}
+
+/// What a wall says about its streams as they open: one line each, and
+/// the shared tap's buffer once (R-44).
+pub fn say_streams(sources: &source::RunningSources) {
+    for stream in sources.streams() {
+        lunalux_log::say!("lunalux-multiview: {}", stream.description());
+    }
+    if let Some(note) = sources
+        .streams()
+        .iter()
+        .find_map(|stream| stream.receiver()?.receive_path_note())
+    {
+        lunalux_log::say!("lunalux-multiview: {note}");
+    }
 }
 
 #[cfg(test)]

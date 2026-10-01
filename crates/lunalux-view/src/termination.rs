@@ -92,8 +92,16 @@ pub fn release_held_signals(command: &mut std::process::Command) {
 /// this app's own ordinary, no-questions-asked quit is (Viewer:
 /// `Desk::quit`; the wall: closing its one window, [`WindowHandle::close`]
 /// (`crate::app::WindowHandle::close`)) and returns whether anything was
-/// there to hear it — `false` short-circuits the wait, for a quit that has
-/// already happened some other way.
+/// there to hear it.
+///
+/// **`false` does not end the process sooner** (MV-26). Nothing hearing it
+/// means a quit is already under way some other way — a window that could
+/// not open, a closed window — and that quit is still taking its outputs
+/// and tiles off the node. Ending at once cut it short: on a headless box
+/// the signal arrived while the wall was tearing down after its window
+/// failed, and its output stayed on the node for its lease. A process
+/// whose own quit finishes ends when it does; the deadline only ever ends
+/// one that does not.
 pub fn quit_on_termination(
     who: &'static str,
     deadline: Duration,
@@ -110,13 +118,20 @@ pub fn quit_on_termination(
             // The quit first, the words after: nothing on this path may
             // stand between a signal and the quit it asks for.
             let heard = on_signal();
-            lunalux_log::say!("{who}: asked to quit — saving and leaving the network");
+            lunalux_log::say!(
+                "{who}: asked to quit — {}",
+                if heard {
+                    "saving and leaving the network"
+                } else {
+                    "already on its way out"
+                }
+            );
             // A tool that has not gone in this long will not go on its
             // own — its control thread is gone, or a window will not
             // close. A signal is a promise to end, so it ends; the node
             // takes its receivers and senders off when their lease runs
             // out.
-            std::thread::sleep(if heard { deadline } else { Duration::ZERO });
+            std::thread::sleep(deadline);
             lunalux_log::say!("{who}: did not quit within {deadline:?}; ending now");
             std::process::exit(0);
         });
