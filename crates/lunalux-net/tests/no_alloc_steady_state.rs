@@ -862,6 +862,142 @@ fn a_flow_joining_mid_stream_allocates_nothing_on_the_rx_thread() {
     );
 }
 
+/// MV-28: a second consumer joins a **running flow** mid-stream — a second
+/// tile patched to a source a tile already shows — both read it, and then
+/// it leaves mid-stream. The RX thread moves the flow's lanes into a `Vec`
+/// the caller sized, and drops one on the leave; neither allocates on it.
+///
+/// Same harness as the flow join above, for the same reasons: the patch
+/// arrives from a thread of its own, already started and warmed before the
+/// window opens.
+#[test]
+fn a_consumer_joining_and_leaving_a_running_flow_allocates_nothing_on_the_rx_thread() {
+    let _serialized = measurement_guard();
+
+    const WARMUP: usize = 16;
+    const BEFORE: usize = 150;
+    const BOTH: usize = 150;
+    const AFTER: usize = 150;
+    const LEN: usize = 1200;
+
+    enum Patch {
+        Warm,
+        Join(FlowJoin),
+        Leave(FlowId, lunalux_net::ConsumerId),
+    }
+
+    let pool = BufferPool::new(64, 1500).unwrap();
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let iface = loopback_interface_name();
+    let first = RxSocket::bind(
+        &RxSocketConfig::unicast(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .with_interface(InterfaceSelector::Name(iface.clone())),
+    )
+    .expect("bind");
+    let target = first.local_addr();
+
+    let (thread, mut flows) = spawn_rx_flows(
+        vec![first],
+        pool.clone(),
+        timebase,
+        &RxConfig::new(64)
+            .with_path(ReceivePathPreference::Socket)
+            .with_flow_headroom(1),
+    )
+    .expect("spawn rx");
+    let established = flows.pop().expect("one flow");
+
+    let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind sender");
+    let payload = vec![0x5au8; LEN];
+
+    let (patch_now, patch_wanted) = std::sync::mpsc::sync_channel::<Patch>(1);
+    let (patched, patch_done) = std::sync::mpsc::sync_channel::<Option<lunalux_net::RxFlow>>(1);
+    let patcher = std::thread::Builder::new()
+        .name("mv28-patcher".into())
+        .spawn(move || {
+            let mut thread = thread;
+            while let Ok(request) = patch_wanted.recv() {
+                match request {
+                    Patch::Warm => continue,
+                    Patch::Join(join) => {
+                        let flow = thread.join_flow(&join).expect("a consumer joins");
+                        let _ = patched.send(Some(flow));
+                    }
+                    Patch::Leave(flow, consumer) => {
+                        thread
+                            .leave_consumer(flow, consumer)
+                            .expect("a consumer leaves");
+                        let _ = patched.send(None);
+                    }
+                }
+            }
+            thread
+        })
+        .expect("a thread to patch from");
+
+    for _ in 0..WARMUP {
+        sender.send_to(&payload, target).expect("send");
+        recv_one_flow(&established);
+    }
+    patch_now
+        .send(Patch::Warm)
+        .expect("the patcher is listening");
+
+    arm();
+    for index in 0..BEFORE {
+        PROGRESS.store(index as u64, Ordering::Relaxed);
+        sender.send_to(&payload, target).expect("send");
+        recv_one_flow(&established);
+    }
+
+    // **A second tile on the same source**, mid-steady-state.
+    patch_now
+        .send(Patch::Join(FlowJoin {
+            bind: target,
+            interface: InterfaceSelector::Name(iface),
+            sources: Vec::new(),
+        }))
+        .expect("the patcher is listening");
+    let second = patch_done
+        .recv()
+        .expect("the patch lands")
+        .expect("a consumer");
+    assert_eq!(second.flow(), established.flow(), "one flow, two consumers");
+
+    for index in 0..BOTH {
+        PROGRESS.store((BEFORE + index) as u64, Ordering::Relaxed);
+        sender.send_to(&payload, target).expect("send");
+        recv_one_flow(&established);
+        recv_one_flow(&second);
+    }
+
+    // **The first tile leaves**, mid-steady-state.
+    patch_now
+        .send(Patch::Leave(established.flow(), established.consumer()))
+        .expect("the patcher is listening");
+    patch_done.recv().expect("the leave lands");
+    for index in 0..AFTER {
+        PROGRESS.store((BEFORE + BOTH + index) as u64, Ordering::Relaxed);
+        sender.send_to(&payload, target).expect("send");
+        recv_one_flow(&second);
+    }
+    let measured = disarm();
+
+    drop(patch_now);
+    let thread = patcher.join().expect("the patcher ends");
+    drop(established);
+    drop(second);
+    let snapshot = thread.shutdown();
+    assert_eq!(snapshot.drops(), 0, "{snapshot:?}");
+    assert_eq!(pool.in_use(), 0, "every buffer went back to the pool");
+    assert_eq!(
+        measured.on_worker, 0,
+        "{measured} across {BEFORE} packets, a consumer joining a running flow, {BOTH} packets \
+         to two consumers, that consumer's neighbour leaving, and {AFTER} more — joining and \
+         leaving a flow is control-plane work and must not allocate on the RX thread"
+    );
+}
+
 #[test]
 fn steady_state_transmit_allocates_nothing() {
     for logging in Logging::BOTH {

@@ -131,7 +131,7 @@ pub use iface::{
 pub use rejoin::{RxLink, RxLinkSnapshot, RxLinkState};
 #[cfg(unix)]
 pub use rx::{
-    spawn_rx, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, FlowJoin, ReceivePath,
+    spawn_rx, spawn_rx_fanout, spawn_rx_flows, spawn_rx_with, ConsumerId, FlowJoin, ReceivePath,
     ReceivePathPreference, RxConfig, RxFlow, RxReaders, RxReceiver, RxSocket, RxSocketConfig,
     RxStats, RxStatsSnapshot, RxThread, DEFAULT_RECV_BUFFER_BYTES,
 };
