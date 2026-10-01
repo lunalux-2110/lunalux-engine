@@ -456,6 +456,7 @@ fn emit_tick(
         .field("frames_dropped_encode", stats.frames_dropped_encode)
         .field("frames_dropped_queue_full", stats.frames_dropped_queue_full)
         .field("slots_skipped", stats.slots_skipped)
+        .field("slots_deferred", stats.slots_deferred)
         // **The interval figures, which are the point.** Everything above
         // is cumulative and readable from the teardown panel too; these
         // three are the only numbers in the file that can show a trend,

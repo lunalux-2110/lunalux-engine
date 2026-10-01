@@ -1629,6 +1629,15 @@ fn pair_misaligned(raw: &SenderStatsSnapshot, coded: &CodedSenderStatsSnapshot) 
             raw.slots_skipped, coded.slots_skipped
         ));
     }
+    // MV-25: a compressed frame handed over with less lead than its encode
+    // goes out a slot later, which moves the pair apart just as a skip does.
+    if coded.slots_deferred > 0 {
+        return Some(format!(
+            "the compressed sender moved {} frames to the next slot: they reached it with less \
+             lead than the encode takes",
+            coded.slots_deferred
+        ));
+    }
     let raw_evicted = raw.frames_dropped();
     if raw_evicted > 0 || coded.frames_dropped_queue_full > 0 {
         return Some(format!(

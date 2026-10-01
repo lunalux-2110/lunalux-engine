@@ -53,6 +53,42 @@
 //! but the number of *datagrams* those packets become, which this session
 //! works out by asking [`UnitPacketizer`] before it sends any of them.
 //! `units_split` in the counters is that path being exercised.
+//!
+//! # A slot the frame can still meet whole (MV-25)
+//!
+//! An uncompressed sender's first packet can leave the moment a frame
+//! arrives. This one's cannot: the frame is encoded first, and that takes
+//! milliseconds (PyroWave 1080p on the-brain: ~2.3 ms mean at default
+//! clocks, 10.8 ms worst). A producer that hands frames over just in time
+//! — the wall, whose passes run on the display's clock rather than this
+//! grid's, so their phase against the slots drifts — sometimes hands one
+//! over with less lead than that, and the frame's first packets are queued
+//! after they were due. LX-14's five minutes on the-brain: 683 of 17,926
+//! frames.
+//!
+//! **The rule:** a frame whose lead to its slot is less than the lead this
+//! session needs takes the next slot instead, whole and on time, and is
+//! counted as `slots_deferred`. The lead it needs is the slowest recent
+//! time from taking a frame to queueing its first packet ([`LeadNeeded`]:
+//! any slower frame raises it at once; each faster one lowers it an eighth
+//! of the way, so a spike is ~90 % forgotten in 17 frames), plus
+//! [`LEAD_MARGIN`], and never more than half a frame period — a frame with
+//! half a period in hand is never moved.
+//!
+//! **What it costs:** one frame period of latency on the frame that moved,
+//! and one slot with nothing on the wire. The frames after it arrive a
+//! period before their slots and wait in the queue, so the stream carries
+//! that period until the producer's phase drifts back round; across the
+//! drift, every frame's lead lies between the lead needed and one period
+//! plus it, where before it lay between zero and one period. A producer
+//! with frames queued ahead (a pattern) is never deferred. For a producer
+//! slower than the grid, the empty slot is the one its drift would have
+//! skipped anyway, a few milliseconds sooner; for a frame that came late
+//! by jitter, it is a slot that would otherwise have carried that frame
+//! partly late.
+//!
+//! The first frame is encoded before its grid is placed, so it needs no
+//! estimate to be on time.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -106,8 +142,16 @@ const BACKOFF: Duration = Duration::from_micros(200);
 const BACKOFF_BUDGET: usize = 250;
 
 /// How far into the future the first frame's grid is placed, so its own
-/// first packet is not already late.
+/// first packet is not already late. Counted from the end of that frame's
+/// encode (MV-25), so the encode is not part of it.
 const STARTUP_LEAD: Duration = Duration::from_millis(2);
+
+/// Added to the slowest recent time to first packet to make the lead a
+/// frame needs (MV-25): room for this thread being woken late or the
+/// encode running a little slower than the last few. Half a millisecond is
+/// half a burst period at ADR 0008's default, and a quarter of the-brain's
+/// PyroWave 1080p encode.
+const LEAD_MARGIN: Duration = Duration::from_micros(500);
 
 const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
 /// More than the uncompressed sender's 100 µs: this thread also runs an
@@ -310,6 +354,7 @@ impl CodedSenderSession {
             ext_seq: 0,
             frame_index: 0,
             epoch: None,
+            lead_needed: LeadNeeded::default(),
             media_clock_referenced,
         };
 
@@ -462,6 +507,39 @@ impl Schedule {
     }
 }
 
+/// The lead a frame needs to go out whole in its slot: the slowest recent
+/// time from taking a frame to queueing its first packet. See the module
+/// docs' MV-25 section for the rule it serves.
+///
+/// A peak that follows rather than a mean, because the frames at risk are
+/// exactly the slow ones: rises at once to any slower frame, and falls an
+/// eighth of the way toward each faster one. One number, updated once a
+/// frame; nothing allocated.
+#[derive(Debug, Clone, Copy, Default)]
+struct LeadNeeded {
+    peak_ns: i64,
+}
+
+impl LeadNeeded {
+    /// One frame's time from being taken to its first packet being queued.
+    fn observe(&mut self, ns: i64) {
+        let ns = ns.max(0);
+        self.peak_ns = match ns >= self.peak_ns {
+            true => ns,
+            false => self.peak_ns - (self.peak_ns - ns) / 8,
+        };
+    }
+
+    /// The lead below which a frame takes the next slot: zero before the
+    /// first frame, and never more than half of `period_ns`.
+    fn needed_ns(&self, period_ns: u64) -> i64 {
+        match self.peak_ns {
+            0 => 0,
+            peak => (peak + LEAD_MARGIN.as_nanos() as i64).min(period_ns as i64 / 2),
+        }
+    }
+}
+
 /// Where this session's frames come from, and what it has to do to one
 /// before the encoder sees it.
 ///
@@ -509,6 +587,8 @@ struct Core {
     ext_seq: u32,
     frame_index: u64,
     epoch: Option<MediaTime>,
+    /// How much lead a frame needs to go out whole in its slot (MV-25).
+    lead_needed: LeadNeeded,
     /// Whether the RTP timeline is the reference clock's time in ticks
     /// rather than this session's (OBS-10) — the uncompressed sender's
     /// field of the same name, decided the same way.
@@ -634,6 +714,15 @@ impl Core {
     fn send_frame(&mut self, arrived: Arrived) {
         let now = self.timebase.now();
         let steps = self.timebase.steps();
+        // MV-25: the first frame is encoded before its grid is placed, so
+        // the startup lead is counted from a frame that is ready to leave.
+        // Every later frame is encoded after its slot is chosen, because
+        // choosing it is what needs the lead.
+        let first = self.epoch.is_none();
+        if first && !self.encode(&arrived) {
+            self.stats.frame_dropped_encode();
+            return;
+        }
         let epoch = match self.epoch {
             Some(epoch) => {
                 if steps != self.steps_seen {
@@ -642,7 +731,7 @@ impl Core {
                 epoch
             }
             None => {
-                let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
+                let epoch = MediaTime(self.timebase.now().0 + STARTUP_LEAD.as_nanos() as i64);
                 self.anchor(epoch);
                 *self.epoch.insert(epoch)
             }
@@ -664,13 +753,20 @@ impl Core {
             index += skip;
             at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
         }
+        // MV-25: a slot this frame cannot meet whole is left empty, and the
+        // frame goes out in the next one, on time. See the module docs.
+        if !first && at.0 - now.0 < self.lead_needed.needed_ns(self.schedule.period_ns) {
+            self.stats.slot_deferred();
+            index += 1;
+            at = MediaTime(epoch.0 + self.schedule.frame_offset_ns(index));
+        }
         self.frame_index = index + 1;
         let rtp_time = self.schedule.rtp_time(index);
         let mut waited_ns = 0u64;
         let mut first_behind_ns = None;
         let mut last_depart = at;
 
-        if !self.encode(&arrived) {
+        if !first && !self.encode(&arrived) {
             self.stats.frame_dropped_encode();
             return;
         }
@@ -780,7 +876,9 @@ impl Core {
                 ) {
                     self.stats.packet_queued(coded_len);
                     if first_behind_ns.is_none() {
-                        first_behind_ns = Some(self.timebase.now().0 - depart.0);
+                        let queued = self.timebase.now().0;
+                        first_behind_ns = Some(queued - depart.0);
+                        self.lead_needed.observe(queued - now.0);
                     }
                     last_depart = depart;
                 } else {
@@ -1006,4 +1104,41 @@ fn queue(tx: &mut TxSender, packet: TxPacket, waited_ns: &mut u64) -> bool {
         *waited_ns += waited.elapsed().as_nanos() as u64;
     }
     sent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD_NS: u64 = 16_666_667;
+    const MARGIN_NS: i64 = LEAD_MARGIN.as_nanos() as i64;
+
+    #[test]
+    fn nothing_is_needed_before_the_first_frame() {
+        assert_eq!(LeadNeeded::default().needed_ns(PERIOD_NS), 0);
+    }
+
+    #[test]
+    fn a_slow_frame_raises_the_need_at_once_and_fast_ones_lower_it_slowly() {
+        let mut lead = LeadNeeded::default();
+        lead.observe(2_300_000);
+        assert_eq!(lead.needed_ns(PERIOD_NS), 2_300_000 + MARGIN_NS);
+        lead.observe(6_000_000);
+        assert_eq!(lead.needed_ns(PERIOD_NS), 6_000_000 + MARGIN_NS);
+        lead.observe(2_000_000);
+        assert_eq!(lead.needed_ns(PERIOD_NS), 5_500_000 + MARGIN_NS);
+        // ~90 % of the spike gone in 17 frames, never below the frames seen.
+        for _ in 0..16 {
+            lead.observe(2_000_000);
+        }
+        let needed = lead.needed_ns(PERIOD_NS) - MARGIN_NS;
+        assert!((2_000_000..2_450_000).contains(&needed), "{needed}");
+    }
+
+    #[test]
+    fn a_frame_with_half_a_period_in_hand_is_never_moved() {
+        let mut lead = LeadNeeded::default();
+        lead.observe(40_000_000);
+        assert_eq!(lead.needed_ns(PERIOD_NS), PERIOD_NS as i64 / 2);
+    }
 }

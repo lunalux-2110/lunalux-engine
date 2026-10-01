@@ -130,6 +130,7 @@ pub struct CodedSenderStats {
     frames_dropped_at_teardown: AtomicU64,
     frames_sent_at_teardown: AtomicU64,
     slots_skipped: AtomicU64,
+    slots_deferred: AtomicU64,
     packets_queued: AtomicU64,
     packets_dropped_no_buffer: AtomicU64,
     packets_dropped_queue_full: AtomicU64,
@@ -184,6 +185,9 @@ impl CodedSenderStats {
     }
     pub(crate) fn slots_skipped(&self, n: u64) {
         add(&self.slots_skipped, n);
+    }
+    pub(crate) fn slot_deferred(&self) {
+        add(&self.slots_deferred, 1);
     }
     pub(crate) fn packet_queued(&self, coded_len: usize) {
         add(&self.packets_queued, 1);
@@ -261,6 +265,7 @@ impl CodedSenderStats {
             frames_dropped_at_teardown: get(&self.frames_dropped_at_teardown),
             frames_sent_at_teardown: get(&self.frames_sent_at_teardown),
             slots_skipped: get(&self.slots_skipped),
+            slots_deferred: get(&self.slots_deferred),
             packets_queued: get(&self.packets_queued),
             packets_dropped_no_buffer: get(&self.packets_dropped_no_buffer),
             packets_dropped_queue_full: get(&self.packets_dropped_queue_full),
@@ -318,6 +323,13 @@ pub struct CodedSenderStatsSnapshot {
     /// Frame periods with nothing to send — the *producer* being late,
     /// never a fault of this session.
     pub slots_skipped: u64,
+    /// Slots left empty because a frame reached this session with less
+    /// lead than its encode needs, and went out whole in the next slot
+    /// instead of late in this one (MV-25). Each is one frame period of
+    /// latency on the frame it moved, and one frame period with nothing on
+    /// the wire. Like `slots_skipped`, the producer's timing and not a
+    /// fault of this session.
+    pub slots_deferred: u64,
     pub packets_queued: u64,
     pub packets_dropped_no_buffer: u64,
     pub packets_dropped_queue_full: u64,
@@ -388,8 +400,8 @@ impl CodedSenderStatsSnapshot {
     }
 
     /// Whether anything happened that a stream's health depends on.
-    /// Lifecycle artifacts and `slots_skipped` are excluded, per
-    /// frame-model.md's ratified reading.
+    /// Lifecycle artifacts, `slots_skipped` and `slots_deferred` are
+    /// excluded, per frame-model.md's ratified reading.
     pub fn has_unexplained_drops(&self) -> bool {
         self.frames_dropped_encode > 0
             || self.frames_dropped_queue_full > 0
@@ -890,6 +902,7 @@ mod tests {
         stats.frames_sent_at_teardown(1);
         stats.frames_dropped_at_teardown(3);
         stats.slots_skipped(10);
+        stats.slot_deferred();
         assert!(!stats.snapshot().has_unexplained_drops());
 
         stats.frame_dropped_encode();
