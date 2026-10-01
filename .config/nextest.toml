@@ -29,6 +29,16 @@
 # and an encode sleeping 5 ms: a sleep that oversleeps under a 16-way gate
 # is the machine, not the rule.
 #
+# `termination` (MV-24, TEST-06) starts a real wall with a window, waits
+# up to 8 s for it to register, and holds its exit after SIGTERM to the
+# 2 s the acceptance asks for. Beside its gate neighbours under TEST-05's
+# load on a Mac, its start-up ran past the 8 s in 5 of 6 runs, each wall
+# dlopen-ing every library in the codec directory while a dozen other
+# tests open windows and GPU devices; alone it passes in under 2 s. The
+# quit itself was a product deadlock, fixed in `lunalux-view`'s render
+# thread; what is left is wall clock, so it runs with the machine to
+# itself.
+#
 # The value is `num-test-threads`, not a constant: a constant is only a
 # whole-machine reservation on a machine with that many threads. At 8 it
 # locked all of an 8-thread Mac but only half of the-brain's 16, where
@@ -47,6 +57,7 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + test(=host_audio_crosses_the_c_abi_and_reaches_the_wire)
 + test(=the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot)
 + binary(coded_slow_encode)
++ binary(termination)
 '''
 threads-required = "num-test-threads"
 

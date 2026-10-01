@@ -17,7 +17,8 @@
 //! (`Arc::ptr_eq` on the tiles that were not named, before any counter is
 //! read, because counter equality across a restart would pass for the wrong
 //! reason), then the neighbours' damage, loss and drop counters across the
-//! patch window. What is new here is only what the tiles are.
+//! patch window. What is new here is only what the tiles are — and, since
+//! TEST-06, what "drop" means: see [`Undisturbed`].
 //!
 //! # What generates the compressed stream
 //!
@@ -242,12 +243,23 @@ fn codecs() -> (support::CodecDir, CodecPlugin) {
 // MV-03's measurement, unchanged
 // ---------------------------------------------------------------------
 
-/// Everything about one tile that a patch must not move.
+/// Everything about one tile that a patch must not move: what happens to
+/// its stream between the wire and the frame being handed over.
+///
+/// **Not `frames_dropped_consumer`** (TEST-06). That counts frames this
+/// file's own consumer did not collect in time, and the consumer is the
+/// test thread, which is busy inside `patch()` for the whole patch. On
+/// the-brain beside two rebuilding worktrees (load 85–110), 8 of 25 runs
+/// saw it rise by 1 to 40 frames while damage, loss and no-buffer drops
+/// stayed 0 in every one: the harness falling behind, not the tile. The
+/// one way a patch *could* make a neighbour drop frames for its consumer
+/// is to cut that consumer off, so [`until_collected`] asks every
+/// untouched tile's consumer to collect a frame after the patch — with a
+/// hang guard's patience, not a rate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Undisturbed {
     damaged: u64,
     lost: u64,
-    dropped_consumer: u64,
     dropped_no_buffer: u64,
 }
 
@@ -256,7 +268,6 @@ fn undisturbed(stream: &RunningSource) -> Undisturbed {
     Undisturbed {
         damaged: stats.frames_damaged,
         lost: stats.packets_lost,
-        dropped_consumer: stats.frames_dropped_consumer,
         dropped_no_buffer: stats.frames_dropped_no_buffer,
     }
 }
@@ -266,22 +277,27 @@ fn frames(stream: &RunningSource) -> u64 {
 }
 
 /// Drain every stream for a while, so the wall is running rather than
-/// merely started. A consumer that never reads makes the session count
-/// evictions, which would show up as the very disturbance this file looks
-/// for.
-fn run_for(sources: &RunningSources, how_long: Duration) {
+/// merely started, and say how many frames each tile's consumer collected.
+/// A consumer that never reads makes the session count evictions.
+fn run_for(sources: &RunningSources, how_long: Duration) -> Vec<u64> {
+    let mut collected = vec![0u64; sources.streams().len()];
     let until = Instant::now() + how_long;
     while Instant::now() < until {
-        for stream in sources.streams() {
-            while stream.frames().try_recv().is_some() {}
+        for (stream, collected) in sources.streams().iter().zip(&mut collected) {
+            while stream.frames().try_recv().is_some() {
+                *collected += 1;
+            }
             // A compressed tile's frames arrive as GPU planes where the
             // window takes them that way (LX-09, V-06).
             if let Some(frames) = stream.gpu_frames() {
-                while frames.try_recv().is_some() {}
+                while frames.try_recv().is_some() {
+                    *collected += 1;
+                }
             }
         }
         thread::sleep(Duration::from_millis(2));
     }
+    collected
 }
 
 /// Wait until every tile has completed a frame, so nothing is measured
@@ -297,6 +313,30 @@ fn wait_until_running(sources: &RunningSources, what: &str) {
         assert!(
             Instant::now() < deadline,
             "{what}: a tile never delivered a frame, so nothing here measures a patch"
+        );
+    }
+}
+
+/// Drain until each of `tiles` has handed its consumer a frame. As
+/// generous as [`wait_until_running`], for the same reason: this asks
+/// whether a consumer is still connected, not how fast a loaded machine
+/// delivers.
+fn until_collected(sources: &RunningSources, tiles: &[usize], what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut collected = vec![0u64; sources.streams().len()];
+    loop {
+        for (total, got) in collected
+            .iter_mut()
+            .zip(run_for(sources, Duration::from_millis(50)))
+        {
+            *total += got;
+        }
+        if tiles.iter().all(|&tile| collected[tile] > 0) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: a consumer collected nothing in 15 s ({collected:?} by tile)"
         );
     }
 }
@@ -434,6 +474,11 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
             "raw tile {tile} stopped delivering across a patch of the compressed tile"
         );
     }
+    until_collected(
+        &after_patch,
+        &[0, 1],
+        "the raw tiles after a patch of the compressed tile",
+    );
     assert!(
         frames_after[2] > 0,
         "the patched compressed tile never showed its new stream"
@@ -470,6 +515,11 @@ fn patches_on_a_mixed_wall_disturb_only_their_own_tile() {
     assert!(
         frames(&after_raw.streams()[2]) > coded_frames_before,
         "the compressed tile stopped delivering when a raw tile was patched"
+    );
+    until_collected(
+        &after_raw,
+        &[2],
+        "the compressed tile after a raw tile was patched",
     );
 
     eprintln!(
@@ -532,6 +582,11 @@ fn patching_one_compressed_tile_leaves_another_compressed_one_undisturbed() {
     assert!(
         frames(&patched.streams()[1]) > frames_before,
         "a compressed tile stopped delivering when its compressed neighbour was patched"
+    );
+    until_collected(
+        &patched,
+        &[1],
+        "a compressed tile after its compressed neighbour was patched",
     );
     assert!(
         frames(&patched.streams()[2]) > 0,

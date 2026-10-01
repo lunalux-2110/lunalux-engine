@@ -21,6 +21,23 @@
 //! The same slow encode behind a producer that queues ahead is never
 //! deferred: the rule costs nothing to a producer that gives it lead.
 //!
+//! # On a shared machine (TEST-06)
+//!
+//! The rule moves a frame whose lead is short of the slowest *recent*
+//! encode plus a margin. It cannot foresee a frame the scheduler holds up
+//! for longer than that, and nothing should: that is the machine, not the
+//! slot choice. With the rule, loaded runs had a few frames late: 1–2 of
+//! 144 in 24 of 25 runs beside two rebuilding worktrees on the-brain, 7 in
+//! LX-15's loaded gate, 1 on a Mac with Spotlight indexing. Without it,
+//! MV-25 measured 40 of 144. So a frame late in one of [`TOLERANCE`] is
+//! allowed, and the rule removed still fails here by a factor of three.
+//!
+//! A run in which the sender fell a whole frame behind — a frame evicted
+//! at hand-over, which the rule cannot cause — is **not judged**: at load
+//! 125 on the-brain, 58 of 144 were evicted and this file's own listener
+//! missed frames on the wire. Such a run says `SKIPPED`, with what it saw,
+//! the way the wall's tests do on a machine with no display.
+//!
 //! A test binary of its own because the delay is an environment variable
 //! the whole process reads.
 
@@ -54,6 +71,10 @@ const ENCODE_MS: u64 = 5;
 /// frame, so a run crosses the encode's lead about three times a second.
 const PRODUCER_FPS: f64 = 57.0;
 const RUN: Duration = Duration::from_millis(2500);
+/// One frame in this many may be late, or (queued ahead) deferred, on a
+/// machine that is doing other things. See the module docs for where the
+/// number comes from.
+const TOLERANCE: u64 = 10;
 
 fn null_codec() -> (support::CodecDir, CodecPlugin) {
     std::env::set_var(lunalux_codec_null::ENCODE_DELAY_ENV, ENCODE_MS.to_string());
@@ -72,6 +93,9 @@ struct Run {
     stats: CodedSenderStatsSnapshot,
     handover: HandOverSnapshot,
     submitted: u64,
+    /// Frames the sender replaced at hand-over because it was still a
+    /// whole frame behind.
+    evicted: u64,
     timestamps: BTreeSet<u32>,
 }
 
@@ -126,6 +150,7 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
     let row = WIDTH as usize / PGROUP_PIXELS * PGROUP_BYTES;
     let began = Instant::now();
     let mut submitted = 0u64;
+    let mut evicted = 0u64;
     while began.elapsed() < RUN {
         if just_in_time {
             let due = began + Duration::from_secs_f64(submitted as f64 / PRODUCER_FPS);
@@ -144,7 +169,11 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
         for (i, byte) in buf[..row * HEIGHT as usize].iter_mut().enumerate() {
             *byte = (i as u64).wrapping_add(submitted * 31) as u8;
         }
-        assert_eq!(sender.submit(buf), Delivery::Queued, "frame {submitted}");
+        match sender.submit(buf) {
+            Delivery::Queued => {}
+            Delivery::EvictedOldest => evicted += 1,
+            Delivery::NoConsumer => panic!("the sender stopped taking frames at {submitted}"),
+        }
         submitted += 1;
     }
     // The last frame's packets leave across its period.
@@ -159,14 +188,19 @@ fn run(plugin: &CodecPlugin, just_in_time: bool) -> Run {
         stats,
         handover,
         submitted,
+        evicted,
         timestamps,
     }
 }
 
 fn line(run: &Run) -> String {
     format!(
-        "submitted {}, sent {}, deferred {}, skipped {}, on the wire {}; {}; {:?}",
+        "submitted {} ({} evicted), encode {:.3} ms mean / {:.3} worst, sent {}, deferred {}, \
+         skipped {}, on the wire {}; {}; {:?}",
         run.submitted,
+        run.evicted,
+        run.stats.encode.mean_ms(),
+        run.stats.encode.worst_ns as f64 / 1e6,
         run.stats.frames_sent,
         run.stats.slots_deferred,
         run.stats.slots_skipped,
@@ -176,6 +210,25 @@ fn line(run: &Run) -> String {
     )
 }
 
+/// `false`, saying why, when the sender fell a whole frame behind and the
+/// run cannot judge a rule about timing (see the module docs).
+fn judged(run: &Run, said: &str) -> bool {
+    if run.evicted == 0 {
+        return true;
+    }
+    eprintln!(
+        "SKIPPED: the sender fell a whole frame behind {} times, which the rule cannot cause, so \
+         this machine was too busy to judge it: {said}",
+        run.evicted
+    );
+    false
+}
+
+/// At most one frame in [`TOLERANCE`] of `of`.
+fn few(count: u64, of: u64) -> bool {
+    count * TOLERANCE <= of
+}
+
 #[test]
 fn a_frame_the_encode_cannot_make_takes_the_next_slot_whole() {
     let (_dir, plugin) = null_codec();
@@ -183,6 +236,9 @@ fn a_frame_the_encode_cannot_make_takes_the_next_slot_whole() {
     let s = &run.stats;
     let said = line(&run);
     println!("just in time: {said}");
+    if !judged(&run, &said) {
+        return;
+    }
 
     // The slow encode was real, and frames were moved because of it.
     assert!(
@@ -194,10 +250,11 @@ fn a_frame_the_encode_cannot_make_takes_the_next_slot_whole() {
         "the phase crossed the encode: {said}"
     );
 
-    // Every frame's packets were queued before they were due: none handed
-    // to the pacer late, first packet or last.
-    assert_eq!(run.handover.frames_first_late, 0, "{said}");
-    assert_eq!(run.handover.frames_last_late, 0, "{said}");
+    // Every frame's packets were queued before they were due — first
+    // packet and last — but for one in [`TOLERANCE`] the machine held up.
+    let frames = run.handover.frames;
+    assert!(few(run.handover.frames_first_late, frames), "{said}");
+    assert!(few(run.handover.frames_last_late, frames), "{said}");
     assert!(!s.has_unexplained_drops(), "{said}");
     assert_eq!(s.frames_sent, run.handover.frames, "{said}");
 
@@ -226,9 +283,15 @@ fn a_producer_that_queues_ahead_is_never_deferred() {
     let s = &run.stats;
     let said = line(&run);
     println!("queued ahead: {said}");
+    if !judged(&run, &said) {
+        return;
+    }
 
     assert!(s.frames_sent >= 100, "{said}");
-    assert_eq!(s.slots_deferred, 0, "{said}");
-    assert_eq!(run.handover.frames_first_late, 0, "{said}");
-    assert_eq!(run.handover.frames_last_late, 0, "{said}");
+    // Never deferred and never late, but for one frame in [`TOLERANCE`]
+    // whose producer the machine held up until its queue ran dry.
+    let frames = run.handover.frames;
+    assert!(few(s.slots_deferred, frames), "{said}");
+    assert!(few(run.handover.frames_first_late, frames), "{said}");
+    assert!(few(run.handover.frames_last_late, frames), "{said}");
 }

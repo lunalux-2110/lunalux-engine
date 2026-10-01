@@ -330,7 +330,6 @@ fn render_thread(
         notify,
         walls,
     } = setup;
-
     let mut state = match WindowState::new(
         window,
         gpu,
@@ -343,7 +342,7 @@ fn render_thread(
         Ok(state) => state,
         Err(error) => {
             lunalux_log::say!("viewer-dev: {error}");
-            return stopped(counters, &notify, views, (), sources);
+            return stopped(counters, &notify, views, (), None, sources);
         }
     };
 
@@ -455,7 +454,8 @@ fn render_thread(
     // going away with the thread: `Textures` makes that safe wherever it
     // happens, and doing it in one place says so out loud.
     drain_remaining(&messages);
-    stopped(counters, &notify, views, state, sources)
+    let window = Arc::clone(&state.window);
+    stopped(counters, &notify, views, state, Some(window), sources)
 }
 
 /// [`WindowState::window_period`] on plain values: `None` at full rate.
@@ -585,6 +585,18 @@ pub(crate) fn every_source_ran_out(sources: &RunningSources) -> bool {
 ///   run loop and can service whatever AppKit wants done on the main
 ///   thread on the way — a `wgpu` surface and a `winit` window both being
 ///   things that may ask.
+/// - **The window last, and outside the GPU lock** (TEST-06). A render
+///   thread that misses the window thread's 500 ms grace (`STOP_GRACE`)
+///   is closed without: the window thread stops pumping and the tool
+///   tears down, and on macOS
+///   that teardown takes the GPU lock (a codec library's `dlclose`). If
+///   this thread then dropped the last reference to the window while it
+///   held the lock, winit would wait on the main thread to close it, the
+///   main thread would wait on the lock, and the wall would hang until its
+///   10 s backstop — leaving its outputs on the node. So `window` is held
+///   apart from `state` and let go after the lock is released: a close
+///   that still waits on a main thread which has stopped pumping then
+///   holds nothing anyone else needs.
 /// - **Then say `Stopped`.** After it, the window thread is entitled to
 ///   stop pumping, drop its own window and end the process, so nothing
 ///   this thread still needs may be outstanding when it is sent.
@@ -593,6 +605,7 @@ fn stopped<S>(
     notify: &impl Fn(FromRender) -> bool,
     views: Vec<StreamView>,
     state: S,
+    window: Option<Arc<Window>>,
     sources: Arc<RunningSources>,
 ) {
     // A window thread that has already given up on us (it timed out
@@ -606,6 +619,7 @@ fn stopped<S>(
         let _gpu = lunalux_codec_host::gpu_start_up();
         drop(state);
     }
+    drop(window);
     drop(sources);
     notify(FromRender::Stopped);
 }
