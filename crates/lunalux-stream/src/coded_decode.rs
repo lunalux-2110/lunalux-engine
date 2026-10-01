@@ -283,6 +283,12 @@ pub(crate) struct Decode {
     pub(crate) config: CodedReceiverConfig,
 }
 
+impl std::fmt::Debug for Decode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decode").finish_non_exhaustive()
+    }
+}
+
 /// Warm `decoder` before its socket opens (LX-15): one empty `finish` into
 /// every frame it will write, so its first real frame costs an ordinary
 /// decode. Returns how long it took.

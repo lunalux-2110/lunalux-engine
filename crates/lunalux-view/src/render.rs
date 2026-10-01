@@ -622,6 +622,9 @@ fn stopped<S>(
     // waiting, or the loop is gone) leaves nobody to receive these; the
     // counters are then simply lost, which is what the timeout chose.
     let _ = counters.send(views);
+    // The tiles stop decoding before the window's GPU goes (MV-26): its
+    // tear-down stalls every decode still working.
+    sources.stop_receiving();
     // The window's GPU device and surface go under the process's GPU lock
     // (LX-12): a decoder starting for a route that arrived as the window
     // closed must not create its instance while this one is torn down.

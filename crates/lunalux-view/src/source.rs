@@ -744,6 +744,32 @@ impl RunningSources {
     /// down at all, and the sessions would be left to the process exit.
     /// Shutting an engine down twice is harmless — the second call finds
     /// nothing left to stop.
+    /// Stop this set's compressed tiles receiving and decoding, without
+    /// destroying their decoders yet (MV-26): what a window does before it
+    /// lets its own GPU state go, since that tear-down stalls every decode
+    /// still working (LX-15 found one slow decode per tile at every
+    /// wall's close). Only this set's tiles: another window of a desk
+    /// sharing the engine (V-06) keeps receiving. The decoders go when
+    /// the sessions are stopped — [`RunningSources::shutdown`], or a desk
+    /// window leaving.
+    ///
+    /// Waits for each tile's current pass and its decoder's last frame,
+    /// a few milliseconds; nothing it waits for waits on the window or
+    /// render thread.
+    pub fn stop_receiving(&self) {
+        let coded: Vec<SessionId> = self
+            .streams
+            .iter()
+            .filter_map(|stream| match &stream.feed {
+                Feed::Coded(receiver) => Some(receiver.id()),
+                Feed::Raw(_) => None,
+            })
+            .collect();
+        if !coded.is_empty() {
+            self.lock_engine().stop_receiving(&coded);
+        }
+    }
+
     pub fn shutdown(&self) -> Vec<SessionStatsSnapshot> {
         let mut engine = self.lock_engine();
         // Stopped by id so its counters are final rather than a snapshot

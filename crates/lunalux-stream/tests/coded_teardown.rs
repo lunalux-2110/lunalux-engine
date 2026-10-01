@@ -34,7 +34,10 @@ use lunalux_codec_host::{CodecPlugin, CodecRegistry};
 use lunalux_net::{BufferPool, FlowId, RxPacket, RxStatsSnapshot};
 use lunalux_ports::free_port;
 use lunalux_sdp::model::Rational;
-use lunalux_stream::{CodedReceiverConfig, CodedSenderConfig, Delivery, Engine, PacketSource};
+use lunalux_stream::{
+    CodedReceiverConfig, CodedSenderConfig, Delivery, Engine, FrameReceiver, PacketSource,
+    SessionId,
+};
 use lunalux_timebase::{MediaTime, SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 use st2110_core::pgroup::{PGROUP_BYTES, PGROUP_PIXELS};
@@ -178,38 +181,48 @@ fn paced(
     (source, taken)
 }
 
-#[test]
-fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
+/// Two compressed tiles of one engine, both mid-stream, their decoders
+/// slow to destroy.
+struct Wall {
+    engine: Engine,
+    /// The staged plugin's directory: dropped after the engine, whose
+    /// decoders borrow the dylib in it.
+    dir: support::CodecDir,
+    ids: Vec<SessionId>,
+    taken: Vec<Arc<AtomicU64>>,
+    queues: Vec<FrameReceiver>,
+    datagrams: u64,
+    packets_a_frame: u64,
+}
+
+fn two_tiles_running() -> Wall {
     let dir = support::CodecDir::with_null("null");
     let plugin = CodecRegistry::load_dir(dir.path())
         .expect("the staged codec directory loads")
         .find_by_id("null")
         .expect("the null codec loads")
         .clone();
-    // Captured first: the sender's encoder is destroyed too, and the delay
-    // is for the decoders.
-    let (sdp, datagrams) = capture(&plugin);
-    let packets_a_frame = datagrams.len() as u64 / FRAMES;
-
+    // Set before anything is destroyed and never unset: the tests of this
+    // binary may run at once, and every destroy here is meant to be slow.
     std::env::set_var(
         lunalux_codec_null::DESTROY_DELAY_ENV,
         DESTROY_MS.to_string(),
     );
+    let (sdp, datagrams) = capture(&plugin);
 
     let parsed = lunalux_sdp::parse(&sdp).expect("the sender's SDP parses");
     let config =
         CodedReceiverConfig::from_stream_description(&parsed.description).expect("receivable");
-
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let opened = Arc::new(Mutex::new(None));
-    let mut taken = Vec::new();
-    let mut queues = Vec::new();
+    let (mut ids, mut taken, mut queues) = (Vec::new(), Vec::new(), Vec::new());
     for flow in 0..2u16 {
         let (source, count) = paced(&datagrams, &opened);
         let receiver = engine
             .add_coded_receiver_with_source(config.clone(), source, FlowId(flow), &plugin)
             .expect("a compressed session starts");
+        ids.push(receiver.id());
         taken.push(count);
         queues.push(receiver.into_frames());
     }
@@ -222,16 +235,25 @@ fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
         }
         thread::sleep(Duration::from_millis(2));
     }
+    Wall {
+        engine,
+        dir,
+        ids,
+        taken,
+        queues,
+        datagrams: datagrams.len() as u64,
+        packets_a_frame: datagrams.len() as u64 / FRAMES,
+    }
+}
 
-    // Both tiles are mid-stream. The second one's count when the shutdown
-    // starts, and when it ends.
-    let before = taken[1].load(Ordering::Relaxed);
-    let began = Instant::now();
-    let draining = {
-        let queues = std::mem::take(&mut queues);
+/// Keep collecting what the tiles deliver while `work` runs, so a full
+/// queue never holds a session up.
+fn draining<T>(queues: Vec<FrameReceiver>, work: impl FnOnce() -> T) -> T {
+    let stop = Arc::new(AtomicBool::new(false));
+    let drain = {
+        let stop = Arc::clone(&stop);
         thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while queues.iter().any(|q| q.is_connected()) && Instant::now() < deadline {
+            while !stop.load(Ordering::Acquire) {
                 for queue in &queues {
                     while queue.try_recv().is_some() {}
                 }
@@ -239,11 +261,35 @@ fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
             }
         })
     };
-    engine.shutdown();
-    let took = began.elapsed();
-    let _ = draining.join();
-    std::env::remove_var(lunalux_codec_null::DESTROY_DELAY_ENV);
+    let out = work();
+    stop.store(true, Ordering::Release);
+    let _ = drain.join();
+    out
+}
+
+#[test]
+fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
+    let Wall {
+        mut engine,
+        dir,
+        taken,
+        queues,
+        datagrams,
+        packets_a_frame,
+        ..
+    } = two_tiles_running();
+
+    // Both tiles are mid-stream. The second one's count when the shutdown
+    // starts, and when it ends.
+    let before = taken[1].load(Ordering::Relaxed);
+    let took = draining(queues, || {
+        let began = Instant::now();
+        engine.shutdown();
+        began.elapsed()
+    });
     let during = taken[1].load(Ordering::Relaxed) - before;
+    drop(engine);
+    drop(dir);
 
     // The seam fired: both decoders took their delay going.
     assert!(
@@ -251,9 +297,8 @@ fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
         "the shutdown took {took:?}: the destroy delay never fired, so nothing here is measured"
     );
     assert!(
-        before > 0 && taken[1].load(Ordering::Relaxed) < datagrams.len() as u64,
-        "tile B was not mid-stream when the engine shut down ({before} of {} packets taken)",
-        datagrams.len()
+        before > 0 && taken[1].load(Ordering::Relaxed) < datagrams,
+        "tile B was not mid-stream when the engine shut down ({before} of {datagrams} packets taken)"
     );
     // A session finishes the packets of the frame it is in; more than a
     // frame's worth is a tile still receiving through a decoder's teardown.
@@ -262,5 +307,59 @@ fn no_tile_is_still_receiving_while_another_tiles_decoder_is_destroyed() {
         "tile B took {during} packets ({:.1} frames) after the shutdown began — still receiving \
          while tile A's decoder was destroyed",
         during as f64 / packets_a_frame.max(1) as f64
+    );
+}
+
+/// **A window's tiles stop decoding before its GPU state goes** (MV-26):
+/// `stop_receiving` stops every tile at once and destroys nothing; the
+/// decoders go later, with the engine.
+#[test]
+fn stopping_the_tiles_receiving_destroys_no_decoder() {
+    let Wall {
+        mut engine,
+        dir,
+        ids,
+        taken,
+        queues,
+        datagrams,
+        packets_a_frame,
+    } = two_tiles_running();
+
+    let at_stop: Vec<u64> = taken.iter().map(|t| t.load(Ordering::Relaxed)).collect();
+    let (stopping, idle, shutting) = draining(queues, || {
+        let began = Instant::now();
+        engine.stop_receiving(&ids);
+        let stopping = began.elapsed();
+        let idle: Vec<u64> = taken.iter().map(|t| t.load(Ordering::Relaxed)).collect();
+        thread::sleep(Duration::from_millis(150));
+        let began = Instant::now();
+        engine.shutdown();
+        (stopping, idle, began.elapsed())
+    });
+    let after: Vec<u64> = taken.iter().map(|t| t.load(Ordering::Relaxed)).collect();
+    drop(engine);
+    drop(dir);
+
+    assert!(
+        at_stop.iter().all(|&n| n > 0 && n < datagrams),
+        "both tiles mid-stream when told to stop: {at_stop:?} of {datagrams}"
+    );
+    for (tile, (&then, &stopped)) in at_stop.iter().zip(&idle).enumerate() {
+        assert!(
+            stopped - then <= packets_a_frame * 2,
+            "tile {tile} took {} packets after it was told to stop",
+            stopped - then
+        );
+    }
+    assert_eq!(idle, after, "a tile went on receiving after stop_receiving");
+    assert!(
+        stopping < Duration::from_millis(DESTROY_MS),
+        "stop_receiving took {stopping:?}: it destroyed a decoder, whose teardown it exists to \
+         put off"
+    );
+    assert!(
+        shutting >= Duration::from_millis(2 * DESTROY_MS),
+        "the shutdown took {shutting:?}: the decoders kept by stop_receiving were not destroyed \
+         there"
     );
 }

@@ -148,6 +148,9 @@ pub struct CodedReceiverSession {
     /// has stopped and every frame handed to it is decoded, handing its
     /// decoder back to whoever joins it (MV-26).
     decode_thread: Option<JoinHandle<coded_decode::Decode>>,
+    /// The decoder of a session that has stopped receiving but not yet
+    /// been torn down ([`CodedReceiverSession::stop_receiving`], MV-26).
+    kept: Option<coded_decode::Decode>,
     thread_policy: Option<ThreadReservation>,
     /// What the decode thread runs under (LX-15). Read back, never the
     /// request.
@@ -370,6 +373,7 @@ impl CodedReceiverSession {
                 stop,
                 thread: Some(thread),
                 decode_thread: Some(decode_thread),
+                kept: None,
                 thread_policy,
                 decode_thread_policy,
             },
@@ -434,10 +438,24 @@ impl CodedReceiverSession {
         self.stop.store(true, Ordering::Release);
     }
 
+    /// Stop both threads and keep the decoder, alive and idle, until the
+    /// session is torn down (MV-26): what a window does before its own GPU
+    /// state goes, so that tear-down stalls no decode that is still
+    /// counting.
+    pub(crate) fn stop_receiving(&mut self) {
+        if let Some(decode) = self.join_threads() {
+            self.kept = Some(decode);
+        }
+    }
+
     /// Stop both threads and hand back the decoder, still alive, for the
     /// caller to destroy when nothing else is decoding (MV-26). `None`
-    /// once already stopped, or if the decode thread panicked.
+    /// once already torn down, or if the decode thread panicked.
     pub(crate) fn stop_and_join(&mut self) -> Option<coded_decode::Decode> {
+        self.join_threads().or_else(|| self.kept.take())
+    }
+
+    fn join_threads(&mut self) -> Option<coded_decode::Decode> {
         self.signal_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
