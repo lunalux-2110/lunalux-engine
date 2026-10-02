@@ -1,0 +1,18 @@
+    54.57%  [kernel.kallsyms]
+    43.54%  lunalux-multiview
+     1.18%  [vdso]           
+     0.72%  libc.so.6        
+    28.33%  [.] lunalux_net::rx::rx_loop
+    14.22%  [k] rep_movs_alternative
+    10.99%  [.] core::ptr::drop_glue::<[lunalux_net::pool::PoolBuf]>
+     5.13%  [k] udp_recvmsg
+     4.07%  [k] skb_attempt_defer_free
+     3.74%  [.] <lunalux_net::rx::Lane>::push
+     2.21%  [k] check_heap_object
+     1.34%  [k] entry_SYSRETQ_unsafe_stack
+     1.21%  [k] skb_consume_udp
+     1.20%  [k] __skb_datagram_iter
+     1.17%  [k] __skb_recv_udp
+     1.13%  [k] _copy_to_iter
+     1.10%  [k] ____sys_recvmsg
+     1.02%  [k] __check_object_size

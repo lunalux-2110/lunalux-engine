@@ -1,0 +1,8 @@
+
+ Performance counter stats for process id '2701721':
+
+           502,271      syscalls:sys_enter_recvmmsg                                           
+           503,186      syscalls:sys_enter_poll                                               
+
+      15.006605801 seconds time elapsed
+

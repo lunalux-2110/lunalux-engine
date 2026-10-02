@@ -1,0 +1,21 @@
+x1-four-taskset: four, run 35.3 s, wall `taskset -c 0,1,3-6,8-12,14,15 ~/.local/bin/lunalux-multiview --layout 2x2 --headless --duration 34`
+binary: /home/engineer/.local/bin/lunalux-multiview cap_sys_nice=ep
+layers: softnet_dropped +0, softnet_squeezed +0, IpInReceives +26603015, IpInDiscards +0, UdpInDatagrams +35085743, UdpInErrors +0, UdpRcvbufErrors +0, rx_packets +26315371, rx_no_buffer_count +0, rx_fifo_errors +0, rx_missed_errors +0, tx_fifo_errors +0, rx_no_dma_resources +0
+softirq: queue 14 -> CPU 13 (248,521/s), queue 3 -> CPU 2 (248,547/s), queue 8 -> CPU 7 (248,428/s)
+readers: 2659553 on CPUs 0,1,3,5,8,10,11,12,14 (allowed 0-1,3-6,8-12,14-15); 2659554 on CPUs 0,1,3,5,6,8,9,12,14,15 (allowed 0-1,3-6,8-12,14-15); 2659555 on CPUs 0,4,9,10,12,14,15 (allowed 0-1,3-6,8-12,14-15); 2659556 on CPUs 1,3,4,6,9,10,11,12,14,15 (allowed 0-1,3-6,8-12,14-15)
+own pattern: [   35.09s] the-brain · Gradient: frames 2104 sent / 0 dropped / 0 skipped | packets 9089652 queued, 10980299616 bytes | tx 9085084 sent, 1287159 late, 0 drops, 57.0/syscall | rtcp 36 sent, 0 dropped
+  [SDI 1] 2029 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8768527 packets placed, 0 lost in 0 events; rx 8772067 packets, 0 drops, 0 kernel-tap drops
+  [SDI 2] 2029 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8768596 packets placed, 0 lost in 0 events; rx 8771747 packets, 0 drops, 0 kernel-tap drops
+  [SDI 3] 2028 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8764300 packets placed, 0 lost in 0 events; rx 8768553 packets, 0 drops, 0 kernel-tap drops
+  [the-brain · Gradient] 2030 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8771463 packets placed, 0 lost in 0 events; rx 8772149 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 15.7 s mid-run):
+    54.0 %  lunalux-rx               2659553
+    53.0 %  lunalux-rx               2659555
+    52.7 %  lunalux-rx               2659554
+    48.4 %  viewer-render            2659636
+    35.5 %  lunalux-rx               2659556
+    29.4 %  lunalux-session          2659638
+    29.2 %  lunalux-session          2659639
+    29.2 %  lunalux-session          2659637
+    25.7 %  lunalux-session          2659640
+     1.5 %  lunalux-multivi          2659552

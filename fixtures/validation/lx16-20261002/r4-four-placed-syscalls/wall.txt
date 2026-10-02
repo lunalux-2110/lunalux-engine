@@ -1,0 +1,21 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (10.0.0.155).
+lunalux-multiview: tile Tile 1 ← SDI 1 (239.10.10.1:5004 · 10.0.0.2)
+lunalux-multiview: tile Tile 2 ← SDI 2 (239.10.10.2:5005 · 10.0.0.2)
+lunalux-multiview: tile Tile 3 ← SDI 3 (239.10.10.3:5006 · 10.0.0.2)
+lunalux-multiview: tile Tile 4 ← the-brain · Gradient (239.21.30.38:5038 · 10.0.0.155)
+viewer-dev: rendering headless on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 2.02 = 2.02, 12 % of the GPU at 59.9 passes/s (1991 of 1994 passes timed)
+lunalux-multiview: [SDI 1] 2030 frames ok, 0 damaged, 9 dropped (8 consumer, 0 no buffer); 8771369 packets placed, 0 lost in 0 events; rx 8774152 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 2018 / repeated 1 / skipped 2; upload 2.05 ms copy + 0.21 ms submit (worst 16.14 / 2.85) over 2018 frames
+lunalux-multiview: [SDI 2] 2030 frames ok, 0 damaged, 8 dropped (7 consumer, 0 no buffer); 8771390 packets placed, 0 lost in 0 events; rx 8774106 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 2] shown 1998 / repeated 21 / skipped 23; upload 1.97 ms copy + 0.15 ms submit (worst 6.46 / 3.07) over 1998 frames
+lunalux-multiview: [SDI 3] 2030 frames ok, 0 damaged, 8 dropped (7 consumer, 0 no buffer); 8771475 packets placed, 0 lost in 0 events; rx 8774107 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 3] shown 1993 / repeated 26 / skipped 28; upload 1.87 ms copy + 0.13 ms submit (worst 10.10 / 1.98) over 1993 frames
+lunalux-multiview: [the-brain · Gradient] 2031 frames ok, 0 damaged, 8 dropped (7 consumer, 0 no buffer); 8774190 packets placed, 0 lost in 0 events; rx 8775484 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [the-brain · Gradient] shown 1987 / repeated 33 / skipped 35; upload 1.87 ms copy + 0.12 ms submit (worst 8.09 / 2.30) over 1987 frames
