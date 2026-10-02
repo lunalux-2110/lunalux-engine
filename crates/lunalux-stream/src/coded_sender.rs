@@ -133,6 +133,11 @@ use crate::TakeMode;
 /// the same reason.
 const SUBMIT_POLL: Duration = Duration::from_millis(2);
 
+/// The least a coded live take's grid leaves between where the producer's
+/// frames land and a whole period before their slot (OBS-20): room for the
+/// wakeup and a frame landing a little early. See `Core::live_room_ns`.
+const LIVE_GRID_SPARE: Duration = Duration::from_millis(2);
+
 /// How long to back off when the TX queue is full or the packet pool is
 /// empty. A sleep rather than a spin (ADR 0009 clause 2).
 const BACKOFF: Duration = Duration::from_micros(200);
@@ -758,6 +763,17 @@ impl Core {
         }
     }
 
+    /// How far ahead of its slot a live take's grid puts the producer's
+    /// frames: half a period (the most lead MV-25 asks) and the room — but
+    /// never within [`LIVE_GRID_SPARE`] of a whole period (OBS-20). Past
+    /// that the frames land at the previous slot's deadline instead: a
+    /// 12 ms room did that, and cost 303 slots in a 41 s run.
+    fn live_room_ns(&self) -> i64 {
+        let period = self.schedule.period_ns as i64;
+        (period / 2 + live_jitter_room().as_nanos() as i64)
+            .min(period - LIVE_GRID_SPARE.as_nanos() as i64)
+    }
+
     /// One of a live take's first frames, which had waited `waited_ns`:
     /// once enough have landed, the grid goes half a period and
     /// [`LIVE_JITTER_ROOM`](crate::take::LIVE_JITTER_ROOM) after where they land — room for any lead
@@ -765,7 +781,7 @@ impl Core {
     fn start_live(&mut self, waited_ns: u64) {
         let now = self.timebase.now().0;
         let landed = now - waited_ns.min(i64::MAX as u64) as i64;
-        let room = (self.schedule.period_ns / 2) as i64 + live_jitter_room().as_nanos() as i64;
+        let room = self.live_room_ns();
         if let Some(epoch) = self.live_start.observe(
             landed,
             now,
@@ -884,8 +900,7 @@ impl Core {
                 // for the producer's wander, since the grid never slides
                 // (LAT-03).
                 if self.config.take == TakeMode::Live {
-                    let room =
-                        (self.schedule.period_ns / 2) as i64 + live_jitter_room().as_nanos() as i64;
+                    let room = self.live_room_ns();
                     epoch = epoch.max(now.0 + room);
                 }
                 let epoch = MediaTime(epoch);

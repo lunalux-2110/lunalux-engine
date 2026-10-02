@@ -47,10 +47,14 @@ pub(crate) const LIVE_HYSTERESIS: Duration = Duration::from_micros(500);
 
 /// How much room for a producer's wander a live take's grid starts with
 /// (LAT-03), beyond the lead its first frame needs. The grid is placed once,
-/// at the first frame, and never slides; this is what keeps a producer whose
-/// frames come a millisecond or two unevenly in the slot they arrive
-/// before.
-pub(crate) const LIVE_JITTER_ROOM: Duration = Duration::from_millis(3);
+/// at the first frames, and never slides; this is what keeps a producer whose
+/// frames come a few milliseconds unevenly in the slot they arrive before.
+///
+/// 6 ms since OBS-20, which swept 3, 5, 8 and 12 through prawnstar's OBS:
+/// 3 left OBS's late frames past the deadline (134 slots skipped in 41 s);
+/// 5 and 8 skipped 5–15, against a queued take's 2–4 from OBS's own stalls;
+/// 12 put a coded grid past a whole period (now capped).
+pub(crate) const LIVE_JITTER_ROOM: Duration = Duration::from_millis(6);
 
 /// Environment variable naming the live take's room in milliseconds, in
 /// place of its default (OBS-20): the room for a producer's wander a live
