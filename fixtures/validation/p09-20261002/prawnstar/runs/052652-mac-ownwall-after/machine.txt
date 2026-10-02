@@ -1,0 +1,10 @@
+Fri Oct  2 05:29:29 EDT 2026
+ 5:29  up 1 day, 23:32, 2 users, load averages: 5.55 11.75 13.90
+%CPU COMM
+77.8 /Users/engineer/Applications/LunaLux/bin/lunalux-pattern
+36.2 /usr/libexec/avconferenced
+33.3 /Users/engineer/Applications/LunaLux/bin/lunalux-multiview
+29.0 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+21.5 /System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTEncoderXPCService.xpc/Contents/MacOS/VTEncoderXPCService
+8.4 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+2.1 /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking

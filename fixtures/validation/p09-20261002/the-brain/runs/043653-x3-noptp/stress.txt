@@ -1,0 +1,41 @@
+v=0
+o=- 1302212295 1 IN IP4 10.0.0.155
+s=the-brain · Bars
+t=0 0
+m=video 5004 RTP/AVP 96
+c=IN IP4 239.20.31.91/64
+a=source-filter: incl IN IP4 239.20.31.91 10.0.0.155
+a=rtcp:5005
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=A0-36-9F-63-36-30
+a=mediaclk:direct=0
+a=sendonly
+pattern: sending 1920x1080@60 to 239.20.31.91:5004 as 'the-brain · Bars'
+[    1.01s] the-brain · Bars: frames 61 sent / 0 dropped / 0 skipped | packets 263716 queued, 318568928 bytes | tx 259393 sent, 0 late, 0 drops, 53.8/syscall | rtcp 2 sent, 0 dropped
+[    2.03s] the-brain · Bars: frames 122 sent / 0 dropped / 0 skipped | packets 527121 queued, 636762168 bytes | tx 522777 sent, 0 late, 0 drops, 53.9/syscall | rtcp 3 sent, 0 dropped
+[    3.03s] the-brain · Bars: frames 182 sent / 0 dropped / 0 skipped | packets 786664 queued, 950290112 bytes | tx 781982 sent, 0 late, 0 drops, 54.0/syscall | rtcp 4 sent, 0 dropped
+[    4.05s] the-brain · Bars: frames 243 sent / 0 dropped / 0 skipped | packets 1050084 queued, 1268501472 bytes | tx 1045596 sent, 0 late, 0 drops, 54.0/syscall | rtcp 5 sent, 0 dropped
+[    5.05s] the-brain · Bars: frames 303 sent / 0 dropped / 0 skipped | packets 1309311 queued, 1581647688 bytes | tx 1304801 sent, 0 late, 0 drops, 54.0/syscall | rtcp 6 sent, 0 dropped
+[    6.05s] the-brain · Bars: frames 363 sent / 0 dropped / 0 skipped | packets 1568745 queued, 1895043960 bytes | tx 1564005 sent, 0 late, 0 drops, 54.0/syscall | rtcp 7 sent, 0 dropped
+[    7.06s] the-brain · Bars: frames 424 sent / 0 dropped / 0 skipped | packets 1831962 queued, 2213010096 bytes | tx 1827496 sent, 0 late, 0 drops, 54.0/syscall | rtcp 8 sent, 0 dropped
+[    8.06s] the-brain · Bars: frames 484 sent / 0 dropped / 0 skipped | packets 2091212 queued, 2526184096 bytes | tx 2086713 sent, 0 late, 0 drops, 54.0/syscall | rtcp 9 sent, 0 dropped
+[    9.08s] the-brain · Bars: frames 545 sent / 0 dropped / 0 skipped | packets 2354584 queued, 2844337472 bytes | tx 2350169 sent, 0 late, 0 drops, 54.0/syscall | rtcp 10 sent, 0 dropped
+[   10.08s] the-brain · Bars: frames 605 sent / 0 dropped / 0 skipped | packets 2613883 queued, 3157570664 bytes | tx 2609373 sent, 0 late, 0 drops, 54.0/syscall | rtcp 11 sent, 0 dropped
+[   11.08s] the-brain · Bars: frames 665 sent / 0 dropped / 0 skipped | packets 2873170 queued, 3470789360 bytes | tx 2868578 sent, 0 late, 0 drops, 54.0/syscall | rtcp 12 sent, 0 dropped
+[   12.10s] the-brain · Bars: frames 726 sent / 0 dropped / 0 skipped | packets 3136681 queued, 3789110648 bytes | tx 3132193 sent, 0 late, 0 drops, 54.0/syscall | rtcp 13 sent, 0 dropped
+[   13.11s] the-brain · Bars: frames 787 sent / 0 dropped / 0 skipped | packets 3399860 queued, 4107030880 bytes | tx 3395537 sent, 0 late, 0 drops, 54.0/syscall | rtcp 14 sent, 0 dropped
+[   14.11s] the-brain · Bars: frames 847 sent / 0 dropped / 0 skipped | packets 3659260 queued, 4420386080 bytes | tx 3654742 sent, 0 late, 0 drops, 54.0/syscall | rtcp 15 sent, 0 dropped
+[   15.13s] the-brain · Bars: frames 908 sent / 0 dropped / 0 skipped | packets 3922617 queued, 4738521336 bytes | tx 3918356 sent, 0 late, 0 drops, 54.0/syscall | rtcp 16 sent, 0 dropped
+[   16.13s] the-brain · Bars: frames 968 sent / 0 dropped / 0 skipped | packets 4182173 queued, 5052064984 bytes | tx 4177561 sent, 0 late, 0 drops, 54.0/syscall | rtcp 17 sent, 0 dropped
+[   17.15s] the-brain · Bars: frames 1029 sent / 0 dropped / 0 skipped | packets 4445584 queued, 5370265472 bytes | tx 4441175 sent, 0 late, 0 drops, 54.0/syscall | rtcp 18 sent, 0 dropped
+[   18.16s] the-brain · Bars: frames 1090 sent / 0 dropped / 0 skipped | packets 4708834 queued, 5688271472 bytes | tx 4704520 sent, 0 late, 0 drops, 54.0/syscall | rtcp 19 sent, 0 dropped
+[   19.18s] the-brain · Bars: frames 1151 sent / 0 dropped / 0 skipped | packets 4972787 queued, 6007126696 bytes | tx 4968135 sent, 0 late, 0 drops, 54.0/syscall | rtcp 20 sent, 0 dropped
+[   20.20s] the-brain · Bars: frames 1212 sent / 0 dropped / 0 skipped | packets 5236038 queued, 6325133904 bytes | tx 5231733 sent, 0 late, 0 drops, 54.0/syscall | rtcp 21 sent, 0 dropped
+[   21.21s] the-brain · Bars: frames 1273 sent / 0 dropped / 0 skipped | packets 5499732 queued, 6643676256 bytes | tx 5495094 sent, 0 late, 0 drops, 54.0/syscall | rtcp 22 sent, 0 dropped
+[   22.23s] the-brain · Bars: frames 1334 sent / 0 dropped / 0 skipped | packets 5763125 queued, 6961855000 bytes | tx 5758708 sent, 0 late, 0 drops, 54.0/syscall | rtcp 23 sent, 0 dropped
+[   23.23s] the-brain · Bars: frames 1394 sent / 0 dropped / 0 skipped | packets 6022440 queued, 7275107520 bytes | tx 6017913 sent, 0 late, 0 drops, 54.0/syscall | rtcp 24 sent, 0 dropped
+[   24.25s] the-brain · Bars: frames 1455 sent / 0 dropped / 0 skipped | packets 6285874 queued, 7593335792 bytes | tx 6281528 sent, 0 late, 0 drops, 54.0/syscall | rtcp 25 sent, 0 dropped
+[   25.26s] the-brain · Bars: frames 1516 sent / 0 dropped / 0 skipped | packets 6549629 queued, 7911951832 bytes | tx 6544872 sent, 0 late, 0 drops, 54.0/syscall | rtcp 26 sent, 0 dropped
+[   26.28s] the-brain · Bars: frames 1577 sent / 0 dropped / 0 skipped | packets 6812976 queued, 8230075008 bytes | tx 6808487 sent, 0 late, 0 drops, 54.0/syscall | rtcp 27 sent, 0 dropped
+[   27.30s] the-brain · Bars: frames 1638 sent / 0 dropped / 0 skipped | packets 7076420 queued, 8548315360 bytes | tx 7072060 sent, 0 late, 0 drops, 54.0/syscall | rtcp 28 sent, 0 dropped

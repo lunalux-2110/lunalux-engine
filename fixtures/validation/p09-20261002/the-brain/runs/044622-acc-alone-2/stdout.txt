@@ -1,0 +1,20 @@
+v=0
+o=- 1489422988 1 IN IP4 10.0.0.155
+s=the-brain · Latency
+t=0 0
+m=video 5004 RTP/AVP 96
+c=IN IP4 239.20.31.90/64
+a=source-filter: incl IN IP4 239.20.31.90 10.0.0.155
+a=rtcp:5005
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=A0-36-9F-63-36-30
+a=mediaclk:direct=0
+a=sendonly
+[    5.01s] the-brain · Latency: frames 301 sent / 0 dropped / 0 skipped | packets 1300609 queued, 1571135672 bytes | tx 1296047 sent, 0 late, 0 drops, 53.9/syscall | rtcp 6 sent, 0 dropped
+[   10.03s] the-brain · Latency: frames 602 sent / 0 dropped / 0 skipped | packets 2600791 queued, 3141755528 bytes | tx 2596482 sent, 0 late, 0 drops, 53.9/syscall | rtcp 11 sent, 0 dropped
+[   15.05s] the-brain · Latency: frames 903 sent / 0 dropped / 0 skipped | packets 3901238 queued, 4712695504 bytes | tx 3896720 sent, 0 late, 0 drops, 53.9/syscall | rtcp 16 sent, 0 dropped
+[   20.06s] the-brain · Latency: frames 1204 sent / 0 dropped / 0 skipped | packets 5201570 queued, 6283496560 bytes | tx 5197078 sent, 0 late, 0 drops, 53.9/syscall | rtcp 21 sent, 0 dropped
+[   25.08s] the-brain · Latency: frames 1505 sent / 0 dropped / 0 skipped | packets 6502068 queued, 7854498144 bytes | tx 6497512 sent, 0 late, 0 drops, 54.0/syscall | rtcp 26 sent, 0 dropped
+[   30.10s] the-brain · Latency: frames 1806 sent / 0 dropped / 0 skipped | packets 7801921 queued, 9424720568 bytes | tx 7797675 sent, 0 late, 0 drops, 53.9/syscall | rtcp 31 sent, 0 dropped
+[   35.10s] the-brain · Latency: frames 2106 sent / 0 dropped / 0 skipped | packets 9098365 queued, 10990824920 bytes | tx 9093699 sent, 0 late, 0 drops, 53.9/syscall | rtcp 36 sent, 0 dropped

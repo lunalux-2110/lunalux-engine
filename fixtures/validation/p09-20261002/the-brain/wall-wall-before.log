@@ -1,0 +1,102 @@
+==> /home/engineer/lunalux/scratch/lx11/20261002-045008
+==> tiles 1-3: /home/engineer/scratch/p09/tiles/tile1-3.sdp
+    tile1: c=IN IP4 239.10.10.1/255
+    tile2: c=IN IP4 239.10.10.2/255
+    tile3: c=IN IP4 239.10.10.3/255
+==> tile 4: a 1080p60 pattern from this machine
+    machine: the-brain, 7.0.0-34-generic
+    gpu: NVIDIA RTX A6000, 595.91.07
+    outputs' rate: the default; the wall's rate: full
+    PyroWave packets: standard
+    wall: 2x2 1080p60 tiles; PyroWave 1920x1080; raw 1920x1080; 60 s
+    this box's own pattern rows: off
+    command: /home/engineer/.local/bin/lunalux-multiview --layout 2x2 --no-nmos --iface ens6 --duration 60 --log /home/engineer/lunalux/scratch/lx11/20261002-045008/wall.jsonl --codec-dir /home/engineer/.local/share/lunalux/codecs --sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/tile1.sdp --sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/tile2.sdp --sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/tile3.sdp --sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/tile4.sdp --resend --no-resend-nmos --resend-dest 239.20.11.1:20000 --resend-size 1920x1080 --resend-iface ens6 --resend-sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/resend.sdp --resend20 --no-resend20-nmos --resend20-dest 239.20.11.2:20002 --resend20-size 1920x1080 --resend20-iface ens6 --resend20-sdp /home/engineer/lunalux/scratch/lx11/20261002-045008/resend20.sdp
+==> the wall, 60 s
+    started 04:50:08
+    exit 0, ended 04:51:09
+
+== the wall's closing lines
+  viewer-dev: GPU ms/frame: tiles 0.36 · clear 0.00 · compose 0.46 · words paint 0.00 · words burn 0.02 · pack 0.22 · window 0.24 = 1.31, 8 % of the GPU at 60.1 passes/s (3567 of 3569 passes timed)
+  lunalux-multiview: re-send — compose cpu 0.147 ms mean / 2.401 worst, ready 16.504 / 46.719 (a pass is the floor) over 3569 frames; 0 skipped for want of a frame, 0 failed, 15 passes left for the output's rate
+  lunalux-multiview: re-send — 3569 frames sent, 2074058 packets, 16593476928 coded bits (4649335 bits/frame, 581 packets/frame); encode 1.810 ms mean / 5.730 worst
+  lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 3569 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+  lunalux-multiview: re-send — 0 of 2074058 packets late (worst 0.000 ms, mean 0.000 ms late)
+  lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 3 slots the producer missed, 9 slots deferred (a frame with less lead than its encode went out whole a slot later)
+  lunalux-multiview: re-send — hand-over: 3569 frames, lead to slot 15.893 ms mean / 2.484 min, 0 within a burst of their slot, 3 after their slot; first packet queued late on 0, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue; queued 4.119 ms mean with 0.00 frames behind each when taken
+  lunalux-multiview: re-send — pacer: 2 of 60161 boundaries missed, emit 0.086 ms mean / 1.626 worst a burst, 34.9 packets a send call, 2.47 µs a packet in the send call
+  lunalux-multiview: -20 re-send — compose cpu 0.228 ms mean / 3.422 worst, ready 16.435 / 46.872 (a pass is the floor) over 3567 frames; 0 skipped for want of a frame, 0 failed, 17 passes left for the output's rate
+  lunalux-multiview: -20 re-send — readback 1.080 ms mean / 5.814 worst, 4:4:4→4:2:2 0.000, pack 0.000 — 1.080 ms per frame total (5.814 worst) over 3567 frames; 0 dropped for want of a send buffer, 0 unreadable
+  lunalux-multiview: -20 re-send — 3567 frames sent, 15409440 packets, 3567 frames submitted by the window, 0 dropped by the queue, 14 slots the producer missed
+  lunalux-multiview: -20 re-send — 18 of 15409500 packets late (worst 1.018 ms, mean 1.007 ms late)
+  lunalux-multiview: -20 re-send — hand-over: 3567 frames, lead to slot 15.954 ms mean / 0.095 min, 17 within a burst of their slot, 12 after their slot; first packet queued late on 0, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue; queued 1.149 ms mean with 0.00 frames behind each when taken
+  lunalux-multiview: -20 re-send — pacer: 18 of 60116 boundaries missed, emit 0.228 ms mean / 1.630 worst a burst, 54.0 packets a send call, 0.88 µs a packet in the send call
+
+== GPU budget, mean of the run log's one-second windows (ms a frame)
+  uptime_ms        31579.034 mean  60811.000 worst  over 59 s
+  total_ms           1.307 mean    3.332 worst  over 59 s
+  tiles_ms           0.361 mean    1.021 worst  over 59 s
+  clear_ms           0.000 mean    0.005 worst  over 59 s
+  compose_ms         0.463 mean    1.221 worst  over 59 s
+  words_paint_ms     0.000 mean    0.001 worst  over 59 s
+  words_burn_ms      0.021 mean    0.032 worst  over 59 s
+  pack_ms            0.223 mean    0.736 worst  over 59 s
+  window_ms          0.239 mean    0.663 worst  over 59 s
+
+== GPU utilisation (nvidia-smi, once a second)
+  24 % mean, 58 % worst over 62 samples
+
+== where the tiles' packets die (all tiles together)
+  layer     counter                                            packets  of what the tiles were sent
+  session   sent to the tiles (placed + lost)               61,740,624
+  NIC       took in (rx_pkts_nic, all traffic)              46,435,707
+  NIC       missed: ring full (rx_missed_errors)                     0  0.000 %
+  NIC       no descriptor (rx_no_dma_resources)                      0  0.000 %
+  kernel    backlog full (softnet dropped)                           0  0.000 %
+  kernel    IP discards (Ip.InDiscards)                              0  0.000 %
+  socket    buffer full at the join (first second)             196,208  not loss: the sessions count it apart
+  socket    buffer full after it (Udp.RcvbufErrors)                  0  0.000 %
+  socket    no memory (Udp.MemErrors)                                0  0.000 %
+  session   lost by RTP sequence                                48,168  0.078 %
+  the counters above explain 0 % of the session's loss (a multicast packet dropped at a socket is counted once per socket it missed)
+
+== per tile
+  SDI 1                              lost           0 of  15,422,597 (0.000 %) in 3 events; thread drops 664
+  SDI 2                              lost           0 of  15,422,250 (0.000 %) in 2 events; thread drops 832
+  SDI 3                              lost           0 of  15,419,063 (0.000 %) in 2 events; thread drops 1408
+  the-brain · LX-11 pattern          lost      48,168 of  15,476,714 (0.311 %) in 1 events; thread drops 0
+
+== each socket's own drop counter (/proc/net/udp): at the join, and after it
+  239.10.10.1:5004       inode  46863868      49,381 at the join,          0 after
+  239.10.10.2:5005       inode  46863875      49,786 at the join,          0 after
+  239.10.10.3:5006       inode  46863882      48,873 at the join,          0 after
+  239.21.11.4:5004       inode  46863889      48,168 at the join,          0 after
+
+== the NIC's queues (packets this run)
+  q3 15,478,764, q14 15,477,975, q8 15,476,846, q12 1,253
+  Flow Director: 1,047 matched, 46,834,725 missed
+  sent: 40,730,701 packets; tx_dropped 0, tx_restart_queue 0
+
+== CPU per core over the run (% of the core; cores above 10 % busy)
+  core    user   sys   irq  soft  idle  softnet processed
+  cpu0      20     4     0     0    76  29,316
+  cpu1      22     6     0     0    72  22,505
+  cpu2      39     4     0    26    30  15,530,526
+  cpu3      19     5     0     0    77  11,809
+  cpu4      25     4     0     0    71  6,961
+  cpu5      22     6     0     0    72  35,636
+  cpu6      20     6     0     0    74  21,743
+  cpu7      18     6     0    26    51  15,536,666
+  cpu8      20     7     0     0    73  20,425
+  cpu9      21     7     0     0    71  32,049
+  cpu10     25     6     0     1    69  32,156
+  cpu11     21     5     0     0    74  60,689
+  cpu12     20     5     0     0    74  21,101
+  cpu13     16     7     0    25    52  15,507,340
+  cpu14     19     8     0     0    73  44,003
+  cpu15     18     6     0     1    75  40,889
+
+== no build ran on this machine during the run
+
+== settings at the start: RX ring 512, rmem_max 16777216, rmem_default 212992, netdev_max_backlog 1000, netdev_budget 300, netdev_budget_usecs 2000, busy_read 0, busy_poll 0
+
+==> folder: /home/engineer/lunalux/scratch/lx11/20261002-045008

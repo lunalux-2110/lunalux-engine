@@ -1,0 +1,22 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 23K of event 'cpu/cycles/P'
+# Event count (approx.): 18718985803
+#
+# Overhead  Command          Shared Object      Symbol                                       
+# ........  ...............  .................  .............................................
+#
+    42.73%  lunalux-pattern  lunalux-pattern    [.] <lunalux_pattern::latency::TextBox>::lit
+    23.05%  lunalux-pattern  lunalux-pattern    [.] st2110_core::font::glyph
+    17.56%  lunalux-pattern  lunalux-pattern    [.] lunalux_pattern::run_send
+     6.98%  lunalux-pattern  lunalux-pattern    [.] st2110_core::pgroup::pack
+     5.57%  lunalux-pattern  libc.so.6          [.] __memmove_avx_unaligned_erms
+     3.80%  lunalux-pattern  lunalux-pattern    [.] <lunalux_pattern::overlay::Overlay>::draw
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

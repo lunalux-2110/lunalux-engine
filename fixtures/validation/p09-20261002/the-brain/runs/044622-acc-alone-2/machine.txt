@@ -1,0 +1,10 @@
+Fri Oct  2 04:46:45 AM EDT 2026
+ 04:46:45 up 6 days,  9:45,  2 users,  load average: 2.90, 3.56, 2.29
+%CPU COMMAND
+ 100 localsearch-ext
+ 7.3 gnome-shell
+ 5.0 firefox
+ 2.2 lunalux-bench
+ 1.9 localsearch-3
+ 1.6 Isolated Web Co
+ 0.2 kswapd0
