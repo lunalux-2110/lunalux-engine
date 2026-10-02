@@ -156,6 +156,29 @@ fn logging_off_costs_a_gate_check_and_nothing_else() {
     );
 }
 
+/// TOOL-08: a `stages` record off is free too — the OBS plugin calls it
+/// from OBS's own threads once a second whether or not anyone is logging,
+/// and a C host's stage names are only copied behind an open gate.
+#[test]
+fn a_stages_record_with_the_log_off_allocates_nothing() {
+    let _guard = serialised();
+    assert!(!lunalux_log::is_on());
+    let host_named = String::from("canvas");
+    let allocations = measure(|| {
+        for _ in 0..1_000 {
+            lunalux_log::stages(
+                "Program",
+                Some(16.667),
+                &[(host_named.as_str(), 0.5), ("queue", 0.02), ("slot", 15.0)],
+            );
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "a closed gate allocated {allocations} times"
+    );
+}
+
 #[test]
 fn logging_on_costs_the_producer_no_allocation() {
     let _guard = serialised();

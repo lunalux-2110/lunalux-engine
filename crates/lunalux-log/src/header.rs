@@ -16,6 +16,7 @@
 //! true, this is the module that has to learn to redact, and the comment
 //! above the argv field is where to start.
 
+use std::borrow::Cow;
 use std::process::Command;
 
 use lunalux_net::Interface;
@@ -26,8 +27,9 @@ use crate::json::Line;
 #[derive(Debug, Clone)]
 pub struct Header {
     /// Which tool: `probe`, `pattern`, `viewer`, `bench`. Also the log
-    /// file's name prefix and its subfolder.
-    pub tool: &'static str,
+    /// file's name prefix and its subfolder. Borrowed for the tools named
+    /// in code; owned for a C host naming itself (TOOL-08's `obs`).
+    pub tool: Cow<'static, str>,
     /// The build this binary came from. `lunalux-bench` bakes in
     /// `git describe` (its `build.rs`); tools that don't pass their crate
     /// version, which is still better than nothing.
@@ -44,9 +46,9 @@ pub struct Header {
 impl Header {
     /// A header for `tool` at `build`, with this process's argv and no
     /// configuration yet.
-    pub fn new(tool: &'static str, build: impl Into<String>) -> Header {
+    pub fn new(tool: impl Into<Cow<'static, str>>, build: impl Into<String>) -> Header {
         Header {
-            tool,
+            tool: tool.into(),
             build: build.into(),
             argv: std::env::args().collect(),
             config: Vec::new(),
@@ -114,7 +116,7 @@ pub(crate) fn write(
     line.object("header")
         .str("at", at)
         .u64("uptime_ms", 0)
-        .str("tool", header.tool)
+        .str("tool", &header.tool)
         .str("build", &header.build)
         .str("path", path)
         .u64("pid", std::process::id() as u64)

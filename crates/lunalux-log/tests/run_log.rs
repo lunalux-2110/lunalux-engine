@@ -341,3 +341,68 @@ fn a_stages_record_with_the_log_off_writes_nothing() {
     lunalux_log::stages("SDI 1", None, &[("receive", 1.0)]);
     assert!(!lunalux_log::is_on());
 }
+
+/// TOOL-08: a C host names its stages at run time, so the names are not
+/// `'static` — they are copied into the record. A name that would write
+/// over one of the record's own fields, or is not a plain lowercase
+/// identifier, is left out of both `order` and the fields.
+#[test]
+fn a_stages_record_takes_a_hosts_own_names_and_refuses_ones_that_collide() {
+    let _guard = serialised();
+    let dir = scratch("stages-host");
+    let path =
+        lunalux_log::start(LogOptions::new(&dir, String::from("obs"), "v0.3.1-test")).unwrap();
+
+    let names: Vec<String> = ["canvas", "order", "output", "Bad Name", "slot", "encode"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let stages: Vec<(&str, f64)> = names
+        .iter()
+        .zip([0.5, 77.25, 27.1, 77.25, 15.4, 4.2])
+        .map(|(n, ms)| (n.as_str(), ms))
+        .collect();
+    lunalux_log::stages("LunaLux Output", Some(16.667), &stages);
+    lunalux_log::stop();
+
+    assert!(path.starts_with(dir.join("obs")), "{}", path.display());
+    let lines = lines(&path);
+    assert_eq!(field(&lines[0], "tool").as_deref(), Some("obs"));
+    let line = lines
+        .iter()
+        .find(|l| field(l, "event").as_deref() == Some(lunalux_log::STAGES))
+        .expect("a stages record");
+    assert_eq!(
+        field(line, "order").as_deref(),
+        Some("canvas,output,slot,encode")
+    );
+    assert!(line.contains("\"output\":27.1"), "{line}");
+    assert!(
+        !line.contains("77.25"),
+        "a refused stage was written: {line}"
+    );
+    assert_eq!(line.matches("\"order\"").count(), 1, "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stage_name_is_a_lowercase_identifier_that_is_not_a_record_field() {
+    for good in ["receive", "decode_wait", "slot", "pass2"] {
+        assert!(lunalux_log::is_stage_name(good), "{good}");
+    }
+    for bad in [
+        "",
+        "Receive",
+        "2pass",
+        "_x",
+        "has space",
+        "frame_ms",
+        "order",
+        "subject",
+        "kind",
+        "uptime_ms",
+        "a_very_long_stage_name_over_thirty_two",
+    ] {
+        assert!(!lunalux_log::is_stage_name(bad), "{bad:?}");
+    }
+}
