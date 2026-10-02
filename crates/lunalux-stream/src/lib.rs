@@ -173,6 +173,7 @@ mod session;
 mod source;
 mod stats;
 mod steady_clock;
+mod take;
 
 pub mod rtcp;
 
@@ -225,7 +226,7 @@ pub use rtcp_session::{
 };
 pub use sender::SenderSession;
 pub use sender_config::{
-    total_lines_for_height, AudioConfig, SenderConfig, DEFAULT_AUDIO_PAYLOAD_TYPE,
+    total_lines_for_height, AudioConfig, SenderConfig, TakeMode, DEFAULT_AUDIO_PAYLOAD_TYPE,
     DEFAULT_AUDIO_PORT_OFFSET, DEFAULT_PAYLOAD_BUDGET, DEFAULT_RTCP_INTERVAL_NS,
     DEFAULT_SEND_POOL_FRAMES, DEFAULT_SEND_QUEUE_CAPACITY, DEFAULT_TX_BUFFER_BYTES,
     DEFAULT_TX_POOL_BUFFERS, DEFAULT_TX_QUEUE_CAPACITY, LARGE_PACKET_PAYLOAD_BUDGET,

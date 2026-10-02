@@ -161,7 +161,7 @@ pub use sender::{
     lunalux_sender_info, lunalux_sender_open, lunalux_sender_sdp, lunalux_sender_stats,
     lunalux_sender_submit, lunalux_sender_take_interval, LlCodecInterval, LlEssence, LlPlanarFill,
     LlPlanarFrame, LlSender, LlSenderConfig, LlSenderFrame, LlSenderInfo, LlSenderStats,
-    LlThreadReservation, LL_FRAMES_PGROUPS, LL_FRAMES_PLANAR_444,
+    LlThreadReservation, LL_FRAMES_PGROUPS, LL_FRAMES_PLANAR_444, LL_TAKE_LIVE, LL_TAKE_QUEUED,
 };
 
 pub use receiver::{

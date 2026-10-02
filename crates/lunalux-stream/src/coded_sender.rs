@@ -72,7 +72,7 @@
 //! time from taking a frame to queueing its first packet ([`LeadNeeded`]:
 //! any slower frame raises it at once; each faster one lowers it an eighth
 //! of the way, so a spike is ~90 % forgotten in 17 frames), plus
-//! [`LEAD_MARGIN`], and never more than half a frame period — a frame with
+//! [`LEAD_MARGIN`](crate::take::LEAD_MARGIN), and never more than half a frame period — a frame with
 //! half a period in hand is never moved.
 //!
 //! **What it costs:** one frame period of latency on the frame that moved,
@@ -89,6 +89,15 @@
 //!
 //! The first frame is encoded before its grid is placed, so it needs no
 //! estimate to be on time.
+//!
+//! # A live take (LAT-03)
+//!
+//! [`TakeMode::Live`](crate::TakeMode::Live) takes the newest frame
+//! waiting at the slot less that same lead (and a little slack for the
+//! wakeup), instead of the oldest one a frame period ahead, and counts the
+//! frames it passed over as `frames_superseded`. Taken at that moment, a
+//! frame always has the lead the rule asks for; one that arrives after it
+//! is taken when it arrives, and the rule decides its slot as before.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -116,6 +125,8 @@ use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
+use crate::take::{LeadNeeded, LivePhase, LiveStart, LIVE_GUARD, LIVE_JITTER_ROOM};
+use crate::TakeMode;
 
 /// How long the thread waits for a frame before looking at the clock and
 /// the stop flag again. The same value the uncompressed sender uses, for
@@ -145,13 +156,6 @@ const BACKOFF_BUDGET: usize = 250;
 /// first packet is not already late. Counted from the end of that frame's
 /// encode (MV-25), so the encode is not part of it.
 const STARTUP_LEAD: Duration = Duration::from_millis(2);
-
-/// Added to the slowest recent time to first packet to make the lead a
-/// frame needs (MV-25): room for this thread being woken late or the
-/// encode running a little slower than the last few. Half a millisecond is
-/// half a burst period at ADR 0008's default, and a quarter of the-brain's
-/// PyroWave 1080p encode.
-const LEAD_MARGIN: Duration = Duration::from_micros(500);
 
 const RESERVATION_PERIOD: Duration = Duration::from_micros(500);
 /// More than the uncompressed sender's 100 µs: this thread also runs an
@@ -337,6 +341,7 @@ impl CodedSenderSession {
             }
         };
 
+        let schedule = Schedule::new(&config);
         let core = Core {
             intake,
             tx,
@@ -349,12 +354,15 @@ impl CodedSenderSession {
             // stream that stops.
             coded: vec![0u8; coded_scratch_bytes(planar_bytes)],
             units: Vec::with_capacity(4096),
-            schedule: Schedule::new(&config),
+            schedule,
             config,
             ext_seq: 0,
             frame_index: 0,
             epoch: None,
             lead_needed: LeadNeeded::default(),
+            live: LivePhase::new(schedule.period_ns),
+            live_start: LiveStart::default(),
+            live_ahead_ns: 0,
             media_clock_referenced,
         };
 
@@ -487,6 +495,15 @@ impl Schedule {
         ((index as u128 * 1_000_000_000 * self.den) / self.num) as i64
     }
 
+    /// The last frame index whose instant is at or before `elapsed_ns`
+    /// after the epoch; zero before it.
+    fn index_at(&self, elapsed_ns: i64) -> u64 {
+        match elapsed_ns {
+            ..=0 => 0,
+            ns => ((ns as u128 * self.num) / (1_000_000_000 * self.den)) as u64,
+        }
+    }
+
     fn rtp_time(&self, index: u64) -> u32 {
         let ticks = (index as u128 * u128::from(VIDEO_RTP_CLOCK_HZ) * self.den) / self.num;
         self.rtp_offset.wrapping_add(ticks as u32)
@@ -504,39 +521,6 @@ impl Schedule {
         let total = total.max(1) as u128;
         let within = (self.active_window_ns * n as u128) / total;
         MediaTime(frame_at.0.saturating_add(within as i64))
-    }
-}
-
-/// The lead a frame needs to go out whole in its slot: the slowest recent
-/// time from taking a frame to queueing its first packet. See the module
-/// docs' MV-25 section for the rule it serves.
-///
-/// A peak that follows rather than a mean, because the frames at risk are
-/// exactly the slow ones: rises at once to any slower frame, and falls an
-/// eighth of the way toward each faster one. One number, updated once a
-/// frame; nothing allocated.
-#[derive(Debug, Clone, Copy, Default)]
-struct LeadNeeded {
-    peak_ns: i64,
-}
-
-impl LeadNeeded {
-    /// One frame's time from being taken to its first packet being queued.
-    fn observe(&mut self, ns: i64) {
-        let ns = ns.max(0);
-        self.peak_ns = match ns >= self.peak_ns {
-            true => ns,
-            false => self.peak_ns - (self.peak_ns - ns) / 8,
-        };
-    }
-
-    /// The lead below which a frame takes the next slot: zero before the
-    /// first frame, and never more than half of `period_ns`.
-    fn needed_ns(&self, period_ns: u64) -> i64 {
-        match self.peak_ns {
-            0 => 0,
-            peak => (peak + LEAD_MARGIN.as_nanos() as i64).min(period_ns as i64 / 2),
-        }
     }
 }
 
@@ -589,6 +573,13 @@ struct Core {
     epoch: Option<MediaTime>,
     /// How much lead a frame needs to go out whole in its slot (MV-25).
     lead_needed: LeadNeeded,
+    /// Where a live producer's frames land against the slots (LAT-03).
+    live: LivePhase,
+    /// A live take's first frames, watched to place its grid (LAT-03).
+    live_start: LiveStart,
+    /// How long before its slot a live take takes the next frame, chosen
+    /// once a pass.
+    live_ahead_ns: i64,
     /// Whether the RTP timeline is the reference clock's time in ticks
     /// rather than this session's (OBS-10) — the uncompressed sender's
     /// field of the same name, decided the same way.
@@ -598,12 +589,34 @@ struct Core {
 /// The sender thread body.
 fn run(mut core: Core, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
+        core.refresh_live();
         if core.wait_for_slot(&stop) {
             continue;
         }
-        match core.intake.recv(SUBMIT_POLL) {
-            Waited::Frame(frame, queueing) => core.send_frame(frame, queueing),
+        let timeout = match core.config.take {
+            TakeMode::Queued => SUBMIT_POLL,
+            TakeMode::Live => core.live_wait(SUBMIT_POLL),
+        };
+        match core.intake.recv(timeout, core.config.take) {
+            Waited::Frame(frame, queueing, superseded) => {
+                if superseded > 0 {
+                    core.stats.frames_superseded(superseded as u64);
+                }
+                if core.config.take == TakeMode::Live {
+                    if core.epoch.is_none() {
+                        // Watched, not sent: it places the grid.
+                        core.start_live(queueing.waited_ns);
+                        core.stats.frames_superseded(1);
+                        continue;
+                    }
+                    core.note_arrival(queueing.waited_ns);
+                }
+                core.send_frame(frame, queueing)
+            }
             Waited::Nothing => {
+                if core.config.take == TakeMode::Live {
+                    core.pass_live_slot();
+                }
                 // Idle, and the pacer is still sending what the last frame
                 // queued: refresh the mirror here too, or a producer that
                 // stops leaves its counters a frame behind until teardown.
@@ -633,29 +646,45 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
 
 /// What one wait on the frame queue produced.
 enum Waited {
-    /// A frame, and how it waited in the queue (LAT-02).
-    Frame(Arrived, Queueing),
+    /// A frame, how it waited in the queue (LAT-02), and how many older
+    /// frames a live take passed over for it (LAT-03).
+    Frame(Arrived, Queueing, usize),
     /// The poll timed out with the producer still attached.
     Nothing,
     /// The producer is gone and nothing more will arrive.
     Disconnected,
 }
 
+/// One wait on a frame queue, for whichever take this session makes: the
+/// oldest frame for a queued take, the newest for a live one (LAT-03).
+fn take_from<T>(
+    frames: &FrameReceiver<T>,
+    timeout: Duration,
+    take: TakeMode,
+) -> Option<(crate::queue::Taken<T>, usize)> {
+    match take {
+        TakeMode::Queued => frames.recv_timeout_waited(timeout).map(|taken| (taken, 0)),
+        TakeMode::Live => frames.recv_latest_timeout_waited(timeout),
+    }
+}
+
 impl Intake {
-    fn recv(&mut self, timeout: Duration) -> Waited {
+    fn recv(&mut self, timeout: Duration, take: TakeMode) -> Waited {
         match self {
-            Intake::Packed { frames, .. } => match frames.recv_timeout_waited(timeout) {
-                Some(taken) => Waited::Frame(
+            Intake::Packed { frames, .. } => match take_from(frames, timeout, take) {
+                Some((taken, superseded)) => Waited::Frame(
                     Arrived::Packed(taken.frame.data),
                     Queueing::of_parts(taken.waited, taken.behind),
+                    superseded,
                 ),
                 None if !frames.is_connected() => Waited::Disconnected,
                 None => Waited::Nothing,
             },
-            Intake::Planar { frames } => match frames.recv_timeout_waited(timeout) {
-                Some(taken) => Waited::Frame(
+            Intake::Planar { frames } => match take_from(frames, timeout, take) {
+                Some((taken, superseded)) => Waited::Frame(
                     Arrived::Planar(taken.frame),
                     Queueing::of_parts(taken.waited, taken.behind),
+                    superseded,
                 ),
                 None if !frames.is_connected() => Waited::Disconnected,
                 None => Waited::Nothing,
@@ -700,13 +729,110 @@ impl Core {
         }
     }
 
-    /// Sleep until the next frame's slot is within the lookahead.
+    /// How long before its slot the next frame is taken (LAT-03): one
+    /// lookahead for a queued take; for a live one, the lead MV-25's rule
+    /// asks of it, so it is never deferred for being taken late.
+    fn take_ahead_ns(&self) -> i64 {
+        match self.config.take {
+            TakeMode::Queued => self.lookahead_ns(),
+            TakeMode::Live => self.live_ahead_ns,
+        }
+    }
+
+    /// Choose a live take's moment for this pass: as late as the next slot
+    /// allows, unless that is where the producer's frames land
+    /// ([`LivePhase`]).
+    fn refresh_live(&mut self) {
+        if self.config.take == TakeMode::Live {
+            // Before a frame has measured its encode, the most MV-25 would
+            // ever ask: half a period.
+            let unknown = (self.schedule.period_ns / 2) as i64;
+            let needed = self
+                .lead_needed
+                .live_take_ns(self.schedule.period_ns, unknown);
+            self.live_ahead_ns = self.live.take_ahead_ns(needed);
+        }
+    }
+
+    /// One of a live take's first frames, which had waited `waited_ns`:
+    /// once enough have landed, the grid goes half a period and
+    /// [`LIVE_JITTER_ROOM`] after where they land — room for any lead
+    /// MV-25's rule asks ([`LiveStart`]).
+    fn start_live(&mut self, waited_ns: u64) {
+        let now = self.timebase.now().0;
+        let landed = now - waited_ns.min(i64::MAX as u64) as i64;
+        let room = (self.schedule.period_ns / 2) as i64 + LIVE_JITTER_ROOM.as_nanos() as i64;
+        if let Some(epoch) = self.live_start.observe(
+            landed,
+            now,
+            self.schedule.period_ns,
+            room,
+            STARTUP_LEAD.as_nanos() as i64,
+        ) {
+            let epoch = MediaTime(epoch);
+            self.anchor(epoch);
+            self.epoch = Some(epoch);
+        }
+    }
+
+    /// A live take took a frame that had waited `waited_ns`: where it
+    /// landed against the slots, for [`LivePhase`].
+    fn note_arrival(&mut self, waited_ns: u64) {
+        let Some(epoch) = self.epoch else {
+            return;
+        };
+        let landed = self.timebase.now().0 - waited_ns.min(i64::MAX as u64) as i64;
+        let since = landed - epoch.0;
+        let slot = self.schedule.index_at(since);
+        self.live
+            .observe(since - self.schedule.frame_offset_ns(slot));
+    }
+
+    /// The last moment a live take waits for the next slot's frame: the slot
+    /// less the lead MV-25's rule asks, or a guard after the take's moment
+    /// if that is sooner (LAT-03). `None` before the first frame.
+    fn live_deadline(&self) -> Option<i64> {
+        let epoch = self.epoch?;
+        let ahead = self
+            .lead_needed
+            .needed_ns(self.schedule.period_ns)
+            .max(self.live_ahead_ns - LIVE_GUARD.as_nanos() as i64);
+        Some(epoch.0 + self.schedule.frame_offset_ns(self.frame_index) - ahead)
+    }
+
+    /// `cap`, or less: a live take waits for a frame only until its slot's
+    /// deadline. A later frame waits in the queue for the next slot's take,
+    /// where a newer one can still pass it, instead of being deferred into
+    /// that slot now — which would leave the stream a frame later for good.
+    fn live_wait(&self, cap: Duration) -> Duration {
+        match self.live_deadline() {
+            Some(deadline) => {
+                let left = deadline - self.timebase.now().0;
+                cap.min(Duration::from_nanos(left.max(0) as u64))
+            }
+            None => cap,
+        }
+    }
+
+    /// A live take found nothing by its slot's deadline: the slot goes by
+    /// empty, counted as the producer's.
+    fn pass_live_slot(&mut self) {
+        if self
+            .live_deadline()
+            .is_some_and(|deadline| self.timebase.now().0 >= deadline)
+        {
+            self.stats.slots_skipped(1);
+            self.frame_index += 1;
+        }
+    }
+
+    /// Sleep until the next frame's slot is within the take's reach.
     fn wait_for_slot(&mut self, stop: &AtomicBool) -> bool {
         let Some(epoch) = self.epoch else {
             return false;
         };
         let at = epoch.0 + self.schedule.frame_offset_ns(self.frame_index);
-        let ahead = at - self.timebase.now().0 - self.lookahead_ns();
+        let ahead = at - self.timebase.now().0 - self.take_ahead_ns();
         if ahead <= 0 {
             return false;
         }
@@ -738,7 +864,17 @@ impl Core {
                 epoch
             }
             None => {
-                let epoch = MediaTime(self.timebase.now().0 + STARTUP_LEAD.as_nanos() as i64);
+                let mut epoch = self.timebase.now().0 + STARTUP_LEAD.as_nanos() as i64;
+                // A live take's grid leaves room for the lead later frames
+                // will need — MV-25 never asks more than half a period — and
+                // for the producer's wander, since the grid never slides
+                // (LAT-03).
+                if self.config.take == TakeMode::Live {
+                    let room =
+                        (self.schedule.period_ns / 2) as i64 + LIVE_JITTER_ROOM.as_nanos() as i64;
+                    epoch = epoch.max(now.0 + room);
+                }
+                let epoch = MediaTime(epoch);
                 self.anchor(epoch);
                 *self.epoch.insert(epoch)
             }
@@ -1120,7 +1256,7 @@ mod tests {
     use super::*;
 
     const PERIOD_NS: u64 = 16_666_667;
-    const MARGIN_NS: i64 = LEAD_MARGIN.as_nanos() as i64;
+    const MARGIN_NS: i64 = crate::take::LEAD_MARGIN.as_nanos() as i64;
 
     #[test]
     fn nothing_is_needed_before_the_first_frame() {

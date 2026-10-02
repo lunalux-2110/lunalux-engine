@@ -121,6 +121,23 @@
 #define LL_FRAMES_PLANAR_444 1
 
 /**
+ * [`LlSenderConfig::take`]: every frame is sent, in order, taken one frame
+ * period ahead of its slot — **the default, and zero**, so a host that
+ * zero-initialises its config is unchanged (LAT-03).
+ */
+#define LL_TAKE_QUEUED 0
+
+/**
+ * [`LlSenderConfig::take`]: a **live** producer's take (LAT-03). The
+ * sender takes the newest frame waiting as late as it can still meet its
+ * slot — the slot less the lead it measures it needs, its encode included
+ * for a compressed sender — and drops the older ones, counting them in
+ * [`LlSenderStats::frames_superseded`]. For a host whose picture is live
+ * (OBS's output), where the frame it has now is the one to send.
+ */
+#define LL_TAKE_LIVE 1
+
+/**
  * Whether a run's `present_ns` is aligned with the picture, and on what
  * evidence.
  */
@@ -838,6 +855,14 @@ typedef struct {
    * Ignored on an audio-only sender.
    */
   uint32_t payload_budget;
+  /**
+   * When the sender takes a frame, and which one (LAT-03):
+   * [`LL_TAKE_QUEUED`] (zero, every sender before this field) or
+   * [`LL_TAKE_LIVE`]. Any other value is refused with
+   * [`LL_ERR_CONFIG`]. Ignored on an audio-only sender. Sound is built
+   * per packet, just before it leaves, either way.
+   */
+  uint32_t take;
 } LlSenderConfig;
 
 /**
@@ -1196,14 +1221,25 @@ typedef struct {
   uint64_t lead_mean_ns;
   /**
    * **How long before it departs a packet's sound leaves the audio
-   * buffer**, mean, nanoseconds (OBS-19). The sender builds the sound
-   * due before each video packet when it packetizes a frame, a frame
-   * period ahead of that frame's slot, so sound pushed with
+   * buffer**, mean, nanoseconds (OBS-19). Sound pushed with
    * [`lunalux_sender_audio_push`] leaves `audio_buffer_frames` *plus*
-   * this after it was pushed. A host lining its picture up with its
-   * sound needs both. Zero with no audio essence.
+   * this after it was pushed; a host lining its picture up with its
+   * sound needs both. Since LAT-03 each packet is built just before it
+   * leaves — a burst period ahead, 1 ms by default, so it leaves at or
+   * before its departure; it reaches the wire about 0.5 ms after it was
+   * built — where before it was built a frame period ahead, ~20 ms at
+   * 1080p60. Zero with no audio essence.
    */
   uint64_t audio_lead_mean_ns;
+  /**
+   * Frames a live take passed over for a newer one waiting behind them
+   * (LAT-03, [`LL_TAKE_LIVE`]): the picture the host has now went out
+   * instead. It includes the first eight frames, which a live take
+   * watches to place its grid rather than sends. Zero for a queued take.
+   * Not a fault: it is the host's timing against the slots, like
+   * `slots_skipped`.
+   */
+  uint64_t frames_superseded;
 } LlSenderStats;
 
 /**

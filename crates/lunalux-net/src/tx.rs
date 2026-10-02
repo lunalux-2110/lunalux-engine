@@ -550,6 +550,9 @@ pub struct TxConfig {
     /// a punctual one. The thread still paces; it is just easier for a busy
     /// machine to knock off its boundaries.
     pub elevate_thread: bool,
+    /// Slots in a second queue for packets built just before they leave,
+    /// or zero for none (LAT-03). See [`TxSender::try_send_jit`].
+    pub jit_lane_capacity: usize,
 }
 
 impl TxConfig {
@@ -563,7 +566,22 @@ impl TxConfig {
             late_threshold_ns: None,
             computation_ns: None,
             elevate_thread: true,
+            jit_lane_capacity: 0,
         }
+    }
+
+    /// Give the TX thread a second queue, `capacity` slots deep, for
+    /// packets built just before they leave (LAT-03).
+    ///
+    /// The main queue's contract is non-decreasing departures, so a packet
+    /// built a millisecond before it leaves cannot go behind a frame queued
+    /// a frame period ahead: it would wait for the frame. The lane is a
+    /// second ring the TX thread merges with the first by departure, each
+    /// burst. A sender's sound is the case it exists for: taken out of a
+    /// host's ring per packet, as late as it can still leave on time.
+    pub fn with_jit_lane(mut self, capacity: usize) -> Self {
+        self.jit_lane_capacity = capacity;
+        self
     }
 
     /// Set the burst period.
@@ -1075,6 +1093,8 @@ impl PacerCounters {
 #[derive(Debug)]
 pub struct TxSender {
     queue: spsc::Producer<TxPacket>,
+    /// The just-in-time lane, when [`TxConfig::with_jit_lane`] asked for one.
+    jit: Option<spsc::Producer<TxPacket>>,
     pool: BufferPool,
     stats: Arc<TxStats>,
     pacer: Arc<PacerCounters>,
@@ -1123,6 +1143,39 @@ impl TxSender {
                 Err(packet)
             }
         }
+    }
+
+    /// Queue a packet on the just-in-time lane (LAT-03), or hand it back if
+    /// the lane is full.
+    ///
+    /// For a packet built moments before it leaves, beside a main queue
+    /// that runs further ahead: the TX thread takes from whichever lane
+    /// departs first, so this one does not wait behind packets queued
+    /// earlier for later. The lane keeps the main queue's rules among its
+    /// own packets (non-decreasing `depart`, never blocks, never
+    /// allocates), and the same departure contract: a packet queued a
+    /// burst period or more before its target leaves at the boundary at or
+    /// before it. One handed over later leaves on the first boundary after
+    /// it was queued, which can be after its target.
+    ///
+    /// Without a lane this is [`try_send`](Self::try_send): one queue, the
+    /// caller keeps the order.
+    pub fn try_send_jit(&mut self, packet: TxPacket) -> Result<(), TxPacket> {
+        let Some(jit) = &self.jit else {
+            return self.try_send(packet);
+        };
+        match jit.try_push(packet) {
+            Ok(()) => Ok(()),
+            Err(packet) => {
+                self.stats.queue_full.fetch_add(1, Ordering::Relaxed);
+                Err(packet)
+            }
+        }
+    }
+
+    /// Whether this sender has a just-in-time lane.
+    pub fn has_jit_lane(&self) -> bool {
+        self.jit.is_some()
     }
 
     /// Packets waiting to depart. A snapshot; the TX thread is draining it.
@@ -1263,6 +1316,13 @@ pub fn spawn_tx(
         crate::cpus::placement_off_interrupts(sockets.iter().map(TxSocket::interface_name));
 
     let (producer, consumer) = spsc::channel::<TxPacket>(config.queue_capacity);
+    let (jit_producer, jit_consumer) = match config.jit_lane_capacity {
+        0 => (None, None),
+        capacity => {
+            let (producer, consumer) = spsc::channel::<TxPacket>(capacity);
+            (Some(producer), Some(consumer))
+        }
+    };
     let stats = Arc::new(TxStats::default());
     let pacer_counters = Arc::new(PacerCounters::default());
     let stop = Arc::new(AtomicBool::new(false));
@@ -1304,7 +1364,10 @@ pub fn spawn_tx(
             tx_loop(
                 sockets,
                 timebase,
-                consumer,
+                Lanes {
+                    main: consumer,
+                    jit: jit_consumer,
+                },
                 thread_stats,
                 thread_pacer,
                 thread_stop,
@@ -1323,6 +1386,7 @@ pub fn spawn_tx(
 
     Ok(TxSender {
         queue: producer,
+        jit: jit_producer,
         pool,
         stats,
         pacer: pacer_counters,
@@ -1354,16 +1418,24 @@ struct TxLoopConfig {
     late_threshold_ns: u64,
 }
 
+/// The queues the TX thread drains: the main one, and the just-in-time
+/// lane when there is one (LAT-03).
+struct Lanes {
+    main: spsc::Consumer<TxPacket>,
+    jit: Option<spsc::Consumer<TxPacket>>,
+}
+
 /// The TX thread: wake on a boundary, emit what is due, count everything.
 fn tx_loop(
     sockets: Vec<TxSocket>,
     timebase: Arc<dyn TimeBase>,
-    queue: spsc::Consumer<TxPacket>,
+    lanes: Lanes,
     stats: Arc<TxStats>,
     counters: Arc<PacerCounters>,
     stop: Arc<AtomicBool>,
     config: TxLoopConfig,
 ) {
+    let Lanes { main: queue, jit } = lanes;
     let mut pacer = BurstPacer::new(config.burst_period_ns, config.spin_margin_ns);
     counters
         .burst_period_ns
@@ -1377,6 +1449,9 @@ fn tx_loop(
     // first not-yet-due packet without a peek operation on the ring — and
     // it is the whole of this loop's steady-state state.
     let mut held: Option<TxPacket> = None;
+    // The same, for the just-in-time lane (LAT-03): each lane is in
+    // departure order on its own, so the head of each is all a merge needs.
+    let mut held_jit: Option<TxPacket> = None;
     // Allocated here, before the first boundary, and reused for the life
     // of the thread — the hot path never allocates (conventions.md).
     let mut batch = BurstBatch::new();
@@ -1440,14 +1515,28 @@ fn tx_loop(
         let emit_start = sys::raw_now();
         let mut sent = 0u64;
         for _ in 0..MAX_PACKETS_PER_BURST {
-            let packet = match held.take().or_else(|| queue.try_pop()) {
-                Some(packet) => packet,
-                None => break,
+            if held.is_none() {
+                held = queue.try_pop();
+            }
+            if let Some(jit) = &jit {
+                if held_jit.is_none() {
+                    held_jit = jit.try_pop();
+                }
+            }
+            // Whichever lane's head departs first; the main queue on a tie,
+            // so a lane-less sender behaves exactly as it always has.
+            let lane = match (&held, &held_jit) {
+                (Some(main), Some(late)) if late.depart < main.depart => &mut held_jit,
+                (Some(_), _) => &mut held,
+                (None, Some(_)) => &mut held_jit,
+                (None, None) => break,
             };
-            if packet.depart > horizon {
-                held = Some(packet);
+            if lane.as_ref().is_some_and(|packet| packet.depart > horizon) {
                 break;
             }
+            let Some(packet) = lane.take() else {
+                break;
+            };
             batch.offer(packet, &emit);
             sent += 1;
         }
@@ -1470,9 +1559,14 @@ fn tx_loop(
     // Shutdown: whatever is still queued was accepted and will not be
     // sent. Say so rather than letting the buffers quietly return to the
     // pool (packet-model.md rule 3).
-    let mut abandoned = held.take().is_some() as u64;
+    let mut abandoned = held.take().is_some() as u64 + held_jit.take().is_some() as u64;
     while queue.try_pop().is_some() {
         abandoned += 1;
+    }
+    if let Some(jit) = &jit {
+        while jit.try_pop().is_some() {
+            abandoned += 1;
+        }
     }
     if abandoned > 0 {
         stats.drops_shutdown.fetch_add(abandoned, Ordering::Relaxed);

@@ -385,6 +385,37 @@ pub struct SenderConfig {
     /// timelines are functions of the one clock they share, which makes
     /// `direct=0` true for both of them rather than for each on its own.
     pub rtp_from_clock: bool,
+    /// When the sender takes a frame from its queue, and which one
+    /// (LAT-03). [`TakeMode::Queued`] unless a live producer asks.
+    pub take: TakeMode,
+}
+
+/// When a sender takes a frame from its submit queue, and which one
+/// (LAT-03). Chosen when the sender is built.
+///
+/// Sound is not affected: either way it is built per packet, as late as it
+/// can still leave on time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TakeMode {
+    /// Every frame is sent, in order, taken one frame period ahead of its
+    /// slot. A producer that queues ahead on purpose — the pattern tool,
+    /// LAT-01's latency pair — relies on this: nothing it submits is ever
+    /// skipped for a newer frame.
+    #[default]
+    Queued,
+    /// The newest frame waiting, taken as late as the sender can still
+    /// meet its slot: the slot less the lead it measures it needs (the
+    /// time from taking a frame to queueing its first packet, encode
+    /// included for a coded sender, plus MV-25's margin, never more than
+    /// half a period). Older frames waiting are dropped and counted as
+    /// `frames_superseded`. For a live producer — OBS's output, a camera —
+    /// that wants the picture it has now on the wire, not the one before.
+    ///
+    /// The moment is kept off where the producer's frames land, and the
+    /// grid is placed with room for their wander; once settled, a frame
+    /// waits about 5 ms from hand-over to its slot uncompressed, and half a
+    /// period plus 3 ms compressed. See the senders' module docs.
+    Live,
 }
 
 impl SenderConfig {
@@ -454,6 +485,7 @@ impl SenderConfig {
             audio: None,
             send_video: true,
             rtp_from_clock: false,
+            take: TakeMode::Queued,
         })
     }
 
@@ -577,6 +609,12 @@ impl SenderConfig {
     /// free-running. See [`rtp_from_clock`](Self::rtp_from_clock).
     pub fn with_rtp_from_clock(mut self, yes: bool) -> Self {
         self.rtp_from_clock = yes;
+        self
+    }
+
+    /// When the sender takes a frame, and which one. See [`TakeMode`].
+    pub fn with_take(mut self, take: TakeMode) -> Self {
+        self.take = take;
         self
     }
 

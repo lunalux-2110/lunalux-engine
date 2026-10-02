@@ -226,6 +226,9 @@ pub struct CodedSenderConfig {
     /// `mediaclk` if both timelines are functions of the one clock.
     /// A disciplined clock gets that whatever this says.
     pub rtp_from_clock: bool,
+    /// When the sender takes a frame from its queue, and which one —
+    /// [`SenderConfig::take`](crate::SenderConfig::take) (LAT-03).
+    pub take: crate::TakeMode,
 }
 
 impl CodedSenderConfig {
@@ -268,9 +271,17 @@ impl CodedSenderConfig {
             packet_queue_capacity: 4096,
             burst_period_ns: None,
             rtp_from_clock: false,
+            take: crate::TakeMode::Queued,
         };
         this.validate()?;
         Ok(this)
+    }
+
+    /// When the sender takes a frame, and which one. See
+    /// [`TakeMode`](crate::TakeMode).
+    pub fn with_take(mut self, take: crate::TakeMode) -> Self {
+        self.take = take;
+        self
     }
 
     /// Send `budget` bytes of RTP payload per datagram, the -22 payload

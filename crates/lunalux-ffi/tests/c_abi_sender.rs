@@ -98,6 +98,7 @@ impl Plan {
             audio_ring_ms: 0,
             audio_only: 0,
             payload_budget: 0,
+            take: 0,
         }
     }
 }
@@ -511,6 +512,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         audio_ring_ms: 0,
         audio_only: 0,
         payload_budget: 0,
+        take: 0,
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -809,6 +811,17 @@ fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
     assert_eq!(
         stats.audio_frames_dropped, 0,
         "audio pushed at the rate a host produces it must not be dropped"
+    );
+    // LAT-03: sound is built per packet, just before it leaves — not with
+    // the frame it was packetized beside, a period (16.7 ms) ahead. The
+    // bound is half a period, so a loaded test machine that makes the
+    // sender build earlier still passes; the bench measures the real
+    // figure (~1 ms: a burst period, so it leaves at or before its time).
+    println!("audio lead: {} ns mean", stats.audio_lead_mean_ns);
+    assert!(
+        stats.audio_lead_mean_ns > 0 && stats.audio_lead_mean_ns < 8_333_333,
+        "sound built {} ns before it leaves",
+        stats.audio_lead_mean_ns
     );
 
     // SAFETY: live handles, each freed exactly once.
@@ -1407,6 +1420,96 @@ fn an_audio_only_sender_with_no_audio_destination_is_refused_by_name() {
     );
     // SAFETY: freeing the engine this test made, exactly once.
     unsafe { lunalux_engine_free(engine) };
+}
+
+/// LAT-03: a take the sender does not know is refused by name, as a
+/// frame shape it does not know is.
+#[test]
+fn an_unknown_take_is_refused_by_name() {
+    let port = free_ports(4);
+    let plan = Plan::on(port);
+    let mut config = plan.config();
+    config.take = 7;
+    let engine = lunalux_engine_new();
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_ERR_CONFIG
+    );
+    assert!(sender.is_null());
+    let why = last_error();
+    assert!(why.contains("take") && why.contains("live"), "{why}");
+    // SAFETY: freeing the engine this test made, exactly once.
+    unsafe { lunalux_engine_free(engine) };
+}
+
+/// Frames submitted two at a time, one pair a slot or so, against a sender
+/// taking `take`; what the sender says it did with them.
+fn pairs_against(take: u32) -> LlSenderStats {
+    let port = free_ports(4);
+    let plan = Plan::on(port);
+    let mut config = plan.config();
+    config.take = take;
+    let engine = lunalux_engine_new();
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+    // Something on the RTCP port, so this sender's own Sender Reports are
+    // not answered with ICMP (the video test's reason).
+    let _sink = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port + 1)).ok();
+
+    let mut number = 0u64;
+    for _ in 0..24 {
+        for _ in 0..2 {
+            if send_one(sender, number) {
+                number += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut stats = LlSenderStats::default();
+    // SAFETY: a live handle and writable storage.
+    assert_eq!(unsafe { lunalux_sender_stats(sender, &mut stats) }, LL_OK);
+    // SAFETY: live handles, each freed exactly once.
+    unsafe {
+        lunalux_sender_free(sender);
+        lunalux_engine_free(engine);
+    }
+    println!(
+        "take {take}: {} submitted, {} sent, {} superseded, {} evicted, {} slots skipped",
+        stats.frames_submitted,
+        stats.frames_sent,
+        stats.frames_superseded,
+        stats.frames_dropped_queue_full,
+        stats.slots_skipped
+    );
+    stats
+}
+
+/// LAT-03: a live take sends the newest frame it has and counts the older
+/// one it passed over; a queued take sends every frame and never does.
+#[test]
+fn a_live_take_sends_the_newest_and_counts_what_it_passes_over() {
+    let live = pairs_against(LL_TAKE_LIVE);
+    assert!(
+        live.frames_superseded >= 8,
+        "two frames waiting at most takes, the older passed over: {live:?}"
+    );
+    assert_eq!(
+        live.frames_sent + live.frames_superseded + live.frames_dropped_queue_full,
+        live.frames_submitted,
+        "every frame is sent or counted: {live:?}"
+    );
+
+    let queued = pairs_against(LL_TAKE_QUEUED);
+    assert_eq!(queued.frames_superseded, 0, "{queued:?}");
 }
 
 fn loopback_name() -> CString {

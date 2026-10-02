@@ -274,6 +274,49 @@ impl<T> FrameReceiver<T> {
         }
     }
 
+    /// [`Self::recv_timeout_waited`], taking the **newest** frame queued
+    /// and discarding the older ones, with how many it discarded (LAT-03:
+    /// a sender's live take). The same one lock either way.
+    pub(crate) fn recv_latest_timeout_waited(
+        &self,
+        timeout: Duration,
+    ) -> Option<(Taken<T>, usize)> {
+        let deadline = Instant::now() + timeout;
+        let mut queue = self.shared.lock();
+        loop {
+            if let Some(queued) = queue.pop_back() {
+                let superseded = queue.len();
+                // Dropped here, under the lock: each returns its buffer to
+                // the frame pool, which allocates nothing.
+                queue.clear();
+                return Some((
+                    Taken {
+                        frame: queued.frame,
+                        waited: queued.at.elapsed(),
+                        behind: 0,
+                    },
+                    superseded,
+                ));
+            }
+            if !self.shared.sender_alive.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, result) = self
+                .shared
+                .ready
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            queue = guard;
+            if result.timed_out() && queue.is_empty() {
+                return None;
+            }
+        }
+    }
+
     /// Block until a frame arrives, or the session ends (`None`).
     pub fn recv(&self) -> Option<T> {
         let mut queue = self.shared.lock();
@@ -364,6 +407,26 @@ mod tests {
         let second = rx.recv_timeout_waited(Duration::ZERO).unwrap();
         assert_eq!((second.frame.index, second.behind), (1, 1));
         assert!(second.waited < first.waited);
+    }
+
+    /// A live take takes the newest frame, says how many older ones it
+    /// passed over, and returns their buffers to the pool.
+    #[test]
+    fn a_live_take_takes_the_newest_and_counts_the_rest() {
+        let pool = pool();
+        let free = pool.available();
+        let (tx, rx) = channel(4).unwrap();
+        for index in 0..3 {
+            tx.send(frame(&pool, index));
+        }
+        let (taken, superseded) = rx.recv_latest_timeout_waited(Duration::ZERO).unwrap();
+        assert_eq!((taken.frame.index, taken.behind, superseded), (2, 0, 2));
+        assert_eq!(rx.queued(), 0);
+        drop(taken);
+        assert_eq!(pool.available(), free, "every buffer went back");
+        assert!(rx
+            .recv_latest_timeout_waited(Duration::from_millis(1))
+            .is_none());
     }
 
     #[test]
