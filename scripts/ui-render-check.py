@@ -1381,6 +1381,10 @@ def timing_run_log():
                       "packets_lost": 100 * second,
                       "latency": {"samples": 60 * second, "mean_ns": 20_000_000},
                       "rate": {"drift_ppb": -20_000}})
+        # The wall's GPU passes, which carry the record's own clock as a
+        # field ending in _ms too: that is not a stage.
+        lines.append({"kind": "event", "uptime_ms": ms, "event": "gpu_budget",
+                      "total_ms": 3.0, "tiles_ms": 1.25, "compose_ms": 1.75})
         lines.append({"kind": "sender_tick", "uptime_ms": ms, "name": "Pattern 1",
                       "frames_sent": 60 * second,
                       "tx": {"packets_late": 120 * second},
@@ -2212,6 +2216,11 @@ def check(results, tokens):
             fail(s, f"packets lost read {last('lost', 'SDI 2')!r}/s, not 100/s")
         if last("drift", "SDI 2") != -20.0:
             fail(s, f"drift reads {last('drift', 'SDI 2')!r} ppm, not -20")
+        if last("stage", "GPU · tiles") != 1.25 or last("stage", "GPU · compose") != 1.75:
+            fail(s, "the wall's GPU passes are not drawn as stages")
+        clocks = [x["name"] for x in r["series"] if "uptime" in x["name"] or "total" in x["name"]]
+        if clocks:
+            fail(s, f"a record's clock or total is drawn as a stage: {clocks!r}")
         if abs((last("stage", "Pattern 1 · send") or 0) - 0.3) > 1e-9:
             fail(s, f"the sender's time per frame is {last('stage', 'Pattern 1 · send')!r} ms, not 0.3")
         want = ["timing-stage", "timing-late", "timing-lost", "timing-drift"]

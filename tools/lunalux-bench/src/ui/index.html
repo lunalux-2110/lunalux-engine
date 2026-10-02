@@ -564,7 +564,6 @@
      has written yet. `the_hidden_rule_is_declared_last` in `ui.rs` holds
      this in place.
      Anything that must beat `.hidden` needs its own `.x.hidden` rule. */
-  .hidden { display: none; }
   /* TOOL-05: the Timing page. Charts are canvases, so a chart saves as the
      PNG it looks like; the list above them is the results folder's logs. */
   .timing-list { max-height: 15em; overflow-y: auto; margin-top: 10px;
@@ -581,6 +580,7 @@
   .timing-chart canvas { width: 100%; display: block; border-radius: 8px; }
   .timing-table td, .timing-table th { padding: 3px 8px; text-align: right; }
   .timing-table td:first-child, .timing-table th:first-child { text-align: left; }
+  .hidden { display: none; }
 </style>
 
 <header>
@@ -5506,8 +5506,10 @@ function parseTimingJsonl(text) {
         point('stage', `${subject} · encode`, t, r.encode_interval_mean_ns / 1e6);
       }
     } else if (r.kind === 'event' && r.event === 'gpu_budget') {
+      // Each pass's milliseconds, by name — not the record's own clock
+      // (`uptime_ms`) and not the sum of the others (`total_ms`).
       for (const [key, value] of Object.entries(r)) {
-        if (!key.endsWith('_ms') || key === 'total_ms' || !(value > 0)) continue;
+        if (!key.endsWith('_ms') || key === 'total_ms' || key === 'uptime_ms' || !(value > 0)) continue;
         point('stage', `GPU · ${key.slice(0, -3).replace(/_/g, ' ')}`, t, value);
       }
     }
