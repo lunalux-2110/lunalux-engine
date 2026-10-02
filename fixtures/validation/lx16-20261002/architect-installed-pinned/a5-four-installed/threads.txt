@@ -1,0 +1,10 @@
+  60.2 %  viewer-render            3036900
+  43.8 %  lunalux-rx               3036806
+  43.6 %  lunalux-rx               3036805
+  36.7 %  lunalux-rx               3036804
+  27.5 %  lunalux-rx               3036807
+  22.5 %  lunalux-session          3036897
+  22.5 %  lunalux-session          3036899
+  22.4 %  lunalux-session          3036898
+  21.2 %  lunalux-session          3036901
+   2.1 %  lunalux-multivi          3036803
