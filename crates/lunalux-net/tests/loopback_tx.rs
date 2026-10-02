@@ -754,6 +754,109 @@ fn dropping_the_sender_stops_the_thread_promptly() {
 }
 
 // ---------------------------------------------------------------------
+// The just-in-time lane (LAT-03)
+// ---------------------------------------------------------------------
+
+/// [`send_at`], on the just-in-time lane.
+fn send_jit_at(tx: &mut TxSender, index: u32, depart: MediaTime, len: usize) {
+    let mut buffer = tx.acquire().expect("a free buffer");
+    let bytes = buffer.fill_mut();
+    bytes[..4].copy_from_slice(&index.to_be_bytes());
+    bytes[4..len].fill(0x5a);
+    buffer.set_len(len);
+    tx.try_send_jit(TxPacket {
+        data: buffer,
+        depart,
+        flow: FlowId(0),
+    })
+    .expect("room on the lane");
+}
+
+/// A packet on the lane leaves on its own time, not behind a packet queued
+/// earlier on the main queue for later: the reason the lane exists.
+#[test]
+fn a_packet_on_the_jit_lane_does_not_wait_behind_the_main_queue() {
+    let config = TxConfig::new(64)
+        .with_burst_period_ns(1_000_000)
+        .with_jit_lane(16);
+    let (rx, mut tx) = loopback_pair(64, &config);
+    assert!(tx.has_jit_lane());
+
+    let now = SystemTimeBase::new().now().0;
+    send_at(&mut tx, 1, MediaTime(now + 2_000_000_000), 64);
+    send_jit_at(&mut tx, 2, MediaTime(now + 5_000_000), 64);
+
+    let first = drain(&rx, 1);
+    assert_eq!(
+        first.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        vec![2],
+        "the lane's packet left first, and alone"
+    );
+    let stats = tx.shutdown();
+    assert_eq!(stats.packets, 1, "{stats:?}");
+    assert_eq!(stats.drops_shutdown, 1, "the main queue's packet was never due");
+}
+
+/// Packets on both lanes leave in one departure order, each lane's own
+/// order kept: the TX thread merges the heads.
+#[test]
+fn the_two_lanes_merge_in_departure_order() {
+    let config = TxConfig::new(64)
+        .with_burst_period_ns(1_000_000)
+        .with_jit_lane(16);
+    let (rx, mut tx) = loopback_pair(64, &config);
+
+    // Everything is queued long before the first is due, so the order on
+    // the wire is the merge's alone, however loaded the machine is.
+    let start = SystemTimeBase::new().now().0 + 30_000_000;
+    for i in 0..8u32 {
+        send_at(&mut tx, i * 2, MediaTime(start + i as i64 * 2_000_000), 64);
+        send_jit_at(
+            &mut tx,
+            i * 2 + 1,
+            MediaTime(start + 1_000_000 + i as i64 * 2_000_000),
+            64,
+        );
+    }
+
+    let order: Vec<u32> = drain(&rx, 16).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(order, (0..16).collect::<Vec<_>>());
+    let stats = wait_for_accounted(&tx, 16);
+    assert_eq!(stats.packets, 16, "{stats:?}");
+}
+
+/// Shutdown counts what was left on the lane too, so the counters still
+/// balance.
+#[test]
+fn shutdown_counts_the_lane_too() {
+    let config = TxConfig::new(64)
+        .with_burst_period_ns(1_000_000)
+        .with_jit_lane(16);
+    let (_rx, mut tx) = loopback_pair(64, &config);
+
+    let far_future = MediaTime(SystemTimeBase::new().now().0 + 60_000_000_000);
+    for index in 0..4 {
+        send_at(&mut tx, index, far_future, 64);
+        send_jit_at(&mut tx, 100 + index, far_future, 64);
+    }
+    let stats = tx.shutdown();
+    assert_eq!(stats.packets, 0, "{stats:?}");
+    assert_eq!(stats.drops_shutdown, 8, "{stats:?}");
+}
+
+/// Without a lane, the lane's entry point is the main queue's.
+#[test]
+fn without_a_lane_try_send_jit_is_try_send() {
+    let config = TxConfig::new(64).with_burst_period_ns(1_000_000);
+    let (rx, mut tx) = loopback_pair(64, &config);
+    assert!(!tx.has_jit_lane());
+    let now = SystemTimeBase::new().now().0;
+    send_jit_at(&mut tx, 7, MediaTime(now + 2_000_000), 64);
+    let got: Vec<u32> = drain(&rx, 1).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(got, vec![7]);
+}
+
+// ---------------------------------------------------------------------
 // Multicast
 // ---------------------------------------------------------------------
 
