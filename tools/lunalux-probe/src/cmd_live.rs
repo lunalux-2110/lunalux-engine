@@ -34,13 +34,13 @@ pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// How often `--sync-test` polls (OBS-19): it reads every frame, not the
 /// newest, and a flash is only as precise as the frame it is read on.
-const SYNC_TEST_POLL_INTERVAL: Duration = Duration::from_millis(2);
+pub(crate) const SYNC_TEST_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// How much audio `--sync-test` lets queue between polls. The engine's
 /// default of 128 packets is 16 ms at the converter's 125 µs packets —
 /// shorter than one 20 ms poll — and a beep onset in an evicted packet is
 /// a beep never heard. Half a second, as OBS-09's source holds.
-const SYNC_TEST_AUDIO_QUEUE_S: f64 = 0.5;
+pub(crate) const SYNC_TEST_AUDIO_QUEUE_S: f64 = 0.5;
 
 /// An SDP `probe live` was given, and what to call it in a message.
 ///
@@ -132,13 +132,8 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         let outcome =
             lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
         if let Some(config) = crate::cmd_coded::coded_config_for(&outcome.description) {
-            if opts.sync_test.is_some() {
-                return Err(format!(
-                    "--sync-test reads the flash off an uncompressed picture, and {} describes \
-                     a compressed one",
-                    sdp.what
-                ));
-            }
+            // OBS-20: a compressed picture's flash is read off its decoded
+            // frames, packed — `cmd_coded` takes the sync test as well.
             for warning in &outcome.warnings {
                 lunalux_log::say!("probe live: {}: {warning}", sdp.what);
             }
@@ -450,8 +445,8 @@ impl JoinWords {
 /// All three are optional and independent. A description with `m=audio` and
 /// no control ports gets audio stats and a `mediaclk` skew figure; one with
 /// control ports gets the real thing; `--no-audio` gets none of it.
-struct AudioSide {
-    audio: AudioReceiver,
+pub(crate) struct AudioSide {
+    pub(crate) audio: AudioReceiver,
     rtcp: Option<RtcpReceiver>,
     sync: Option<AvSync>,
     /// Filled in by [`AudioSide::finish`] so the closing report describes a
@@ -460,11 +455,11 @@ struct AudioSide {
     final_rtcp: Option<RtcpStatsSnapshot>,
     /// `--sync-test`'s flash-and-beep reader (OBS-19), fed every frame and
     /// every packet after `sync` has seen it.
-    reader: Option<SyncReader>,
+    pub(crate) reader: Option<SyncReader>,
 }
 
 impl AudioSide {
-    fn note_video(&mut self, frame: &VideoFrame) {
+    pub(crate) fn note_video(&mut self, frame: &VideoFrame) {
         if let Some(sync) = self.sync.as_mut() {
             sync.note_video(frame);
         }
@@ -487,7 +482,7 @@ impl AudioSide {
     /// not superseded by the next one — they are consecutive milliseconds —
     /// so skipping them would make the delivery counters this prints
     /// describe Probe rather than the stream.
-    fn drain(&mut self) {
+    pub(crate) fn drain(&mut self) {
         if let Some(rtcp) = self.rtcp.as_mut() {
             if let Some(sync) = self.sync.as_mut() {
                 rtcp.drain_into(sync);
@@ -510,11 +505,11 @@ impl AudioSide {
         }
     }
 
-    fn stats(&self) -> AudioSessionStatsSnapshot {
+    pub(crate) fn stats(&self) -> AudioSessionStatsSnapshot {
         self.final_stats.unwrap_or_else(|| self.audio.stats())
     }
 
-    fn rtcp_stats(&self) -> RtcpStatsSnapshot {
+    pub(crate) fn rtcp_stats(&self) -> RtcpStatsSnapshot {
         self.final_rtcp
             .or_else(|| self.rtcp.as_ref().map(RtcpReceiver::stats))
             .unwrap_or_default()
@@ -524,7 +519,7 @@ impl AudioSide {
         self.sync.as_ref().map(AvSync::snapshot)
     }
 
-    fn finish(&mut self, engine: &mut Engine) {
+    pub(crate) fn finish(&mut self, engine: &mut Engine) {
         self.final_stats = engine.stop_audio_session(self.audio.id());
         if let Some(rtcp) = self.rtcp.as_ref() {
             self.final_rtcp = engine.stop_rtcp_session(rtcp.id());
@@ -540,7 +535,7 @@ impl AudioSide {
 /// being swallowed into "video only". The one thing that is *not* a failure
 /// is a description with no control ports: a sender that emits no RTCP is a
 /// legal ST 2110 sender, and `AvSync` says so in its own words.
-fn start_audio_side(
+pub(crate) fn start_audio_side(
     engine: &mut Engine,
     audio_config: Option<AudioReceiverConfig>,
     rtcp_config: Option<RtcpReceiverConfig>,
@@ -661,6 +656,47 @@ fn resolve(opts: &LiveOptions, settings: &Config) -> Result<Resolved, String> {
         rtcp,
         sync,
     })
+}
+
+/// A compressed stream's sound, its Sender Reports and the A/V measurement,
+/// from its description, for `--sync-test` (OBS-20): the uncompressed
+/// path's audio half, sized the way it sizes it for a sync test.
+pub(crate) fn sync_test_audio(
+    description: &lunalux_sdp::model::StreamDescription,
+    what: &str,
+    opts: &LiveOptions,
+    settings: &Config,
+) -> Result<
+    (
+        AudioReceiverConfig,
+        Option<RtcpReceiverConfig>,
+        Option<AvSync>,
+    ),
+    String,
+> {
+    if opts.no_audio || !has_audio(description) {
+        return Err(
+            "--sync-test pairs flashes with beeps, and needs a description with both \
+                    an m=video and an m=audio section (and no --no-audio)"
+                .to_string(),
+        );
+    }
+    let mut audio = AudioReceiverConfig::from_stream_description(description)
+        .map_err(|e| format!("{what}: {e}"))?;
+    let mut rtcp = RtcpReceiverConfig::from_stream_description(description)
+        .map_err(|e| format!("{what}: {e}"))?;
+    if let Some(name) = settings.interface(opts.iface.as_deref()) {
+        audio = audio.with_interface(InterfaceSelector::Name(name.clone()));
+        rtcp = rtcp.map(|c| c.with_interface(InterfaceSelector::Name(name)));
+    }
+    let per_second =
+        f64::from(audio.format.sample_rate) / f64::from(audio.sample_frames_per_packet.max(1));
+    let queue = ((per_second * SYNC_TEST_AUDIO_QUEUE_S) as usize).max(audio.audio_queue_capacity);
+    Ok((
+        audio.with_audio_buffers(queue + 64, queue),
+        rtcp,
+        AvSync::from_stream_description(description),
+    ))
 }
 
 /// Everything `probe live` was asked to receive, after flags, settings file
@@ -816,7 +852,7 @@ fn print_stats(
 /// A second line rather than more fields on the first, because they are two
 /// sessions: a reader scanning for "did the audio drop anything" should not
 /// have to find it inside a line about frames.
-fn print_audio_stats(json: bool, elapsed: Duration, side: &AudioSide) {
+pub(crate) fn print_audio_stats(json: bool, elapsed: Duration, side: &AudioSide) {
     let stats = side.stats();
     let sync = side.sync_snapshot();
     let rtcp = side.rtcp_stats();
