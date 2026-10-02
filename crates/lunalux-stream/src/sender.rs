@@ -99,9 +99,27 @@
 //! [`TakeMode::Live`] takes the **newest** waiting at the slot less the
 //! lead this sender measures it needs ([`LeadNeeded`]: the slowest recent
 //! time from taking a frame to queueing its first packet, plus a margin),
-//! and counts the older ones as `frames_superseded`. A frame that arrives
-//! after that moment is taken when it arrives, exactly as a queued take
-//! takes a frame that arrives inside its window.
+//! and counts the older ones as `frames_superseded`. Three things keep
+//! that honest against a real producer:
+//!
+//! - **A deadline.** A frame that arrives after the take's moment is
+//!   still taken, up to the last moment the slot can be met; after that
+//!   the slot goes by empty (counted as skipped) and the frame waits for
+//!   the next take, where a newer one can pass it. Committing it to the
+//!   next slot instead would leave the stream a frame later for good — the
+//!   backlog a live take exists to shed.
+//! - **The producer's phase.** The grid never slides, so a producer on its
+//!   own clock lands its frames at a phase against the slots set at start.
+//!   [`LivePhase`] follows that phase and how early and late frames land
+//!   around it, and moves the take's moment off it: a moment inside the
+//!   producer's wander would catch some frames and miss others, a frame
+//!   lost at each miss. When the frames land too close to the deadline,
+//!   they go out a slot later, deliberately and steadily.
+//! - **Room at start.** A live take's first frame places the grid
+//!   [`LIVE_JITTER_ROOM`] further ahead than a queued one's, so a producer
+//!   that wanders by a millisecond or two keeps the slot it arrives
+//!   before. That room is the figure a live take's stages 5 and 6 come to
+//!   once settled: about 5 ms.
 //!
 //! # RTCP to a destination nobody is listening on
 //!

@@ -410,6 +410,11 @@ pub enum TakeMode {
     /// half a period). Older frames waiting are dropped and counted as
     /// `frames_superseded`. For a live producer — OBS's output, a camera —
     /// that wants the picture it has now on the wire, not the one before.
+    ///
+    /// The moment is kept off where the producer's frames land, and the
+    /// grid is placed with room for their wander; once settled, a frame
+    /// waits about 5 ms from hand-over to its slot uncompressed, and half a
+    /// period plus 3 ms compressed. See the senders' module docs.
     Live,
 }
 
