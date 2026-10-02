@@ -1,0 +1,19 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+multiview: logging this run to /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110/46e21e49-9572-4f6a-8946-71359fcbef8d/scratchpad/p09/runs/045603-mac-wall-before/wall.jsonl
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: SDI 1 — live 239.10.10.1:5004 1920x1080
+lunalux-multiview: SDI 2 — live 239.10.10.2:5005 1920x1080
+lunalux-multiview: SDI 3 — live 239.10.10.3:5006 1920x1080
+lunalux-multiview: prawnstar · Pattern 1 — live 239.21.10.1:5004 1920x1080
+lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 1.91 · window 1.07 = 2.98, 14 % of the GPU at 46.2 passes/s (2660 of 2663 passes timed)
+lunalux-multiview: [SDI 1] 0 frames ok, 3401 damaged, 534 dropped (533 consumer, 0 no buffer); 8560206 packets placed, 6353252 lost in 83504 events; rx 8563091 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 2350 / repeated 320 / skipped 580; upload 0.02 ms copy + 1.43 ms submit (worst 22.03 / 300.97) over 2350 frames
+lunalux-multiview: [SDI 2] 0 frames ok, 3401 damaged, 543 dropped (542 consumer, 0 no buffer); 8560276 packets placed, 6353183 lost in 83489 events; rx 8563163 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 2] shown 2307 / repeated 363 / skipped 614; upload 0.00 ms copy + 1.12 ms submit (worst 2.52 / 146.40) over 2307 frames
+lunalux-multiview: [SDI 3] 0 frames ok, 3401 damaged, 546 dropped (545 consumer, 0 no buffer); 8559967 packets placed, 6353497 lost in 83493 events; rx 8562847 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 3] shown 2247 / repeated 423 / skipped 671; upload 0.00 ms copy + 1.21 ms submit (worst 1.47 / 165.75) over 2247 frames
+lunalux-multiview: [prawnstar · Pattern 1] 2593 frames ok, 132 damaged, 293 dropped (292 consumer, 0 no buffer); 11683933 packets placed, 88921 lost in 454 events; rx 11685761 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Pattern 1] shown 2035 / repeated 635 / skipped 396; upload 0.00 ms copy + 1.14 ms submit (worst 0.22 / 179.44) over 2035 frames

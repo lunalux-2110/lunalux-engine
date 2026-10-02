@@ -1,0 +1,3 @@
+pattern: logging this run to /home/engineer/scratch/p09/runs/043905-perf1-noptp/run.jsonl
+pattern: sending 1920x1080@60 to 239.20.31.90:5004 as 'the-brain · Latency'
+exit 0

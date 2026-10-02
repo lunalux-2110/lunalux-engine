@@ -1,0 +1,20 @@
+v=0
+o=- 2850555858 1 IN IP4 10.0.0.100
+s=prawnstar · Latency
+t=0 0
+m=video 5004 RTP/AVP 96
+c=IN IP4 239.20.31.92/64
+a=source-filter: incl IN IP4 239.20.31.92 10.0.0.100
+a=rtcp:5005
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=64-4B-F0-14-1F-50
+a=mediaclk:direct=0
+a=sendonly
+[    5.00s] prawnstar · Latency: frames 299 sent / 0 dropped / 1 skipped | packets 1291740 queued, 1560421920 bytes | tx 1283488 sent, 866261 late, 0 drops, 62.9/syscall | rtcp 5 sent, 0 dropped
+[   10.02s] prawnstar · Latency: frames 577 sent / 0 dropped / 24 skipped | packets 2492655 queued, 3011127240 bytes | tx 2470079 sent, 1970405 late, 14330 drops, 62.9/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   15.03s] prawnstar · Latency: frames 813 sent / 0 dropped / 89 skipped | packets 3512185 queued, 4242719480 bytes | tx 3489614 sent, 2942708 late, 14330 drops, 63.2/syscall | rtcp 16 sent, 0 dropped [unexplained drops]
+[   20.04s] prawnstar · Latency: frames 1018 sent / 0 dropped / 184 skipped | packets 4397760 queued, 5312494080 bytes | tx 4375194 sent, 3800512 late, 14330 drops, 63.3/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   25.05s] prawnstar · Latency: frames 1184 sent / 0 dropped / 319 skipped | packets 5114921 queued, 6178824568 bytes | tx 5092360 sent, 4499724 late, 14330 drops, 63.4/syscall | rtcp 26 sent, 0 dropped [unexplained drops]
+[   30.06s] prawnstar · Latency: frames 1341 sent / 0 dropped / 462 skipped | packets 5793141 queued, 6998114328 bytes | tx 5770585 sent, 5163745 late, 14330 drops, 63.4/syscall | rtcp 31 sent, 0 dropped [unexplained drops]
+[   35.07s] prawnstar · Latency: frames 1494 sent / 0 dropped / 610 skipped | packets 6454083 queued, 7796532264 bytes | tx 6431532 sent, 5812087 late, 14330 drops, 63.5/syscall | rtcp 36 sent, 0 dropped [unexplained drops]

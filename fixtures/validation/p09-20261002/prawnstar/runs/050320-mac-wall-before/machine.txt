@@ -1,0 +1,10 @@
+Fri Oct  2 05:20:24 EDT 2026
+ 5:20  up 1 day, 23:23, 2 users, load averages: 23.60 20.59 16.13
+%CPU COMM
+101.8 /System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd
+90.7 /Users/engineer/Applications/LunaLux/bin/lunalux-pattern
+89.0 /Users/engineer/Applications/LunaLux/bin/lunalux-multiview
+31.8 /usr/libexec/avconferenced
+23.0 /System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTEncoderXPCService.xpc/Contents/MacOS/VTEncoderXPCService
+20.8 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+11.7 /usr/libexec/textunderstandingd

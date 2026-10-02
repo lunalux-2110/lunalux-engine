@@ -1,0 +1,1 @@
+/home/engineer/.local/bin/lunalux-pattern latency --size 1920x1080 --rate 60 --dest 239.20.31.90:5004 --iface ens6 --overlay top-left --no-nmos --duration 20 --interval 5 --log /home/engineer/scratch/p09/runs/042800-noptp-ovl-b/run.jsonl 
