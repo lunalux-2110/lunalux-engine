@@ -397,6 +397,54 @@ pub fn event(kind: &'static str) -> EventBuilder {
     }
 }
 
+/// The event tag of a [`stages`] record.
+pub const STAGES: &str = "stages";
+
+/// Where one stream's frames spent the last second, stage by stage (TOOL-05).
+///
+/// **One shape for every producer** — the wall writes it for each tile,
+/// and an OBS output or source is meant to write the same — so Bench's
+/// Timing page draws "time per frame, by stage" from any run log without
+/// knowing which tool wrote it:
+///
+/// ```text
+/// {"kind":"event","event":"stages","subject":"SDI 1","unit":"ms",
+///  "frame_ms":16.667,"order":"receive,upload,dispatch",
+///  "receive":16.41,"upload":0.62,"dispatch":0.07}
+/// ```
+///
+/// - Every value is a **mean over the window since the last record**, in
+///   milliseconds per frame, never a running total — so a stall shows as
+///   the second it happened in.
+/// - `order` lists the stages in the order a frame passes through them,
+///   and each named stage is a field of its own. A stage with nothing to
+///   say this window (no frame went through it) is left out of both.
+/// - `frame_ms` is the stream's frame period when known, so a reader can
+///   say the same numbers in frames, as LAT-02's budget does.
+///
+/// Tick cadence only, like every other record: it builds a `String`.
+pub fn stages(subject: &str, frame_ms: Option<f64>, stages: &[(&'static str, f64)]) {
+    if !is_on() || stages.is_empty() {
+        return;
+    }
+    let order = stages
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut builder = event(STAGES)
+        .about(subject)
+        .field("unit", "ms")
+        .field("order", order);
+    if let Some(frame_ms) = frame_ms {
+        builder = builder.field("frame_ms", frame_ms);
+    }
+    for (name, ms) in stages {
+        builder = builder.field(name, *ms);
+    }
+    builder.emit();
+}
+
 /// An [`Event`] under construction.
 pub struct EventBuilder {
     event: Event,

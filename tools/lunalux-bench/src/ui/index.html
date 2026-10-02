@@ -564,6 +564,22 @@
      has written yet. `the_hidden_rule_is_declared_last` in `ui.rs` holds
      this in place.
      Anything that must beat `.hidden` needs its own `.x.hidden` rule. */
+  /* TOOL-05: the Timing page. Charts are canvases, so a chart saves as the
+     PNG it looks like; the list above them is the results folder's logs. */
+  .timing-list { max-height: 15em; overflow-y: auto; margin-top: 10px;
+                 border: 1px solid var(--edge); border-radius: 8px; }
+  .timing-list label { display: flex; gap: 10px; align-items: baseline; padding: 5px 10px;
+                       font-size: 13px; cursor: pointer; }
+  .timing-list label:nth-child(even) { background: color-mix(in srgb, var(--panel) 70%, var(--bg)); }
+  .timing-list .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                       white-space: nowrap; }
+  .timing-list .meta { color: var(--dim); white-space: nowrap; font-size: 12px; }
+  .timing-chart { margin-top: 16px; position: relative; }
+  .timing-chart .timing-save { position: absolute; top: 14px; right: 14px;
+                               padding: 3px 10px; font-size: 12px; }
+  .timing-chart canvas { width: 100%; display: block; border-radius: 8px; }
+  .timing-table td, .timing-table th { padding: 3px 8px; text-align: right; }
+  .timing-table td:first-child, .timing-table th:first-child { text-align: left; }
   .hidden { display: none; }
 </style>
 
@@ -630,6 +646,7 @@
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
     <a href="#ptp" data-section="ptp">PTP clock</a>
     <a href="#tests" data-section="tests">Tests</a>
+    <a href="#timing" data-section="timing">Timing</a>
     <a href="#utilization" data-section="utilization">Utilization</a>
     <a href="#settings" data-section="settings">Settings</a>
   </nav>
@@ -1513,6 +1530,34 @@ Only LunaLux receivers on a jumbo network can take them.</p>
     </div>
   </section>
   </section>
+  <!-- TOOL-05: where each frame's time goes, drawn from a run's log. -->
+  <section id="section-timing" class="page">
+  <section>
+    <h2>Timing</h2>
+    <p class="advice">Where each frame's time goes.<br>
+      Tick a log from this machine, or open a file or a run's folder.</p>
+    <div class="panel">
+      <div class="row" style="margin-top:0">
+        <button id="timing-refresh">Refresh</button>
+        <button id="timing-open">Open files…</button>
+        <button id="timing-open-folder">Open a folder…</button>
+        <button id="timing-clear">Clear</button>
+        <label class="advice" style="margin:0">Time
+          <select id="timing-align">
+            <option value="start">from each log's start</option>
+            <option value="clock">by the clock</option>
+          </select>
+        </label>
+        <input type="file" id="timing-file" multiple accept=".jsonl,.txt,.log" class="hidden">
+        <input type="file" id="timing-folder" webkitdirectory multiple class="hidden">
+      </div>
+      <div class="timing-list" id="timing-list"></div>
+      <p class="advice" id="timing-root"></p>
+    </div>
+    <p class="advice" id="timing-empty">Nothing loaded yet.</p>
+    <div id="timing-charts"></div>
+  </section>
+  </section>
 </main>
 </div>
 
@@ -1529,7 +1574,7 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'utilization', 'settings'];
+const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'timing', 'utilization', 'settings'];
 const DEFAULT_SECTION = 'nmos';
 function currentSection() {
   const name = location.hash.replace(/^#/, '');
@@ -1558,6 +1603,7 @@ window.addEventListener('hashchange', () => {
   if (currentSectionShown === 'ptp' && was !== 'ptp') refreshPtp();
   if (currentSectionShown === 'utilization' && was !== 'utilization') refreshUtilization();
   if (currentSectionShown === 'machines' && was !== 'machines') refreshMachines();
+  if (currentSectionShown === 'timing' && was !== 'timing') refreshTiming();
 });
 
 // Whether the run engine has anything going, updated on every run poll —
@@ -5255,4 +5301,605 @@ $('settings-section').addEventListener('change', markSettingsDirty);
 
   if (!PAGE_HIDDEN) startPolling(false);
 })();
+
+// ---------------------------------------------------------------- Timing
+// TOOL-05: where each frame's time goes, as pictures. Everything is drawn
+// here, in the page, from the text of a log — a run log (JSON Lines) from
+// this machine's results folder or a file the operator opens, or an OBS
+// Save report / log carrying LAT-02's `Latency …` lines. Nothing is sent
+// anywhere; the charts are canvases so each one saves as the PNG it is.
+
+const TIMING = {logs: [], loaded: new Map(), root: ''};
+// Series colours: distinct in both themes, and the same stage keeps its
+// colour from one run to the next in the budget chart. No red and no
+// green: on this page those say stop and go, and a stage is neither.
+const TIMING_COLOURS = ['#38bdf8', '#f59e0b', '#a855f7', '#14b8a6', '#ec4899',
+                        '#6366f1', '#f97316', '#eab308', '#d946ef', '#64748b'];
+// The line charts, in the order they are drawn, and what each one says.
+const TIMING_CHARTS = [
+  {key: 'stage', title: 'Time per frame, by stage', unit: 'ms'},
+  {key: 'late', title: 'Late packets per second', unit: ''},
+  {key: 'lost', title: 'Packets lost per second', unit: ''},
+  {key: 'drift', title: 'Drift against this machine', unit: 'ppm'},
+];
+
+async function refreshTiming() {
+  try {
+    const answer = await getJSON('api/timing');
+    TIMING.logs = answer.logs || [];
+    TIMING.root = answer.root || '';
+  } catch (e) {
+    TIMING.logs = [];
+  }
+  renderTimingList();
+}
+
+function timingAge(ms) {
+  const minutes = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)} h ago`;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function renderTimingList() {
+  const list = $('timing-list');
+  list.innerHTML = '';
+  for (const log of TIMING.logs) {
+    const row = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = TIMING.loaded.has('here:' + log.id);
+    box.onchange = () => (box.checked ? loadTimingLog(log)
+                                      : unloadTiming('here:' + log.id));
+    const what = document.createElement('span');
+    what.className = 'what';
+    what.textContent = log.folder ? `${log.folder} / ${log.name}` : log.name;
+    what.title = log.id;
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    const kind = log.kind === 'budget' ? 'stage budget' : (log.tool || 'run log');
+    meta.textContent = `${kind} · ${timingAge(log.modified_ms)}`;
+    row.append(box, what, meta);
+    list.appendChild(row);
+  }
+  list.classList.toggle('hidden', TIMING.logs.length === 0);
+  $('timing-root').textContent = TIMING.logs.length
+    ? `From ${TIMING.root}`
+    : `No logs in ${TIMING.root || 'the results folder'} yet. Turn logging on in Settings.`;
+}
+
+async function loadTimingLog(log) {
+  const response = await fetch('api/timing/log?id=' + encodeURIComponent(log.id));
+  if (!response.ok) {
+    let why = `Cannot read ${log.name}.`;
+    try { why = (await response.json()).error || why; } catch (e) {}
+    toast(why);
+    renderTimingList();
+    return;
+  }
+  addTimingSource('here:' + log.id, log.folder ? log.folder.split('/').pop() : log.name,
+                  await response.text());
+}
+
+function unloadTiming(key) {
+  TIMING.loaded.delete(key);
+  drawTiming();
+}
+
+// One source: what its text says, parsed once. `label` names it on the
+// charts — the run's folder where there is one, since every run folder's
+// files are called the same thing.
+function addTimingSource(key, label, text) {
+  const parsed = parseTiming(text);
+  if (!parsed.budget && parsed.series.length === 0) {
+    toast(`${label} has nothing to draw: no stage lines and no ticks.`);
+    return false;
+  }
+  TIMING.loaded.set(key, {label, ...parsed});
+  drawTiming();
+  return true;
+}
+
+function parseTiming(text) {
+  const first = text.trimStart();
+  return first.startsWith('{') ? parseTimingJsonl(text) : parseTimingBudget(text);
+}
+
+// LAT-02's budget, as OBS writes it in Details, a Save report and its log:
+//   Latency 5 sender's queue: 3.28 frames.
+//   Latency 1 first packet → in OBS: 1.91 frames (1.33–2.03). Of it, …
+//   Latency total on this machine: 9.83 frames, first packet in to …
+// A log can carry several budgets (Details mid-run, then the one written
+// at the end of a transmission); the last whole one is the run's.
+function parseTimingBudget(text) {
+  const blocks = [];
+  let frameMs = 1000 / 60;
+  for (const line of text.split(/\r?\n/)) {
+    const period = line.match(/in frames of ([\d.]+) ms/);
+    if (period) frameMs = parseFloat(period[1]);
+    const stage = line.match(/Latency (\d+) ([^:]+): ([\d.]+) frames(?: \(([\d.]+)[–-]([\d.]+)\))?\.?\s*(.*)$/);
+    if (stage) {
+      const n = parseInt(stage[1], 10);
+      let block = blocks[blocks.length - 1];
+      if (!block || n <= block.last) {
+        block = {stages: [], total: null, last: 0, frameMs};
+        blocks.push(block);
+      }
+      block.last = n;
+      block.stages.push({n, name: stage[2].trim(), frames: parseFloat(stage[3]),
+                         lo: stage[4] ? parseFloat(stage[4]) : null,
+                         hi: stage[5] ? parseFloat(stage[5]) : null,
+                         note: stage[6].replace(/^Of it,\s*/, '').replace(/\.$/, '')});
+      continue;
+    }
+    const total = line.match(/Latency total[^:]*: ([\d.]+) frames/);
+    if (total && blocks.length) blocks[blocks.length - 1].total = parseFloat(total[1]);
+  }
+  const budget = blocks.filter((b) => b.stages.length).pop() || null;
+  if (budget && budget.total === null) {
+    budget.total = budget.stages.reduce((sum, s) => sum + s.frames, 0);
+  }
+  return {budget, series: [], start: null};
+}
+
+// A run log: one series per thing that changes over time, each point
+// `[seconds since the log began, value]`. A `stages` record (every
+// producer writes the same shape) is drawn as it is. Older logs, and the
+// records that time other parts of a run, are read too, so a log written
+// before the `stages` record existed still draws.
+function parseTimingJsonl(text) {
+  const series = new Map();
+  const point = (chart, name, t, value) => {
+    if (!Number.isFinite(value)) return;
+    const id = chart + '\u0000' + name;
+    if (!series.has(id)) series.set(id, {chart, name, points: []});
+    series.get(id).points.push([t, value]);
+  };
+  const before = new Map();
+  const staged = new Set();
+  const derivedReceive = [];
+  let start = null;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    let r;
+    try { r = JSON.parse(line); } catch (e) { continue; }
+    if (r.kind === 'header') {
+      start = Date.parse(r.at);
+      continue;
+    }
+    const t = (r.uptime_ms || 0) / 1000;
+    const subject = r.subject || r.name || '';
+    if (r.kind === 'event' && r.event === 'stages') {
+      staged.add(subject);
+      for (const stage of String(r.order || '').split(',').filter(Boolean)) {
+        point('stage', `${subject} · ${stage}`, t, Number(r[stage]));
+      }
+    } else if (r.kind === 'receiver_tick') {
+      const was = before.get('rx:' + subject);
+      const latency = r.latency || {};
+      const now = {t, lost: r.packets_lost || 0, samples: latency.samples || 0,
+                   total: (latency.mean_ns || 0) * (latency.samples || 0)};
+      if (was && t > was.t) {
+        point('lost', subject, t, (now.lost - was.lost) / (t - was.t));
+        if (now.samples > was.samples) {
+          derivedReceive.push([subject, t, (now.total - was.total) / (now.samples - was.samples) / 1e6]);
+        }
+      }
+      before.set('rx:' + subject, now);
+      const drift = r.rate && r.rate.drift_ppb;
+      if (drift !== null && drift !== undefined) point('drift', subject, t, drift / 1000);
+    } else if (r.kind === 'sender_tick') {
+      const was = before.get('tx:' + subject);
+      const tx = r.tx || {};
+      const pacer = r.pacer || {};
+      const now = {t, late: tx.packets_late || 0, sent: r.frames_sent || 0,
+                   emit: pacer.emit_ns_total || 0};
+      if (was && t > was.t) {
+        point('late', subject, t, (now.late - was.late) / (t - was.t));
+        if (now.sent > was.sent) {
+          point('stage', `${subject} · send`, t, (now.emit - was.emit) / (now.sent - was.sent) / 1e6);
+        }
+      }
+      before.set('tx:' + subject, now);
+    } else if (r.kind === 'event' && r.event === 'coded_sender_tick') {
+      if (r.encode_interval_frames > 0) {
+        point('stage', `${subject} · encode`, t, r.encode_interval_mean_ns / 1e6);
+      }
+    } else if (r.kind === 'event' && r.event === 'gpu_budget') {
+      // Each pass's milliseconds, by name — not the record's own clock
+      // (`uptime_ms`) and not the sum of the others (`total_ms`).
+      for (const [key, value] of Object.entries(r)) {
+        if (!key.endsWith('_ms') || key === 'total_ms' || key === 'uptime_ms' || !(value > 0)) continue;
+        point('stage', `GPU · ${key.slice(0, -3).replace(/_/g, ' ')}`, t, value);
+      }
+    }
+  }
+  // A tile that writes `stages` has said its receive time already.
+  for (const [subject, t, ms] of derivedReceive) {
+    if (!staged.has(subject)) point('stage', `${subject} · receive`, t, ms);
+  }
+  return {budget: null, series: [...series.values()], start};
+}
+
+// ------------------------------------------------------------ drawing
+
+function timingTheme() {
+  const css = getComputedStyle(document.documentElement);
+  const v = (name) => css.getPropertyValue(name).trim();
+  return {bg: v('--panel'), ink: v('--ink'), dim: v('--dim'), edge: v('--edge')};
+}
+
+// A canvas sized for the space it has, sharp on a Retina screen.
+function timingCanvas(holder, cssHeight) {
+  const canvas = document.createElement('canvas');
+  holder.appendChild(canvas);
+  const cssWidth = Math.max(480, holder.getBoundingClientRect().width || 900);
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = Math.round(cssWidth * scale);
+  canvas.height = Math.round(cssHeight * scale);
+  canvas.style.height = cssHeight + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  return {canvas, ctx, width: cssWidth, height: cssHeight};
+}
+
+// A chart's frame: the canvas, which draws its own title and legend so a
+// saved PNG explains itself, with Save PNG on its corner.
+function timingFrame(id, title) {
+  const holder = document.createElement('div');
+  holder.className = 'timing-chart panel';
+  holder.id = 'timing-' + id;
+  holder.setAttribute('aria-label', title);
+  const save = document.createElement('button');
+  save.textContent = 'Save PNG';
+  save.className = 'timing-save';
+  holder.appendChild(save);
+  $('timing-charts').appendChild(holder);
+  return {holder, save};
+}
+
+function timingSaveAs(button, canvas, name) {
+  button.onclick = () => {
+    canvas.toBlob((blob) => {
+      if (!blob) { toast('This browser would not make a PNG of the chart.'); return; }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }, 'image/png');
+  };
+}
+
+// A legend drawn into the chart itself, so a saved PNG explains itself.
+// Returns how tall it came out.
+function timingLegend(ctx, entries, x, y, width, theme) {
+  ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textBaseline = 'middle';
+  let cx = x;
+  let cy = y + 8;
+  for (const {name, colour} of entries) {
+    const w = 18 + ctx.measureText(name).width + 16;
+    if (cx + w > x + width && cx > x) { cx = x; cy += 18; }
+    ctx.fillStyle = colour;
+    ctx.fillRect(cx, cy - 5, 12, 10);
+    ctx.fillStyle = theme.ink;
+    ctx.fillText(name, cx + 18, cy);
+    cx += w;
+  }
+  return cy - y + 12;
+}
+
+// Round ticks from a tick at or below `lo` to one at or above `hi`, so the
+// axis always holds every value drawn on it; `ticks.label` writes each
+// with the decimals its step needs and no more.
+function timingTicks(lo, hi, count) {
+  const span = hi - lo || 1;
+  const raw = span / count;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((s) => s >= raw) || raw;
+  const ticks = [];
+  const first = Math.floor(lo / step + 1e-9) * step;
+  for (let i = 0; first + i * step <= Math.ceil(hi / step - 1e-9) * step + step * 1e-9; i++) {
+    ticks.push(first + i * step);
+  }
+  const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9) + (step / magnitude === 2.5 ? 1 : 0));
+  ticks.label = (v) => v.toFixed(Math.min(decimals, 3));
+  return ticks;
+}
+
+function timingNumber(v) {
+  const a = Math.abs(v);
+  if (a >= 100) return v.toFixed(0);
+  if (a >= 10) return v.toFixed(1);
+  return v.toFixed(2);
+}
+
+function drawTiming() {
+  const charts = $('timing-charts');
+  charts.innerHTML = '';
+  const sources = [...TIMING.loaded.values()];
+  $('timing-empty').classList.toggle('hidden', sources.length > 0);
+  for (const box of document.querySelectorAll('#timing-list input')) {
+    // Keep the ticks honest when a file is cleared from elsewhere.
+    const log = TIMING.logs[[...box.parentNode.parentNode.children].indexOf(box.parentNode)];
+    if (log) box.checked = TIMING.loaded.has('here:' + log.id);
+  }
+  if (!sources.length) return;
+  const theme = timingTheme();
+  drawTimingBudget(sources.filter((s) => s.budget), theme);
+  drawTimingLines(sources.filter((s) => s.series.length), theme);
+}
+
+// LAT-02's budget, one bar per run: each stage a segment, in frames, so
+// "where did the frames go" is read left to right and run against run.
+function drawTimingBudget(runs, theme) {
+  if (!runs.length) return;
+  // The stages, in order, as named across every run loaded.
+  const stages = [];
+  for (const run of runs) {
+    for (const s of run.budget.stages) {
+      if (!stages.some((x) => x.n === s.n)) stages.push({n: s.n, name: s.name});
+    }
+  }
+  stages.sort((a, b) => a.n - b.n);
+  const colour = (n) => TIMING_COLOURS[(stages.findIndex((s) => s.n === n)) % TIMING_COLOURS.length];
+  const labels = timingShortLabels(runs.map((r) => r.label));
+  const frameMs = runs[0].budget.frameMs;
+  const title = `Where the frames went, by stage (frames of ${frameMs.toFixed(2)} ms)`;
+  const {holder, save} = timingFrame('budget', title);
+
+  const rowH = 26;
+  const legendGuess = 20 + 18 * Math.ceil(stages.length / 3);
+  const height = 44 + legendGuess + runs.length * rowH + 30;
+  const {canvas, ctx, width} = timingCanvas(holder, height);
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = theme.ink;
+  ctx.font = '600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textBaseline = 'top';
+  ctx.fillText(title, 12, 10);
+  const legendH = timingLegend(ctx, stages.map((s) => ({name: `${s.n} ${s.name}`, colour: colour(s.n)})),
+                               12, 32, width - 24, theme);
+
+  ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  const labelW = Math.min(260, Math.max(...labels.map((l) => ctx.measureText(l).width)) + 16);
+  const left = 12 + labelW;
+  const right = width - 64;
+  const top = 32 + legendH + 6;
+  const most = Math.max(...runs.map((r) => r.budget.total || 0), 1);
+  const ticks = timingTicks(0, most, 8);
+  const span = Math.max(ticks[ticks.length - 1], most);
+  const xOf = (frames) => left + (right - left) * frames / span;
+
+  ctx.strokeStyle = theme.edge;
+  ctx.fillStyle = theme.dim;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  for (const tick of ticks) {
+    ctx.beginPath();
+    ctx.moveTo(xOf(tick), top - 2);
+    ctx.lineTo(xOf(tick), top + runs.length * rowH);
+    ctx.stroke();
+    ctx.fillText(ticks.label(tick), xOf(tick), top + runs.length * rowH + 4);
+  }
+  runs.forEach((run, i) => {
+    const y = top + i * rowH + 3;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = theme.ink;
+    ctx.fillText(labels[i], left - 8, y + (rowH - 6) / 2);
+    let at = 0;
+    for (const stage of run.budget.stages) {
+      const x0 = xOf(at);
+      const x1 = xOf(at + stage.frames);
+      ctx.fillStyle = colour(stage.n);
+      ctx.fillRect(x0, y, Math.max(0, x1 - x0 - 1), rowH - 6);
+      if (x1 - x0 > 30) {
+        ctx.fillStyle = '#08121b';
+        ctx.textAlign = 'center';
+        ctx.fillText(timingNumber(stage.frames), (x0 + x1) / 2, y + (rowH - 6) / 2);
+      }
+      at += stage.frames;
+    }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = theme.ink;
+    ctx.fillText(timingNumber(run.budget.total), xOf(at) + 6, y + (rowH - 6) / 2);
+  });
+  ctx.textAlign = 'left';
+  timingSaveAs(save, canvas, 'timing-budget.png');
+
+  // The same numbers as a table: what a note quotes.
+  const table = document.createElement('table');
+  table.className = 'timing-table';
+  table.id = 'timing-budget-table';
+  const head = document.createElement('tr');
+  head.innerHTML = '<th>Stage</th>';
+  for (const label of labels) {
+    const th = document.createElement('th');
+    th.textContent = label;
+    head.appendChild(th);
+  }
+  table.appendChild(head);
+  for (const stage of stages) {
+    const tr = document.createElement('tr');
+    const name = document.createElement('td');
+    name.textContent = `${stage.n} ${stage.name}`;
+    tr.appendChild(name);
+    for (const run of runs) {
+      const td = document.createElement('td');
+      const s = run.budget.stages.find((x) => x.n === stage.n);
+      td.textContent = s ? s.frames.toFixed(2) : '—';
+      if (s && s.note) td.title = s.note;
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+  const total = document.createElement('tr');
+  total.innerHTML = '<td><b>Total</b></td>';
+  for (const run of runs) {
+    const td = document.createElement('td');
+    td.innerHTML = `<b>${run.budget.total.toFixed(2)}</b>`;
+    total.appendChild(td);
+  }
+  table.appendChild(total);
+  holder.appendChild(table);
+}
+
+// Run labels without what they all share: twelve LAT-02 folders called
+// `lat-02-20261001-1749…` read as their times and paths.
+function timingShortLabels(labels) {
+  if (labels.length < 2) return labels;
+  let common = labels[0];
+  for (const l of labels) {
+    let i = 0;
+    while (i < common.length && i < l.length && common[i] === l[i]) i++;
+    common = common.slice(0, i);
+  }
+  const cut = common.replace(/[^-_ /]*$/, '').length;
+  return labels.map((l) => l.slice(cut) || l);
+}
+
+// The line charts. One time axis for all of them: "from each log's start"
+// lays runs over each other; "by the clock" puts them where they happened.
+function drawTimingLines(sources, theme) {
+  if (!sources.length) return;
+  const byClock = $('timing-align').value === 'clock';
+  const origin = Math.min(...sources.map((s) => (s.start === null ? Infinity : s.start)));
+  const offset = (s) => (byClock && Number.isFinite(origin) && s.start !== null
+    ? (s.start - origin) / 1000 : 0);
+  const many = sources.length > 1;
+  let t0 = Infinity;
+  let t1 = -Infinity;
+  for (const s of sources) {
+    for (const series of s.series) {
+      for (const [t] of series.points) {
+        t0 = Math.min(t0, t + offset(s));
+        t1 = Math.max(t1, t + offset(s));
+      }
+    }
+  }
+  if (!Number.isFinite(t0)) return;
+  if (t1 <= t0) t1 = t0 + 1;
+
+  for (const chart of TIMING_CHARTS) {
+    const lines = [];
+    for (const s of sources) {
+      for (const series of s.series.filter((x) => x.chart === chart.key)) {
+        lines.push({name: many ? `${s.label} · ${series.name}` : series.name,
+                    points: series.points.map(([t, v]) => [t + offset(s), v])});
+      }
+    }
+    if (!lines.length) continue;
+    lines.forEach((line, i) => { line.colour = TIMING_COLOURS[i % TIMING_COLOURS.length]; });
+    const title = chart.unit ? `${chart.title} (${chart.unit})` : chart.title;
+    const {holder, save} = timingFrame(chart.key, title);
+    const legendGuess = 20 + 18 * Math.ceil(lines.length / 3);
+    const height = 250 + legendGuess;
+    const {canvas, ctx, width} = timingCanvas(holder, height);
+    ctx.fillStyle = theme.bg;
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = theme.ink;
+    ctx.font = '600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillText(title, 12, 10);
+    const legendH = timingLegend(ctx, lines, 12, 32, width - 24, theme);
+
+    const left = 56;
+    const right = width - 16;
+    const top = 32 + legendH + 8;
+    const bottom = height - 28;
+    let lo = Math.min(0, ...lines.flatMap((l) => l.points.map((p) => p[1])));
+    let hi = Math.max(...lines.flatMap((l) => l.points.map((p) => p[1])));
+    if (!(hi > lo)) hi = lo + 1;
+    const yTicks = timingTicks(lo, hi, 5);
+    lo = Math.min(lo, yTicks[0]);
+    hi = Math.max(hi, yTicks[yTicks.length - 1]);
+    const xOf = (t) => left + (right - left) * (t - t0) / (t1 - t0);
+    const yOf = (v) => bottom - (bottom - top) * (v - lo) / (hi - lo);
+
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.strokeStyle = theme.edge;
+    ctx.fillStyle = theme.dim;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const tick of yTicks) {
+      ctx.beginPath();
+      ctx.moveTo(left, yOf(tick));
+      ctx.lineTo(right, yOf(tick));
+      ctx.stroke();
+      ctx.fillText(yTicks.label(tick), left - 6, yOf(tick));
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    const xTicks = timingTicks(t0, t1, 8);
+    for (const tick of xTicks.filter((t) => t >= t0 - 1e-9 && t <= t1 + 1e-9)) {
+      ctx.fillText(`${xTicks.label(tick)} s`, xOf(tick), bottom + 6);
+    }
+    ctx.lineWidth = 1.5;
+    for (const line of lines) {
+      ctx.strokeStyle = line.colour;
+      ctx.beginPath();
+      line.points.forEach(([t, v], i) => (i ? ctx.lineTo(xOf(t), yOf(v)) : ctx.moveTo(xOf(t), yOf(v))));
+      ctx.stroke();
+      if (line.points.length === 1) {
+        ctx.fillStyle = line.colour;
+        ctx.fillRect(xOf(line.points[0][0]) - 2, yOf(line.points[0][1]) - 2, 4, 4);
+      }
+    }
+    ctx.lineWidth = 1;
+    ctx.textAlign = 'left';
+    timingSaveAs(save, canvas, `timing-${chart.key}.png`);
+  }
+}
+
+// Files the operator opens: one source each. A run's folder is opened
+// as its runs: each folder's end-of-run budget (the OBS log's, which
+// covers the whole run, over a mid-run Save report) and its run logs.
+async function openTimingFiles(files, asFolder) {
+  const groups = new Map();
+  for (const file of files) {
+    const path = file.webkitRelativePath || file.name;
+    const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    if (!groups.has(folder)) groups.set(folder, []);
+    groups.get(folder).push(file);
+  }
+  let added = 0;
+  for (const [folder, inFolder] of [...groups.entries()].sort()) {
+    const label = folder ? folder.split('/').pop() : '';
+    const logs = inFolder.filter((f) => f.name.endsWith('.jsonl'));
+    const texts = inFolder.filter((f) => /\.(txt|log)$/.test(f.name));
+    let budget = null;
+    if (asFolder) {
+      // Only the files that carry a budget, the OBS log first.
+      for (const file of texts.sort((a, b) => (a.name === 'obs.log' ? -1 : b.name === 'obs.log' ? 1 : 0))) {
+        const text = await file.text();
+        if (/Latency 1 /.test(text)) { budget = {file, text}; break; }
+      }
+      if (budget && addTimingSource(`file:${folder}/${budget.file.name}`, label || budget.file.name,
+                                    budget.text)) added++;
+    } else {
+      for (const file of texts) {
+        if (addTimingSource(`file:${folder}/${file.name}`, label || file.name, await file.text())) added++;
+      }
+    }
+    for (const file of logs) {
+      if (addTimingSource(`file:${folder}/${file.name}`, label ? `${label} / ${file.name}` : file.name,
+                          await file.text())) added++;
+    }
+  }
+  if (asFolder && !added) toast('Nothing in that folder to draw.');
+}
+
+$('timing-refresh').onclick = refreshTiming;
+$('timing-open').onclick = () => $('timing-file').click();
+$('timing-open-folder').onclick = () => $('timing-folder').click();
+$('timing-file').onchange = (e) => { openTimingFiles([...e.target.files], false); e.target.value = ''; };
+$('timing-folder').onchange = (e) => { openTimingFiles([...e.target.files], true); e.target.value = ''; };
+$('timing-clear').onclick = () => { TIMING.loaded.clear(); drawTiming(); };
+$('timing-align').onchange = drawTiming;
+window.addEventListener('resize', () => { if (currentSectionShown === 'timing') drawTiming(); });
+if (currentSection() === 'timing') refreshTiming();
 </script>

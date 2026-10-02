@@ -53,6 +53,71 @@ struct Seen {
     /// Whether the receive thread's re-join of this stream (R-50) has been
     /// written down: once, the first time it happens.
     said_rejoin: bool,
+    /// The running totals at the last tick, which this tick's `stages`
+    /// record is the difference of (TOOL-05).
+    stages: StageTotals,
+}
+
+/// Running totals behind a tile's `stages` record (TOOL-05): for each
+/// stage, how many frames went through it and the nanoseconds they spent
+/// there, since the stream started. A record is the difference of two of
+/// these, so it says what *this* second cost rather than the run so far.
+#[derive(Default, Clone, Copy)]
+struct StageTotals {
+    /// First packet arrived → frame handed to the wall (raw tiles: the
+    /// reassembly). A compressed tile has no such meter; its frame is
+    /// timed by the decode stages instead.
+    receive: (u64, u64),
+    /// A compressed frame's wait for its decoder.
+    decode_wait: (u64, u64),
+    /// The decode itself.
+    decode: (u64, u64),
+    /// The frame's copy into the GPU's staging ring.
+    upload: (u64, u64),
+    /// Recording and submitting its unpack pass.
+    dispatch: (u64, u64),
+}
+
+impl StageTotals {
+    fn of(stream: &RunningSource, view: &StreamView) -> StageTotals {
+        let latency = stream.stats().latency;
+        let coded = stream.coded_stats();
+        let upload = view.stats.upload();
+        StageTotals {
+            receive: (
+                latency.samples,
+                latency.mean_ns.unwrap_or(0).saturating_mul(latency.samples),
+            ),
+            decode_wait: coded
+                .as_ref()
+                .map_or((0, 0), |c| (c.decode_wait.count, c.decode_wait.total_ns)),
+            decode: coded
+                .as_ref()
+                .map_or((0, 0), |c| (c.decode.count, c.decode.total_ns)),
+            upload: (upload.frames, upload.upload_ns),
+            dispatch: (upload.frames, upload.dispatch_ns),
+        }
+    }
+
+    /// Each stage's mean since `before`, in milliseconds per frame, in the
+    /// order a frame passes through them. A stage no frame went through is
+    /// left out.
+    fn since(&self, before: &StageTotals) -> Vec<(&'static str, f64)> {
+        let mean = |now: (u64, u64), then: (u64, u64)| {
+            let frames = now.0.saturating_sub(then.0);
+            (frames > 0).then(|| now.1.saturating_sub(then.1) as f64 / frames as f64 / 1e6)
+        };
+        [
+            ("receive", mean(self.receive, before.receive)),
+            ("decode_wait", mean(self.decode_wait, before.decode_wait)),
+            ("decode", mean(self.decode, before.decode)),
+            ("upload", mean(self.upload, before.upload)),
+            ("dispatch", mean(self.dispatch, before.dispatch)),
+        ]
+        .into_iter()
+        .filter_map(|(stage, ms)| ms.map(|ms| (stage, ms)))
+        .collect()
+    }
 }
 
 /// The viewer's half of the run log: when the last tick was, and what was
@@ -187,6 +252,16 @@ impl RunLog {
                 },
             });
 
+            // TOOL-05: where this tile's frames spent the second, in the
+            // shape every producer writes, for Bench's Timing page.
+            let totals = StageTotals::of(stream, view);
+            lunalux_log::stages(
+                stream.label(),
+                stats.stream_fps().map(|fps| 1000.0 / fps),
+                &totals.since(&seen.stages),
+            );
+            seen.stages = totals;
+
             let receiver = stream.stats();
             lunalux_log::log(Record::ReceiverTick {
                 name: label,
@@ -278,5 +353,35 @@ mod tests {
             log.tick(&[], &[], Instant::now());
         }
         assert!(log.last_tick.is_none(), "a closed gate still ticked");
+    }
+
+    /// TOOL-05: a `stages` record is the last second's means, not the run's
+    /// — a 40 ms stall in second 30 must read as 40 ms in second 30 — and
+    /// a stage nothing went through this second is left out.
+    #[test]
+    fn a_stages_record_is_the_seconds_mean_per_stage_in_pipeline_order() {
+        let before = StageTotals {
+            receive: (60, 60 * 16_000_000),
+            upload: (60, 60 * 500_000),
+            dispatch: (60, 60 * 100_000),
+            ..StageTotals::default()
+        };
+        // The next second: 60 more frames, receive slower at 20 ms each,
+        // upload unchanged; nothing compressed.
+        let after = StageTotals {
+            receive: (120, 60 * 16_000_000 + 60 * 20_000_000),
+            upload: (120, 120 * 500_000),
+            dispatch: (120, 120 * 100_000),
+            ..StageTotals::default()
+        };
+        let stages = after.since(&before);
+        let names: Vec<_> = stages.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["receive", "upload", "dispatch"]);
+        let ms = |name| stages.iter().find(|(n, _)| *n == name).unwrap().1;
+        assert!((ms("receive") - 20.0).abs() < 1e-9, "{stages:?}");
+        assert!((ms("upload") - 0.5).abs() < 1e-9, "{stages:?}");
+        assert!((ms("dispatch") - 0.1).abs() < 1e-9, "{stages:?}");
+        // A second in which no frame arrived says nothing.
+        assert!(after.since(&after).is_empty());
     }
 }

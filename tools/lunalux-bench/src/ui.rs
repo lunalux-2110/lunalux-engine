@@ -171,7 +171,7 @@ mod tests {
     fn utilization_has_a_page_and_reads_the_automation_api() {
         assert!(PAGE.contains("<a href=\"#utilization\" data-section=\"utilization\">"));
         assert!(PAGE.contains("<section id=\"section-utilization\" class=\"page\">"));
-        assert!(PAGE.contains("'tests', 'utilization', 'settings'"));
+        assert!(PAGE.contains("'utilization', 'settings'"));
         assert!(PAGE.contains("fetch('api/v1/utilization')"));
         for control in [
             "util-nic-rows",
@@ -861,6 +861,23 @@ mod tests {
         // full sentence naming both ends survives where it costs no space,
         // in the title an operator sees on hover.
         assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${destination.name}`"));
+    }
+
+    #[test]
+    fn the_timing_page_draws_from_this_machines_logs_with_nothing_fetched_from_outside() {
+        // TOOL-05: a page of its own, reached from the nav, reading the
+        // results folder through the page's own API — relative, so it
+        // works through N-12's proxy — and saving what it draws.
+        assert!(PAGE.contains("<a href=\"#timing\" data-section=\"timing\">Timing</a>"));
+        assert!(PAGE.contains("<section id=\"section-timing\" class=\"page\">"));
+        assert!(PAGE.contains("'tests', 'timing',"));
+        assert!(PAGE.contains("getJSON('api/timing')"));
+        assert!(PAGE.contains("fetch('api/timing/log?id=' + encodeURIComponent(log.id))"));
+        assert!(PAGE.contains("canvas.toBlob("));
+        assert!(PAGE.contains("'Save PNG'"));
+        // Plain canvas, no packages: the page is one file with nothing to
+        // fetch from the internet (a bench room has no route to it).
+        assert!(!PAGE.contains("<script src="));
     }
 
     /// The `.hidden` utility must be declared after every class rule that

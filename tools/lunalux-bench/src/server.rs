@@ -238,6 +238,9 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
             crate::runlog::reveal(&app.config()).map(|message| json!({ "message": message }))
         }
         "/api/logging/download" => return respond_log(request, app),
+        // TOOL-05: the logs the Timing page can draw, and one of them.
+        "/api/timing" => Ok(crate::timing::logs(&app.config().results_dir(None))),
+        "/api/timing/log" => return respond_timing_log(request, app, &query),
         "/api/sdp/describe" => describe_sdp(&body),
         "/api/streams" => Ok(streams_json(app)),
         "/api/streams/save" => save_stream(app, &body),
@@ -618,6 +621,23 @@ fn respond_log(request: Request, app: &Arc<App>) {
                 .with_status_code(500);
             let _ = request.respond(response);
         }
+    }
+}
+
+/// One log for the Timing page, as text: a run log or a stage budget from
+/// this machine's results folder, never anything outside it.
+fn respond_timing_log(request: Request, app: &Arc<App>, query: &str) {
+    let Some(id) = crate::timing::query_id(query) else {
+        return respond_json(request, 400, &json!({ "error": "No log was named." }));
+    };
+    match crate::timing::read(&app.config().results_dir(None), &id) {
+        Ok(bytes) => {
+            let content_type =
+                Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
+                    .expect("a valid header");
+            let _ = request.respond(Response::from_data(bytes).with_header(content_type));
+        }
+        Err(why) => respond_json(request, 404, &json!({ "error": why })),
     }
 }
 
