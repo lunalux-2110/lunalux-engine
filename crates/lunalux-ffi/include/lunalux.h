@@ -2105,6 +2105,78 @@ char *lunalux_media_interface(void);
 int32_t lunalux_interface_has_default_route(const char *name);
 
 /**
+ * Whether this machine's settings ask for run logs (`bench.logging`, the
+ * switch in LunaLux Settings): 1 if they do, 0 if they do not or cannot be
+ * read.
+ *
+ * The settings file is read on every call, so a host that asks every few
+ * seconds follows an operator's switch without a restart. Read it off any
+ * media thread: it is a small file, but it is a file.
+ */
+int32_t lunalux_log_wanted(void);
+
+/**
+ * Open a run log for this process and turn logging on.
+ *
+ * The file is `<results>/logs/<tool>/<tool>-<stamp>.jsonl`, where
+ * `<results>` is the results location this machine's settings name —
+ * the folder Bench's Timing page lists — with the header every tool's
+ * log opens with (build, machine, interfaces). The last five of a tool's
+ * files are kept. `tool` is the host's name for itself, and the file's
+ * folder and prefix: lowercase letters, digits and `-`, at most 32.
+ *
+ * Writes the file's path to `path_out`, NUL-terminated, when it is not
+ * null; a buffer too short gets as much of the path as fits. Returns
+ * [`LL_OK`]; [`LL_ERR_NULL_ARG`] for a null `tool`; [`LL_ERR_CONFIG`] for a
+ * tool name that cannot be a folder; [`LL_ERR_OPEN`] when the file could
+ * not be created, with the reason in `lunalux_last_error()`.
+ *
+ * # Safety
+ *
+ * `tool` must be null or a NUL-terminated C string. `path_out` must be
+ * null or point to `path_len` writable bytes.
+ */
+int32_t lunalux_log_open(const char *tool, char *path_out, size_t path_len);
+
+/**
+ * Finish the run log and turn logging off. Waits briefly for the last
+ * records to reach the disk, so the file is whole when the host exits.
+ * A no-op when no log is open.
+ */
+void lunalux_log_close(void);
+
+/**
+ * Write one `stages` record: where `subject`'s frames spent the last
+ * window, `n` stages in the order a frame passes through them, each a mean
+ * in milliseconds per frame.
+ *
+ * `names[i]` is stage `i`'s name, from the vocabulary in
+ * `lunalux_log::stages` (`receive`, `canvas`, `slot`, …), and `ms[i]` its
+ * mean. A stage whose mean is not a finite number is left out, as a stage
+ * nothing went through is. `frame_ms` is the stream's frame period, or 0
+ * when unknown.
+ *
+ * **With no log open this returns [`LL_OK`] at the cost of one relaxed
+ * load**, before looking at its arguments: a host calls it once a second
+ * whether or not anyone is logging. With a log open it returns
+ * [`LL_ERR_NULL_ARG`] for a null pointer, or [`LL_ERR_CONFIG`] for more than
+ * 32 stages or a name that is not a stage name (lowercase letters, digits
+ * and `_`, starting with a letter, and none of the record's own fields).
+ * Nothing is written then.
+ *
+ * # Safety
+ *
+ * With a log open: `subject` must be null or a NUL-terminated C string;
+ * `names` and `ms` must be null or point to `n` entries each, every name
+ * null or a NUL-terminated C string.
+ */
+int32_t lunalux_log_stages(const char *subject,
+                           double frame_ms,
+                           const char *const *names,
+                           const double *ms,
+                           size_t n);
+
+/**
  * The SDP a sender with this configuration **would** emit, without
  * opening a socket.
  *

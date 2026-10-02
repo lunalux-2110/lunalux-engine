@@ -104,6 +104,7 @@ pub use watch::{
     LATE_WAVE_WINDOW, SIGNAL_LOST_AFTER,
 };
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -207,7 +208,7 @@ impl LogOptions {
     /// Options for `tool` at `build`, writing under `dir`.
     pub fn new(
         dir: impl Into<PathBuf>,
-        tool: &'static str,
+        tool: impl Into<Cow<'static, str>>,
         build: impl Into<String>,
     ) -> LogOptions {
         LogOptions {
@@ -276,7 +277,7 @@ pub fn start(options: LogOptions) -> Result<PathBuf, LogError> {
             })?;
             (exact.clone(), file)
         }
-        None => writer::create(&options.dir, options.header.tool, options.keep)?,
+        None => writer::create(&options.dir, &options.header.tool, options.keep)?,
     };
 
     let opened = writer::Opened {
@@ -403,9 +404,10 @@ pub const STAGES: &str = "stages";
 /// Where one stream's frames spent the last second, stage by stage (TOOL-05).
 ///
 /// **One shape for every producer** — the wall writes it for each tile,
-/// and an OBS output or source is meant to write the same — so Bench's
-/// Timing page draws "time per frame, by stage" from any run log without
-/// knowing which tool wrote it:
+/// and the OBS plugin for each source and its output (TOOL-08, through
+/// `lunalux-ffi`'s `lunalux_log_stages`) — so Bench's Timing page draws
+/// "time per frame, by stage" from any run log without knowing which tool
+/// wrote it:
 ///
 /// ```text
 /// {"kind":"event","event":"stages","subject":"SDI 1","unit":"ms",
@@ -422,16 +424,51 @@ pub const STAGES: &str = "stages";
 /// - `frame_ms` is the stream's frame period when known, so a reader can
 ///   say the same numbers in frames, as LAT-02's budget does.
 ///
-/// Tick cadence only, like every other record: it builds a `String`.
-pub fn stages(subject: &str, frame_ms: Option<f64>, stages: &[(&'static str, f64)]) {
-    if !is_on() || stages.is_empty() {
+/// # The stage names: one vocabulary, everywhere
+///
+/// The architect's ruling (TOOL-08), so the Timing page compares like with
+/// like. A producer uses these names for these things and no others:
+///
+/// | name | what it times | who writes it |
+/// |---|---|---|
+/// | `receive` | a frame's **first packet → the frame handed to its consumer**: a wall tile, or OBS (LAT-02's stage 1, "first packet → in OBS") | wall, OBS source |
+/// | `decode_wait` | a closed compressed frame's wait for its decoder | wall, OBS source; compressed only |
+/// | `decode` | the decode itself | wall, OBS source; compressed only |
+/// | `canvas` | in OBS → the first canvas frame it is on (LAT-02 stage 2) | OBS output |
+/// | `output` | that canvas frame → the output is given it (stage 3) | OBS output |
+/// | `handover` | the output is given it → it is in the sender's queue (stage 4) | OBS output |
+/// | `queue` | the wait in the sender's queue (stage 5) | OBS output |
+/// | `slot` | the sender taking the frame → the slot its first packet leaves in (stage 6) | OBS output |
+/// | `encode` | the encode, compressed only | OBS output |
+/// | `upload` | the frame's copy into the GPU's staging ring | wall |
+/// | `dispatch` | recording and submitting its unpack pass | wall |
+///
+/// **Two of them are parts of another, not stages after it**, and each is
+/// listed in `order` straight after the stage that holds it:
+/// `decode_wait` and `decode` happen inside `receive` (between the frame
+/// closing and its hand-over), and `encode` inside `slot`, as LAT-02 says
+/// it. A reader adding a record's stages up to a total leaves those three
+/// out.
+///
+/// A name is a lowercase identifier ([`is_stage_name`]); a stage named
+/// otherwise is left out of the record rather than written over one of its
+/// own fields.
+///
+/// Tick cadence only, like every other record: it builds `String`s, and
+/// nothing at all with the log off.
+pub fn stages(subject: &str, frame_ms: Option<f64>, stages: &[(&str, f64)]) {
+    if !is_on() {
         return;
     }
-    let order = stages
-        .iter()
-        .map(|(name, _)| *name)
-        .collect::<Vec<_>>()
-        .join(",");
+    let written = stages.iter().filter(|(name, _)| is_stage_name(name));
+    let Some((first, _)) = written.clone().next() else {
+        return;
+    };
+    let mut order = String::from(*first);
+    for (name, _) in written.clone().skip(1) {
+        order.push(',');
+        order.push_str(name);
+    }
     let mut builder = event(STAGES)
         .about(subject)
         .field("unit", "ms")
@@ -439,10 +476,40 @@ pub fn stages(subject: &str, frame_ms: Option<f64>, stages: &[(&'static str, f64
     if let Some(frame_ms) = frame_ms {
         builder = builder.field("frame_ms", frame_ms);
     }
-    for (name, ms) in stages {
-        builder = builder.field(name, *ms);
+    for (name, ms) in written {
+        builder = builder.field(name.to_string(), *ms);
     }
     builder.emit();
+}
+
+/// Whether `name` can be a stage in a [`stages`] record: a lowercase
+/// identifier (`a`–`z`, `0`–`9`, `_`, starting with a letter, at most 32
+/// bytes) that is not one of the record's own fields.
+///
+/// The record is JSON with each stage a field beside `subject`, `order`
+/// and the rest, so a stage called `order` would be a second `order`. A C
+/// host names its stages at run time, and this is what keeps its names
+/// from writing over the record (TOOL-08).
+pub fn is_stage_name(name: &str) -> bool {
+    const RECORD_FIELDS: [&str; 9] = [
+        "kind",
+        "at",
+        "uptime_ms",
+        "event",
+        "subject",
+        "message",
+        "unit",
+        "order",
+        "frame_ms",
+    ];
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+        && !RECORD_FIELDS.contains(&name)
 }
 
 /// An [`Event`] under construction.
@@ -463,9 +530,14 @@ impl EventBuilder {
         self
     }
 
-    /// A structured field alongside the wording.
-    pub fn field(mut self, key: &'static str, value: impl Into<Value>) -> EventBuilder {
-        self.event.fields.push((key, value.into()));
+    /// A structured field alongside the wording. The key is a name chosen
+    /// in code, borrowed for free, or one a host supplied, owned.
+    pub fn field(
+        mut self,
+        key: impl Into<Cow<'static, str>>,
+        value: impl Into<Value>,
+    ) -> EventBuilder {
+        self.event.fields.push((key.into(), value.into()));
         self
     }
 
@@ -544,7 +616,7 @@ pub fn flag_path(flag: &Path) -> Option<PathBuf> {
 /// did not get one is told on stderr, at the top of the run, where they
 /// will see it.
 pub fn start_or_say(options: LogOptions) {
-    let tool = options.header.tool;
+    let tool = options.header.tool.clone();
     match start(options) {
         Ok(path) => eprintln!("{tool}: logging this run to {}", path.display()),
         Err(e) => eprintln!("{tool}: not logging this run — {e}"),

@@ -40,6 +40,8 @@
 //! log file that renamed them would be a second, drifting vocabulary for
 //! the same counters.
 
+use std::borrow::Cow;
+
 use lunalux_net::{RxStatsSnapshot, TxPacerSnapshot, TxStatsSnapshot};
 use lunalux_stream::{DrainSnapshot, SenderStatsSnapshot, SessionStatsSnapshot};
 
@@ -120,7 +122,12 @@ pub struct Event {
     /// say everything.
     pub message: String,
     /// Anything else worth recording as data rather than prose.
-    pub fields: Vec<(&'static str, Value)>,
+    ///
+    /// A key is borrowed when it is a name chosen in code, which is every
+    /// Rust call site, and owned when it came from somewhere else — a C
+    /// host naming its own stages through `lunalux-ffi` (TOOL-08). Either
+    /// way it is only ever built behind an open gate.
+    pub fields: Vec<(Cow<'static, str>, Value)>,
 }
 
 /// A field value on an [`Event`].

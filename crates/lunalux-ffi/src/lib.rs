@@ -36,6 +36,11 @@
 //! sender generates one — but the *rules* are the same, and that is the
 //! part a consumer has to learn only once. See [`sender`].
 //!
+//! **TOOL-08 added a run log** (`lunalux_log_*`): a host opens this
+//! process's log the way a CLI tool's `--log` does and writes `stages`
+//! records into it, so Bench's Timing page draws where the host's time goes
+//! beside the wall's. See [`runlog`].
+//!
 //! # What crosses, and how
 //!
 //! ```c
@@ -130,6 +135,7 @@ mod error;
 mod guard;
 mod node;
 mod receiver;
+mod runlog;
 mod sender;
 
 pub use audio_receiver::{
@@ -155,6 +161,7 @@ pub use node::{
     lunalux_node_register_sender, lunalux_node_remove, lunalux_node_sender_transmitting,
     lunalux_node_take_change, lunalux_node_take_sender_change, LlNode, LlNodeChange,
 };
+pub use runlog::{lunalux_log_close, lunalux_log_open, lunalux_log_stages, lunalux_log_wanted};
 pub use sender::{
     lunalux_sender_acquire, lunalux_sender_audio_push, lunalux_sender_describe,
     lunalux_sender_fill_planar, lunalux_sender_frame_release, lunalux_sender_free,

@@ -997,6 +997,13 @@ DRIVER = r"""
           row.querySelector('input').click();
           await sleep(150);
         }
+        if (scenario.align) {
+          // As an operator picks it from the menu.
+          const align = document.getElementById('timing-align');
+          align.value = scenario.align;
+          align.dispatchEvent(new Event('change'));
+          await sleep(50);
+        }
         const canvases = [...document.querySelectorAll('#timing-charts canvas')];
         const inked = (canvas) => {
           // How many different colours the chart drew: a blank canvas is one.
@@ -1020,6 +1027,7 @@ DRIVER = r"""
           series: [...TIMING.loaded.values()].flatMap((src) => src.series.map((x) => ({
             chart: x.chart, name: x.name, last: x.points[x.points.length - 1][1],
             count: x.points.length}))),
+          drawn: TIMING.drawn || [],
         };
         if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
       } catch (e) {
@@ -1399,6 +1407,56 @@ def timing_run_log():
     return "\n".join(json.dumps(l) for l in lines) + "\n"
 
 
+def timing_obs_run_log():
+    """OBS's run log, as the plugin writes it (TOOL-08): its header names
+    the tool `obs`; a `stages` record a second for the source (receive)
+    and the output (stages 2-6 and, PyroWave out, encode inside slot).
+    Opened at 21:00:00."""
+    lines = [{"kind": "header", "at": "2026-10-01T21:00:00.000Z", "uptime_ms": 0,
+              "tool": "obs"}]
+    for second in range(1, 6):
+        ms = second * 1000
+        lines.append({"kind": "event", "at": "", "uptime_ms": ms, "event": "stages",
+                      "subject": "Latency", "unit": "ms", "frame_ms": 16.667,
+                      "order": "receive", "receive": 31.0 + second / 10})
+        lines.append({"kind": "event", "at": "", "uptime_ms": ms + 40, "event": "stages",
+                      "subject": "LunaLux Output", "unit": "ms", "frame_ms": 16.667,
+                      "order": "canvas,output,handover,queue,slot,encode",
+                      "canvas": 0.0, "output": 27.0, "handover": 0.7, "queue": 0.3,
+                      "slot": 14.8, "encode": 4.6 + second / 10})
+    lines.append({"kind": "closed", "uptime_ms": 5500})
+    return "\n".join(json.dumps(l) for l in lines) + "\n"
+
+
+def timing_wall_beside_obs():
+    """The wall that watched it, opened three seconds after OBS: the
+    pattern's raw tile, and OBS's PyroWave output on a compressed tile with
+    its own receive (TOOL-08) and its decode inside it."""
+    lines = [{"kind": "header", "at": "2026-10-01T21:00:03.000Z", "uptime_ms": 0,
+              "tool": "multiview"}]
+    for second in range(1, 6):
+        ms = second * 1000
+        lines.append({"kind": "event", "at": "", "uptime_ms": ms, "event": "stages",
+                      "subject": "raw", "unit": "ms", "frame_ms": 16.667,
+                      "order": "receive,upload,dispatch",
+                      "receive": 16.5, "upload": 0.6, "dispatch": 0.1})
+        lines.append({"kind": "event", "at": "", "uptime_ms": ms, "event": "stages",
+                      "subject": "coded", "unit": "ms", "frame_ms": 16.667,
+                      "order": "receive,decode_wait,decode,upload,dispatch",
+                      "receive": 24.0 + second, "decode_wait": 0.1, "decode": 6.5,
+                      "upload": 0.6, "dispatch": 0.1})
+    lines.append({"kind": "closed", "uptime_ms": 5500})
+    return "\n".join(json.dumps(l) for l in lines) + "\n"
+
+
+TIMING_OBS_AND_WALL = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
+    timing_log("logs/obs/obs-2026-10-01T21-00-00Z.jsonl", timing_obs_run_log(),
+               kind="jsonl", tool="obs"),
+    timing_log("logs/multiview/multiview-2026-10-01T21-00-03Z.jsonl", timing_wall_beside_obs(),
+               kind="jsonl", tool="multiview"),
+]}
+
+
 TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
     timing_log("lat-02-20261001-174941-raw-pyrowave/obs.log", LAT02_BEFORE),
     timing_log("lat-02-20261001-175403-raw-pyrowave/obs.log", LAT02_AFTER),
@@ -1475,6 +1533,11 @@ SCENARIOS = [
      "tick": ["logs/multiview/multiview-2026-10-01T21-00-00Z.jsonl"]},
     {"name": "timing-nothing-logged", "panel": "timing",
      "timing": {"root": "/results", "logs": []}},
+    # TOOL-08: OBS's run log beside the wall's, by the clock.
+    {"name": "timing-obs-beside-wall", "panel": "timing", "timing": TIMING_OBS_AND_WALL,
+     "tick": ["logs/obs/obs-2026-10-01T21-00-00Z.jsonl",
+              "logs/multiview/multiview-2026-10-01T21-00-03Z.jsonl"],
+     "align": "clock"},
     {"name": "utilization-3in-3out", "panel": "utilization", "utilization": utilization()},
     {"name": "utilization-hot", "panel": "utilization",
      "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
@@ -2243,6 +2306,48 @@ def check(results, tokens):
         widths = {c["width"] for c in r["canvases"]}
         if len(widths) != 1:
             fail(s, f"the line charts are different widths ({widths}): their time axes do not line up")
+        for canvas in r["canvases"]:
+            if canvas["colours"] < 6:
+                fail(s, f"{canvas['id']} drew {canvas['colours']} colours: is it blank?")
+
+    # TOOL-08: OBS's stages and the wall's on one chart and one time axis.
+    # By the clock, the wall's lines start three seconds after OBS's, as
+    # its log did; OBS's every stage is drawn, the compressed tile's
+    # receive is there beside the raw one's, and each line says its log.
+    s = "timing-obs-beside-wall"
+    if s in ran:
+        r = results[s]
+        series = {(x["chart"], x["name"]): x for x in r["series"]}
+        for name, value in [("Latency · receive", 31.5), ("LunaLux Output · canvas", 0.0),
+                            ("LunaLux Output · output", 27.0),
+                            ("LunaLux Output · handover", 0.7),
+                            ("LunaLux Output · queue", 0.3), ("LunaLux Output · slot", 14.8),
+                            ("LunaLux Output · encode", 5.1), ("coded · receive", 29.0),
+                            ("raw · receive", 16.5), ("coded · decode", 6.5)]:
+            got = series.get(("stage", name), {}).get("last")
+            if got is None or abs(got - value) > 1e-9:
+                fail(s, f"{name} ends at {got!r}, not {value}")
+        if r["charts"] != ["timing-stage"]:
+            fail(s, f"charts drawn: {r['charts']!r}, not one stage chart for both logs")
+        drawn = {d["chart"]: d for d in r["drawn"]}
+        stage = drawn.get("stage")
+        if not stage:
+            fail(s, "no stage chart was drawn")
+        else:
+            lines = {l["name"]: l for l in stage["lines"]}
+            obs = [l for n, l in lines.items() if n.startswith("obs · ")]
+            wall = [l for n, l in lines.items() if n.startswith("multiview · ")]
+            if len(obs) != 7 or len(wall) != 8:
+                fail(s, f"{len(obs)} OBS and {len(wall)} wall lines on the chart, not 7 and 8: "
+                        f"{sorted(lines)!r}")
+            if obs and wall:
+                obs_from = min(l["from"] for l in obs)
+                wall_from = min(l["from"] for l in wall)
+                if abs((wall_from - obs_from) - 3.0) > 1e-6:
+                    fail(s, f"by the clock the wall starts {wall_from - obs_from:.3f} s after OBS, "
+                            f"not 3 s: they are not on one time axis")
+                if stage["t0"] > obs_from or stage["t1"] < max(l["to"] for l in wall):
+                    fail(s, f"the axis {stage['t0']}–{stage['t1']} s does not hold both logs")
         for canvas in r["canvases"]:
             if canvas["colours"] < 6:
                 fail(s, f"{canvas['id']} drew {canvas['colours']} colours: is it blank?")

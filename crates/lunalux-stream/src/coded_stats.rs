@@ -461,6 +461,7 @@ pub struct CodedSessionStats {
     decode: Durations,
     decode_wait: Durations,
     pack: Durations,
+    receive: Durations,
 }
 
 impl CodedSessionStats {
@@ -562,6 +563,9 @@ impl CodedSessionStats {
     pub(crate) fn decode_waited(&self, ns: u64) {
         self.decode_wait.record(ns);
     }
+    pub(crate) fn received(&self, ns: u64) {
+        self.receive.record(ns);
+    }
 
     /// Every counter, as of now.
     pub fn snapshot(&self) -> CodedSessionStatsSnapshot {
@@ -595,6 +599,7 @@ impl CodedSessionStats {
             decode: self.decode.snapshot(),
             decode_wait: self.decode_wait.snapshot(),
             pack: self.pack.snapshot(),
+            receive: self.receive.snapshot(),
         }
     }
 }
@@ -744,6 +749,13 @@ pub struct CodedSessionStatsSnapshot {
     /// every consumer of this engine speaks. Separate from `decode` for
     /// the same reason, and it disappears for the same consumers.
     pub pack: DurationSnapshot,
+    /// **First packet → the frame handed to its consumer** (TOOL-08): the
+    /// compressed twin of the -20 path's arrival→delivery `latency`, on
+    /// the engine's clock, one sample per frame handed over. It holds
+    /// `decode_wait`, `decode` and `pack`, and the frame's own time on the
+    /// wire before them, so a wall compares a raw tile and a PyroWave one
+    /// by the same stage.
+    pub receive: DurationSnapshot,
 }
 
 impl CodedSessionStatsSnapshot {

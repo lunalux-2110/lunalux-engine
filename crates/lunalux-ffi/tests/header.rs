@@ -380,6 +380,14 @@ fn the_surface_is_the_documented_one() {
         // `arrival_ns` on its own clock and say how long the frame took
         // to reach it. Recorded in the brief's SESSION-NOTES.
         "lunalux_engine_now_ns",
+        // TOOL-08: a host's run log — opened, written with `stages`
+        // records and closed — and whether the machine's settings ask for
+        // one, so the OBS plugin follows `bench.logging`. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_log_open",
+        "lunalux_log_close",
+        "lunalux_log_stages",
+        "lunalux_log_wanted",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()
