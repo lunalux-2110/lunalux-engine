@@ -115,11 +115,13 @@
 //!   producer's wander would catch some frames and miss others, a frame
 //!   lost at each miss. When the frames land too close to the deadline,
 //!   they go out a slot later, deliberately and steadily.
-//! - **Room at start.** A live take's first frame places the grid
-//!   [`LIVE_JITTER_ROOM`] further ahead than a queued one's, so a producer
-//!   that wanders by a millisecond or two keeps the slot it arrives
-//!   before. That room is the figure a live take's stages 5 and 6 come to
-//!   once settled: about 5 ms.
+//! - **Room at start.** A live take watches the producer's first
+//!   [`LIVE_START_FRAMES`](crate::take::LIVE_START_FRAMES) frames without
+//!   sending them ([`LiveStart`]; counted as passed over) and puts the grid
+//!   the startup lead and [`LIVE_JITTER_ROOM`] after where the latest of
+//!   them lands — not after the first, which a producer may hand over off
+//!   its cadence (OBS's came early). That room is the figure a live take's
+//!   stages 5 and 6 come to once settled: about 5 ms.
 //!
 //! # RTCP to a destination nobody is listening on
 //!
@@ -170,7 +172,7 @@ use crate::sender_config::{AudioConfig, SenderConfig, TakeMode};
 use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
-use crate::take::{AudioAhead, LeadNeeded, LivePhase, LIVE_GUARD, LIVE_JITTER_ROOM};
+use crate::take::{AudioAhead, LeadNeeded, LivePhase, LiveStart, LIVE_GUARD, LIVE_JITTER_ROOM};
 
 /// How long the thread waits for a frame before looking at the clock and
 /// the stop flag again. Short against a frame period; long enough that an
@@ -415,6 +417,7 @@ impl SenderSession {
             backpressure_ns: 0,
             lead_needed: LeadNeeded::default(),
             live: LivePhase::new(schedule.period_ns),
+            live_start: LiveStart::default(),
             live_ahead_ns: 0,
             audio_ahead,
             next_audio_build: MediaTime(i64::MIN),
@@ -825,6 +828,8 @@ struct Core {
     lead_needed: LeadNeeded,
     /// Where a live producer's frames land against the slots (LAT-03).
     live: LivePhase,
+    /// A live take's first frames, watched to place its grid (LAT-03).
+    live_start: LiveStart,
     /// How long before its slot a live take takes the next frame, chosen
     /// once a pass from `lead_needed` and `live`.
     live_ahead_ns: i64,
@@ -894,6 +899,12 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
         }
         let queueing = Queueing::of_parts(taken.waited, taken.behind);
         if core.config.take == TakeMode::Live {
+            if core.epoch.is_none() {
+                // Watched, not sent: it places the grid.
+                core.start_live(taken.waited);
+                core.stats.frames_superseded(1);
+                continue;
+            }
             core.note_arrival(taken.waited);
         }
         core.send_frame(taken.frame.data, queueing);
@@ -944,8 +955,28 @@ impl Core {
     /// ([`LivePhase`]).
     fn refresh_live(&mut self) {
         if self.config.take == TakeMode::Live {
-            let needed = self.lead_needed.live_take_ns(self.schedule.period_ns);
+            let needed = self.lead_needed.live_take_ns(self.schedule.period_ns, 0);
             self.live_ahead_ns = self.live.take_ahead_ns(needed);
+        }
+    }
+
+    /// One of a live take's first frames, which had waited `waited`: once
+    /// enough have landed, the grid goes [`LIVE_JITTER_ROOM`] and the
+    /// startup lead after where they land ([`LiveStart`]).
+    fn start_live(&mut self, waited: Duration) {
+        let now = self.timebase.now().0;
+        let landed = now - waited.as_nanos().min(i64::MAX as u128) as i64;
+        let room = (STARTUP_LEAD + LIVE_JITTER_ROOM).as_nanos() as i64;
+        if let Some(epoch) = self.live_start.observe(
+            landed,
+            now,
+            self.schedule.period_ns,
+            room,
+            STARTUP_LEAD.as_nanos() as i64,
+        ) {
+            let epoch = MediaTime(epoch);
+            self.anchor(epoch);
+            self.epoch = Some(epoch);
         }
     }
 

@@ -125,7 +125,7 @@ use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
-use crate::take::{LeadNeeded, LivePhase, LIVE_GUARD, LIVE_JITTER_ROOM};
+use crate::take::{LeadNeeded, LivePhase, LiveStart, LIVE_GUARD, LIVE_JITTER_ROOM};
 use crate::TakeMode;
 
 /// How long the thread waits for a frame before looking at the clock and
@@ -361,6 +361,7 @@ impl CodedSenderSession {
             epoch: None,
             lead_needed: LeadNeeded::default(),
             live: LivePhase::new(schedule.period_ns),
+            live_start: LiveStart::default(),
             live_ahead_ns: 0,
             media_clock_referenced,
         };
@@ -574,6 +575,8 @@ struct Core {
     lead_needed: LeadNeeded,
     /// Where a live producer's frames land against the slots (LAT-03).
     live: LivePhase,
+    /// A live take's first frames, watched to place its grid (LAT-03).
+    live_start: LiveStart,
     /// How long before its slot a live take takes the next frame, chosen
     /// once a pass.
     live_ahead_ns: i64,
@@ -600,6 +603,12 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
                     core.stats.frames_superseded(superseded as u64);
                 }
                 if core.config.take == TakeMode::Live {
+                    if core.epoch.is_none() {
+                        // Watched, not sent: it places the grid.
+                        core.start_live(queueing.waited_ns);
+                        core.stats.frames_superseded(1);
+                        continue;
+                    }
                     core.note_arrival(queueing.waited_ns);
                 }
                 core.send_frame(frame, queueing)
@@ -735,8 +744,34 @@ impl Core {
     /// ([`LivePhase`]).
     fn refresh_live(&mut self) {
         if self.config.take == TakeMode::Live {
-            let needed = self.lead_needed.live_take_ns(self.schedule.period_ns);
+            // Before a frame has measured its encode, the most MV-25 would
+            // ever ask: half a period.
+            let unknown = (self.schedule.period_ns / 2) as i64;
+            let needed = self
+                .lead_needed
+                .live_take_ns(self.schedule.period_ns, unknown);
             self.live_ahead_ns = self.live.take_ahead_ns(needed);
+        }
+    }
+
+    /// One of a live take's first frames, which had waited `waited_ns`:
+    /// once enough have landed, the grid goes half a period and
+    /// [`LIVE_JITTER_ROOM`] after where they land — room for any lead
+    /// MV-25's rule asks ([`LiveStart`]).
+    fn start_live(&mut self, waited_ns: u64) {
+        let now = self.timebase.now().0;
+        let landed = now - waited_ns.min(i64::MAX as u64) as i64;
+        let room = (self.schedule.period_ns / 2) as i64 + LIVE_JITTER_ROOM.as_nanos() as i64;
+        if let Some(epoch) = self.live_start.observe(
+            landed,
+            now,
+            self.schedule.period_ns,
+            room,
+            STARTUP_LEAD.as_nanos() as i64,
+        ) {
+            let epoch = MediaTime(epoch);
+            self.anchor(epoch);
+            self.epoch = Some(epoch);
         }
     }
 

@@ -221,9 +221,10 @@ pub struct SenderStatsSnapshot {
     pub slots_skipped: u64,
     /// Frames a live take passed over for a newer one waiting behind them
     /// (LAT-03, [`TakeMode::Live`](crate::TakeMode::Live)): the picture the
-    /// producer has now goes out, not the one before. Zero for a queued
-    /// take. Not a health signal: like a skipped slot, it is the
-    /// producer's timing against the slots.
+    /// producer has now goes out, not the one before — and the first
+    /// eight frames, which a live take watches to place its grid rather
+    /// than sends. Zero for a queued take. Not a health signal: like a
+    /// skipped slot, it is the producer's timing against the slots.
     pub frames_superseded: u64,
     /// Media datagrams handed to the TX thread. Sender Reports are
     /// counted separately in [`rtcp_reports`](Self::rtcp_reports) but

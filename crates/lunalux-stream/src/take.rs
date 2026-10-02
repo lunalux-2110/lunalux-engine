@@ -84,9 +84,69 @@ impl LeadNeeded {
     }
 
     /// How long before its slot a live take takes a frame (LAT-03): the
-    /// lead needed, and [`LIVE_TAKE_SLACK`] for the wakeup.
-    pub(crate) fn live_take_ns(&self, period_ns: u64) -> i64 {
-        self.needed_ns(period_ns) + LIVE_TAKE_SLACK.as_nanos() as i64
+    /// lead needed, and [`LIVE_TAKE_SLACK`] for the wakeup. `unknown_ns`
+    /// stands in for the lead before a frame has measured it: a coded
+    /// sender's first frame still has its encode ahead of it.
+    pub(crate) fn live_take_ns(&self, period_ns: u64, unknown_ns: i64) -> i64 {
+        let needed = match self.peak_ns {
+            0 => unknown_ns,
+            _ => self.needed_ns(period_ns),
+        };
+        needed + LIVE_TAKE_SLACK.as_nanos() as i64
+    }
+}
+
+/// Frames a live take watches before it places its grid (LAT-03): about
+/// 133 ms at 60 fps.
+pub(crate) const LIVE_START_FRAMES: u32 = 8;
+
+/// Where a live take's grid goes, from the first frames a producer hands
+/// over (LAT-03).
+///
+/// The grid is placed once and never slides, so where it goes against the
+/// producer's frames decides a live take's latency for the run. A queued
+/// take places it at its first frame. A producer's first frame is not
+/// always on its own cadence — OBS's came a few milliseconds early against
+/// the frames after it, and the steady frames then landed too close to
+/// their deadline to be taken in the slot they arrived before. So a live
+/// take watches [`LIVE_START_FRAMES`] frames, sends none of them, and puts
+/// the slots `room` after the latest of them lands on the producer's
+/// cadence.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LiveStart {
+    first_ns: Option<i64>,
+    seen: u32,
+    earliest_ns: i64,
+    latest_ns: i64,
+}
+
+impl LiveStart {
+    /// A frame landed at `at_ns`. Once enough have, the epoch: the first
+    /// moment at least `lead_ns` after `now_ns` that is `room_ns` after
+    /// where the producer's latest frames land.
+    pub(crate) fn observe(
+        &mut self,
+        at_ns: i64,
+        now_ns: i64,
+        period_ns: u64,
+        room_ns: i64,
+        lead_ns: i64,
+    ) -> Option<i64> {
+        let period = (period_ns as i64).max(1);
+        let first = *self.first_ns.get_or_insert(at_ns);
+        // Where this frame landed against the producer's own cadence, the
+        // short way round.
+        let off = (at_ns - first + period / 2).rem_euclid(period) - period / 2;
+        self.earliest_ns = self.earliest_ns.min(off);
+        self.latest_ns = self.latest_ns.max(off);
+        self.seen += 1;
+        if self.seen < LIVE_START_FRAMES {
+            return None;
+        }
+        let landed = first + self.latest_ns + room_ns;
+        let wanted = now_ns + lead_ns;
+        let periods = ((wanted - landed).max(0) as u64).div_ceil(period as u64) as i64;
+        Some(landed + periods * period)
     }
 }
 
@@ -278,7 +338,7 @@ mod tests {
         let mut lead = LeadNeeded::default();
         lead.observe(2_000_000);
         assert_eq!(
-            lead.live_take_ns(PERIOD) - lead.needed_ns(PERIOD),
+            lead.live_take_ns(PERIOD, 0) - lead.needed_ns(PERIOD),
             LIVE_TAKE_SLACK.as_nanos() as i64
         );
     }
@@ -379,6 +439,35 @@ mod tests {
         live.observe(PERIOD as i64 - 100_000);
         live.observe(100_000);
         assert!(live.late_ns <= 200_000, "{live:?}");
+    }
+
+    #[test]
+    fn a_coded_sender_s_first_live_take_leaves_room_for_an_encode_not_yet_measured() {
+        let lead = LeadNeeded::default();
+        assert_eq!(
+            lead.live_take_ns(PERIOD, 8 * MS),
+            8 * MS + LIVE_TAKE_SLACK.as_nanos() as i64
+        );
+    }
+
+    #[test]
+    fn a_live_start_places_the_grid_after_the_latest_frame_not_the_first() {
+        let mut start = LiveStart::default();
+        let period = PERIOD as i64;
+        // The first frame comes 3 ms early against the seven after it.
+        let mut epoch = None;
+        for i in 0..LIVE_START_FRAMES as i64 {
+            let at = 100 * MS + i * period + if i == 0 { -3 * MS } else { 0 };
+            epoch = start.observe(at, at, PERIOD, 5 * MS, 2 * MS);
+            if i + 1 < LIVE_START_FRAMES as i64 {
+                assert_eq!(epoch, None);
+            }
+        }
+        let epoch = epoch.expect("placed");
+        let last = 100 * MS + 7 * period;
+        // 5 ms after the steady frames land, in the next period.
+        assert_eq!((epoch - 100 * MS).rem_euclid(period), 5 * MS);
+        assert!(epoch > last && epoch - last <= period);
     }
 
     #[test]

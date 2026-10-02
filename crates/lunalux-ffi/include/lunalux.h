@@ -1233,8 +1233,10 @@ typedef struct {
   /**
    * Frames a live take passed over for a newer one waiting behind them
    * (LAT-03, [`LL_TAKE_LIVE`]): the picture the host has now went out
-   * instead. Zero for a queued take. Not a fault: it is the host's
-   * timing against the slots, like `slots_skipped`.
+   * instead. It includes the first eight frames, which a live take
+   * watches to place its grid rather than sends. Zero for a queued take.
+   * Not a fault: it is the host's timing against the slots, like
+   * `slots_skipped`.
    */
   uint64_t frames_superseded;
 } LlSenderStats;
