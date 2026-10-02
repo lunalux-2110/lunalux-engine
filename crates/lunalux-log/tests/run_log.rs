@@ -289,3 +289,55 @@ fn an_unwritable_location_is_an_error_the_caller_can_show_a_person() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// TOOL-05: the one shape every producer writes for "where the frames
+/// went", read back exactly as Bench's Timing page reads it — stages in
+/// pipeline order, each a field of its own in milliseconds, with the frame
+/// period beside them. A stage with nothing to say is not written at all.
+#[test]
+fn a_stages_record_names_its_stages_in_order_in_milliseconds() {
+    let _guard = serialised();
+    let dir = scratch("stages");
+    let path = lunalux_log::start(LogOptions::new(&dir, "multiview", "v0.3.1-test")).unwrap();
+
+    lunalux_log::stages(
+        "SDI 1",
+        Some(16.667),
+        &[("receive", 16.41), ("upload", 0.62), ("dispatch", 0.07)],
+    );
+    // Nothing went through any stage this window: no record.
+    lunalux_log::stages("SDI 2", Some(16.667), &[]);
+    lunalux_log::stop();
+
+    let lines = lines(&path);
+    let stages: Vec<&String> = lines
+        .iter()
+        .filter(|l| field(l, "event").as_deref() == Some(lunalux_log::STAGES))
+        .collect();
+    assert_eq!(stages.len(), 1, "{lines:#?}");
+    let line = stages[0];
+    assert_eq!(field(line, "subject").as_deref(), Some("SDI 1"));
+    assert_eq!(field(line, "unit").as_deref(), Some("ms"));
+    assert_eq!(
+        field(line, "order").as_deref(),
+        Some("receive,upload,dispatch")
+    );
+    for expected in [
+        "\"frame_ms\":16.667",
+        "\"receive\":16.41",
+        "\"upload\":0.62",
+        "\"dispatch\":0.07",
+    ] {
+        assert!(line.contains(expected), "{expected} missing from {line}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Off means free here too: with the gate closed nothing is built.
+#[test]
+fn a_stages_record_with_the_log_off_writes_nothing() {
+    let _guard = serialised();
+    assert!(!lunalux_log::is_on());
+    lunalux_log::stages("SDI 1", None, &[("receive", 1.0)]);
+    assert!(!lunalux_log::is_on());
+}
