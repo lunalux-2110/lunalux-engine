@@ -2274,8 +2274,12 @@ pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation>
 ///
 /// Until LX-14 this was a no-op on Linux, because the pacer asked for it
 /// too and a pacer spins; the pacer now asks for its own.
+///
+/// LX-16: it also puts the thread where this process's receive or send
+/// threads were placed, off the media NIC's receive-interrupt CPUs.
 #[cfg(target_os = "linux")]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
+    crate::cpus::place_like_the_readers();
     request_fifo(TX_FEEDER_FIFO_PRIORITY)
 }
 

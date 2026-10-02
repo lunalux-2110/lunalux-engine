@@ -249,9 +249,10 @@ pub fn receive_cpus(interface: &str) -> Option<ReceiveCpus> {
     }
 }
 
-/// The CPUs a reader on `interfaces` is to run on, or `None` to leave it
-/// where the scheduler puts it. Called on the caller's thread.
-pub(crate) fn reader_placement<'a>(
+/// The CPUs a real-time thread receiving or sending on `interfaces` is to
+/// run on, or `None` to leave it where the scheduler puts it. Called on the
+/// caller's thread.
+pub(crate) fn placement_off_interrupts<'a>(
     interfaces: impl IntoIterator<Item = &'a str>,
 ) -> Option<CpuSet> {
     #[cfg(target_os = "linux")]
@@ -288,8 +289,9 @@ pub(crate) fn place_this_thread(cpus: &CpuSet) {
     let _ = cpus;
 }
 
-/// The placement this process's readers were last given, for the receive
-/// sessions and decoders that drain them.
+/// The placement this process's readers (or senders) were last given, for
+/// the other real-time threads: receive sessions and decoders, and what
+/// feeds a sender's pacer.
 ///
 /// **A real-time thread on a softirq CPU starves the softirq too.** When
 /// NET_RX has more to do than it may do on the way out of an interrupt,
@@ -297,25 +299,31 @@ pub(crate) fn place_this_thread(cpus: &CpuSet) {
 /// `SCHED_FIFO` session on that CPU outranks it. LX-16 measured it: with
 /// the readers placed and the sessions not, the socket lost nothing and
 /// the NIC dropped 225 packets for want of a free descriptor on one
-/// flow's queue (`rx_no_dma_resources`); with both placed, 0.
+/// flow's queue (`rx_no_dma_resources`); with both placed, 0. And again
+/// from another process: with another session's `lunalux-pattern` (pacer at
+/// `SCHED_FIFO` 20) running on the box, one flow's queue lost 1,351.
 ///
 /// Atomics rather than a lock: written on a caller's thread at a spawn or
 /// a join, read once by each session thread as it starts.
 static LAST_PLACEMENT: [std::sync::atomic::AtomicU64; WORDS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; WORDS];
 
-/// Remember `placement` as the one sessions take. `None` (readers left
-/// alone) is remembered too, as the empty set.
+/// Remember `placement` as the one sessions and feeders take. `None` (a
+/// thread left alone, a loopback interface) changes nothing: a process
+/// that placed its wall's readers keeps them placed when it also sends to
+/// itself.
 pub(crate) fn remember(placement: Option<CpuSet>) {
-    let words = placement.unwrap_or_default().0;
-    for (slot, word) in LAST_PLACEMENT.iter().zip(words) {
+    let Some(placement) = placement else {
+        return;
+    };
+    for (slot, word) in LAST_PLACEMENT.iter().zip(placement.0) {
         slot.store(word, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// Put the calling receive-side thread (a session, a decoder) where this
-/// process's readers were last placed, off the receive interrupts' CPUs.
-/// Nothing when no reader was placed.
+/// Put the calling real-time thread (a session, a decoder, a feeder) where
+/// this process's readers or senders were last placed, off the receive
+/// interrupts' CPUs. Nothing when none was placed.
 pub(crate) fn place_like_the_readers() {
     let mut set = CpuSet::default();
     for (word, slot) in set.0.iter_mut().zip(&LAST_PLACEMENT) {

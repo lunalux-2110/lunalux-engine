@@ -2099,7 +2099,7 @@ impl RxThread {
         let mut request = build_join_request(control, slot, vec![lane], socket)?;
         // Read now, at each join, so a machine whose interrupts were
         // pinned after the wall opened is followed from the next patch.
-        request.placement = crate::cpus::reader_placement([interface.name.as_str()]);
+        request.placement = crate::cpus::placement_off_interrupts([interface.name.as_str()]);
 
         // With a reader per flow, the slot's own reader: it started with
         // the thread and is parked in `poll`, whether its slot is new or
@@ -2865,7 +2865,7 @@ fn validate_consumers(consumers: &[usize], flow_count: usize) -> Result<(), NetE
 /// — its sockets', and the tap's for a thread opened empty. Every reader of
 /// a thread gets the same set: a wall's flows share one media interface.
 fn placement_for(sockets: &[RxSocket], config: &RxConfig) -> Option<CpuSet> {
-    crate::cpus::reader_placement(
+    crate::cpus::placement_off_interrupts(
         sockets
             .iter()
             .map(|socket| socket.interface.name.as_str())

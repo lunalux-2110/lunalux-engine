@@ -1,0 +1,15 @@
+o1-sdi1-4tile-placed: one-sdi1, run 35.3 s, wall `LUNALUX_RX_CPUS=0-1,3-6,8-12,14-15 ~/lunalux/gate/LX-16/target/release/lunalux-multiview --layout 2x2 --headless --duration 34`
+binary: /home/engineer/lunalux/gate/LX-16/target/release/lunalux-multiview cap_sys_nice=ep
+layers: softnet_dropped +0, softnet_squeezed +42, IpInReceives +8773223, IpInDiscards +0, UdpInDatagrams +8768186, UdpInErrors +0, UdpRcvbufErrors +0, rx_packets +8769573, rx_no_buffer_count +0, rx_fifo_errors +0, rx_missed_errors +0, tx_fifo_errors +0, rx_no_dma_resources +1351
+softirq: queue 3 -> CPU 2 (248,330/s)
+softirq time: CPU 2 22 %
+readers: 2818994 on CPUs 0,1,4,6,8,11,12,14 (allowed 0-1,3-6,8-12,14-15)
+  [SDI 1] 2013 frames ok, 16 damaged, 6 dropped (5 consumer, 0 no buffer); 8763929 packets placed, 1351 lost in 240 events; rx 8766993 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2013 frames ok, 16 damaged, 5 dropped (4 consumer, 0 no buffer); 8763929 packets placed, 1351 lost in 240 events; rx 8766993 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2013 frames ok, 16 damaged, 5 dropped (4 consumer, 0 no buffer); 8763929 packets placed, 1351 lost in 240 events; rx 8767091 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2013 frames ok, 16 damaged, 6 dropped (5 consumer, 0 no buffer); 8764727 packets placed, 1351 lost in 240 events; rx 8767297 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 15.5 s mid-run):
+    49.2 %  viewer-render            2819093
+    40.1 %  lunalux-rx               2818994
+    35.7 %  lunalux-session          2819088
+     1.6 %  lunalux-multivi          2818992
