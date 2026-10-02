@@ -155,6 +155,43 @@ Capping `obs` itself (`setcap cap_sys_nice=ep /usr/bin/obs`) also works,
 but puts OBS in secure-execution mode (above), which changes how it finds
 its own plugins and libraries.
 
+## Receive work on CPUs of its own (LX-16)
+
+A network card's receive work (the NET_RX softirq) runs on the CPU its
+queue's interrupt is delivered to. **A receiver on that CPU loses
+packets**: the softirq always wins the CPU, and a 1080p60 reader at ~50 %
+of a core does not fit beside it. On the-brain each 1080p60 flow's softirq
+took 31-36 % of its CPU, and a wall of four sources lost 25,000-47,000
+packets a tile in 34 s. Kept off those CPUs, it lost none.
+
+So the media NIC's interrupts go to a few named CPUs, and LunaLux keeps
+its receive threads (readers, sessions, decoders) on the others:
+
+| | Where | Set by |
+|---|---|---|
+| The interrupts | two cores (both threads) per 10 Gb/s of media link, at most half the CPUs; the-brain: `0-1,8-9` | `lunalux-receive-cpus`, from `/etc/lunalux/receive-cpus.conf` (`interfaces=`, `interrupt_cpus=`) |
+| The readers | every other CPU | LunaLux, from where the interrupts actually are; `reader_cpus=` in the same file, or `LUNALUX_RX_CPUS` for one process (`auto`, `off`, a CPU list) |
+
+```sh
+lunalux-receive-cpus show                # where everything is (no root)
+sudo lunalux-receive-cpus apply          # pin as the conf says, now
+sudo lunalux-receive-cpus unpin          # back on every CPU, as the kernel had them
+```
+
+The `.deb` does it at install and at every boot (`lunalux-receive-cpus.service`).
+On a source-built box `linux-dev-update.sh` asks sudo to run
+`scripts/deb/lunalux-receive-cpus install`, which does the same from
+`/usr/local/bin`; `linux-dev-update.sh setup` says where they are.
+irqbalance, where it runs, is given the script as its `--policyscript`,
+which bans those interrupts and leaves it the rest.
+
+Readers are placed only when the interrupts are on at most half the CPUs.
+A NIC with a queue per CPU and nothing pinned (the-brain before LX-16)
+leaves no CPU free of them, and Settings' Machines says "receive work on
+every CPU" in red. A real-time session on a softirq CPU starves the
+kernel's `ksoftirqd` too, which is why sessions follow the readers: with
+only readers placed, the NIC dropped 225 packets for want of a descriptor.
+
 ## Sending: segmented, and the multicast route
 
 A Linux sender hands the kernel each run of equal-sized packets as one
