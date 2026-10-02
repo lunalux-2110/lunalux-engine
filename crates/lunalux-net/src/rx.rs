@@ -3436,8 +3436,8 @@ fn rx_loop(
     // The batch machinery: message headers, iovecs and control areas for a
     // whole burst, plus somewhere to hold the pool buffers the kernel is
     // writing into. Both allocated once, here, and reused for the life of
-    // the thread — `bufs` is emptied at the end of every drain but keeps
-    // its capacity, so the hot path never allocates.
+    // the thread — `bufs` holds at most a burst, the buffers the last read
+    // did not fill (LX-16), so the hot path never allocates.
     let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
     let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
     // Everything this thread will allocate is allocated.
@@ -3455,6 +3455,9 @@ fn rx_loop(
         match outcome {
             PollOutcome::Ready => {}
             PollOutcome::Idle => {
+                // Nothing for a whole poll timeout: the buffers kept for the
+                // next read go home (LX-16), so a quiet reader holds none.
+                bufs.clear();
                 // A round that found nothing is the only kind that looks
                 // at the interface list, and `check` does nothing even
                 // then until the flows have been silent for a second
@@ -3769,9 +3772,19 @@ impl Poller {
 /// where the platform allows it.
 ///
 /// The shape M2-06 arrived at: take as many pool buffers as the burst
-/// wants, hand them all to the kernel at once, then place what came back
-/// and give the surplus straight home. A batch that comes back short means
-/// the socket is drained, which is the normal way a burst ends.
+/// wants, hand them all to the kernel at once, then place what came back.
+/// A batch that comes back short means the socket is drained, which is the
+/// normal way a burst ends.
+///
+/// **The buffers the kernel did not fill are kept for the next read**
+/// (LX-16), so a read takes from the pool only what the last one used. A
+/// wall's reader reads about 30 datagrams a call into a burst of 64; giving
+/// the other 34 home and taking them back every time was 11 % of the
+/// reader on the-brain (`drop_glue::<[PoolBuf]>`), each one a compare-and-
+/// swap on the pool's shared free list. They go home, as before, when the
+/// pool is short (see [`pool_is_short`]: a fanned-out flow's copies come
+/// from the same pool, MV-28) and when the reader goes idle, so a reader
+/// holds at most one burst of empty buffers, and only while it is reading.
 #[allow(clippy::too_many_arguments)]
 fn drain_socket(
     socket: &UdpSocket,
@@ -3793,9 +3806,9 @@ fn drain_socket(
     // `FlowCounters` and not one `RxStats`.
     let stats = sink.flow(flow);
 
-    // Take what the pool can spare, up to a full burst — this reader's
-    // share of the pool when it shares it with others (LX-13).
-    debug_assert!(bufs.is_empty(), "the previous drain left buffers behind");
+    // Top up to a full burst — this reader's share of the pool when it
+    // shares it with others (LX-13). What the last read did not fill is
+    // still here.
     while bufs.len() < burst {
         let Some(buf) = pool.acquire() else { break };
         bufs.push(buf);
@@ -3813,11 +3826,14 @@ fn drain_socket(
     let count = match batch.recv(fd, bufs.len()) {
         Ok(count) => count,
         Err(e) => {
-            // Nothing was written into any buffer; they all go home. The
-            // syscall still happened, so it is still counted: an
-            // `EWOULDBLOCK` is the normal end of a burst and the honest
-            // denominator has to include the trip that found it.
-            bufs.clear();
+            // Nothing was written into any buffer: they stay for the next
+            // read, unless the pool is short. The syscall still happened, so
+            // it is still counted: an `EWOULDBLOCK` is the normal end of a
+            // burst and the honest denominator has to include the trip that
+            // found it.
+            if pool_is_short(pool) {
+                bufs.clear();
+            }
             loop_stats.record_read(0);
             for one in stats.iter() {
                 note_recv_error(&e, one);
@@ -3827,16 +3843,16 @@ fn drain_socket(
     };
     loop_stats.record_read(count);
 
-    // Buffers the kernel had no datagram for go home *before* anything is
-    // placed, not after. A burst asks the pool for `RECV_BURST` buffers
-    // and usually gets a handful of datagrams, so holding the surplus
-    // across the placement loop would keep up to 63 buffers out of a pool
-    // that fan-out is about to want copies from — and would make
-    // `pool.in_use()` read high for the whole loop rather than for the
-    // packets actually in flight.
-    bufs.truncate(count);
+    // When the pool is short, the buffers the kernel had no datagram for go
+    // home *before* anything is placed, not after: holding them across the
+    // placement loop would keep up to 63 buffers out of a pool that
+    // fan-out is about to want copies from (MV-28). Otherwise they stay,
+    // for the next read.
+    if pool_is_short(pool) {
+        bufs.truncate(count);
+    }
 
-    for (slot, mut buf) in bufs.drain(..).enumerate() {
+    for (slot, mut buf) in bufs.drain(..count).enumerate() {
         let received = batch.message(slot);
 
         if received.truncated {
@@ -3874,11 +3890,15 @@ fn drain_socket(
             },
         );
     }
+}
 
-    // Nothing should be left, but a `clear` costs nothing and keeps the
-    // "no buffer is held across rounds" invariant true by construction
-    // rather than by reading the loop above.
-    bufs.clear();
+/// Whether a reader should give its unfilled buffers back rather than keep
+/// them for its next read (LX-16): when less than a quarter of the pool is
+/// free. A wall's pool is thousands of buffers a flow and nearly all free,
+/// so its readers keep theirs. A small pool, or one that fan-out copies are
+/// draining, gets them back at once, exactly as before LX-16.
+fn pool_is_short(pool: &BufferPool) -> bool {
+    pool.available() < pool.capacity() / 4
 }
 
 /// The pool is empty and a datagram is waiting. Read it anyway so the
@@ -5081,6 +5101,88 @@ mod tests {
             .with_source(Ipv4Addr::new(10, 0, 0, 5));
         let err = RxSocket::bind(&config).unwrap_err();
         assert!(matches!(err, NetError::NotMulticast { .. }), "{err:?}");
+    }
+
+    /// LX-16: a read keeps the buffers the kernel did not fill for the next
+    /// read, so the next one takes from the pool only what this one used —
+    /// unless the pool is short, when they go home before anything is
+    /// placed, as they always did (MV-28: fan-out copies come from it).
+    /// The reader's going idle gives them back too; `loopback_rx`'s
+    /// `wait_for_pool_in_use` checks that on a running thread.
+    #[test]
+    fn a_read_keeps_its_unfilled_buffers_unless_the_pool_is_short() {
+        type Read = (
+            BufferPool,
+            usize,
+            Vec<PoolBuf>,
+            usize,
+            spsc::Consumer<RxPacket>,
+        );
+        fn reads(pool_size: usize) -> Read {
+            let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            rx.set_nonblocking(true).unwrap();
+            let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let pool = BufferPool::new(pool_size, 2048).unwrap();
+            let (producer, consumer) = spsc::channel::<RxPacket>(1024);
+            let sink = Sink::shared_lane(producer, Arc::new(RxStats::default()));
+            let timebase = lunalux_timebase::SystemTimeBase::new();
+            let mut batch = crate::sys::RecvBatch::new(RECV_BURST);
+            let mut bufs: Vec<PoolBuf> = Vec::with_capacity(RECV_BURST);
+            let loop_stats = RxLoopStats::default();
+            let mut discard = vec![0u8; 2048];
+            let mut cbuf = [0u8; crate::sys::CONTROL_BUF_LEN];
+            for _ in 0..10 {
+                tx.send_to(&[7u8; 100], rx.local_addr().unwrap()).unwrap();
+            }
+            // Loopback delivers as it sends, but a read may still take
+            // them in two goes: read until all ten are queued, noting the
+            // last read's count.
+            let mut last = 0;
+            for _ in 0..100 {
+                let before = consumer.len();
+                drain_socket(
+                    &rx,
+                    FlowId(0),
+                    &pool,
+                    &timebase,
+                    &sink,
+                    &mut discard,
+                    &mut cbuf,
+                    &mut batch,
+                    &mut bufs,
+                    &loop_stats,
+                    RECV_BURST,
+                );
+                if consumer.len() > before {
+                    last = consumer.len() - before;
+                }
+                if consumer.len() == 10 {
+                    break;
+                }
+            }
+            assert_eq!(consumer.len(), 10, "the ten datagrams were read");
+            // The consumer goes back too: what it holds is what is queued.
+            (pool, consumer.len(), bufs, last, consumer)
+        }
+
+        // A wall's pool: thousands of buffers, nearly all free.
+        let (pool, queued, kept, last, _queue) = reads(4096);
+        assert_eq!(
+            kept.len(),
+            RECV_BURST - last,
+            "a read keeps what it did not fill, for the next one"
+        );
+        assert_eq!(
+            pool.in_use(),
+            queued + kept.len(),
+            "the queued packets and the kept buffers are all that is out"
+        );
+
+        // A pool a burst holds most of: what the read did not fill goes
+        // home before anything is placed.
+        let (pool, queued, kept, _, _queue) = reads(RECV_BURST + 16);
+        assert!(kept.is_empty(), "a short pool got {} kept", kept.len());
+        assert_eq!(pool.in_use(), queued, "only the queued packets are out");
     }
 
     #[test]
