@@ -1,0 +1,6 @@
+one-sdi1, 4 tile(s) routed, run 34.4 s
+layers: 
+  [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8680355 packets placed, 0 lost in 1 events; rx 8682219 packets, 0 drops, 0 kernel-tap drops

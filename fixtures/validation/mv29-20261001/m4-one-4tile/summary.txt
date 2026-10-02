@@ -1,0 +1,14 @@
+one, 4 tile(s) routed, run 43.9 s
+kernel: UdpRcvbufErrors +119061, UdpInDatagrams +8656253
+  [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+  [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+  [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+  [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 17.1 s mid-run):
+    99.9 %  lunalux-multivi          2453042
+    79.6 %  lunalux-rx               2453043
+    49.7 %  viewer-render            2453086
+    25.1 %  lunalux-session          2453092
+    24.8 %  lunalux-session          2453090
+    24.6 %  lunalux-session          2453091
+    23.5 %  lunalux-session          2453089

@@ -1,0 +1,28 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 138K of event 'cpu/cycles/P'
+# Event count (approx.): 144830359901
+#
+# Overhead  Symbol                                                                   
+# ........  .........................................................................
+#
+     4.99%  [.] lunalux_net::rx::rx_loop
+     4.42%  [.] <lunalux_net::rx::Lane>::push
+     2.13%  [k] rep_movs_alternative
+     1.74%  [k] kernel_init_pages
+     1.67%  [.] __memmove_avx_unaligned_erms
+     0.81%  [k] udp_recvmsg
+     0.47%  [k] skb_attempt_defer_free
+     0.46%  [k] check_heap_object
+     0.44%  [k] ixgbe_clean_rx_irq
+     0.37%  [k] napi_build_skb
+     0.36%  [.] core::ptr::drop_glue::<[lunalux_net::pool::PoolBuf]>
+     0.35%  [k] ixgbe_alloc_rx_buffers
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

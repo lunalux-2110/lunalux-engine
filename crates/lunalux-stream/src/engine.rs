@@ -1093,10 +1093,16 @@ impl Engine {
         // socket and are separate consumers of its flow; the order is the
         // configs' own, so a flow's consumers come out in the order they
         // were asked for and can be handed back the same way.
+        //
+        // **A config asking for the very picture an earlier one does is not
+        // a consumer at all** (MV-29): it is one more output of that
+        // config's session — its `lead` — so the packets are read off the
+        // flow once and reassembled once, however many tiles show them.
         let mut socket_configs: Vec<RxSocketConfig> = Vec::new();
         let mut consumers: Vec<usize> = Vec::new();
         let mut flow_of_config: Vec<usize> = Vec::with_capacity(configs.len());
-        for config in &configs {
+        let mut lead_of_config: Vec<Option<usize>> = Vec::with_capacity(configs.len());
+        for (index, config) in configs.iter().enumerate() {
             let wanted = socket_config_for(config);
             let flow = match socket_configs.iter().position(|open| *open == wanted) {
                 Some(existing) => existing,
@@ -1106,8 +1112,16 @@ impl Engine {
                     socket_configs.len() - 1
                 }
             };
-            consumers[flow] += 1;
+            let lead = (0..index).find(|&earlier| {
+                lead_of_config[earlier].is_none()
+                    && flow_of_config[earlier] == flow
+                    && configs[earlier].shares_reassembly_with(config)
+            });
+            if lead.is_none() {
+                consumers[flow] += 1;
+            }
             flow_of_config.push(flow);
+            lead_of_config.push(lead);
         }
 
         let mut sockets = Vec::with_capacity(socket_configs.len());
@@ -1189,14 +1203,32 @@ impl Engine {
         // so taking the next one for each config in turn gives every
         // session the consumer that was created for it.
         let mut unclaimed: Vec<_> = flows.into_iter().map(Vec::into_iter).collect();
-        let mut receivers = Vec::with_capacity(configs.len());
-        for (config, flow_index) in configs.into_iter().zip(flow_of_config) {
+        let mut receivers: Vec<Receiver> = Vec::with_capacity(configs.len());
+        for ((config, flow_index), lead) in
+            configs.into_iter().zip(flow_of_config).zip(lead_of_config)
+        {
+            if let Some(lead) = lead {
+                let lead = &receivers[lead];
+                let (lead_id, flow, consumer, link) =
+                    (lead.id, lead.flow, lead.consumer, lead.link.clone());
+                let mut receiver = self
+                    .add_output_to(lead_id, config)?
+                    .expect("a session started a moment ago is running");
+                receiver.receive_path = receive_path;
+                receiver.receive_path_note = receive_path_note.clone();
+                receiver.link = link;
+                receiver.flow = flow;
+                receiver.consumer = consumer;
+                receivers.push(receiver);
+                continue;
+            }
             let flow = unclaimed[flow_index]
                 .next()
                 .expect("one consumer was requested per config");
             let id = flow.flow();
             let consumer = flow.consumer();
             let link = flow.link();
+            let feed = Feed::new(group.thread, &config);
             let mut receiver = self.add_receiver_with_source(config, flow, id)?;
             receiver.receive_path = receive_path;
             receiver.receive_path_note = receive_path_note.clone();
@@ -1206,9 +1238,69 @@ impl Engine {
             // `leave_receiver` would act on.
             receiver.flow = (headroom > 0).then_some(id);
             receiver.consumer = (headroom > 0).then_some(consumer);
+            if headroom > 0 {
+                self.note_feed(receiver.id, feed, &receiver);
+            }
             receivers.push(receiver);
         }
         Ok((group, receivers))
+    }
+
+    /// Feed another receiver for `config` from the running session that
+    /// feeds receiver `lead` (MV-29), or `Ok(None)` if that session has
+    /// ended. The receiver's queue, pool and counters are its own; only
+    /// the reassembly is shared.
+    fn add_output_to(
+        &mut self,
+        lead: SessionId,
+        config: ReceiverConfig,
+    ) -> Result<Option<Receiver>, StreamError> {
+        let id = SessionId(self.next_id);
+        let Some(session) = self.sessions.iter_mut().find(|s| s.feeds(lead)) else {
+            return Ok(None);
+        };
+        let Some((frames, stats)) = session.add_output(id, &config)? else {
+            return Ok(None);
+        };
+        self.next_id += 1;
+        Ok(Some(Receiver {
+            id,
+            name: config.name,
+            frames,
+            stats,
+            receive_path: None,
+            receive_path_note: None,
+            thread_policy: session.thread_policy(),
+            link: None,
+            flow: None,
+            consumer: None,
+        }))
+    }
+
+    /// Remember where the session feeding `receiver` gets its packets, so
+    /// the same source patched to another tile of the group finds it.
+    fn note_feed(&mut self, id: SessionId, mut feed: Feed, receiver: &Receiver) {
+        feed.flow = receiver.flow;
+        feed.consumer = receiver.consumer;
+        feed.link = receiver.link.clone();
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.feeds(id)) {
+            session.feed = Some(feed);
+        }
+    }
+
+    /// A running session of `group` reassembling the picture `config`
+    /// describes, from the same socket — the source another tile already
+    /// shows (MV-29).
+    fn shared_session_for(&self, group: &RxGroup, config: &ReceiverConfig) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.is_running()
+                    && session.feed.as_ref().is_some_and(|feed| {
+                        feed.thread == group.thread && feed.config.shares_reassembly_with(config)
+                    })
+            })
+            .map(ReceiverSession::id)
     }
 
     /// **Put another receiver on a thread that is already running**
@@ -1242,6 +1334,27 @@ impl Engine {
                 available: group.buffer_bytes,
             });
         }
+        // MV-29: a source another tile of this group already shows is one
+        // more output of that tile's session — the packets are read and
+        // reassembled once, whatever the tile count. Nothing on the RX
+        // thread changes, and the tiles already showing it see nothing.
+        if let Some(lead) = self.shared_session_for(group, &config) {
+            let feed = self
+                .sessions
+                .iter()
+                .find(|s| s.feeds(lead))
+                .and_then(|s| s.feed.clone());
+            if let Some(mut receiver) = self.add_output_to(lead, config.clone())? {
+                receiver.receive_path = group.receive_path;
+                receiver.receive_path_note = group.receive_path_note.clone();
+                if let Some(feed) = feed {
+                    receiver.link = feed.link;
+                    receiver.flow = feed.flow;
+                    receiver.consumer = feed.consumer;
+                }
+                return Ok(receiver);
+            }
+        }
         let socket = socket_config_for(&config);
         let rx_thread = self
             .rx_threads
@@ -1255,12 +1368,14 @@ impl Engine {
         let id = flow.flow();
         let consumer = flow.consumer();
         let link = flow.link();
+        let feed = Feed::new(group.thread, &config);
         let mut receiver = self.add_receiver_with_source(config, flow, id)?;
         receiver.receive_path = group.receive_path;
         receiver.receive_path_note = group.receive_path_note.clone();
         receiver.link = link;
         receiver.flow = Some(id);
         receiver.consumer = Some(consumer);
+        self.note_feed(receiver.id, feed, &receiver);
         Ok(receiver)
     }
 
@@ -1280,7 +1395,17 @@ impl Engine {
         group: &RxGroup,
         receiver: &Receiver,
     ) -> Result<Option<SessionStatsSnapshot>, StreamError> {
+        // MV-29: a tile whose session feeds other tiles too takes only its
+        // own output off. The session, its consumer of the flow and the
+        // flow's slot stay for the others; the last tile out takes them.
+        let shared = self
+            .sessions
+            .iter()
+            .any(|s| s.feeds(receiver.id()) && s.output_count() > 1);
         let final_stats = self.stop_session(receiver.id());
+        if shared {
+            return Ok(final_stats);
+        }
         let Some(flow) = receiver.flow else {
             // Not on a growable thread, so there is no slot machinery to
             // take part in. Stopping the session is the whole of it.
@@ -1902,18 +2027,25 @@ impl Engine {
         &self.sessions
     }
 
-    /// How many sessions this engine holds.
+    /// How many receivers this engine's sessions feed: one for every
+    /// [`Receiver`] it has handed out and not taken back.
+    ///
+    /// Since MV-29 that can be more than [`sessions`](Self::sessions)
+    /// holds: tiles showing one source are one session with an output
+    /// each, so the packets are reassembled once however many tiles show
+    /// them.
     pub fn session_count(&self) -> usize {
-        self.sessions.len()
+        self.sessions
+            .iter()
+            .map(ReceiverSession::output_count)
+            .sum()
     }
 
-    /// One session by id.
+    /// The session feeding receiver `id`.
     pub fn session(&self, id: SessionId) -> Option<&ReceiverSession> {
-        self.sessions.iter().find(|s| s.id() == id)
+        self.sessions.iter().find(|s| s.feeds(id))
     }
 
-    /// Stop one session and wait for its thread, returning its final
-    /// counters.
     /// What each shared RX thread's receive loop has done: duty cycle,
     /// syscalls per packet, and how long a read batch waited.
     ///
@@ -1951,8 +2083,17 @@ impl Engine {
             .collect()
     }
 
+    /// Stop one session and wait for its thread, returning its final
+    /// counters.
+    ///
+    /// For a receiver whose session feeds others too (MV-29), only its own
+    /// output stops: the session and every other receiver it feeds go on
+    /// exactly as they were.
     pub fn stop_session(&mut self, id: SessionId) -> Option<SessionStatsSnapshot> {
-        let index = self.sessions.iter().position(|s| s.id() == id)?;
+        let index = self.sessions.iter().position(|s| s.feeds(id))?;
+        if let Some(stats) = self.sessions[index].remove_output(id) {
+            return Some(stats);
+        }
         Some(self.sessions.remove(index).stop())
     }
 
@@ -2035,11 +2176,15 @@ impl Engine {
             .collect();
         self.coded_sessions.clear();
         drop(decoders);
-        let stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
+        let mut stopped: Vec<(SessionId, SessionStatsSnapshot)> = self
             .sessions
             .drain(..)
-            .map(|session| (session.id(), session.stop()))
+            .flat_map(ReceiverSession::stop_all)
             .collect();
+        // In the order the receivers were added: ids are handed out in that
+        // order, and a receiver fed by an earlier receiver's session
+        // (MV-29) would otherwise come out beside it.
+        stopped.sort_by_key(|(id, _)| *id);
         // Audio sessions stop with the video ones and before the shared RX
         // threads, for the same reason: an RX thread going away first
         // would read, in its sessions' counters, as a stream that ended.
@@ -2053,6 +2198,33 @@ impl Engine {
         // asks us not to manufacture.
         self.rx_threads.clear();
         stopped
+    }
+}
+
+/// Where a session on a growable shared RX thread gets its packets (MV-29):
+/// what a patch of the same source onto another tile is matched against,
+/// and what that tile's [`Receiver`] reports about its flow.
+#[derive(Debug, Clone)]
+pub(crate) struct Feed {
+    /// Which of the engine's RX threads.
+    thread: usize,
+    /// The config the session was started with: its socket, and the
+    /// picture it reassembles.
+    config: ReceiverConfig,
+    flow: Option<FlowId>,
+    consumer: Option<ConsumerId>,
+    link: Option<RxLink>,
+}
+
+impl Feed {
+    fn new(thread: usize, config: &ReceiverConfig) -> Self {
+        Self {
+            thread,
+            config: config.clone(),
+            flow: None,
+            consumer: None,
+            link: None,
+        }
     }
 }
 

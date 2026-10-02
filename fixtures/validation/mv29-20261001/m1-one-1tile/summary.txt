@@ -1,0 +1,8 @@
+one, 1 tile(s) routed, run 43.8 s
+kernel: UdpRcvbufErrors +0, UdpInDatagrams +8779150
+  [prawnstar · Gradient] 2031 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8777899 packets placed, 0 lost in 0 events; rx 8778063 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 15 s mid-run):
+   112.8 %  lunalux-multivi          2449744
+    40.5 %  lunalux-rx               2449746
+    17.9 %  lunalux-session          2449788
+    16.1 %  viewer-render            2449787

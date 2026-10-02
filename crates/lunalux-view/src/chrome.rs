@@ -499,6 +499,24 @@ pub(crate) fn cursor_should_hide(
     fullscreen && !needs_pointer && still_for >= CURSOR_HIDES_AFTER
 }
 
+/// When the wall's loop must next wake to hide the pointer, if ever.
+///
+/// Only while the deadline is still ahead (MV-29). Once it has passed, the
+/// wake it asked for has happened and [`cursor_should_hide`] has had its
+/// say; a pointer that stayed up then (a window that is not fullscreen, an
+/// open menu, a headless wall with no window at all) stays up until
+/// something happens — and anything that could change the answer is an
+/// event that wakes the loop anyway. Asking for a deadline in the past
+/// made the loop never sleep: a whole core, on every headless wall.
+pub(crate) fn cursor_hide_wake(
+    cursor_hidden: bool,
+    last_moved: Instant,
+    now: Instant,
+) -> Option<Instant> {
+    let at = last_moved + CURSOR_HIDES_AFTER;
+    (!cursor_hidden && at > now).then_some(at)
+}
+
 /// The MENU button: a gear and the word, top-left. Returns whether it was
 /// clicked, and where it was drawn.
 pub(crate) fn draw_menu_button(ctx: &egui::Context, open: bool) -> (bool, egui::Rect) {
@@ -1409,6 +1427,26 @@ mod tests {
         assert!(!cursor_should_hide(false, false, long), "a window keeps it");
         assert!(!cursor_should_hide(true, true, long), "the menu needs it");
         assert!(!cursor_should_hide(true, false, Duration::from_millis(500)));
+    }
+
+    /// MV-29: the loop wakes for the pointer only while hiding it is still
+    /// ahead. A deadline left in the past spun a headless wall's main
+    /// thread at a whole core.
+    #[test]
+    fn the_loop_wakes_to_hide_the_pointer_only_while_that_is_still_ahead() {
+        let moved = Instant::now();
+        let soon = moved + Duration::from_millis(500);
+        assert_eq!(
+            cursor_hide_wake(false, moved, soon),
+            Some(moved + CURSOR_HIDES_AFTER)
+        );
+        let later = moved + CURSOR_HIDES_AFTER + Duration::from_secs(5);
+        assert_eq!(
+            cursor_hide_wake(false, moved, later),
+            None,
+            "a pointer that did not hide when its time came is not a reason to wake"
+        );
+        assert_eq!(cursor_hide_wake(true, moved, soon), None, "already hidden");
     }
 
     #[test]
