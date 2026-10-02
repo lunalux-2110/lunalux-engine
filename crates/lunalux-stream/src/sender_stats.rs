@@ -37,6 +37,7 @@ pub struct SenderStats {
     frames_dropped_at_teardown: AtomicU64,
     frames_sent_at_teardown: AtomicU64,
     slots_skipped: AtomicU64,
+    frames_superseded: AtomicU64,
     packets_queued: AtomicU64,
     payload_bytes: AtomicU64,
     packets_dropped_queue_full: AtomicU64,
@@ -92,6 +93,10 @@ impl SenderStats {
     counter!(
         slots_skipped,
         "Count frame periods that went by with no frame to send."
+    );
+    counter!(
+        frames_superseded,
+        "Count frames a live take passed over for a newer one (LAT-03)."
     );
     counter!(
         packets_queued,
@@ -168,6 +173,7 @@ impl SenderStats {
             frames_dropped_at_teardown: self.frames_dropped_at_teardown.load(Ordering::Relaxed),
             frames_sent_at_teardown: self.frames_sent_at_teardown.load(Ordering::Relaxed),
             slots_skipped: self.slots_skipped.load(Ordering::Relaxed),
+            frames_superseded: self.frames_superseded.load(Ordering::Relaxed),
             packets_queued: self.packets_queued.load(Ordering::Relaxed),
             payload_bytes: self.payload_bytes.load(Ordering::Relaxed),
             packets_dropped_queue_full: self.packets_dropped_queue_full.load(Ordering::Relaxed),
@@ -213,6 +219,12 @@ pub struct SenderStatsSnapshot {
     /// frame, it does not slow down — so a receiver sees a missing frame,
     /// not a rate change.
     pub slots_skipped: u64,
+    /// Frames a live take passed over for a newer one waiting behind them
+    /// (LAT-03, [`TakeMode::Live`](crate::TakeMode::Live)): the picture the
+    /// producer has now goes out, not the one before. Zero for a queued
+    /// take. Not a health signal: like a skipped slot, it is the
+    /// producer's timing against the slots.
+    pub frames_superseded: u64,
     /// Media datagrams handed to the TX thread. Sender Reports are
     /// counted separately in [`rtcp_reports`](Self::rtcp_reports) but
     /// ride the same thread, so a session that lost nothing has

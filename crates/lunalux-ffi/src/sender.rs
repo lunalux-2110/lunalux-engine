@@ -112,7 +112,7 @@ use lunalux_net::{InterfaceSelector, ThreadReservation};
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 use lunalux_stream::{
     host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Delivery, FrameBuf,
-    ProducerFrames, SenderConfig, SessionId, StreamError,
+    ProducerFrames, SenderConfig, SessionId, StreamError, TakeMode,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::{AudioFormat, SampleFormat};
@@ -149,6 +149,19 @@ pub const LL_FRAMES_PGROUPS: u32 = 0;
 /// 4:4:4 (ADR 0026 decision 4), so these frames are exactly what it takes
 /// and nothing converts them.
 pub const LL_FRAMES_PLANAR_444: u32 = 1;
+
+/// [`LlSenderConfig::take`]: every frame is sent, in order, taken one frame
+/// period ahead of its slot — **the default, and zero**, so a host that
+/// zero-initialises its config is unchanged (LAT-03).
+pub const LL_TAKE_QUEUED: u32 = 0;
+
+/// [`LlSenderConfig::take`]: a **live** producer's take (LAT-03). The
+/// sender takes the newest frame waiting as late as it can still meet its
+/// slot — the slot less the lead it measures it needs, its encode included
+/// for a compressed sender — and drops the older ones, counting them in
+/// [`LlSenderStats::frames_superseded`]. For a host whose picture is live
+/// (OBS's output), where the frame it has now is the one to send.
+pub const LL_TAKE_LIVE: u32 = 1;
 
 /// An opaque sender handle, as C sees it.
 ///
@@ -355,6 +368,12 @@ pub struct LlSenderConfig {
     /// carry is refused with [`LL_ERR_CONFIG`], naming both numbers.
     /// Ignored on an audio-only sender.
     pub payload_budget: u32,
+    /// When the sender takes a frame, and which one (LAT-03):
+    /// [`LL_TAKE_QUEUED`] (zero, every sender before this field) or
+    /// [`LL_TAKE_LIVE`]. Any other value is refused with
+    /// [`LL_ERR_CONFIG`]. Ignored on an audio-only sender. Sound is built
+    /// per packet, just before it leaves, either way.
+    pub take: u32,
 }
 
 /// What a sender is, read once at open.
@@ -642,13 +661,19 @@ pub struct LlSenderStats {
     /// compressed sender's encode, and the wait for the slot after it.
     pub lead_mean_ns: u64,
     /// **How long before it departs a packet's sound leaves the audio
-    /// buffer**, mean, nanoseconds (OBS-19). The sender builds the sound
-    /// due before each video packet when it packetizes a frame, a frame
-    /// period ahead of that frame's slot, so sound pushed with
+    /// buffer**, mean, nanoseconds (OBS-19). Sound pushed with
     /// [`lunalux_sender_audio_push`] leaves `audio_buffer_frames` *plus*
-    /// this after it was pushed. A host lining its picture up with its
-    /// sound needs both. Zero with no audio essence.
+    /// this after it was pushed; a host lining its picture up with its
+    /// sound needs both. Since LAT-03 each packet is built just before it
+    /// leaves — about half a burst period, 0.5 ms by default — where before
+    /// it was built a frame period ahead, ~20 ms at 1080p60. Zero with no
+    /// audio essence.
     pub audio_lead_mean_ns: u64,
+    /// Frames a live take passed over for a newer one waiting behind them
+    /// (LAT-03, [`LL_TAKE_LIVE`]): the picture the host has now went out
+    /// instead. Zero for a queued take. Not a fault: it is the host's
+    /// timing against the slots, like `slots_skipped`.
+    pub frames_superseded: u64,
 }
 
 /// What a compressed sender's encoder did in one interval (OBS-10) — the
@@ -1420,6 +1445,7 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 late_ns_max: snapshot.tx.late_ns_max,
                 drops_send_blocked: snapshot.tx.drops_send_blocked,
                 audio_lead_mean_ns: audio_lead(&sender.handover()),
+                frames_superseded: snapshot.frames_superseded,
                 ..taken(sender.handover())
             }
         }
@@ -1449,6 +1475,7 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 frames_dropped_encode: snapshot.frames_dropped_encode,
                 slots_deferred: snapshot.slots_deferred,
                 audio_lead_mean_ns: audio.as_ref().map_or(0, |a| audio_lead(&a.handover())),
+                frames_superseded: snapshot.frames_superseded,
                 ..taken(sender.handover())
             }
         }
@@ -1722,6 +1749,20 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         planned = planned.with_scaled_payload_budget(budget);
     }
 
+    planned = planned.with_take(match config.take {
+        LL_TAKE_QUEUED => TakeMode::Queued,
+        LL_TAKE_LIVE => TakeMode::Live,
+        other => {
+            return Err((
+                LL_ERR_CONFIG,
+                format!(
+                    "`take` = {other} is not a take this sender knows — \
+                     {LL_TAKE_QUEUED} is queued, {LL_TAKE_LIVE} live"
+                ),
+            ))
+        }
+    });
+
     let planar = match config.frames {
         LL_FRAMES_PGROUPS => false,
         LL_FRAMES_PLANAR_444 => true,
@@ -1830,6 +1871,8 @@ fn compressed(
     video.packet_pool_buffers = raw.packet_pool_buffers;
     video.packet_buffer_bytes = raw.packet_buffer_bytes;
     video.packet_queue_capacity = raw.packet_queue_capacity;
+    // LAT-03: the take, decided on the raw plan like everything above.
+    video.take = raw.take;
     // ADR 0026 decision 4: the codec carries 4:4:4, never 4:2:0. The host's
     // frames are 4:2:2 pgroups; ruling 1 keeps those two questions apart,
     // and the session converts between them.

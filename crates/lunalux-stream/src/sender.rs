@@ -68,17 +68,40 @@
 //! the epoch, and a generator that is a pure function of `at` is aligned by
 //! construction.
 //!
-//! Both essences share the TX queue, whose contract is **non-decreasing
-//! departure order** (packet-model.md). So audio is not queued in bulk: it
-//! is emitted up to the departure of whatever this thread is about to
-//! queue next — the next frame's instant while waiting, and each video
-//! packet's own departure while packetizing — which interleaves the two
-//! flows in time order without either waiting on the other. A frame's
-//! packets spread across ~16 ms at 1080p60, and 16 audio packets belong
-//! inside that span; queueing them behind the frame would put a frame
-//! period of jitter on a flow whose whole job is to be evenly spaced.
-//! [`Core::queue`] then clamps departures to be non-decreasing anyway, so
-//! the contract is structurally true and not merely argued.
+//! # Sound built per packet, as late as it can leave on time (LAT-03)
+//!
+//! The samples an audio packet carries leave their source when the packet
+//! is built, so every moment between building it and its departure is age
+//! the sound picks up for nothing — and for a host pushing into a ring
+//! (OBS's output) it is age the ring's level does not show. Until LAT-03
+//! this thread built the audio due before each video packet as it
+//! packetized a frame, a frame period ahead of that frame's slot: about
+//! 20 ms at 1080p60 (OBS-19 measured it).
+//!
+//! Now each audio packet is built [`AudioAhead`] before its departure —
+//! half a burst period, plus however late this thread has lately been to
+//! build one — wherever the thread is: waiting for a slot, waiting for a
+//! frame, packetizing one, or waiting on a full queue. The video essence
+//! still queues a frame ahead, and the TX queue's contract is
+//! non-decreasing departures (packet-model.md), so a packet built just in
+//! time cannot go behind it: a sender with both essences gives its sound
+//! the TX thread's **just-in-time lane**, which the TX thread merges with
+//! the main queue by departure each burst. An audio-only sender has
+//! nothing queued ahead of its sound and uses the one queue. Each lane's
+//! departures are clamped to be non-decreasing on their own ([`Core::queue`],
+//! [`Core::queue_audio`]), so the contract is structurally true and not
+//! merely argued.
+//!
+//! # When a frame is taken (LAT-03)
+//!
+//! [`TakeMode::Queued`], the default, takes the oldest frame waiting one
+//! frame period before its slot: every frame goes out, in order.
+//! [`TakeMode::Live`] takes the **newest** waiting at the slot less the
+//! lead this sender measures it needs ([`LeadNeeded`]: the slowest recent
+//! time from taking a frame to queueing its first packet, plus a margin),
+//! and counts the older ones as `frames_superseded`. A frame that arrives
+//! after that moment is taken when it arrives, exactly as a queued take
+//! takes a frame that arrives inside its window.
 //!
 //! # RTCP to a destination nobody is listening on
 //!
@@ -125,10 +148,11 @@ use crate::frame::{FrameBuf, FramePool};
 use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::FrameReceiver;
 use crate::rtcp::{self, SenderReport};
-use crate::sender_config::{AudioConfig, SenderConfig};
+use crate::sender_config::{AudioConfig, SenderConfig, TakeMode};
 use crate::sender_stats::{SenderStats, SenderStatsSnapshot};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
+use crate::take::{AudioAhead, LeadNeeded, LivePhase, LIVE_GUARD, LIVE_JITTER_ROOM};
 
 /// How long the thread waits for a frame before looking at the clock and
 /// the stop flag again. Short against a frame period; long enough that an
@@ -178,6 +202,22 @@ const MIN_LOOKAHEAD_NS: u64 = 2_000_000;
 /// its frame rate. This bounds a TX thread that has stopped draining
 /// altogether.
 const MAX_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Slots in the TX thread's just-in-time lane, for a sender carrying sound
+/// beside its picture (LAT-03). Sound is built about half a burst period
+/// before it leaves, so the lane holds a few packets at most; this is room
+/// for a 125 µs packet time and a thread that has fallen behind.
+const JIT_LANE_PACKETS: usize = 256;
+
+/// How many video packets go by between looks at the clock for sound due
+/// (LAT-03). A 1080p frame is ~4,300 packets packetized in a few
+/// milliseconds, so this is a look every few tens of microseconds — one
+/// clock read per 32 packets, never one a packet.
+const AUDIO_CHECK_PACKETS: usize = 32;
+
+/// The shortest wait this thread takes for sound due, so a packet it could
+/// not build (no buffer) is retried rather than spun on.
+const MIN_AUDIO_NAP: Duration = Duration::from_micros(50);
 
 /// How often the sender thread's reservation assumes it wants CPU, and how
 /// much it asks for within that period.
@@ -280,6 +320,15 @@ impl SenderSession {
         if let Some(ns) = config.burst_period_ns {
             tx_config = tx_config.with_burst_period_ns(ns);
         }
+        // Sound beside a picture gets its own lane, so it can be built just
+        // before it leaves without waiting behind a frame queued ahead.
+        if config.send_video && config.audio.is_some() {
+            tx_config = tx_config.with_jit_lane(JIT_LANE_PACKETS);
+        }
+        let audio_ahead = AudioAhead::new(
+            tx_config.burst_period_ns,
+            config.frame_period_ns().max(MIN_LOOKAHEAD_NS) as i64,
+        );
         // The TX thread and the session thread each see the timebase with
         // its steps taken out, so a clock that locks or steps under a
         // running session moves neither the grid nor anything already
@@ -319,6 +368,7 @@ impl SenderSession {
         // Decided before `config` moves into the core below.
         let media_clock_referenced =
             crate::sender_config::rtp_is_clock_time(&clock_at_start, config.rtp_from_clock);
+        let schedule = Schedule::new(&config);
         let core = Core {
             frames: frames_rx,
             tx,
@@ -326,7 +376,7 @@ impl SenderSession {
             steps_seen: 0,
             stats: Arc::clone(&stats),
             cname,
-            schedule: Schedule::new(&config),
+            schedule,
             flows,
             audio,
             config,
@@ -343,7 +393,13 @@ impl SenderSession {
             rtp_packets: 0,
             rtp_octets: 0,
             last_depart: MediaTime(i64::MIN),
+            audio_last_depart: MediaTime(i64::MIN),
             backpressure_ns: 0,
+            lead_needed: LeadNeeded::default(),
+            live: LivePhase::new(schedule.period_ns),
+            live_ahead_ns: 0,
+            audio_ahead,
+            next_audio_build: MediaTime(i64::MIN),
         };
 
         let thread_stop = Arc::clone(&stop);
@@ -646,6 +702,15 @@ impl Schedule {
         ((index as u128 * 1_000_000_000 * self.den) / self.num) as i64
     }
 
+    /// The last frame index whose instant is at or before `elapsed_ns`
+    /// after the epoch; zero before it.
+    fn index_at(&self, elapsed_ns: i64) -> u64 {
+        match elapsed_ns {
+            ..=0 => 0,
+            ns => ((ns as u128 * self.num) / (1_000_000_000 * self.den)) as u64,
+        }
+    }
+
     /// The RTP timestamp of frame `index`. Wrapping is correct and
     /// expected: an RTP timestamp is 32 bits and a stream outlives them.
     fn rtp_time(&self, index: u64) -> u32 {
@@ -727,23 +792,39 @@ struct Core {
     offered: u64,
     rtp_packets: u32,
     rtp_octets: u32,
-    /// The departure of the last packet queued, so the TX queue's
-    /// non-decreasing-order contract holds by construction across two
-    /// interleaved essences. See [`Core::queue`].
+    /// The departure of the last packet on the main queue, so its
+    /// non-decreasing-order contract holds by construction. See
+    /// [`Core::queue`].
     last_depart: MediaTime,
+    /// The same for the just-in-time lane, which carries the sound of a
+    /// sender with both essences (LAT-03). See [`Core::queue_audio`].
+    audio_last_depart: MediaTime,
     /// Time spent waiting on a full queue or an empty pool since the
     /// current frame was taken (MV-22).
     backpressure_ns: u64,
+    /// How long before its slot a frame must be taken to go out whole: a
+    /// live take's moment (LAT-03).
+    lead_needed: LeadNeeded,
+    /// Where a live producer's frames land against the slots (LAT-03).
+    live: LivePhase,
+    /// How long before its slot a live take takes the next frame, chosen
+    /// once a pass from `lead_needed` and `live`.
+    live_ahead_ns: i64,
+    /// How long before its departure an audio packet is built (LAT-03).
+    audio_ahead: AudioAhead,
+    /// When the next audio packet is due to be built. `i64::MIN` until the
+    /// first is.
+    next_audio_build: MediaTime,
 }
 
 /// The sender thread body.
 fn run(mut core: Core, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
-        // Audio first, every pass: it is due on its own grid and the next
-        // thing this thread queues — a frame's packets, or nothing at all
-        // — is what bounds how far ahead of the clock it may go. See
-        // `audio_horizon`.
-        core.emit_audio_to_horizon();
+        // Sound first, every pass: each packet is due to be built a moment
+        // before it leaves, on its own grid, whatever the picture is doing.
+        // Every wait below ends in time for the next one (`Core::poll`).
+        core.emit_audio_due();
+        core.refresh_live();
 
         // An audio-only sender has no frames and no grid to wait on; the
         // audio schedule above is its whole schedule.
@@ -753,7 +834,7 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
                 break;
             }
             if !stop.load(Ordering::Acquire) {
-                thread::sleep(SUBMIT_POLL);
+                thread::sleep(core.poll(SUBMIT_POLL));
             }
             continue;
         }
@@ -768,16 +849,35 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             core.publish_tx_stats();
             continue;
         }
-        let Some(taken) = core.frames.recv_timeout_waited(SUBMIT_POLL) else {
+        let timeout = core.poll(SUBMIT_POLL);
+        let taken = match core.config.take {
+            TakeMode::Queued => core
+                .frames
+                .recv_timeout_waited(timeout)
+                .map(|taken| (taken, 0)),
+            TakeMode::Live => core
+                .frames
+                .recv_latest_timeout_waited(core.live_wait(timeout)),
+        };
+        let Some((taken, superseded)) = taken else {
             // Nothing to send. If the producer has gone entirely, so have
             // we; otherwise keep the grid honest and wait.
             if !core.frames.is_connected() {
                 break;
             }
+            if core.config.take == TakeMode::Live {
+                core.pass_live_slot();
+            }
             core.publish_tx_stats();
             continue;
         };
+        if superseded > 0 {
+            core.stats.frames_superseded(superseded as u64);
+        }
         let queueing = Queueing::of_parts(taken.waited, taken.behind);
+        if core.config.take == TakeMode::Live {
+            core.note_arrival(taken.waited);
+        }
         core.send_frame(taken.frame.data, queueing);
         core.publish_tx_stats();
         // Policy: a frame that was in flight when the stop flag went up is
@@ -809,6 +909,96 @@ impl Core {
     /// How far ahead of the media clock this thread is willing to work.
     fn lookahead_ns(&self) -> i64 {
         self.schedule.period_ns.max(MIN_LOOKAHEAD_NS) as i64
+    }
+
+    /// How long before its slot the next frame is taken (LAT-03): one
+    /// lookahead for a queued take, the lead this sender needs for a live
+    /// one.
+    fn take_ahead_ns(&self) -> i64 {
+        match self.config.take {
+            TakeMode::Queued => self.lookahead_ns(),
+            TakeMode::Live => self.live_ahead_ns,
+        }
+    }
+
+    /// Choose a live take's moment for this pass: as late as the next slot
+    /// allows, unless that is where the producer's frames land
+    /// ([`LivePhase`]).
+    fn refresh_live(&mut self) {
+        if self.config.take == TakeMode::Live {
+            let needed = self.lead_needed.live_take_ns(self.schedule.period_ns);
+            self.live_ahead_ns = self.live.take_ahead_ns(needed);
+        }
+    }
+
+    /// A live take took a frame that had waited `waited`: where it landed
+    /// against the slots, for [`LivePhase`].
+    fn note_arrival(&mut self, waited: Duration) {
+        let Some(epoch) = self.epoch else {
+            return;
+        };
+        let landed = self.timebase.now().0 - waited.as_nanos().min(i64::MAX as u128) as i64;
+        let since = landed - epoch.0;
+        let slot = self.schedule.index_at(since);
+        self.live
+            .observe(since - self.schedule.frame_offset_ns(slot));
+    }
+
+    /// The last moment a live take waits for the next slot's frame: the slot
+    /// less the lead this sender needs, or a guard after the take's moment
+    /// if that is sooner (LAT-03). `None` before the first frame, which
+    /// defines the grid.
+    fn live_deadline(&self) -> Option<i64> {
+        let epoch = self.epoch?;
+        // A guard past the take's moment, never past what the slot allows:
+        // a later frame is past where the producer's frames land.
+        let ahead = self
+            .lead_needed
+            .needed_ns(self.schedule.period_ns)
+            .max(self.live_ahead_ns - LIVE_GUARD.as_nanos() as i64);
+        Some(epoch.0 + self.schedule.frame_offset_ns(self.frame_index) - ahead)
+    }
+
+    /// `cap`, or less: a live take waits for a frame only until its slot's
+    /// deadline ([`Self::live_deadline`]). A frame that comes later waits in
+    /// the queue for the next slot's take, where a newer one can still
+    /// pass it — rather than being committed to that slot now and leaving
+    /// the stream a frame later for good.
+    fn live_wait(&self, cap: Duration) -> Duration {
+        match self.live_deadline() {
+            Some(deadline) => {
+                let left = deadline - self.timebase.now().0;
+                cap.min(Duration::from_nanos(left.max(0) as u64))
+            }
+            None => cap,
+        }
+    }
+
+    /// A live take found nothing by its slot's deadline: the slot goes by
+    /// empty, counted as the producer's, and the next take is for the slot
+    /// after it.
+    fn pass_live_slot(&mut self) {
+        if self
+            .live_deadline()
+            .is_some_and(|deadline| self.timebase.now().0 >= deadline)
+        {
+            self.stats.slots_skipped(1);
+            self.frame_index += 1;
+        }
+    }
+
+    /// `cap`, or less: long enough to wait for a frame or a slot, short
+    /// enough to be back when the next audio packet is due to be built
+    /// (LAT-03).
+    fn poll(&self, cap: Duration) -> Duration {
+        if self.audio.is_none() || self.epoch.is_none() {
+            return cap;
+        }
+        let until = self
+            .next_audio_build
+            .0
+            .saturating_sub(self.timebase.now().0);
+        Duration::from_nanos(until.max(0) as u64).clamp(MIN_AUDIO_NAP, cap.max(MIN_AUDIO_NAP))
     }
 
     /// Sleep until the next frame's slot is within the lookahead, and
@@ -865,13 +1055,13 @@ impl Core {
             return false;
         };
         let at = epoch.0 + self.schedule.frame_offset_ns(self.frame_index);
-        let ahead = at - self.timebase.now().0 - self.lookahead_ns();
+        let ahead = at - self.timebase.now().0 - self.take_ahead_ns();
         if ahead <= 0 {
             return false;
         }
         // Capped, so the stop flag is still noticed promptly at low frame
-        // rates.
-        let nap = (ahead as u64).min(SUBMIT_POLL.as_nanos() as u64);
+        // rates, and so the next audio packet is built on time.
+        let nap = (ahead as u64).min(self.poll(SUBMIT_POLL).as_nanos() as u64);
         if !stop.load(Ordering::Acquire) {
             thread::sleep(Duration::from_nanos(nap));
         }
@@ -886,8 +1076,14 @@ impl Core {
             Some(epoch) => epoch,
             None => {
                 // The first frame defines the grid, a little in the future
-                // so that its own first packet is not already late.
-                let epoch = MediaTime(now.0 + STARTUP_LEAD.as_nanos() as i64);
+                // so that its own first packet is not already late — and for
+                // a live take with room for the producer's wander too, since
+                // the grid never slides (LAT-03).
+                let lead = match self.config.take {
+                    TakeMode::Queued => STARTUP_LEAD,
+                    TakeMode::Live => STARTUP_LEAD + LIVE_JITTER_ROOM,
+                };
+                let epoch = MediaTime(now.0 + lead.as_nanos() as i64);
                 self.anchor(epoch);
                 self.epoch = Some(epoch);
                 epoch
@@ -915,9 +1111,6 @@ impl Core {
         let mut last_depart = at;
 
         let rtp_time = self.schedule.rtp_time(index);
-        // Everything due before this frame's instant goes out first, so
-        // the merged departure order stays non-decreasing.
-        self.emit_audio_until(epoch, at);
         self.maybe_report(epoch, at, now);
 
         let mut packetizer = match Packetizer::new(
@@ -937,16 +1130,18 @@ impl Core {
             }
         };
 
+        let mut built_packets = 0usize;
         while !packetizer.is_done() {
             let offset = packetizer.bytes_emitted();
-            // The audio that belongs between the previous video packet and
-            // this one. A frame's packets span most of a frame period, and
-            // sixteen 1 ms audio packets belong *inside* that span at
-            // 1080p60 — queueing them around it would put a frame period
-            // of jitter on a flow whose whole job is to be evenly spaced.
             let depart = self.schedule.depart(at, offset);
-            self.emit_audio_until(epoch, depart);
-            let Some(mut buf) = self.acquire_packet() else {
+            // Sound keeps its own time while a frame is packetized (LAT-03):
+            // a look at the clock every few dozen packets, never before the
+            // frame's first.
+            if built_packets > 0 && built_packets.is_multiple_of(AUDIO_CHECK_PACKETS) {
+                self.audio_tick();
+            }
+            built_packets += 1;
+            let Some(mut buf) = self.acquire_packet(true) else {
                 self.stats.packets_dropped_no_buffer(1);
                 return;
             };
@@ -996,14 +1191,17 @@ impl Core {
                 flow: self.flows.video.unwrap_or(FlowId(0)),
             };
             let bytes = packet.data.len();
-            if self.queue(packet) {
+            if self.queue(packet, true) {
                 self.stats.packets_queued(1);
                 self.stats.payload_bytes(built.len as u64);
                 self.rtp_packets = self.rtp_packets.wrapping_add(1);
                 self.rtp_octets = self.rtp_octets.wrapping_add(built.len as u32);
                 let _ = bytes;
                 if first_behind_ns.is_none() {
-                    first_behind_ns = Some(self.timebase.now().0 - depart.0);
+                    let queued = self.timebase.now().0;
+                    first_behind_ns = Some(queued - depart.0);
+                    // What a live take needs in hand (LAT-03).
+                    self.lead_needed.observe(queued - now.0);
                 }
                 last_depart = depart;
             } else {
@@ -1110,7 +1308,7 @@ impl Core {
             octet_count: self.rtp_octets,
         };
 
-        let Some(mut buf) = self.acquire_packet() else {
+        let Some(mut buf) = self.acquire_packet(false) else {
             self.stats.rtcp_dropped(1);
             return;
         };
@@ -1125,11 +1323,14 @@ impl Core {
             }
         };
         buf.set_len(len);
-        let queued = self.queue(TxPacket {
-            data: buf,
-            depart: frame_at,
-            flow,
-        });
+        let queued = self.queue(
+            TxPacket {
+                data: buf,
+                depart: frame_at,
+                flow,
+            },
+            false,
+        );
         if queued {
             self.stats.rtcp_reports(1);
         } else {
@@ -1147,16 +1348,19 @@ impl Core {
     // The audio essence
     // -----------------------------------------------------------------
 
-    /// Queue every audio packet due up to this thread's current horizon.
-    ///
-    /// The horizon is deliberately *not* "one lookahead from now". With a
-    /// video essence it is the next frame's instant, because that frame's
-    /// packets will be queued from there and the TX queue wants
-    /// non-decreasing departures; without one it is the ordinary lookahead.
-    /// Either way it is bounded in *time*, so the session behaves the same
-    /// at every geometry and packet time — the same reasoning as
-    /// [`MIN_LOOKAHEAD_NS`].
-    fn emit_audio_to_horizon(&mut self) {
+    /// Build whatever audio is due, if any: one clock read when none is
+    /// (LAT-03). For the places a frame is being packetized or a queue
+    /// waited on, where the thread is not between passes of its loop.
+    fn audio_tick(&mut self) {
+        if self.audio.is_none() || self.timebase.now().0 < self.next_audio_build.0 {
+            return;
+        }
+        self.emit_audio_due();
+    }
+
+    /// Build and queue every audio packet due to be built by now — each one
+    /// [`AudioAhead`] before its departure (LAT-03).
+    fn emit_audio_due(&mut self) {
         if self.audio.is_none() {
             return;
         }
@@ -1182,30 +1386,28 @@ impl Core {
             // for either essence to be relative to.
             None => return,
         };
-        let horizon = self.audio_horizon(now, epoch);
-        self.emit_audio_until(epoch, horizon);
+        let ahead = self.audio_ahead.ahead_ns();
+        let until = MediaTime(now.0.saturating_add(ahead));
+        if let Some(next) = self.next_audio_depart(epoch) {
+            if next.0 <= until.0 {
+                // How late this thread came to the first packet due: what
+                // the next ones are built earlier by.
+                self.audio_ahead.observe(now.0 - (next.0 - ahead));
+            }
+        }
+        self.emit_audio_until(epoch, until);
         self.maybe_audio_report(epoch, now);
+        if let Some(next) = self.next_audio_depart(epoch) {
+            self.next_audio_build = MediaTime(next.0.saturating_sub(self.audio_ahead.ahead_ns()));
+        }
     }
 
-    /// How far ahead of the media clock audio may be queued right now.
-    fn audio_horizon(&self, now: MediaTime, epoch: MediaTime) -> MediaTime {
-        let far = MediaTime(now.0.saturating_add(self.lookahead_ns()));
-        if !self.config.send_video {
-            return far;
-        }
-        let next_frame = MediaTime(epoch.0 + self.schedule.frame_offset_ns(self.frame_index));
-        if next_frame.0 > now.0 {
-            // Up to the next frame, which is where the video packets will
-            // pick up.
-            MediaTime(far.0.min(next_frame.0))
-        } else {
-            // The grid has slipped behind the clock: the producer is late,
-            // and the slot this frame index names is in the past. Audio
-            // must not stop because video did, so it runs to the ordinary
-            // horizon and `queue` keeps the departure order honest when
-            // the late frame finally arrives.
-            far
-        }
+    /// When the next audio packet departs.
+    fn next_audio_depart(&self, epoch: MediaTime) -> Option<MediaTime> {
+        let audio = self.audio.as_ref()?;
+        Some(MediaTime(
+            epoch.0.saturating_add(audio.depart_offset_ns(audio.index)),
+        ))
     }
 
     /// Queue audio packets whose departure is at or before `until`.
@@ -1232,7 +1434,7 @@ impl Core {
         let built = self.timebase.now();
         self.stats
             .audio_lead(depart.0.saturating_sub(built.0).max(0) as u64);
-        let Some(mut buf) = self.acquire_packet() else {
+        let Some(mut buf) = self.acquire_packet(false) else {
             self.stats.packets_dropped_no_buffer(1);
             return false;
         };
@@ -1292,7 +1494,7 @@ impl Core {
         audio.rtp_octets = audio.rtp_octets.wrapping_add(built as u32);
         let flow = audio.flow;
 
-        if self.queue(TxPacket {
+        if self.queue_audio(TxPacket {
             data: buf,
             depart,
             flow,
@@ -1347,7 +1549,7 @@ impl Core {
             audio.next_report = Some(MediaTime(due.0.saturating_add(interval).max(now.0)));
         }
 
-        let Some(mut buf) = self.acquire_packet() else {
+        let Some(mut buf) = self.acquire_packet(false) else {
             self.stats.rtcp_dropped(1);
             return;
         };
@@ -1366,12 +1568,12 @@ impl Core {
             }
         };
         buf.set_len(len);
-        // At `last_depart` rather than at `now`: a Sender Report is due
-        // *now*, and the queue's order is what decides when it actually
-        // leaves. Queueing it beside the audio already scheduled keeps it
-        // adjacent to the media it describes.
-        let depart = self.last_depart.max(now);
-        if self.queue(TxPacket {
+        // At the audio's last departure rather than at `now`: a Sender
+        // Report is due *now*, and the queue's order is what decides when
+        // it actually leaves. Queueing it beside the audio already
+        // scheduled keeps it adjacent to the media it describes.
+        let depart = self.audio_queue_last_depart().max(now);
+        if self.queue_audio(TxPacket {
             data: buf,
             depart,
             flow,
@@ -1382,8 +1584,10 @@ impl Core {
         }
     }
 
-    /// Take a packet buffer, waiting out a briefly empty pool.
-    fn acquire_packet(&mut self) -> Option<PoolBuf> {
+    /// Take a packet buffer, waiting out a briefly empty pool. A video
+    /// packet's wait (`tick_audio`) still builds the sound that comes due
+    /// meanwhile (LAT-03); a packet of the sound's own does not recurse.
+    fn acquire_packet(&mut self, tick_audio: bool) -> Option<PoolBuf> {
         if let Some(buf) = self.tx.acquire() {
             return Some(buf);
         }
@@ -1394,6 +1598,9 @@ impl Core {
                 break;
             }
             thread::sleep(BACKPRESSURE_WAIT);
+            if tick_audio {
+                self.audio_tick();
+            }
             if let Some(buf) = self.tx.acquire() {
                 got = Some(buf);
                 break;
@@ -1409,16 +1616,18 @@ impl Core {
     /// queue holds a bounded lookahead, the pacer drains it on the
     /// schedule the packets themselves carry, and so this loop runs at
     /// exactly the media rate without anything having to time it.
-    fn queue(&mut self, packet: TxPacket) -> bool {
+    ///
+    /// A video packet's wait (`tick_audio`) still builds the sound that
+    /// comes due meanwhile (LAT-03).
+    fn queue(&mut self, packet: TxPacket, tick_audio: bool) -> bool {
         let mut packet = packet;
         // packet-model.md's departure contract: queue in non-decreasing
         // `depart` order, because the TX thread stops at the first packet
-        // that is not yet due. Two essences interleaved are merged in time
-        // order by construction above — but a producer stall moves the
-        // video grid forward underneath audio already queued, and a clamp
-        // here makes the contract structurally true instead of an argument
-        // that has to keep being right. The cost when it ever binds is one
-        // packet leaving with the one ahead of it rather than before it.
+        // that is not yet due. A clamp here makes the contract structurally
+        // true instead of an argument that has to keep being right — an
+        // audio-only sender's report beside its packets, a skipped slot.
+        // The cost when it ever binds is one packet leaving with the one
+        // ahead of it rather than before it.
         if packet.depart.0 < self.last_depart.0 {
             packet.depart = self.last_depart;
         }
@@ -1439,6 +1648,9 @@ impl Core {
                     packet = returned;
                     waited.get_or_insert_with(std::time::Instant::now);
                     thread::sleep(BACKPRESSURE_WAIT);
+                    if tick_audio {
+                        self.audio_tick();
+                    }
                 }
             }
         }
@@ -1446,6 +1658,49 @@ impl Core {
             self.backpressure_ns += waited.elapsed().as_nanos() as u64;
         }
         sent
+    }
+
+    /// Hand one packet of the sound essence to the pacer (LAT-03): on the
+    /// just-in-time lane when there is one — a sender with a picture queued
+    /// ahead — and on the one queue otherwise.
+    ///
+    /// The lane's own departures are clamped to be non-decreasing, for
+    /// [`Self::queue`]'s reason. The lane never waits long: it holds
+    /// [`JIT_LANE_PACKETS`] and sound is built moments before it leaves.
+    fn queue_audio(&mut self, packet: TxPacket) -> bool {
+        if !self.tx.has_jit_lane() {
+            return self.queue(packet, false);
+        }
+        let mut packet = packet;
+        if packet.depart.0 < self.audio_last_depart.0 {
+            packet.depart = self.audio_last_depart;
+        }
+        self.audio_last_depart = packet.depart;
+        for _ in 0..BACKPRESSURE_BUDGET {
+            match self.tx.try_send_jit(packet) {
+                Ok(()) => {
+                    self.offered += 1;
+                    return true;
+                }
+                Err(returned) => {
+                    if !self.tx.is_running() {
+                        return false;
+                    }
+                    packet = returned;
+                    thread::sleep(BACKPRESSURE_WAIT);
+                }
+            }
+        }
+        false
+    }
+
+    /// The departure of the sound's last packet, on whichever queue it
+    /// takes.
+    fn audio_queue_last_depart(&self) -> MediaTime {
+        match self.tx.has_jit_lane() {
+            true => self.audio_last_depart,
+            false => self.last_depart,
+        }
     }
 
     /// How long the tail of this stream can legitimately take to leave.

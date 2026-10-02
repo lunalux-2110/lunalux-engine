@@ -794,7 +794,10 @@ fn a_packet_on_the_jit_lane_does_not_wait_behind_the_main_queue() {
     );
     let stats = tx.shutdown();
     assert_eq!(stats.packets, 1, "{stats:?}");
-    assert_eq!(stats.drops_shutdown, 1, "the main queue's packet was never due");
+    assert_eq!(
+        stats.drops_shutdown, 1,
+        "the main queue's packet was never due"
+    );
 }
 
 /// Packets on both lanes leave in one departure order, each lane's own

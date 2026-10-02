@@ -42,6 +42,11 @@ slow-timeout = { period = "16s", terminate-after = 3 }
 # and an encode sleeping 5 ms: a sleep that oversleeps under a 16-way gate
 # is the machine, not the rule.
 #
+# `live_take` (LAT-03) holds a producer to a 60 fps cadence on a real-time
+# thread and compares what two takes make of its stall, in milliseconds;
+# so does `a_live_take_sends_the_newest_and_counts_what_it_passes_over`,
+# through the C ABI. Both are wall clock against the scheduler.
+#
 # `termination` (MV-24, TEST-06) starts a real wall with a window, waits
 # up to 8 s for it to register, and holds its exit after SIGTERM to the
 # 2 s the acceptance asks for. Beside its gate neighbours under TEST-05's
@@ -70,6 +75,8 @@ test(=audio::tests::a_producer_and_a_consumer_on_two_threads_keep_the_order)
 + test(=host_audio_crosses_the_c_abi_and_reaches_the_wire)
 + test(=the_raw_and_compressed_streams_carry_the_same_frame_in_the_same_slot)
 + binary(coded_slow_encode)
++ binary(live_take)
++ test(=a_live_take_sends_the_newest_and_counts_what_it_passes_over)
 + binary(termination)
 '''
 threads-required = "num-test-threads"

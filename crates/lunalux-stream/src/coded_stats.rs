@@ -131,6 +131,7 @@ pub struct CodedSenderStats {
     frames_sent_at_teardown: AtomicU64,
     slots_skipped: AtomicU64,
     slots_deferred: AtomicU64,
+    frames_superseded: AtomicU64,
     packets_queued: AtomicU64,
     packets_dropped_no_buffer: AtomicU64,
     packets_dropped_queue_full: AtomicU64,
@@ -188,6 +189,9 @@ impl CodedSenderStats {
     }
     pub(crate) fn slot_deferred(&self) {
         add(&self.slots_deferred, 1);
+    }
+    pub(crate) fn frames_superseded(&self, n: u64) {
+        add(&self.frames_superseded, n);
     }
     pub(crate) fn packet_queued(&self, coded_len: usize) {
         add(&self.packets_queued, 1);
@@ -266,6 +270,7 @@ impl CodedSenderStats {
             frames_sent_at_teardown: get(&self.frames_sent_at_teardown),
             slots_skipped: get(&self.slots_skipped),
             slots_deferred: get(&self.slots_deferred),
+            frames_superseded: get(&self.frames_superseded),
             packets_queued: get(&self.packets_queued),
             packets_dropped_no_buffer: get(&self.packets_dropped_no_buffer),
             packets_dropped_queue_full: get(&self.packets_dropped_queue_full),
@@ -330,6 +335,12 @@ pub struct CodedSenderStatsSnapshot {
     /// the wire. Like `slots_skipped`, the producer's timing and not a
     /// fault of this session.
     pub slots_deferred: u64,
+    /// Frames a live take passed over for a newer one waiting behind them
+    /// (LAT-03, [`TakeMode::Live`](crate::TakeMode::Live)): the picture the
+    /// producer has now goes out, not the one before. Zero for a queued
+    /// take. Like `slots_skipped`, the producer's timing against the
+    /// slots, not a fault of this session.
+    pub frames_superseded: u64,
     pub packets_queued: u64,
     pub packets_dropped_no_buffer: u64,
     pub packets_dropped_queue_full: u64,
@@ -400,8 +411,9 @@ impl CodedSenderStatsSnapshot {
     }
 
     /// Whether anything happened that a stream's health depends on.
-    /// Lifecycle artifacts, `slots_skipped` and `slots_deferred` are
-    /// excluded, per frame-model.md's ratified reading.
+    /// Lifecycle artifacts, `slots_skipped`, `slots_deferred` and
+    /// `frames_superseded` are excluded, per frame-model.md's ratified
+    /// reading.
     pub fn has_unexplained_drops(&self) -> bool {
         self.frames_dropped_encode > 0
             || self.frames_dropped_queue_full > 0
