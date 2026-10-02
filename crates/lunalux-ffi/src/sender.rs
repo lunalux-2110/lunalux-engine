@@ -641,6 +641,14 @@ pub struct LlSenderStats {
     /// packet leaves in, nanoseconds (LAT-02; MV-22's lead). It holds a
     /// compressed sender's encode, and the wait for the slot after it.
     pub lead_mean_ns: u64,
+    /// **How long before it departs a packet's sound leaves the audio
+    /// buffer**, mean, nanoseconds (OBS-19). The sender builds the sound
+    /// due before each video packet when it packetizes a frame, a frame
+    /// period ahead of that frame's slot, so sound pushed with
+    /// [`lunalux_sender_audio_push`] leaves `audio_buffer_frames` *plus*
+    /// this after it was pushed. A host lining its picture up with its
+    /// sound needs both. Zero with no audio essence.
+    pub audio_lead_mean_ns: u64,
 }
 
 /// What a compressed sender's encoder did in one interval (OBS-10) — the
@@ -1411,11 +1419,14 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 packets_late: snapshot.tx.packets_late,
                 late_ns_max: snapshot.tx.late_ns_max,
                 drops_send_blocked: snapshot.tx.drops_send_blocked,
+                audio_lead_mean_ns: audio_lead(&sender.handover()),
                 ..taken(sender.handover())
             }
         }
         Video::Coded {
-            sender, submitted, ..
+            sender,
+            audio,
+            submitted,
         } => {
             let snapshot = sender.stats();
             LlSenderStats {
@@ -1437,10 +1448,20 @@ fn video_stats(video: &Video) -> LlSenderStats {
                 unpack_mean_ns: snapshot.unpack.mean_ns,
                 frames_dropped_encode: snapshot.frames_dropped_encode,
                 slots_deferred: snapshot.slots_deferred,
+                audio_lead_mean_ns: audio.as_ref().map_or(0, |a| audio_lead(&a.handover())),
                 ..taken(sender.handover())
             }
         }
     }
+}
+
+/// OBS-19: the mean audio lead out of the hand-over record of the session
+/// that carries the sound.
+fn audio_lead(handover: &lunalux_stream::HandOverSnapshot) -> u64 {
+    handover
+        .audio_lead_ns_total
+        .checked_div(handover.audio_packets)
+        .unwrap_or(0)
 }
 
 /// The LAT-02 figures, out of a sender's MV-22 hand-over record.
