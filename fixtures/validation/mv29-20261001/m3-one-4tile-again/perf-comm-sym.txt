@@ -1,0 +1,52 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 136K of event 'cpu/cycles/P'
+# Event count (approx.): 133552578136
+#
+# Overhead  Command          Symbol                                                                                                                                                                                                                                                                                                                                                                
+# ........  ...............  ......................................................................................................................................................................................................................................................................................................................................................................
+#
+    13.25%  lunalux-session  [.] std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::session::ReceiverSession>::spawn<lunalux_net::rx::RxFlow>::{closure#0}, ()>
+     7.79%  lunalux-session  [.] __memmove_avx_unaligned_erms
+     7.64%  viewer-render    [.] __memmove_avx_unaligned_erms
+     5.16%  lunalux-rx       [.] lunalux_net::rx::rx_loop
+     5.15%  lunalux-multivi  [.] <lunalux_view::app::Viewer>::about_to_wait
+     4.58%  lunalux-rx       [.] <lunalux_net::rx::Lane>::push
+     4.30%  lunalux-multivi  [.] <std::sys::pal::unix::time::Timespec>::now
+     3.70%  lunalux-session  [.] st2110_core::srd::parse
+     3.59%  lunalux-multivi  [.] lunalux_view::app::run_headless
+     3.08%  lunalux-multivi  [.] <std::sync::mpmc::list::Channel<lunalux_view::app::HostEvent>>::recv
+     2.52%  lunalux-multivi  [.] <std::sys::pal::unix::time::Timespec>::sub_timespec
+     2.34%  lunalux-multivi  [.] clock_gettime@@GLIBC_2.17
+     1.94%  lunalux-multivi  [.] <std::sync::mpmc::list::Channel<lunalux_view::app::HostEvent>>::start_recv
+     1.72%  lunalux-rx       [k] rep_movs_alternative
+     1.46%  lunalux-rx       [.] __memmove_avx_unaligned_erms
+     1.27%  lunalux-multivi  [.] 0x0000000000000a3b
+     1.22%  lunalux-multivi  [.] 0x0000000000000a06
+     1.21%  lunalux-session  [.] st2110_core::rtp::parse
+     1.11%  lunalux-multivi  [.] 0x0000000000000a87
+     1.03%  lunalux-multivi  [.] 0x0000000000000a93
+     1.03%  lunalux-rx       [k] kernel_init_pages
+     0.89%  lunalux-multivi  [.] 0x0000000000000a1e
+     0.88%  lunalux-multivi  [.] 0x0000000000000a00
+     0.84%  lunalux-multivi  [.] 0x00000000000009d9
+     0.81%  lunalux-multivi  [.] 0x0000000000000a79
+     0.78%  lunalux-multivi  [.] 0x0000000000000a7f
+     0.77%  lunalux-rx       [k] udp_recvmsg
+     0.71%  lunalux-multivi  [.] __vdso_clock_gettime
+     0.62%  lunalux-multivi  [.] 0x0000000000000a2d
+     0.57%  lunalux-session  [.] <st2110_core::reassemble::FrameAssembler>::push
+     0.51%  lunalux-multivi  [.] 0x00000000000009d0
+     0.47%  lunalux-rx       [.] core::ptr::drop_glue::<[lunalux_net::pool::PoolBuf]>
+     0.47%  lunalux-multivi  [.] 0x00000000000009ba
+     0.44%  lunalux-multivi  [.] 0x0000000000000a42
+     0.42%  lunalux-rx       [k] ixgbe_clean_rx_irq
+     0.41%  lunalux-rx       [k] skb_attempt_defer_free
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

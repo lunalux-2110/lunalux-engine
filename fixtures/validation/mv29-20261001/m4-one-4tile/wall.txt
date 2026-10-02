@@ -1,0 +1,29 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+viewer-dev: rendering headless on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (10.0.0.155).
+lunalux-multiview: tile Tile 1 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 2 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 3 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 4 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+lunalux-multiview: tile Tile 1 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 2 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 3 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+lunalux-multiview: tile Tile 4 ← prawnstar · Gradient (239.21.30.28:5028 · 10.0.0.100)
+multiview: prawnstar · Gradient left the wall — 64898 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 64898 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 64904 packets, 0 lost, 0 damaged frames
+multiview: prawnstar · Gradient left the wall — 64904 packets, 0 lost, 0 damaged frames
+viewer-dev: GPU ms/frame: tiles 2.09 = 2.09, 13 % of the GPU at 60.0 passes/s (1963 of 2001 passes timed)
+lunalux-multiview: [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1983 / repeated 41 / skipped 40; upload 1.81 ms copy + 0.18 ms submit (worst 4.86 / 2.36) over 1983 frames
+lunalux-multiview: [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1983 / repeated 41 / skipped 40; upload 1.63 ms copy + 0.10 ms submit (worst 3.90 / 2.13) over 1983 frames
+lunalux-multiview: [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1973 / repeated 51 / skipped 50; upload 1.69 ms copy + 0.09 ms submit (worst 3.66 / 2.65) over 1973 frames
+lunalux-multiview: [prawnstar · Gradient] 1766 frames ok, 265 damaged, 7 dropped (6 consumer, 0 no buffer); 8654893 packets placed, 119061 lost in 277 events; rx 8655166 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Gradient] shown 1946 / repeated 78 / skipped 77; upload 1.81 ms copy + 0.08 ms submit (worst 3.26 / 1.90) over 1946 frames

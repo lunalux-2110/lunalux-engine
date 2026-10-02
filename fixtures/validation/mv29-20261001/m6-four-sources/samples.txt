@@ -1,0 +1,792 @@
+t 1790902261.858310541
+      NET_RX:  446395239  400009908  392576379  389140094  393462748  451572786  419553826  603781176  525266395  429922074  381846475  369695148  351471541  377040764  371393098  378043452
+cpu 2464987 lunalux-multivi 0
+cpu 2464990 lunalux-rx 14
+cpu 2464991 lunalux-rx 7
+cpu 2464992 lunalux-rx 2
+cpu 2464993 lunalux-rx 15
+cpu 2464994 lunalux-rx 7
+cpu 2464995 lunalux-rx 7
+cpu 2464996 lunalux-rx 14
+cpu 2464997 lunalux-rx 14
+cpu 2464998 lunalux-rx 6
+cpu 2464999 lunalux-rx 6
+cpu 2465000 lunalux-rx 14
+cpu 2465001 lunalux-rx 14
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 6
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 6
+cpu 2465006 lunalux-node-wr 7
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 5
+cpu 2465013 lunalux-multivi 8
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 10
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 8
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 10
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 1
+cpu 2465033 viewer-render 4
+cpu 2465041 lunalux-session 9
+cpu 2465042 lunalux-session 0
+cpu 2465043 lunalux-session 1
+cpu 2465044 lunalux-session 15
+t 1790902263.524329738
+      NET_RX:  446395241  400009923  392590750  389143106  393466609  451578274  419557151  603804076  525266600  429922088  381846504  369695874  351476368  377058647  371393123  378043453
+cpu 2464987 lunalux-multivi 5
+cpu 2464990 lunalux-rx 1
+cpu 2464991 lunalux-rx 14
+cpu 2464992 lunalux-rx 9
+cpu 2464993 lunalux-rx 15
+cpu 2464994 lunalux-rx 7
+cpu 2464995 lunalux-rx 7
+cpu 2464996 lunalux-rx 7
+cpu 2464997 lunalux-rx 14
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 6
+cpu 2465000 lunalux-rx 6
+cpu 2465001 lunalux-rx 6
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 6
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 6
+cpu 2465006 lunalux-node-wr 7
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 9
+cpu 2465013 lunalux-multivi 4
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 15
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 8
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 6
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 13
+cpu 2465033 viewer-render 12
+cpu 2465041 lunalux-session 11
+cpu 2465042 lunalux-session 6
+cpu 2465043 lunalux-session 14
+cpu 2465044 lunalux-session 3
+t 1790902265.214697338
+      NET_RX:  446398866  400015830  392605641  389150335  393473601  451579232  419560539  603817017  525273362  429922227  381846530  369696434  351477038  377072048  371393162  378044594
+cpu 2464987 lunalux-multivi 6
+cpu 2464990 lunalux-rx 13
+cpu 2464991 lunalux-rx 5
+cpu 2464992 lunalux-rx 7
+cpu 2464993 lunalux-rx 8
+cpu 2464994 lunalux-rx 7
+cpu 2464995 lunalux-rx 9
+cpu 2464996 lunalux-rx 15
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 6
+cpu 2465000 lunalux-rx 6
+cpu 2465001 lunalux-rx 6
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 6
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 6
+cpu 2465006 lunalux-node-wr 7
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 15
+cpu 2465013 lunalux-multivi 9
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 15
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 8
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 2
+cpu 2465033 viewer-render 5
+cpu 2465041 lunalux-session 4
+cpu 2465042 lunalux-session 8
+cpu 2465043 lunalux-session 10
+cpu 2465044 lunalux-session 2
+t 1790902267.064880083
+      NET_RX:  446407805  400017488  392622325  389150360  393473738  451579333  419560879  603833340  525278312  429922359  381847452  369700382  351486786  377094221  371393166  378047830
+cpu 2464987 lunalux-multivi 12
+cpu 2464990 lunalux-rx 2
+cpu 2464991 lunalux-rx 15
+cpu 2464992 lunalux-rx 7
+cpu 2464993 lunalux-rx 3
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 1
+cpu 2464996 lunalux-rx 8
+cpu 2464997 lunalux-rx 0
+cpu 2464998 lunalux-rx 6
+cpu 2464999 lunalux-rx 14
+cpu 2465000 lunalux-rx 14
+cpu 2465001 lunalux-rx 14
+cpu 2465002 lunalux-rx 14
+cpu 2465003 lunalux-rx 14
+cpu 2465004 lunalux-rx 14
+cpu 2465005 lunalux-rx 14
+cpu 2465006 lunalux-node-wr 4
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 15
+cpu 2465013 lunalux-multivi 11
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 15
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 3
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 8
+cpu 2465033 viewer-render 15
+cpu 2465041 lunalux-session 2
+cpu 2465042 lunalux-session 11
+cpu 2465043 lunalux-session 5
+cpu 2465044 lunalux-session 13
+t 1790902269.275637517
+udp 010A0AEF:138C 35309
+      NET_RX:  446411855  400018766  392643939  389152047  393478084  451582157  419562429  603853965  525291240  429924003  381849273  369704013  351489594  377114815  371396737  378052308
+cpu 2464987 lunalux-multivi 1
+cpu 2464990 lunalux-rx 2
+cpu 2464991 lunalux-rx 6
+cpu 2464992 lunalux-rx 14
+cpu 2464993 lunalux-rx 14
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 9
+cpu 2464996 lunalux-rx 3
+cpu 2464997 lunalux-rx 3
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 14
+cpu 2465000 lunalux-rx 9
+cpu 2465001 lunalux-rx 14
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 14
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 14
+cpu 2465006 lunalux-node-wr 4
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 9
+cpu 2465013 lunalux-multivi 3
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 15
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 3
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 4
+cpu 2465033 viewer-render 1
+cpu 2465041 lunalux-session 1
+cpu 2465042 lunalux-session 6
+cpu 2465043 lunalux-session 5
+cpu 2465044 lunalux-session 0
+t 1790902271.516165658
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446411962  400021475  392668798  389152502  393479109  451582936  419562514  603874960  525292945  429925712  381851500  369704920  351503049  377145393  371396761  378058045
+cpu 2464987 lunalux-multivi 15
+cpu 2464990 lunalux-rx 4
+cpu 2464991 lunalux-rx 7
+cpu 2464992 lunalux-rx 8
+cpu 2464993 lunalux-rx 1
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 9
+cpu 2464996 lunalux-rx 3
+cpu 2464997 lunalux-rx 3
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 14
+cpu 2465000 lunalux-rx 8
+cpu 2465001 lunalux-rx 15
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 14
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 14
+cpu 2465006 lunalux-node-wr 4
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 9
+cpu 2465013 lunalux-multivi 13
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 15
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 10
+cpu 2465033 viewer-render 1
+cpu 2465041 lunalux-session 5
+cpu 2465042 lunalux-session 0
+cpu 2465043 lunalux-session 4
+cpu 2465044 lunalux-session 6
+t 1790902273.252631490
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446418270  400031641  392684282  389154255  393479335  451583301  419563447  603890338  525294010  429926245  381851515  369704980  351503097  377159141  371397432  378058049
+cpu 2464987 lunalux-multivi 7
+cpu 2464990 lunalux-rx 12
+cpu 2464991 lunalux-rx 4
+cpu 2464992 lunalux-rx 0
+cpu 2464993 lunalux-rx 11
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 9
+cpu 2464996 lunalux-rx 3
+cpu 2464997 lunalux-rx 7
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 8
+cpu 2465000 lunalux-rx 0
+cpu 2465001 lunalux-rx 15
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 14
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 14
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 0
+cpu 2465013 lunalux-multivi 13
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 10
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 4
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 6
+cpu 2465033 viewer-render 15
+cpu 2465041 lunalux-session 12
+cpu 2465042 lunalux-session 5
+cpu 2465043 lunalux-session 7
+cpu 2465044 lunalux-session 8
+t 1790902275.237275633
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446418427  400031829  392704338  389165482  393479340  451583356  419566324  603909879  525294654  429927119  381852185  369706588  351504045  377175837  371397437  378058057
+cpu 2464987 lunalux-multivi 12
+cpu 2464990 lunalux-rx 1
+cpu 2464991 lunalux-rx 10
+cpu 2464992 lunalux-rx 11
+cpu 2464993 lunalux-rx 9
+cpu 2464994 lunalux-rx 2
+cpu 2464995 lunalux-rx 1
+cpu 2464996 lunalux-rx 12
+cpu 2464997 lunalux-rx 7
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 8
+cpu 2465000 lunalux-rx 0
+cpu 2465001 lunalux-rx 15
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 14
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 6
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 15
+cpu 2465013 lunalux-multivi 7
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 0
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 13
+cpu 2465033 viewer-render 5
+cpu 2465041 lunalux-session 0
+cpu 2465042 lunalux-session 11
+cpu 2465043 lunalux-session 6
+cpu 2465044 lunalux-session 7
+t 1790902277.291930477
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446418430  400032599  392721988  389167185  393480941  451585234  419566359  603927835  525302539  429938103  381853313  369706654  351505926  377194226  371397449  378058059
+cpu 2464987 lunalux-multivi 5
+cpu 2464990 lunalux-rx 10
+cpu 2464991 lunalux-rx 11
+cpu 2464992 lunalux-rx 3
+cpu 2464993 lunalux-rx 5
+cpu 2464994 lunalux-rx 2
+cpu 2464995 lunalux-rx 1
+cpu 2464996 lunalux-rx 9
+cpu 2464997 lunalux-rx 7
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 8
+cpu 2465000 lunalux-rx 8
+cpu 2465001 lunalux-rx 15
+cpu 2465002 lunalux-rx 6
+cpu 2465003 lunalux-rx 6
+cpu 2465004 lunalux-rx 14
+cpu 2465005 lunalux-rx 6
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 7
+cpu 2465013 lunalux-multivi 14
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 0
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 7
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 9
+cpu 2465033 viewer-render 11
+cpu 2465041 lunalux-session 5
+cpu 2465042 lunalux-session 0
+cpu 2465043 lunalux-session 12
+cpu 2465044 lunalux-session 4
+t 1790902279.295866237
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446419016  400034732  392740712  389168732  393480970  451585321  419566382  603944456  525303935  429939724  381853341  369706708  351515451  377220137  371397519  378058213
+cpu 2464987 lunalux-multivi 0
+cpu 2464990 lunalux-rx 2
+cpu 2464991 lunalux-rx 13
+cpu 2464992 lunalux-rx 0
+cpu 2464993 lunalux-rx 9
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 1
+cpu 2464996 lunalux-rx 1
+cpu 2464997 lunalux-rx 7
+cpu 2464998 lunalux-rx 14
+cpu 2464999 lunalux-rx 8
+cpu 2465000 lunalux-rx 0
+cpu 2465001 lunalux-rx 15
+cpu 2465002 lunalux-rx 15
+cpu 2465003 lunalux-rx 15
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 11
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 6
+cpu 2465013 lunalux-multivi 15
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 0
+cpu 2465016 lunalux-multivi 11
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 11
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 14
+cpu 2465033 viewer-render 3
+cpu 2465041 lunalux-session 11
+cpu 2465042 lunalux-session 4
+cpu 2465043 lunalux-session 0
+cpu 2465044 lunalux-session 9
+t 1790902281.388735277
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446419027  400034736  392758281  389169212  393481595  451589696  419572139  603961892  525305006  429940029  381853352  369706771  351519967  377241570  371401933  378062093
+cpu 2464987 lunalux-multivi 2
+cpu 2464990 lunalux-rx 9
+cpu 2464991 lunalux-rx 1
+cpu 2464992 lunalux-rx 13
+cpu 2464993 lunalux-rx 15
+cpu 2464994 lunalux-rx 10
+cpu 2464995 lunalux-rx 1
+cpu 2464996 lunalux-rx 2
+cpu 2464997 lunalux-rx 7
+cpu 2464998 lunalux-rx 0
+cpu 2464999 lunalux-rx 2
+cpu 2465000 lunalux-rx 8
+cpu 2465001 lunalux-rx 8
+cpu 2465002 lunalux-rx 8
+cpu 2465003 lunalux-rx 7
+cpu 2465004 lunalux-rx 6
+cpu 2465005 lunalux-rx 4
+cpu 2465006 lunalux-node-wr 4
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 1
+cpu 2465013 lunalux-multivi 6
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 11
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 15
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 14
+cpu 2465033 viewer-render 4
+cpu 2465041 lunalux-session 8
+cpu 2465042 lunalux-session 14
+cpu 2465043 lunalux-session 3
+cpu 2465044 lunalux-session 0
+t 1790902283.413304390
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446420039  400035251  392775359  389170844  393486330  451596470  419576978  603979940  525305175  429941645  381855081  369709356  351523193  377258260  371402543  378063340
+cpu 2464987 lunalux-multivi 15
+cpu 2464990 lunalux-rx 9
+cpu 2464991 lunalux-rx 4
+cpu 2464992 lunalux-rx 14
+cpu 2464993 lunalux-rx 3
+cpu 2464994 lunalux-rx 9
+cpu 2464995 lunalux-rx 10
+cpu 2464996 lunalux-rx 0
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 2
+cpu 2464999 lunalux-rx 3
+cpu 2465000 lunalux-rx 15
+cpu 2465001 lunalux-rx 6
+cpu 2465002 lunalux-rx 8
+cpu 2465003 lunalux-rx 15
+cpu 2465004 lunalux-rx 9
+cpu 2465005 lunalux-rx 15
+cpu 2465006 lunalux-node-wr 0
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 11
+cpu 2465013 lunalux-multivi 6
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 11
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 4
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 12
+cpu 2465033 viewer-render 10
+cpu 2465041 lunalux-session 7
+cpu 2465042 lunalux-session 7
+cpu 2465043 lunalux-session 7
+cpu 2465044 lunalux-session 2
+t 1790902285.170212829
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446420048  400035258  392790465  389174365  393492542  451602895  419578734  603994794  525305178  429941661  381855414  369712312  351526801  377272856  371402548  378063346
+cpu 2464987 lunalux-multivi 3
+cpu 2464990 lunalux-rx 9
+cpu 2464991 lunalux-rx 11
+cpu 2464992 lunalux-rx 1
+cpu 2464993 lunalux-rx 14
+cpu 2464994 lunalux-rx 7
+cpu 2464995 lunalux-rx 2
+cpu 2464996 lunalux-rx 8
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 10
+cpu 2464999 lunalux-rx 4
+cpu 2465000 lunalux-rx 15
+cpu 2465001 lunalux-rx 6
+cpu 2465002 lunalux-rx 3
+cpu 2465003 lunalux-rx 15
+cpu 2465004 lunalux-rx 1
+cpu 2465005 lunalux-rx 13
+cpu 2465006 lunalux-node-wr 0
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 15
+cpu 2465013 lunalux-multivi 8
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 11
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 5
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 2
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 8
+cpu 2465033 viewer-render 3
+cpu 2465041 lunalux-session 1
+cpu 2465042 lunalux-session 8
+cpu 2465043 lunalux-session 12
+cpu 2465044 lunalux-session 9
+t 1790902287.199198029
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446423708  400037932  392807321  389174923  393499364  451611850  419578736  604011077  525307536  429942907  381855421  369712749  351528246  377290458  371402552  378064646
+cpu 2464987 lunalux-multivi 8
+cpu 2464990 lunalux-rx 14
+cpu 2464991 lunalux-rx 15
+cpu 2464992 lunalux-rx 3
+cpu 2464993 lunalux-rx 7
+cpu 2464994 lunalux-rx 8
+cpu 2464995 lunalux-rx 10
+cpu 2464996 lunalux-rx 8
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 10
+cpu 2464999 lunalux-rx 4
+cpu 2465000 lunalux-rx 7
+cpu 2465001 lunalux-rx 7
+cpu 2465002 lunalux-rx 10
+cpu 2465003 lunalux-rx 3
+cpu 2465004 lunalux-rx 1
+cpu 2465005 lunalux-rx 13
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 2
+cpu 2465013 lunalux-multivi 0
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 0
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 2
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 0
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 15
+cpu 2465033 viewer-render 14
+cpu 2465041 lunalux-session 12
+cpu 2465042 lunalux-session 6
+cpu 2465043 lunalux-session 15
+cpu 2465044 lunalux-session 10
+t 1790902289.181193015
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446428054  400044228  392823967  389174976  393500188  451613453  419580953  604028092  525307539  429943408  381857287  369714293  351529857  377308894  371406035  378064701
+cpu 2464987 lunalux-multivi 8
+cpu 2464990 lunalux-rx 0
+cpu 2464991 lunalux-rx 13
+cpu 2464992 lunalux-rx 9
+cpu 2464993 lunalux-rx 3
+cpu 2464994 lunalux-rx 0
+cpu 2464995 lunalux-rx 10
+cpu 2464996 lunalux-rx 8
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 10
+cpu 2464999 lunalux-rx 4
+cpu 2465000 lunalux-rx 7
+cpu 2465001 lunalux-rx 7
+cpu 2465002 lunalux-rx 10
+cpu 2465003 lunalux-rx 11
+cpu 2465004 lunalux-rx 1
+cpu 2465005 lunalux-rx 8
+cpu 2465006 lunalux-node-wr 10
+cpu 2465007 lunalux-node-po 6
+cpu 2465010 lunalux-multivi 12
+cpu 2465013 lunalux-multivi 0
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 0
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 2
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 0
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 12
+cpu 2465033 viewer-render 9
+cpu 2465041 lunalux-session 4
+cpu 2465042 lunalux-session 6
+cpu 2465043 lunalux-session 11
+cpu 2465044 lunalux-session 8
+t 1790902291.130073575
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446428058  400044229  392839584  389174979  393500193  451613473  419581594  604044442  525307590  429943424  381857294  369714333  351542599  377336176  371406932  378064705
+cpu 2464987 lunalux-multivi 15
+cpu 2464990 lunalux-rx 12
+cpu 2464991 lunalux-rx 1
+cpu 2464992 lunalux-rx 6
+cpu 2464993 lunalux-rx 10
+cpu 2464994 lunalux-rx 0
+cpu 2464995 lunalux-rx 2
+cpu 2464996 lunalux-rx 3
+cpu 2464997 lunalux-rx 15
+cpu 2464998 lunalux-rx 12
+cpu 2464999 lunalux-rx 1
+cpu 2465000 lunalux-rx 7
+cpu 2465001 lunalux-rx 7
+cpu 2465002 lunalux-rx 3
+cpu 2465003 lunalux-rx 11
+cpu 2465004 lunalux-rx 9
+cpu 2465005 lunalux-rx 8
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 5
+cpu 2465010 lunalux-multivi 4
+cpu 2465013 lunalux-multivi 3
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 11
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 2
+cpu 2465018 lunalux-multivi 6
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 0
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 11
+cpu 2465033 viewer-render 2
+cpu 2465041 lunalux-session 1
+cpu 2465042 lunalux-session 15
+cpu 2465043 lunalux-session 8
+cpu 2465044 lunalux-session 14
+t 1790902293.105077965
+udp 010A0AEF:138C 54953
+udp 020A0AEF:138D 1075
+      NET_RX:  446433634  400048208  392858168  389175569  393500206  451613479  419581600  604060361  525307925  429946162  381861939  369715661  351543610  377353818  371408381  378067925
+cpu 2464987 lunalux-multivi 4
+cpu 2464990 lunalux-rx 6
+cpu 2464991 lunalux-rx 14
+cpu 2464992 lunalux-rx 9
+cpu 2464993 lunalux-rx 3
+cpu 2464994 lunalux-rx 8
+cpu 2464995 lunalux-rx 2
+cpu 2464996 lunalux-rx 3
+cpu 2464997 lunalux-rx 10
+cpu 2464998 lunalux-rx 4
+cpu 2464999 lunalux-rx 10
+cpu 2465000 lunalux-rx 7
+cpu 2465001 lunalux-rx 7
+cpu 2465002 lunalux-rx 10
+cpu 2465003 lunalux-rx 11
+cpu 2465004 lunalux-rx 13
+cpu 2465005 lunalux-rx 0
+cpu 2465006 lunalux-node-wr 13
+cpu 2465007 lunalux-node-po 5
+cpu 2465010 lunalux-multivi 5
+cpu 2465013 lunalux-multivi 12
+cpu 2465014 termination 9
+cpu 2465015 lunalux-multivi 2
+cpu 2465016 lunalux-multivi 8
+cpu 2465017 lunalux-multivi 2
+cpu 2465018 lunalux-multivi 8
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 0
+cpu 2465021 lunalux-retire 9
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+cpu 2465026 lunalux-multivi 1
+cpu 2465027 [vkcf]_Analysis -1
+cpu 2465029 [vkrt]_Analysis -1
+cpu 2465030 [vkps]_Update -1
+cpu 2465032 lunalux-multivi 12
+cpu 2465033 viewer-render 9
+cpu 2465041 lunalux-session 0
+cpu 2465042 lunalux-session 6
+cpu 2465043 lunalux-session 7
+cpu 2465044 lunalux-session 12
+t 1790902295.105983897
+      NET_RX:  446433660  400048214  392873592  389178322  393503976  451613786  419581602  604076004  525307955  429948847  381866900  369717518  351543622  377370547  371415551  378071694
+cpu 2464987 lunalux-multivi 7
+cpu 2465006 lunalux-node-wr 8
+cpu 2465007 lunalux-node-po 5
+cpu 2465010 lunalux-multivi 3
+cpu 2465014 termination 9
+cpu 2465019 lunalux-multivi 13
+cpu 2465020 lunalux-multivi 0
+cpu 2465022 lunalux-multivi 6
+cpu 2465023 lunalux-multivi 10
+t 1790902296.210847874
+      NET_RX:  446433665  400048223  392873593  389178327  393503981  451613971  419581613  604076015  525307965  429948872  381866906  369717556  351543634  377370550  371421689  378071845
+cat: '/proc/2464987/task/*/comm': No such file or directory
+cut: '/proc/2464987/task/*/stat': No such file or directory
+cpu *  
+t 1790902297.235446242
+      NET_RX:  446433665  400048226  392873594  389178330  393503984  451614033  419585896  604076114  525307965  429948876  381866907  369717593  351543688  377370552  371423224  378071889
+cat: '/proc/2464987/task/*/comm': No such file or directory
+cut: '/proc/2464987/task/*/stat': No such file or directory
+cpu *  
+t 1790902298.261321977
+      NET_RX:  446433678  400048228  392873596  389178331  393503986  451614040  419591836  604076378  525308007  429948881  381866908  369717616  351543702  377370554  371423225  378071891
+cat: '/proc/2464987/task/*/comm': No such file or directory
+cut: '/proc/2464987/task/*/stat': No such file or directory
+cpu *  
+t 1790902299.286483104
+      NET_RX:  446433680  400048232  392873599  389178334  393503986  451614103  419597535  604076523  525308007  429948885  381866908  369717637  351543703  377370558  371423225  378071891
+cat: '/proc/2464987/task/*/comm': No such file or directory
+cut: '/proc/2464987/task/*/stat': No such file or directory
+cpu *  
+t 1790902300.308560755
+      NET_RX:  446433681  400049279  392873626  389178336  393503999  451614339  419602256  604076636  525308010  429948890  381866910  369717657  351543748  377370559  371423226  378071892
+cat: '/proc/2464987/task/*/comm': No such file or directory
+cut: '/proc/2464987/task/*/stat': No such file or directory
+cpu *  
