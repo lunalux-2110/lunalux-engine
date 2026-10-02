@@ -20,6 +20,7 @@ mod cmd_live;
 mod cmd_stats;
 mod json;
 mod png_writer;
+mod sync_read;
 
 use clap::{Parser, Subcommand};
 use std::net::Ipv4Addr;
@@ -205,6 +206,24 @@ enum Command {
         /// for, and costs the receive path nothing when off.
         #[arg(long, value_name = "PATH", num_args = 0..=1)]
         log: Option<Option<PathBuf>>,
+        /// Read a `pattern sync-test` stream's lip-sync off the wire: each
+        /// flash in the picture against the beep in the sound, by RTP
+        /// timestamp (what a receiver that aligns by timestamp plays) and
+        /// by arrival (what one that plays on arrival plays). One line a
+        /// pair and a summary; positive means the sound is late.
+        ///
+        /// Needs a description with both essences, uncompressed video. It
+        /// reads every frame rather than the newest, and polls every 2 ms.
+        #[arg(long)]
+        sync_test: bool,
+        /// With --sync-test: blips to a bar, as the pattern was given it.
+        /// Says which circle is the accent.
+        #[arg(long, value_name = "N", default_value_t = 4, requires = "sync_test")]
+        per_bar: u32,
+        /// With --sync-test: write each pair and the summary to this JSON
+        /// Lines file as well.
+        #[arg(long, value_name = "PATH", requires = "sync_test")]
+        sync_out: Option<PathBuf>,
     },
     /// List the codec plugins this machine can load, and name every
     /// candidate that did not load and why.
@@ -298,6 +317,9 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
             codec_dir,
             consumer,
             log,
+            sync_test,
+            per_bar,
+            sync_out,
         } => {
             // The settings file is read only for `live` — the pcap
             // subcommands touch no network and have nothing to resolve.
@@ -338,6 +360,10 @@ fn run(command: Command, config_path: Option<&Path>) -> Result<ExitCode, String>
                     no_audio,
                     codec_dir,
                     consumer,
+                    sync_test: sync_test.then_some(sync_read::SyncTestOptions {
+                        per_bar,
+                        out: sync_out,
+                    }),
                 },
                 &settings.config,
             );

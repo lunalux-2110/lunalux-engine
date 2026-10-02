@@ -25,11 +25,22 @@ use st2110_core::format::{Colorimetry, VideoFormat};
 
 use crate::json;
 use crate::png_writer;
+use crate::sync_read::{SyncReader, SyncTestOptions};
 
 /// Poll the frame queue at least this often, so the bounded newest-wins
 /// queue (3 frames by default) does not silently evict frames faster than
 /// `--png-every`/`--png-on-damage` can see them at typical frame rates.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How often `--sync-test` polls (OBS-19): it reads every frame, not the
+/// newest, and a flash is only as precise as the frame it is read on.
+const SYNC_TEST_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// How much audio `--sync-test` lets queue between polls. The engine's
+/// default of 128 packets is 16 ms at the converter's 125 µs packets —
+/// shorter than one 20 ms poll — and a beep onset in an evicted packet is
+/// a beep never heard. Half a second, as OBS-09's source holds.
+const SYNC_TEST_AUDIO_QUEUE_S: f64 = 0.5;
 
 /// An SDP `probe live` was given, and what to call it in a message.
 ///
@@ -82,6 +93,9 @@ pub struct LiveOptions {
     /// How a compressed stream's decoded frames are taken (LX-09). Ignored
     /// for an uncompressed one.
     pub consumer: Consumer,
+    /// Read a `pattern sync-test` stream's flashes against its beeps
+    /// (OBS-19). `None` is an ordinary run.
+    pub sync_test: Option<SyncTestOptions>,
 }
 
 /// Which consumer path a compressed `probe live` measures (LX-09).
@@ -118,6 +132,13 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         let outcome =
             lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
         if let Some(config) = crate::cmd_coded::coded_config_for(&outcome.description) {
+            if opts.sync_test.is_some() {
+                return Err(format!(
+                    "--sync-test reads the flash off an uncompressed picture, and {} describes \
+                     a compressed one",
+                    sdp.what
+                ));
+            }
             for warning in &outcome.warnings {
                 lunalux_log::say!("probe live: {}: {warning}", sdp.what);
             }
@@ -131,6 +152,28 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
         rtcp: rtcp_config,
         sync,
     } = resolve(&opts, settings)?;
+    if opts.sync_test.is_some() && audio_config.is_none() {
+        return Err(
+            "--sync-test pairs flashes with beeps, and needs a description with both \
+                    an m=video and an m=audio section (and no --no-audio)"
+                .to_string(),
+        );
+    }
+    let audio_config = audio_config.map(|c| {
+        if opts.sync_test.is_none() {
+            return c;
+        }
+        let per_second =
+            f64::from(c.format.sample_rate) / f64::from(c.sample_frames_per_packet.max(1));
+        let queue = ((per_second * SYNC_TEST_AUDIO_QUEUE_S) as usize).max(c.audio_queue_capacity);
+        c.with_audio_buffers(queue + 64, queue)
+    });
+    let frame_ns = if config.frame_rate.num == 0 {
+        16_666_667
+    } else {
+        (1_000_000_000u64 * u64::from(config.frame_rate.den) / u64::from(config.frame_rate.num))
+            as i64
+    };
 
     if (opts.png_every.is_some() || opts.png_on_damage) && opts.png_dir.is_none() {
         return Err("--png-every/--png-on-damage need --png-dir".to_string());
@@ -194,11 +237,27 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     // counters, and an A/V skew figure that exists only because both are
     // here — see `lunalux_stream::avsync` for what that number is.
     let mut audio_side = start_audio_side(&mut engine, audio_config, rtcp_config, sync)?;
+    if let (Some(options), Some(side)) = (&opts.sync_test, audio_side.as_mut()) {
+        side.reader = Some(SyncReader::new(
+            options,
+            side.audio.format(),
+            frame_ns,
+            opts.json,
+        )?);
+        lunalux_log::say!(
+            "probe live: reading a sync-test: each flash against its beep, by RTP timestamp \
+             and by arrival (positive: the sound is late)"
+        );
+    }
 
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));
     let poll_interval = stats_interval
-        .min(MIN_POLL_INTERVAL)
+        .min(if opts.sync_test.is_some() {
+            SYNC_TEST_POLL_INTERVAL
+        } else {
+            MIN_POLL_INTERVAL
+        })
         .max(Duration::from_millis(1));
     let deadline = opts
         .duration_secs
@@ -219,7 +278,14 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
     let mut join_words = JoinWords::default();
 
     loop {
-        if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
+        // --sync-test reads every frame, in order: the flash is the first
+        // lit one, and the newest-wins take below would skip it.
+        if let Some(side) = audio_side.as_mut().filter(|s| s.reader.is_some()) {
+            while let Some(frame) = receiver.frames().try_recv() {
+                side.note_video(&frame);
+                maybe_write_png(&opts, &frame)?;
+            }
+        } else if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
             // The newest frame rather than every frame, which is what this
             // loop has always taken and is right for skew too: the
             // measurement pairs the *latest* media of each essence, and a
@@ -306,6 +372,9 @@ pub fn run(opts: LiveOptions, settings: &Config) -> Result<bool, String> {
             side.drain();
             side.finish(&mut engine);
             print_audio_stats(opts.json, elapsed, &side);
+            if let Some(reader) = side.reader.as_mut() {
+                reader.finish();
+            }
             !side.audio.stats().has_unexplained_drops()
                 && !side.rtcp_stats().has_unexplained_drops()
         }
@@ -389,12 +458,26 @@ struct AudioSide {
     /// stopped session.
     final_stats: Option<AudioSessionStatsSnapshot>,
     final_rtcp: Option<RtcpStatsSnapshot>,
+    /// `--sync-test`'s flash-and-beep reader (OBS-19), fed every frame and
+    /// every packet after `sync` has seen it.
+    reader: Option<SyncReader>,
 }
 
 impl AudioSide {
     fn note_video(&mut self, frame: &VideoFrame) {
         if let Some(sync) = self.sync.as_mut() {
             sync.note_video(frame);
+        }
+        if let Some(reader) = self.reader.as_mut() {
+            let skew = self.sync.as_ref().and_then(|s| s.snapshot().skew_ns);
+            reader.note_frame(
+                frame.width,
+                frame.height,
+                frame.row(crate::sync_read::circle_row(frame.height)),
+                frame.index,
+                frame.arrival.0,
+                skew,
+            );
         }
     }
 
@@ -413,6 +496,16 @@ impl AudioSide {
         while let Some(packet) = self.audio.audio().try_recv() {
             if let Some(sync) = self.sync.as_mut() {
                 sync.note_audio(&packet);
+            }
+            if let Some(reader) = self.reader.as_mut() {
+                let bytes = packet.samples() * packet.format.bytes_per_sample();
+                let sync = self.sync.as_ref();
+                reader.note_audio(
+                    packet.data.get(..bytes).unwrap_or(&[]),
+                    packet.rtp_time,
+                    packet.arrival.0,
+                    || sync.and_then(|s| s.snapshot().skew_ns),
+                );
             }
         }
     }
@@ -493,6 +586,7 @@ fn start_audio_side(
         sync,
         final_stats: None,
         final_rtcp: None,
+        reader: None,
     }))
 }
 

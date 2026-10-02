@@ -1194,6 +1194,16 @@ typedef struct {
    * compressed sender's encode, and the wait for the slot after it.
    */
   uint64_t lead_mean_ns;
+  /**
+   * **How long before it departs a packet's sound leaves the audio
+   * buffer**, mean, nanoseconds (OBS-19). The sender builds the sound
+   * due before each video packet when it packetizes a frame, a frame
+   * period ahead of that frame's slot, so sound pushed with
+   * [`lunalux_sender_audio_push`] leaves `audio_buffer_frames` *plus*
+   * this after it was pushed. A host lining its picture up with its
+   * sound needs both. Zero with no audio essence.
+   */
+  uint64_t audio_lead_mean_ns;
 } LlSenderStats;
 
 /**

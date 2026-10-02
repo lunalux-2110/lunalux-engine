@@ -1227,6 +1227,11 @@ impl Core {
     /// Build and queue one audio packet. Returns false if the session
     /// should stop trying (no buffer, or the queue would not take it).
     fn send_audio_packet(&mut self, depart: MediaTime) -> bool {
+        // OBS-19: how long before it departs this packet's samples leave
+        // their source — for a host's ring, time its level does not show.
+        let built = self.timebase.now();
+        self.stats
+            .audio_lead(depart.0.saturating_sub(built.0).max(0) as u64);
         let Some(mut buf) = self.acquire_packet() else {
             self.stats.packets_dropped_no_buffer(1);
             return false;

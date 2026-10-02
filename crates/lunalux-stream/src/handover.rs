@@ -56,6 +56,10 @@ pub(crate) struct HandOver {
     backlog_total: AtomicU64,
     /// Summed time each frame sat in the queue, nanoseconds.
     queued_ns_total: AtomicU64,
+    /// Audio packets built, and how long before its departure each was
+    /// built — when its samples left the host's ring (OBS-19).
+    audio_packets: AtomicU64,
+    audio_lead_ns_total: AtomicU64,
 }
 
 impl Default for HandOver {
@@ -72,6 +76,8 @@ impl Default for HandOver {
             backpressure_ns_total: AtomicU64::new(0),
             backlog_total: AtomicU64::new(0),
             queued_ns_total: AtomicU64::new(0),
+            audio_packets: AtomicU64::new(0),
+            audio_lead_ns_total: AtomicU64::new(0),
         }
     }
 }
@@ -141,6 +147,13 @@ impl HandOver {
         self.queued_ns_total.fetch_add(frame.queued_ns, relaxed);
     }
 
+    /// One audio packet, built `lead_ns` before it departs (OBS-19).
+    pub(crate) fn record_audio(&self, lead_ns: u64) {
+        self.audio_packets.fetch_add(1, Ordering::Relaxed);
+        self.audio_lead_ns_total
+            .fetch_add(lead_ns, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> HandOverSnapshot {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let frames = get(&self.frames);
@@ -159,6 +172,8 @@ impl HandOver {
             backpressure_ns_total: get(&self.backpressure_ns_total),
             backlog_total: get(&self.backlog_total),
             queued_ns_total: get(&self.queued_ns_total),
+            audio_packets: get(&self.audio_packets),
+            audio_lead_ns_total: get(&self.audio_lead_ns_total),
         }
     }
 }
@@ -200,6 +215,15 @@ pub struct HandOverSnapshot {
     /// Summed time each frame sat in the queue before it was taken,
     /// nanoseconds (LAT-02).
     pub queued_ns_total: u64,
+    /// Audio packets built (OBS-19).
+    pub audio_packets: u64,
+    /// Summed time from building each audio packet — taking its samples
+    /// from their source — to its departure, nanoseconds (OBS-19). The
+    /// session builds the audio due before each video packet when it
+    /// packetizes a frame, a frame period before that frame's slot, so a
+    /// host that pushes sound into a ring sees it leave this much later
+    /// than the ring's level alone says.
+    pub audio_lead_ns_total: u64,
 }
 
 impl HandOverSnapshot {
@@ -217,6 +241,15 @@ impl HandOverSnapshot {
         match self.frames {
             0 => 0.0,
             n => self.queued_ns_total as f64 / n as f64 / 1e6,
+        }
+    }
+
+    /// Mean time from building an audio packet to its departure,
+    /// milliseconds (OBS-19).
+    pub fn audio_lead_mean_ms(&self) -> f64 {
+        match self.audio_packets {
+            0 => 0.0,
+            n => self.audio_lead_ns_total as f64 / n as f64 / 1e6,
         }
     }
 

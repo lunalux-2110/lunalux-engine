@@ -144,6 +144,11 @@ impl SenderStats {
         self.handover.record(frame, burst_period_ns);
     }
 
+    /// An audio packet built `lead_ns` before it departs (OBS-19).
+    pub(crate) fn audio_lead(&self, lead_ns: u64) {
+        self.handover.record_audio(lead_ns);
+    }
+
     /// When the producer's frames reached the session thread, against the
     /// slots they went out in (MV-22). Kept out of
     /// [`SenderStatsSnapshot`] for [`Self::pacer`]'s reason.
