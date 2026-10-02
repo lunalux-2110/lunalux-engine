@@ -2715,10 +2715,10 @@ impl Viewer {
         if let Some(by) = self.first_frame_by {
             wake_at = wake_at.min(by);
         }
-        if let Some(wall) = self.wall.as_ref() {
-            if !wall.cursor_hidden {
-                wake_at = wake_at.min(wall.last_moved + crate::chrome::CURSOR_HIDES_AFTER);
-            }
+        if let Some(at) = self.wall.as_ref().and_then(|wall| {
+            crate::chrome::cursor_hide_wake(wall.cursor_hidden, wall.last_moved, now)
+        }) {
+            wake_at = wake_at.min(at);
         }
         if let (Some(stress), Some(ui)) = (self.resize_stress.as_mut(), self.window.as_ref()) {
             if let Some(size) = stress.due(now) {
