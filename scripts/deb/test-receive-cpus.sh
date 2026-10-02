@@ -93,4 +93,10 @@ echo 25000 > "$R/sys/class/net/ens6/speed"
 sed -i.bak 's/^interrupt_cpus=2-3$/interrupt_cpus=/' "$R/etc/lunalux/receive-cpus.conf"
 says "on CPUs 0-3,8-11" apply || fail "25 Gb/s: $(bash "$SCRIPT" apply)"
 
+# 7. unpin: back on every CPU, as the kernel had them.
+says "17 interrupts back on every CPU (0-15)" unpin || fail "unpin: $(bash "$SCRIPT" unpin)"
+for irq in $(seq 75 91); do
+    [ "$(cat "$R/proc/irq/$irq/smp_affinity_list")" = 0-15 ] || fail "irq $irq not back on 0-15"
+done
+
 echo "test-receive-cpus: ok"

@@ -11,8 +11,9 @@
 #                                      a source build's box (linux-dev-update.sh):
 #                                      this script to /usr/local/bin, a boot
 #                                      unit, then setup
-#   sudo lunalux-receive-cpus remove   undo install/setup's files (not the
-#                                      pinning, which lasts until a restart)
+#   sudo lunalux-receive-cpus unpin    the interrupts back on every CPU, as
+#                                      the kernel had them
+#   sudo lunalux-receive-cpus remove   undo install/setup's files, and unpin
 #
 # Why: a NIC's receive softirq (NET_RX) runs on the CPU its queue's
 # interrupt is delivered to, and a receive reader on that CPU loses packets
@@ -196,6 +197,19 @@ apply() {
     say "     LunaLux's receivers run on the other CPUs."
 }
 
+# The interrupts back on every online CPU: the kernel's own default, and
+# what the-brain had before LX-16.
+unpin() {
+    local interface irq all n=0
+    all=$(compress_list "$(online_cpus)")
+    for interface in $(pinned_interfaces); do
+        for irq in $(irqs_of "$interface"); do
+            echo "$all" > "$ROOT/proc/irq/$irq/smp_affinity_list" 2>/dev/null && n=$((n + 1))
+        done
+    done
+    say "Receive CPUs: $n interrupts back on every CPU ($all)."
+}
+
 write_conf() {
     [ -f "$CONF" ] && return 0
     mkdir -p "$(dirname "$CONF")"
@@ -286,7 +300,11 @@ show() {
         fi
     fi
     if [ -z "$ROOT" ]; then
-        say "  at boot: $(systemctl is-enabled "$UNIT" 2>/dev/null || echo 'not set up')"
+        if [ "$(systemctl is-enabled "$UNIT" 2>/dev/null)" = enabled ]; then
+            say "  at boot: pinned again ($UNIT)"
+        else
+            say "  at boot: not set up"
+        fi
     fi
 }
 
@@ -333,7 +351,11 @@ case "${1:-show}" in
         keep_irqbalance_off
         apply
         ;;
+    unpin)
+        unpin
+        ;;
     remove)
+        unpin
         rm -f "$IRQBALANCE_DROPIN"
         rmdir "$(dirname "$IRQBALANCE_DROPIN")" 2>/dev/null
         if [ -f "/etc/systemd/system/$UNIT" ]; then
@@ -342,7 +364,6 @@ case "${1:-show}" in
         fi
         systemctl daemon-reload 2>/dev/null
         systemctl try-restart irqbalance.service 2>/dev/null
-        say "Receive CPUs: the interrupts stay where they are until the next restart."
         ;;
     unit)
         unit_text "${2:-/usr/bin/lunalux-receive-cpus}"
