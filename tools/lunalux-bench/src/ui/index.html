@@ -5309,7 +5309,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
 // Save report / log carrying LAT-02's `Latency …` lines. Nothing is sent
 // anywhere; the charts are canvases so each one saves as the PNG it is.
 
-const TIMING = {logs: [], loaded: new Map(), root: ''};
+const TIMING = {logs: [], loaded: new Map(), root: '', drawn: []};
 // Series colours: distinct in both themes, and the same stage keeps its
 // colour from one run to the next in the budget chart. No red and no
 // green: on this page those say stop and go, and a stage is neither.
@@ -5783,6 +5783,10 @@ function drawTimingLines(sources, theme) {
   }
   if (!Number.isFinite(t0)) return;
   if (t1 <= t0) t1 = t0 + 1;
+  // What was drawn where, by chart: the axis and each line's first and
+  // last second on it. Kept for ui-render-check (TOOL-08: two tools' logs
+  // on one time axis), and costs one small array.
+  TIMING.drawn = [];
 
   for (const chart of TIMING_CHARTS) {
     const lines = [];
@@ -5794,6 +5798,8 @@ function drawTimingLines(sources, theme) {
     }
     if (!lines.length) continue;
     lines.forEach((line, i) => { line.colour = TIMING_COLOURS[i % TIMING_COLOURS.length]; });
+    TIMING.drawn.push({chart: chart.key, t0, t1, lines: lines.map((l) => ({
+      name: l.name, from: l.points[0][0], to: l.points[l.points.length - 1][0]}))});
     const title = chart.unit ? `${chart.title} (${chart.unit})` : chart.title;
     const {holder, save} = timingFrame(chart.key, title);
     const legendGuess = 20 + 18 * Math.ceil(lines.length / 3);
