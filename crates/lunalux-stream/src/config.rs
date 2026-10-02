@@ -123,6 +123,22 @@ pub struct ReceiverConfig {
 }
 
 impl ReceiverConfig {
+    /// Whether a receiver configured as `other` can be fed by the session
+    /// reassembling for this one (MV-29): the same packets, on the same
+    /// socket, turned into the same picture. The name and the frame pool
+    /// and queue sizes are each receiver's own and may differ; the packet
+    /// buffers and queue are the session's, which is the first receiver's.
+    pub(crate) fn shares_reassembly_with(&self, other: &ReceiverConfig) -> bool {
+        self.bind == other.bind
+            && self.interface == other.interface
+            && self.sources == other.sources
+            && self.payload_type == other.payload_type
+            && self.format == other.format
+            && self.width == other.width
+            && self.height == other.height
+            && self.frame_rate == other.frame_rate
+    }
+
     /// Configure a receiver from a parsed SDP.
     ///
     /// Uses the first video media section. When `a=group:DUP` links two

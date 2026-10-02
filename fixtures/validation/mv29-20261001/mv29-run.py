@@ -32,12 +32,15 @@ while args:
         sys.exit(f"unknown option {args[0]}")
 os.makedirs(OUT, exist_ok=True)
 
-HOST = "the-brain"
-NODE = "http://10.0.0.155:7811"
+# MV29_HOST=lab-brat MV29_NODE=http://10.0.0.99:7811 MV29_WALL_BIN=/tmp/mv29/lunalux-multiview
+# runs the same wall on a Mac (BPF): no perf, /proc or nstat there, so only the wall's own lines.
+HOST = os.environ.get("MV29_HOST", "the-brain")
+NODE = os.environ.get("MV29_NODE", "http://10.0.0.155:7811")
+LINUX = HOST == "the-brain"
 GATE = "~/lunalux/gate/MV-29"
 WALL_BIN = os.environ.get("MV29_WALL_BIN", f"{GATE}/target/release/lunalux-multiview")
 WALL = f"{WALL_BIN} --layout 2x2 --headless --duration 34"
-REMOTE_OUT = "~/lunalux/scratch/mv29/run"
+REMOTE_OUT = "~/lunalux/scratch/mv29/run" if LINUX else "/tmp/mv29/run"
 PATTERN = os.path.expanduser("~/Applications/LunaLux/bin/lunalux-pattern")
 RAW_SDP = f"{OUT}/raw.sdp"
 
@@ -59,6 +62,8 @@ def patch(url, body):
 
 
 def nstat():
+    if not LINUX:
+        return {}
     """Every layer's loss counters (LX-13's table): the NIC, the backlog, IP, the socket."""
     out = ssh("nstat -az UdpRcvbufErrors UdpInDatagrams UdpInErrors IpInDiscards IpInReceives; "
               "ethtool -S ens6 | grep -E 'rx_missed_errors|rx_no_dma_resources|rx_no_buffer_count|fifo_errors|rx_packets:'; "
@@ -162,7 +167,7 @@ pid = pid[0] if pid else ""
 # Once a second for the rest of the wall: each UDP socket's drop counter
 # (/proc/net/udp, last column) and the CPU each thread last ran on, so a
 # burst of loss can be matched to what the reader was sharing a core with.
-ssh(f"""nohup bash -c 'for i in $(seq 30); do
+LINUX and ssh(f"""nohup bash -c 'for i in $(seq 30); do
   echo "t $(date +%s.%N)"
   awk "NR > 1 && \\$NF > 0 {{ print \\"udp\\", \\$2, \\$NF }}" /proc/net/udp
   grep NET_RX /proc/softirqs
@@ -178,7 +183,10 @@ snap > {REMOTE_OUT}/cpu-before.txt
 {'sudo -n perf record -F 1999 -p $pid -o ' + REMOTE_OUT + '/perf.data -- sleep ' + str(SAMPLE) + ' 2> ' + REMOTE_OUT + '/perf-record.txt' if PERF else 'sleep ' + str(SAMPLE)}
 snap > {REMOTE_OUT}/cpu-after.txt
 """
-ssh(script)
+if LINUX:
+    ssh(script)
+else:
+    time.sleep(SAMPLE)
 
 wall.wait(timeout=60)
 if local_pattern:
@@ -187,39 +195,43 @@ after = nstat()
 elapsed = time.time() - started
 
 # CPU per thread over the sample, in % of one core.
-hz = int(ssh("getconf CLK_TCK").stdout.strip() or 100)
-def cpu(name):
-    lines = ssh(f"cat {REMOTE_OUT}/{name}").stdout.splitlines()
-    rows = {}
-    for line in lines[1:]:
-        tid, comm, ticks = line.split()
-        rows[tid] = (comm, int(ticks))
-    return float(lines[0]), rows
-(tb, b), (ta, a) = cpu("cpu-before.txt"), cpu("cpu-after.txt")
-span = ta - tb
-threads = sorted(((a[t][1] - b[t][1]) * 100 / hz / span, a[t][0], t) for t in a if t in b)
-with open(f"{OUT}/threads.txt", "w") as f:
-    for pct, comm, tid in reversed(threads):
-        if pct >= 0.5:
-            f.write(f"{pct:6.1f} %  {comm:24} {tid}\n")
+span = 0.0
+open(f"{OUT}/threads.txt", "w").close()
+if LINUX:
+    hz = int(ssh("getconf CLK_TCK").stdout.strip() or 100)
+    def cpu(name):
+        lines = ssh(f"cat {REMOTE_OUT}/{name}").stdout.splitlines()
+        rows = {}
+        for line in lines[1:]:
+            tid, comm, ticks = line.split()
+            rows[tid] = (comm, int(ticks))
+        return float(lines[0]), rows
+    (tb, b), (ta, a) = cpu("cpu-before.txt"), cpu("cpu-after.txt")
+    span = ta - tb
+    threads = sorted(((a[t][1] - b[t][1]) * 100 / hz / span, a[t][0], t) for t in a if t in b)
+    with open(f"{OUT}/threads.txt", "w") as f:
+        for pct, comm, tid in reversed(threads):
+            if pct >= 0.5:
+                f.write(f"{pct:6.1f} %  {comm:24} {tid}\n")
 
-if PERF:
-    ssh(f"cd {REMOTE_OUT} && sudo -n perf report -i perf.data --no-children --sort comm,sym "
-        f"--stdio --percent-limit 0.4 2>/dev/null > perf-comm-sym.txt; "
-        f"sudo -n perf report -i perf.data --no-children --sort comm --stdio 2>/dev/null > perf-comm.txt; "
-        f"sudo -n perf report -i perf.data --no-children --comms lunalux-rx --sort sym --stdio "
-        f"--percent-limit 0.3 2>/dev/null > perf-reader.txt")
-    for name in ("perf-comm-sym.txt", "perf-comm.txt", "perf-record.txt", "perf-reader.txt"):
-        open(f"{OUT}/{name}", "w").write(ssh(f"cat {REMOTE_OUT}/{name}").stdout)
+    if PERF:
+        ssh(f"cd {REMOTE_OUT} && sudo -n perf report -i perf.data --no-children --sort comm,sym "
+            f"--stdio --percent-limit 0.4 2>/dev/null > perf-comm-sym.txt; "
+            f"sudo -n perf report -i perf.data --no-children --sort comm --stdio 2>/dev/null > perf-comm.txt; "
+            f"sudo -n perf report -i perf.data --no-children --comms lunalux-rx --sort sym --stdio "
+            f"--percent-limit 0.3 2>/dev/null > perf-reader.txt")
+        for name in ("perf-comm-sym.txt", "perf-comm.txt", "perf-record.txt", "perf-reader.txt"):
+            open(f"{OUT}/{name}", "w").write(ssh(f"cat {REMOTE_OUT}/{name}").stdout)
 
-open(f"{OUT}/samples.txt", "w").write(ssh(f"cat {REMOTE_OUT}/samples.txt").stdout)
+    open(f"{OUT}/samples.txt", "w").write(ssh(f"cat {REMOTE_OUT}/samples.txt").stdout)
 delta = {k: after.get(k, 0) - before.get(k, 0) for k in before}
 summary = [f"{KIND}, {len(sources)} tile(s) routed, run {elapsed:.1f} s",
            "layers: " + ", ".join(f"{k} +{v}" for k, v in delta.items())]
 for line in open(f"{OUT}/wall.txt", errors="replace"):
     if "frames ok" in line:
         summary.append("  " + line.split("lunalux-multiview: ")[-1].rstrip())
-summary.append(f"threads (% of a core, {span:.1f} s mid-run):")
+if LINUX:
+    summary.append(f"threads (% of a core, {span:.1f} s mid-run):")
 summary += ["  " + l.rstrip() for l in open(f"{OUT}/threads.txt")][:14]
 open(f"{OUT}/summary.txt", "w").write("\n".join(summary) + "\n")
 print("\n".join(summary))

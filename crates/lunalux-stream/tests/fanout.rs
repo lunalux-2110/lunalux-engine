@@ -381,3 +381,196 @@ fn one_unicast_source_feeds_two_sessions() {
         );
     }
 }
+
+/// What one run of a source on `tiles` receivers cost, counted rather than
+/// timed: datagrams the RX thread read, packets it delivered into session
+/// queues, and the sessions reassembling them.
+#[derive(Debug)]
+struct Work {
+    read: u64,
+    delivered: u64,
+    reassemblies: usize,
+}
+
+/// Run one source onto `tiles` receivers — opened together (the start
+/// path) or patched one at a time into an empty growable group (the patch
+/// path a wall's tiles take) — and count the work.
+fn work_of(tiles: usize, patched: bool) -> Work {
+    let interface = loopback_interface_name();
+    let dest = SocketAddrV4::new(group(), free_port());
+    let config = config_for(dest, Some(&interface));
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let configs: Vec<_> = (0..tiles)
+        .map(|n| config.clone().with_name(format!("tile {n}")))
+        .collect();
+    let receivers = if patched {
+        let (group, _) = engine
+            .add_receivers_growable(Vec::new(), tiles, Some(&interface))
+            .expect("an empty wall opens");
+        configs
+            .into_iter()
+            .map(|c| engine.join_receiver(&group, c).expect("a tile is patched"))
+            .collect::<Vec<_>>()
+    } else {
+        engine.add_receivers(configs).expect("the tiles open")
+    };
+    assert_eq!(engine.session_count(), tiles, "one receiver per tile");
+
+    let sender = Sender::start(dest, loopback_address(&interface));
+    for receiver in &receivers {
+        assert!(
+            collect_frames(receiver, 3, PATIENCE) >= 3,
+            "{:?} did not show the source: {:#?}",
+            receiver.name(),
+            receiver.stats()
+        );
+    }
+    drop(sender);
+    // Let the last datagrams be read and every session's mirror of its
+    // queue's counters catch up (published once a drain pass).
+    thread::sleep(Duration::from_millis(300));
+
+    Work {
+        read: engine
+            .rx_loop_snapshots()
+            .iter()
+            .map(|l| l.packets_read)
+            .sum(),
+        delivered: engine.sessions().iter().map(|s| s.stats().rx.packets).sum(),
+        reassemblies: engine.sessions().len(),
+    }
+}
+
+/// MV-29: **four tiles of one source cost what one tile does.** One
+/// source on all four tiles of a wall was four sessions each parsing and
+/// placing every packet, fed by an RX thread that pushed every packet into
+/// four queues: 81 % of a core on the-brain against 38 % for one tile,
+/// and lost packets whenever that thread shared a core with the flow's
+/// softirq. Now the packets are delivered once and reassembled once,
+/// however many tiles show them — on the start path and on the patch path.
+///
+/// Counted, not timed: a datagram read is delivered to one session queue
+/// whatever the tile count (on `main` it was delivered to four), and one
+/// session reassembles them (on `main`, four).
+#[test]
+fn four_tiles_of_one_source_are_delivered_and_reassembled_once() {
+    for patched in [false, true] {
+        let one = work_of(1, patched);
+        let four = work_of(4, patched);
+        let path = if patched { "patch" } else { "start" };
+        assert_eq!(one.reassemblies, 1, "{path} path, one tile: {one:?}");
+        assert_eq!(
+            four.reassemblies, 1,
+            "{path} path: four tiles of one source are one reassembly, not four: {four:?}"
+        );
+        for work in [&one, &four] {
+            assert!(work.delivered > 0, "{path} path: {work:?}");
+            assert!(
+                work.delivered <= work.read,
+                "{path} path: each datagram read is delivered once, whatever the tile count \
+                 (four deliveries a datagram is the per-tile copy MV-29 removed): {work:?}"
+            );
+        }
+    }
+}
+
+/// MV-03 through MV-29: the tile whose frame buffer the shared session is
+/// filling going away leaves the others their frames — whole, byte-exact,
+/// and still arriving.
+#[test]
+fn the_first_tile_of_a_source_leaving_leaves_the_others_their_frames() {
+    let interface = loopback_interface_name();
+    let dest = SocketAddrV4::new(group(), free_port());
+    let config = config_for(dest, Some(&interface));
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let mut receivers = engine
+        .add_receivers(vec![
+            config.clone().with_name("first"),
+            config.clone().with_name("second"),
+            config.clone().with_name("third"),
+        ])
+        .expect("three tiles of one source open");
+    let _sender = Sender::start(dest, loopback_address(&interface));
+    for receiver in &receivers {
+        assert!(
+            collect_frames(receiver, 2, PATIENCE) >= 2,
+            "{:#?}",
+            receiver.stats()
+        );
+    }
+
+    let first = receivers.remove(0);
+    let before: Vec<u64> = receivers
+        .iter()
+        .map(|r| r.stats().frames_completed)
+        .collect();
+    let first_final = engine
+        .stop_session(first.id())
+        .expect("the first tile was being fed");
+    assert!(first_final.frames_completed >= 2, "{first_final:#?}");
+    drop(first);
+    assert_eq!(engine.session_count(), 2);
+    assert_eq!(
+        engine.sessions().len(),
+        1,
+        "the session stays for the others"
+    );
+
+    for (receiver, before) in receivers.iter().zip(before) {
+        assert!(
+            collect_frames(receiver, 3, PATIENCE) >= 3,
+            "{:?} stopped when the first tile of its source left: {:#?}",
+            receiver.name(),
+            receiver.stats()
+        );
+        assert!(receiver.stats().frames_completed > before);
+    }
+}
+
+/// MV-20 through MV-29: tiles sharing a reassembly each keep their own
+/// rate. A small tile at half rate skips its own frames; the big tile
+/// beside it shows every one.
+#[test]
+fn tiles_of_one_source_each_keep_their_own_rate() {
+    let interface = loopback_interface_name();
+    let dest = SocketAddrV4::new(group(), free_port());
+    let config = config_for(dest, Some(&interface));
+
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut engine = Engine::new(timebase);
+    let receivers = engine
+        .add_receivers(vec![
+            config.clone().with_name("big"),
+            config.clone().with_name("small"),
+        ])
+        .expect("two tiles of one source open");
+    let (big, small) = (&receivers[0], &receivers[1]);
+    small.set_frame_stride(2);
+    let _sender = Sender::start(dest, loopback_address(&interface));
+
+    assert!(
+        collect_frames(small, 4, PATIENCE) >= 4,
+        "{:#?}",
+        small.stats()
+    );
+    assert!(collect_frames(big, 4, PATIENCE) >= 4, "{:#?}", big.stats());
+    let (big, small) = (big.stats(), small.stats());
+    assert!(
+        small.frames_skipped_rate > 0,
+        "the small tile skipped none: {small:#?}"
+    );
+    assert_eq!(
+        big.frames_skipped_rate, 0,
+        "the big tile skipped frames: {big:#?}"
+    );
+    assert!(
+        big.packets_placed > small.packets_placed,
+        "each tile counts what it was given: big {}, small {}",
+        big.packets_placed,
+        small.packets_placed
+    );
+}
