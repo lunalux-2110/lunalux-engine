@@ -411,6 +411,10 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
     })
 }
 
+/// What `lunalux-receive-cpus` sets a media NIC's receive ring to (LX-17):
+/// keep equal to the script's `RING_DEFAULT`.
+const RECEIVE_RING_INSTALLED: u32 = 4096;
+
 /// LX-16: a machine's receive CPUs as `/api/v1/engine` says them — kernel
 /// CPU lists (`0-1,8-9`), what decided the readers' (`auto`,
 /// `not_pinned`, `configured`, `off`), and one line for the operator when
@@ -431,12 +435,29 @@ pub(crate) fn receive_cpus_json(cpus: &lunalux_net::ReceiveCpus) -> Value {
              A receiver can share a CPU with it and lose packets.\n\
              Installing LunaLux again gives it CPUs of its own.",
         );
+    // LX-17: a ring shorter than the installer sets, on a card that could
+    // take it: the card drops when its softirq CPU is held up a moment.
+    let ring_warning = cpus
+        .ring
+        .filter(|ring| {
+            *ring < RECEIVE_RING_INSTALLED && cpus.ring_max.is_some_and(|max| *ring < max)
+        })
+        .map(|ring| {
+            format!(
+                "The network card's receive ring is {ring}.\n\
+                 A short pause on its CPU can lose packets.\n\
+                 Installing LunaLux again deepens it."
+            )
+        });
     json!({
         "interrupts": lunalux_net::cpu_list(&cpus.interrupts),
         "readers": lunalux_net::cpu_list(&cpus.readers),
         "cpus": cpus.online.len(),
         "from": from,
         "warning": warning,
+        "ring": cpus.ring,
+        "ring_max": cpus.ring_max,
+        "ring_warning": ring_warning,
     })
 }
 
@@ -994,7 +1015,11 @@ mod tests {
             interrupts: vec![0, 1, 8, 9],
             readers: vec![2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15],
             readers_from: ReaderCpusFrom::Auto,
+            ring: Some(4096),
+            ring_max: Some(8192),
         });
+        assert_eq!(pinned["ring"], 4096);
+        assert!(pinned["ring_warning"].is_null());
         assert_eq!(pinned["interrupts"], "0-1,8-9");
         assert_eq!(pinned["readers"], "2-7,10-15");
         assert_eq!(pinned["from"], "auto");
@@ -1006,7 +1031,14 @@ mod tests {
             interrupts: all.clone(),
             readers: all.clone(),
             readers_from: ReaderCpusFrom::NotPinned,
+            ring: Some(512),
+            ring_max: Some(8192),
         });
+        // LX-17: the X540's 512 out of the box, where it allows 8,192.
+        assert!(spread["ring_warning"]
+            .as_str()
+            .unwrap()
+            .contains("receive ring is 512"));
         assert_eq!(spread["from"], "not_pinned");
         assert!(spread["warning"]
             .as_str()
@@ -1019,8 +1051,21 @@ mod tests {
             interrupts: Vec::new(),
             readers: all,
             readers_from: ReaderCpusFrom::NotPinned,
+            ring: None,
+            ring_max: None,
         });
         assert!(unknown["warning"].is_null());
+        assert!(unknown["ring_warning"].is_null());
+        // A card whose largest ring is what it has: nothing to deepen.
+        let small = super::receive_cpus_json(&ReceiveCpus {
+            online: (0..4).collect(),
+            interrupts: vec![0],
+            readers: vec![1, 2, 3],
+            readers_from: ReaderCpusFrom::Auto,
+            ring: Some(256),
+            ring_max: Some(256),
+        });
+        assert!(small["ring_warning"].is_null());
     }
 
     use super::*;

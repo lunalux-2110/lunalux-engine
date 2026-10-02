@@ -371,7 +371,9 @@ def machines_doc():
     token; two senders on one group. N-18: prawnstar's OBS and wall on its
     own build, plus an OBS too old to say; lab-brat's OBS plugin and wall
     built with an older library. LX-16: prawnstar's receive work pinned to
-    four CPUs, lab-brat's on every CPU (the fixture's, not the Macs')."""
+    four CPUs, lab-brat's on every CPU (the fixture's, not the Macs').
+    LX-17: prawnstar's receive ring at the X540's 512, short of what the
+    installer sets."""
     engine = lambda label, cpu, **more: {
         "machine": label, "label": label, "version": "v0.4.0-12-gabc",
         "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
@@ -381,7 +383,8 @@ def machines_doc():
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
         "self": engine("prawnstar", 0.2, receive_cpus={
             "interrupts": "0-1,8-9", "readers": "2-7,10-15", "cpus": 16, "from": "auto",
-            "warning": None}, senders=[
+            "warning": None, "ring": 512, "ring_max": 8192,
+            "ring_warning": "The network card's receive ring is 512."}, senders=[
             {"id": "p1", "name": "Pattern 1", "essence": "video",
              "destination": "239.21.10.1:5004", "sending": True}],
             apps=[{"kind": "wall", "name": "Desk wall", "port": 7820, "page": "apps/7820/"}],
@@ -1870,6 +1873,12 @@ def check(results, tokens):
         if lab and not any(h["text"] == "receive work on every CPU" and h["color"] == tokens["bad"]
                            for h in lab["hot"]):
             fail(s, f"lab-brat's unpinned receive work is not red: {lab['hot']}")
+        # LX-17: the ring beside the CPUs, red when short.
+        if me and ("receive CPUs 0-1,8-9 · rings 512" not in me["cells"][4]
+                   or not any(h["text"] == "rings 512" and h["color"] == tokens["bad"]
+                              for h in me["hot"])):
+            fail(s, f"prawnstar's short ring is not red beside its CPUs: "
+                    f"{me['cells'][4]!r}, hot {me['hot']}")
         # N-18: which build each attached app is — red when stale.
         tag = lambda row, text: next((t for t in (row or {}).get("tags", [])
                                       if t["text"] == text), None)
