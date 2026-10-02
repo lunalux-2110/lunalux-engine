@@ -141,6 +141,12 @@ def decode_row(row, x0, x1):
     cell = span / CELLS
     if cell < 2:
         return None
+    # The strip spans the picture's width (26 cells of width / 26), so it
+    # spans most of its tile. A tile's label under the picture can have
+    # white runs at both ends and three agreeing rows — big letters such as
+    # "OBS" did (LAT-02) — but never most of the tile.
+    if span < 0.6 * (x1 - x0):
+        return None
     # Both guards must be about one cell wide. A run of white bits beside
     # a guard makes that run wider, so the guard is checked against the
     # cell from its outer edge: at least one cell of white.

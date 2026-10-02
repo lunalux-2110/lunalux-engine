@@ -628,6 +628,22 @@ typedef struct {
    * compressed stream's loss signal; join and teardown excluded.
    */
   uint64_t units_lost;
+  /**
+   * Mean time from a frame's first packet arriving to the engine handing
+   * the whole frame to this receiver's queue, nanoseconds (LAT-02): the
+   * frame's own time on the wire, reassembly, and placing its pixels.
+   * Uncompressed only, zero on a compressed stream, whose equivalent is
+   * the three figures beside it (`decode_wait_mean_ns`,
+   * `decode_mean_ns`, `pack_mean_ns`) after the frame closes.
+   */
+  uint64_t latency_mean_ns;
+  /**
+   * Mean time a closed compressed frame waited for the decoder,
+   * nanoseconds (LAT-02; LX-10's hand-off): a thread waking when the
+   * decoder is idle, the frames ahead of it when it is not. Zero on an
+   * uncompressed stream.
+   */
+  uint64_t decode_wait_mean_ns;
 } LlReceiverStats;
 
 /**
@@ -1151,6 +1167,33 @@ typedef struct {
    * wrong with the frame, the codec or the configuration.
    */
   uint64_t frames_dropped_encode;
+  /**
+   * Slots a compressed sender left empty because the frame for it came
+   * with less lead than its encode needs, and sent in the next slot,
+   * whole and on time (MV-25). Each one is a frame period of latency on
+   * the frame that moved. Zero on an uncompressed sender, which needs no
+   * lead.
+   */
+  uint64_t slots_deferred;
+  /**
+   * Frames the sender's thread took and placed on its grid — what the
+   * two figures below are means over (LAT-02).
+   */
+  uint64_t frames_taken;
+  /**
+   * **How long a frame waited in this sender's queue**, mean,
+   * nanoseconds (LAT-02): from the host handing it over to the sender's
+   * thread taking it. A host that hands over one frame a period, against
+   * a sender that sends one a slot, leaves whatever backlog there is
+   * where it is, so this is the queue's whole share of the latency.
+   */
+  uint64_t queue_wait_mean_ns;
+  /**
+   * Mean time from the sender taking a frame to the slot its first
+   * packet leaves in, nanoseconds (LAT-02; MV-22's lead). It holds a
+   * compressed sender's encode, and the wait for the slot after it.
+   */
+  uint64_t lead_mean_ns;
 } LlSenderStats;
 
 /**
@@ -1369,6 +1412,26 @@ LlEngine *lunalux_engine_new_on_host_clock(void);
  * already been freed, and must not be used afterwards.
  */
 void lunalux_engine_free(LlEngine *engine);
+
+/**
+ * This engine's clock, now, in nanoseconds (LAT-02).
+ *
+ * The clock every stamp this engine hands out is on —
+ * [`LlVideoFrame::arrival_ns`](crate::receiver::LlVideoFrame) among them.
+ * Its origin is arbitrary, so a reading means nothing alone; what it is
+ * for is relating those stamps to a host's own clock. Read the host clock,
+ * this, and the host clock again, and the offset between the two clocks is
+ * known to within the gap — which is how a host measures how long a frame
+ * took from its first packet to the host's own hands.
+ *
+ * Writes the reading to `*out` and returns [`LL_OK`](crate::error::LL_OK).
+ *
+ * # Safety
+ *
+ * `engine` must be a live handle from [`lunalux_engine_new`] or
+ * [`lunalux_engine_new_on_host_clock`]; `out` must be writable.
+ */
+int32_t lunalux_engine_now_ns(const LlEngine *engine, int64_t *out);
 
 /**
  * Free a string this library returned (`lunalux_interface_list`).
@@ -1879,10 +1942,11 @@ char *lunalux_receiver_receive_path(const LlReceiver *receiver);
  * R-40: the socket fallback on Darwin loses most of a 1080p60 (84 % on
  * the 2026-09-26 bench day), and the reason was only in the log. A host
  * shows this where the operator looks — the OBS source's status line —
- * and it carries the fix (`sudo bash …/setup-macos-bpf-capture.sh`).
- * Structural, not a string match on [`lunalux_receiver_receive_path`]:
- * a note on a socket path exists only when BPF was preferred and could
- * not be had; a socket path chosen on purpose (or off Darwin) has none.
+ * and it carries the fix: "Open LunaLux Settings → PTP → Set up
+ * capture…" (R-48; never a terminal command). Structural, not a string
+ * match on [`lunalux_receiver_receive_path`]: a note on a socket path
+ * exists only when BPF was preferred and could not be had; a socket path
+ * chosen on purpose (or off Darwin, where nothing was given up) has none.
  *
  * Null with no error set means "not on a fallback", including for a
  * compressed session, which reports no fallback yet. Otherwise a string

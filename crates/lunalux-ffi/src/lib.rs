@@ -140,8 +140,8 @@ pub use audio_receiver::{
 };
 pub use codec::lunalux_codec_list;
 pub use engine::{
-    lunalux_engine_free, lunalux_engine_new, lunalux_engine_new_on_host_clock, lunalux_string_free,
-    lunalux_version, LlEngine,
+    lunalux_engine_free, lunalux_engine_new, lunalux_engine_new_on_host_clock,
+    lunalux_engine_now_ns, lunalux_string_free, lunalux_version, LlEngine,
 };
 pub use error::{
     lunalux_last_error, LL_AGAIN, LL_ERR_CODEC, LL_ERR_CONFIG, LL_ERR_NULL_ARG, LL_ERR_OPEN,

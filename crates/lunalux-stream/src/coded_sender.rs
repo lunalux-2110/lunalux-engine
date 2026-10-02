@@ -112,7 +112,7 @@ use crate::coded_config::{CodedSenderConfig, ProducerFrames};
 use crate::coded_stats::{CodedSenderStats, CodedSenderStatsSnapshot};
 use crate::error::StreamError;
 use crate::frame::{FrameBuf, FramePool};
-use crate::handover::FrameHandOver;
+use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
@@ -602,7 +602,7 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
             continue;
         }
         match core.intake.recv(SUBMIT_POLL) {
-            Waited::Frame(frame) => core.send_frame(frame),
+            Waited::Frame(frame, queueing) => core.send_frame(frame, queueing),
             Waited::Nothing => {
                 // Idle, and the pacer is still sending what the last frame
                 // queued: refresh the mirror here too, or a producer that
@@ -633,7 +633,8 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
 
 /// What one wait on the frame queue produced.
 enum Waited {
-    Frame(Arrived),
+    /// A frame, and how it waited in the queue (LAT-02).
+    Frame(Arrived, Queueing),
     /// The poll timed out with the producer still attached.
     Nothing,
     /// The producer is gone and nothing more will arrive.
@@ -643,13 +644,19 @@ enum Waited {
 impl Intake {
     fn recv(&mut self, timeout: Duration) -> Waited {
         match self {
-            Intake::Packed { frames, .. } => match frames.recv_timeout(timeout) {
-                Some(frame) => Waited::Frame(Arrived::Packed(frame.data)),
+            Intake::Packed { frames, .. } => match frames.recv_timeout_waited(timeout) {
+                Some(taken) => Waited::Frame(
+                    Arrived::Packed(taken.frame.data),
+                    Queueing::of_parts(taken.waited, taken.behind),
+                ),
                 None if !frames.is_connected() => Waited::Disconnected,
                 None => Waited::Nothing,
             },
-            Intake::Planar { frames } => match frames.recv_timeout(timeout) {
-                Some(frame) => Waited::Frame(Arrived::Planar(frame)),
+            Intake::Planar { frames } => match frames.recv_timeout_waited(timeout) {
+                Some(taken) => Waited::Frame(
+                    Arrived::Planar(taken.frame),
+                    Queueing::of_parts(taken.waited, taken.behind),
+                ),
                 None if !frames.is_connected() => Waited::Disconnected,
                 None => Waited::Nothing,
             },
@@ -711,7 +718,7 @@ impl Core {
     }
 
     /// Encode one frame, packetize it onto the grid, hand it to the pacer.
-    fn send_frame(&mut self, arrived: Arrived) {
+    fn send_frame(&mut self, arrived: Arrived, queueing: Queueing) {
         let now = self.timebase.now();
         let steps = self.timebase.steps();
         // MV-25: the first frame is encoded before its grid is placed, so
@@ -898,6 +905,8 @@ impl Core {
                 first_behind_ns: first_behind_ns.unwrap_or(i64::MIN),
                 last_behind_ns: self.timebase.now().0 - last_depart.0,
                 backpressure_ns: waited_ns,
+                backlog: queueing.behind,
+                queued_ns: queueing.waited_ns,
             },
             self.tx.late_threshold_ns(),
         );

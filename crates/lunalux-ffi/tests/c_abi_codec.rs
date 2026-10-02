@@ -394,11 +394,37 @@ fn a_frame_crosses_st2110_22_through_both_halves_of_the_abi_unchanged() {
         tx.unpack_mean_ns > 0,
         "a packed producer is unpacked: {tx:?}"
     );
+    // LAT-02: what the sender's thread saw when it took each frame crosses
+    // too. Every frame sent was taken, ahead of its slot, after some time
+    // in the queue — the queue's own stamp, so never zero.
+    assert!(tx.frames_taken >= tx.frames_sent, "{tx:?}");
+    assert!(tx.lead_mean_ns > 0, "{tx:?}");
+    assert!(tx.queue_wait_mean_ns > 0, "{tx:?}");
     let mut rx = LlReceiverStats::default();
     // SAFETY: as above.
     assert_eq!(unsafe { lunalux_receiver_stats(receiver, &mut rx) }, LL_OK);
     assert_eq!(rx.compressed, 1);
     assert!(rx.decode_mean_ns > 0 && rx.frames_completed > 0, "{rx:?}");
+    // LAT-02: a compressed frame's time after it closes is the decoder's
+    // wait and work; the uncompressed arrival-to-delivery figure is not
+    // claimed for it.
+    assert!(rx.decode_wait_mean_ns > 0, "{rx:?}");
+    assert_eq!(rx.latency_mean_ns, 0, "{rx:?}");
+
+    // LAT-02: the engine's clock, read twice, runs forwards — the reading a
+    // host puts a frame's `arrival_ns` on its own clock with.
+    let (mut before, mut after) = (0i64, 0i64);
+    // SAFETY: a live engine and storage for one reading, twice.
+    assert_eq!(unsafe { lunalux_engine_now_ns(engine, &mut before) }, LL_OK);
+    std::thread::sleep(Duration::from_millis(2));
+    // SAFETY: as above.
+    assert_eq!(unsafe { lunalux_engine_now_ns(engine, &mut after) }, LL_OK);
+    assert!(after - before >= 2_000_000, "{before} then {after}");
+    // SAFETY: a null engine is refused by name, not dereferenced.
+    assert_eq!(
+        unsafe { lunalux_engine_now_ns(std::ptr::null(), &mut after) },
+        LL_ERR_NULL_ARG
+    );
 
     // The interval figure is there, and resets.
     let mut interval = LlCodecInterval::default();

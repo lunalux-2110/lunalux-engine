@@ -325,6 +325,19 @@ pub struct LlReceiverStats {
     /// shown as the decoder's defined fill rather than a torn picture. The
     /// compressed stream's loss signal; join and teardown excluded.
     pub units_lost: u64,
+
+    /// Mean time from a frame's first packet arriving to the engine handing
+    /// the whole frame to this receiver's queue, nanoseconds (LAT-02): the
+    /// frame's own time on the wire, reassembly, and placing its pixels.
+    /// Uncompressed only, zero on a compressed stream, whose equivalent is
+    /// the three figures beside it (`decode_wait_mean_ns`,
+    /// `decode_mean_ns`, `pack_mean_ns`) after the frame closes.
+    pub latency_mean_ns: u64,
+    /// Mean time a closed compressed frame waited for the decoder,
+    /// nanoseconds (LAT-02; LX-10's hand-off): a thread waking when the
+    /// decoder is idle, the frames ahead of it when it is not. Zero on an
+    /// uncompressed stream.
+    pub decode_wait_mean_ns: u64,
 }
 
 /// Open a receiver on the stream `sdp` describes.
@@ -784,6 +797,7 @@ pub unsafe extern "C" fn lunalux_receiver_stats(
                 packets_placed: snapshot.packets_placed,
                 packets_lost: snapshot.packets_lost,
                 loss_events: snapshot.loss_events,
+                latency_mean_ns: snapshot.latency.mean_ns.unwrap_or(0),
                 ..LlReceiverStats::default()
             }
         }
@@ -807,6 +821,8 @@ pub unsafe extern "C" fn lunalux_receiver_stats(
                 pack_mean_ns: snapshot.pack.mean_ns,
                 frames_dropped_decode: snapshot.frames_dropped_decode,
                 units_lost: snapshot.units_lost,
+                latency_mean_ns: 0,
+                decode_wait_mean_ns: snapshot.decode_wait.mean_ns,
             }
         }
     }) {

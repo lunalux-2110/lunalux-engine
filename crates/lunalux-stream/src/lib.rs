@@ -216,7 +216,7 @@ pub use latency::LatencySnapshot;
 pub use lunalux_net::{RxLoopSnapshot, ThreadReservation, TxPacerSnapshot};
 pub use pacing::{DisplayPacer, PacingStats, Tick};
 pub use planar_frame::{PlanarFrame, PlanarFramePool, DEFAULT_PLANAR_POOL_FRAMES};
-pub use queue::{channel, Delivery, FrameReceiver, FrameSender};
+pub use queue::{channel, Delivery, FrameReceiver, FrameSender, Taken};
 pub use rate::{RateEstimate, RateEstimator, RateState};
 pub use rtcp_session::{
     RtcpReceiver, RtcpReceiverConfig, RtcpReceiverSession, RtcpStats, RtcpStatsSnapshot,

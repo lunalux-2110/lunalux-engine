@@ -30,6 +30,16 @@
 //! by defaulting the parameter to [`VideoFrame`]; the audio session uses
 //! `FrameSender<AudioFrame>`. One implementation, one set of eviction
 //! semantics, no second queue to keep in step with this one.
+//!
+//! # How long a frame waited (LAT-02)
+//!
+//! Every frame is stamped with the monotonic clock as it is queued, and
+//! [`FrameReceiver::recv_timeout_waited`] hands back how long the frame it
+//! takes sat here and how many were queued behind it — read under the one
+//! lock, so the two agree with each other and with the frame. A sender's
+//! queue sits between a host's clock and the media clock; a backlog there
+//! does not drain on its own, and this is where it shows. One clock read a
+//! frame; the receive side's consumers never ask.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -60,10 +70,27 @@ impl Delivery {
     }
 }
 
+/// A frame waiting, and when it was queued.
+struct Queued<T> {
+    frame: T,
+    at: Instant,
+}
+
+/// A frame taken by [`FrameReceiver::recv_timeout_waited`], with what the
+/// queue knew about it.
+#[derive(Debug)]
+pub struct Taken<T> {
+    pub frame: T,
+    /// How long it was queued.
+    pub waited: Duration,
+    /// Frames still queued behind it.
+    pub behind: usize,
+}
+
 struct Shared<T> {
     /// Frames waiting, oldest first. Capacity is reserved up front and never
     /// exceeded, so this never reallocates.
-    queue: Mutex<VecDeque<T>>,
+    queue: Mutex<VecDeque<Queued<T>>>,
     /// Signalled when a frame is queued or an endpoint disconnects.
     ready: Condvar,
     capacity: usize,
@@ -90,7 +117,7 @@ impl<T> Shared<T> {
     /// while holding a frame must not take the session down with it. The
     /// data behind the lock is a queue of frames — there is no invariant a
     /// panic can have left half-applied.
-    fn lock(&self) -> MutexGuard<'_, VecDeque<T>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Queued<T>>> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -142,7 +169,10 @@ impl<T> FrameSender<T> {
         } else {
             false
         };
-        queue.push_back(frame);
+        queue.push_back(Queued {
+            frame,
+            at: Instant::now(),
+        });
         drop(queue);
         self.shared.ready.notify_one();
         if evicted {
@@ -192,7 +222,7 @@ impl<T> FrameReceiver<T> {
     /// Take the oldest queued frame, or `None` if none is waiting. Never
     /// blocks.
     pub fn try_recv(&self) -> Option<T> {
-        self.shared.lock().pop_front()
+        self.shared.lock().pop_front().map(|queued| queued.frame)
     }
 
     /// Take the newest queued frame, discarding any older ones — what a
@@ -203,17 +233,27 @@ impl<T> FrameReceiver<T> {
         let newest = queue.pop_back()?;
         let discarded = queue.len();
         queue.clear();
-        Some((newest, discarded))
+        Some((newest.frame, discarded))
     }
 
     /// Wait up to `timeout` for a frame. `None` means the timeout expired or
     /// the session ended.
     pub fn recv_timeout(&self, timeout: Duration) -> Option<T> {
+        self.recv_timeout_waited(timeout).map(|taken| taken.frame)
+    }
+
+    /// [`Self::recv_timeout`], and how long the frame was queued and how
+    /// many are queued behind it (LAT-02; see the module docs).
+    pub fn recv_timeout_waited(&self, timeout: Duration) -> Option<Taken<T>> {
         let deadline = Instant::now() + timeout;
         let mut queue = self.shared.lock();
         loop {
-            if let Some(frame) = queue.pop_front() {
-                return Some(frame);
+            if let Some(queued) = queue.pop_front() {
+                return Some(Taken {
+                    frame: queued.frame,
+                    waited: queued.at.elapsed(),
+                    behind: queue.len(),
+                });
             }
             if !self.shared.sender_alive.load(Ordering::Acquire) {
                 return None;
@@ -238,8 +278,8 @@ impl<T> FrameReceiver<T> {
     pub fn recv(&self) -> Option<T> {
         let mut queue = self.shared.lock();
         loop {
-            if let Some(frame) = queue.pop_front() {
-                return Some(frame);
+            if let Some(queued) = queue.pop_front() {
+                return Some(queued.frame);
             }
             if !self.shared.sender_alive.load(Ordering::Acquire) {
                 return None;
@@ -301,6 +341,29 @@ mod tests {
             integrity: FrameIntegrity::Complete,
             index,
         }
+    }
+
+    /// LAT-02: a frame taken says how long it was queued and how many are
+    /// queued behind it, both as the queue knew them when it was taken.
+    #[test]
+    fn a_taken_frame_says_how_long_it_waited_and_what_is_behind_it() {
+        let pool = pool();
+        let (tx, rx) = channel(4).unwrap();
+        tx.send(frame(&pool, 0));
+        std::thread::sleep(Duration::from_millis(5));
+        tx.send(frame(&pool, 1));
+        tx.send(frame(&pool, 2));
+        let first = rx.recv_timeout_waited(Duration::ZERO).unwrap();
+        assert_eq!(first.frame.index, 0);
+        assert_eq!(first.behind, 2);
+        assert!(
+            first.waited >= Duration::from_millis(5),
+            "{:?}",
+            first.waited
+        );
+        let second = rx.recv_timeout_waited(Duration::ZERO).unwrap();
+        assert_eq!((second.frame.index, second.behind), (1, 1));
+        assert!(second.waited < first.waited);
     }
 
     #[test]
