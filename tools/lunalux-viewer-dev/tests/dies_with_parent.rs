@@ -24,9 +24,16 @@
     target_os = "dragonfly"
 ))]
 
-use std::io::Read as _;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use lunalux_nmos_node::{Identity, Node, NodeConfig};
+use lunalux_node_service::Service;
 
 fn viewer_bin() -> &'static str {
     env!("CARGO_BIN_EXE_viewer-dev")
@@ -268,5 +275,191 @@ fn a_viewer_exits_even_when_its_stderr_died_with_its_parent() {
         "the viewer did leave, but not through the parent watch ({status}) — a panic on the \
          broken pipe can take this process down by accident, which proves nothing about \
          --watch-parent. What it managed to say first:\n{said}"
+    );
+}
+
+/// A machine's node service on loopback: a `Service` and a `Node` behind a
+/// few threads of HTTP, as the wall's `termination.rs` hosts them. What is
+/// under test is the Viewer leaving it, not Bench's HTTP.
+struct Hosted {
+    port: u16,
+    service: Arc<Service>,
+}
+
+impl Hosted {
+    fn start() -> Hosted {
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: "Rack 3 Mac".into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
+        let service = Arc::new(Service::new(Arc::clone(&node)));
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").expect("a free port"));
+        let port = listener.local_addr().unwrap().port();
+        for _ in 0..6 {
+            let listener = Arc::clone(&listener);
+            let service = Arc::clone(&service);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { return };
+                    answer(&service, stream);
+                }
+            });
+        }
+        Hosted { port, service }
+    }
+
+    /// Every receiver on the node — all of them the Viewer's, here.
+    fn receivers(&self) -> Vec<Value> {
+        let body = self.service.node().read("/x-nmos/node/v1.3/receivers").body;
+        serde_json::from_str::<Value>(&body)
+            .expect("IS-04 answers JSON")
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn answer(service: &Arc<Service>, mut stream: TcpStream) {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head, body) = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+        }
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        if raw.len() >= split + 4 + length {
+            let body = String::from_utf8_lossy(&raw[split + 4..split + 4 + length]).to_string();
+            break (head, body);
+        }
+    };
+    let mut start = head.lines().next().unwrap_or_default().split_whitespace();
+    let method = start.next().unwrap_or_default().to_string();
+    let path = start.next().unwrap_or_default().to_string();
+    let response = service.respond(&method, &path, Some(&body));
+    let payload = response.body.to_string();
+    let out = format!(
+        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+         Content-Length: {}\r\n\r\n{payload}",
+        response.status,
+        payload.len()
+    );
+    let _ = stream.write_all(out.as_bytes());
+}
+
+/// P-08: LunaLux Viewer — the application, with its windows on the node —
+/// follows its parent down by its own clean quit (`watch_and_quit`), not
+/// `_exit`. `_exit` left every window's receivers on the node, claiming
+/// to be there, until their lease ran out.
+#[test]
+fn a_viewer_app_takes_its_windows_off_the_node_when_its_parent_dies() {
+    let host = Hosted::start();
+    let dir = std::env::temp_dir().join(format!(
+        "lunalux-p08-viewer-parent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut parent = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn a stand-in parent process");
+    let parent_pid = parent.id();
+
+    // No source named: the application, with Viewer 1 open (V-05).
+    let mut child = Command::new(viewer_bin())
+        .env("LUNALUX_CONFIG", dir.join("config.toml"))
+        .args(["--page-port", "0"])
+        .args(["--node-service-port", &host.port.to_string()])
+        .args(["--watch-parent", &parent_pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn viewer-dev");
+    let child_pid = child.id();
+    let (tx, said) = mpsc::channel();
+    let stderr = child.stderr.take().expect("piped");
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+
+    // Up means its page is served (which waits for an event loop) and its
+    // window is on the node. A machine with no display never gets there.
+    let mut transcript = Vec::new();
+    let mut page_up = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until && !(page_up && !host.receivers().is_empty()) {
+        while let Ok(line) = said.try_recv() {
+            page_up |= line.contains("settings at http://127.0.0.1:");
+            transcript.push(line);
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            while let Ok(line) = said.recv_timeout(Duration::from_millis(200)) {
+                transcript.push(line);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("SKIPPING: Viewer exited before it was up — no display here? {transcript:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        page_up && !host.receivers().is_empty(),
+        "Viewer did not come up with a window on the node in 15 s: {transcript:?}"
+    );
+
+    let _ = parent.kill(); // SIGKILL — a crash, not a quit
+    let _ = parent.wait();
+    let status = exit_status_within(&mut child, Duration::from_secs(10));
+    let _ = child.kill();
+    let _ = child.wait();
+    while let Ok(line) = said.recv_timeout(Duration::from_millis(200)) {
+        transcript.push(line);
+    }
+    let left = host.receivers();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let Some(status) = status else {
+        panic!(
+            "Viewer (pid {child_pid}) was still running 10 s after its watched parent (pid \
+             {parent_pid}) was killed: {transcript:?}"
+        );
+    };
+    assert!(
+        status.success(),
+        "Viewer left, but not by its clean quit ({status}): {transcript:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "Viewer exited with its windows still on the node — a controller would read them as \
+         there until their lease ran out: {left:?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|line| line.contains(&format!("parent process {parent_pid} exited"))),
+        "Viewer should say it saw its parent go: {transcript:?}"
     );
 }

@@ -36,6 +36,12 @@ lunalux-log.workspace = true
 # plugin host are an existing workspace crate (C-02), not a new external
 # dependency.
 lunalux-codec-host.workspace = true
+# P-08: a pattern with no `--dest` reads this machine's engine document
+# (`/api/v1/engine`, JSON) to keep out of groups already in use. Already a
+# workspace dependency, and already linked here through
+# `lunalux-node-service`; named so the one document can be read, the way
+# viewer-dev's own loopback client does.
+serde_json.workspace = true
 
 [dev-dependencies]
 # TEST-03: every loopback test takes its ports from the one allocator.
@@ -50,4 +56,3 @@ lunalux-codec-null.workspace = true
 # loopback and runs this binary against it — the shape the multiviewer's
 # `resend_nmos.rs` uses.
 lunalux-nmos-node.workspace = true
-serde_json.workspace = true

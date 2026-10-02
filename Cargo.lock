@@ -1914,6 +1914,7 @@ dependencies = [
  "lunalux-config",
  "lunalux-log",
  "lunalux-nmos",
+ "lunalux-nmos-node",
  "lunalux-node-service",
  "lunalux-pcap",
  "lunalux-sdp",

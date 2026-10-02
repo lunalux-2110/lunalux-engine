@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -35,6 +35,11 @@ pub fn no_settings_file() -> std::path::PathBuf {
 pub struct Hosted {
     pub port: u16,
     pub service: Arc<Service>,
+    /// What `GET /api/v1/engine` answers, when a test has set one (P-08):
+    /// the engine document's `senders`, which a pattern reads to keep out
+    /// of groups in use. Unset, the route is a 404, as on a host with no
+    /// engine.
+    pub engine: Arc<Mutex<Option<Value>>>,
 }
 
 impl Hosted {
@@ -50,17 +55,28 @@ impl Hosted {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();
         let listener = Arc::new(listener);
+        let engine: Arc<Mutex<Option<Value>>> = Arc::default();
         for _ in 0..6 {
             let listener = Arc::clone(&listener);
             let service = Arc::clone(&service);
+            let engine = Arc::clone(&engine);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { return };
-                    answer(&service, stream);
+                    answer(&service, &engine, stream);
                 }
             });
         }
-        Hosted { port, service }
+        Hosted {
+            port,
+            service,
+            engine,
+        }
+    }
+
+    /// Answers `GET /api/v1/engine` with `document` from now on.
+    pub fn set_engine(&self, document: Value) {
+        *self.engine.lock().unwrap() = Some(document);
     }
 
     pub fn senders(&self) -> Vec<Value> {
@@ -86,7 +102,7 @@ impl Hosted {
     }
 }
 
-pub fn answer(service: &Arc<Service>, mut stream: TcpStream) {
+pub fn answer(service: &Arc<Service>, engine: &Mutex<Option<Value>>, mut stream: TcpStream) {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head, body) = loop {
@@ -116,12 +132,19 @@ pub fn answer(service: &Arc<Service>, mut stream: TcpStream) {
     let mut start = head.lines().next().unwrap_or_default().split_whitespace();
     let method = start.next().unwrap_or_default().to_string();
     let path = start.next().unwrap_or_default().to_string();
-    let response = service.respond(&method, &path, Some(&body));
-    let payload = response.body.to_string();
+    let (status, payload) = match (method.as_str(), path.as_str()) {
+        ("GET", "/api/v1/engine") => match engine.lock().unwrap().as_ref() {
+            Some(document) => (200, document.to_string()),
+            None => (404, "{}".to_string()),
+        },
+        _ => {
+            let response = service.respond(&method, &path, Some(&body));
+            (response.status, response.body.to_string())
+        }
+    };
     let out = format!(
-        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \
-         {}\r\n\r\n{payload}",
-        response.status,
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+         Content-Length: {}\r\n\r\n{payload}",
         payload.len()
     );
     let _ = stream.write_all(out.as_bytes());
