@@ -53,8 +53,11 @@
 # ethtool to run: the installer's own test runs it there, with a stand-in.
 set -u
 
-# LX-17's measurement on the-brain: see the rx_ring= line in the conf.
-RING_DEFAULT=4096
+# LX-17, the-brain pinned, four 1080p60 sources, three 34 s runs a size:
+# 512 lost 54-4,464 packets at the NIC every time; 2048, 4096 and 8192
+# lost none. The smallest clean one; at MTU 9000 each step up holds a few
+# hundred MiB more across ens6's 16 queues.
+RING_DEFAULT=2048
 
 ROOT="${LUNALUX_RECEIVE_CPUS_ROOT:-}"
 CONF="$ROOT/etc/lunalux/receive-cpus.conf"

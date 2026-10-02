@@ -1,0 +1,24 @@
+m-r4096-1: four, run 35.3 s, wall `~/.local/bin/lunalux-multiview --layout 2x2 --headless --duration 34`
+ring: 4096 (MemAvailable -422 MiB)
+irq CPUs: q0:0 q1:1 q2:8 q3:9 q4:0 q5:1 q6:8 q7:9 q8:0 q9:1 q10:8 q11:9 q12:0 q13:1 q14:8 q15:9
+binary: /home/engineer/.local/bin/lunalux-multiview cap_sys_nice=ep
+layers: softnet_dropped +0, softnet_squeezed +53, IpInReceives +26656552, IpInDiscards +0, UdpInDatagrams +35079892, UdpInErrors +0, UdpRcvbufErrors +0, rx_packets +26315970, rx_no_buffer_count +0, rx_fifo_errors +0, rx_missed_errors +0, tx_fifo_errors +0, rx_no_dma_resources +0
+softirq: queue 14 -> CPU 8 (248,326/s), queue 3 -> CPU 9 (248,343/s), queue 8 -> CPU 0 (248,328/s)
+softirq time: CPU 0 40 %, CPU 3 3 %, CPU 5 3 %, CPU 6 6 %, CPU 7 3 %, CPU 8 37 %, CPU 9 34 %, CPU 14 5 %, CPU 15 3 %
+readers: 3124848 on CPUs 2,3,4,5,6,7,10,13,14,15 (allowed 2-7,10-15); 3124849 on CPUs 2,4,5,6,7,11,12,13,14 (allowed 2-7,10-15); 3124850 on CPUs 3,4,6,7,10,11,12,15 (allowed 2-7,10-15); 3124851 on CPUs 2,3,4,5,6,10,11,12,14,15 (allowed 2-7,10-15)
+own pattern: [   35.08s] the-brain · Gradient: frames 2104 sent / 0 dropped / 0 skipped | packets 9089687 queued, 10980341896 bytes | tx 9085110 sent, 73372 late, 0 drops, 54.6/syscall | rtcp 36 sent, 0 dropped
+  [SDI 1] 2029 frames ok, 0 damaged, 6 dropped (5 consumer, 0 no buffer); 8767388 packets placed, 0 lost in 0 events; rx 8769787 packets, 0 drops, 0 kernel-tap drops
+  [SDI 2] 2029 frames ok, 0 damaged, 6 dropped (5 consumer, 0 no buffer); 8767379 packets placed, 0 lost in 0 events; rx 8769412 packets, 0 drops, 0 kernel-tap drops
+  [SDI 3] 2029 frames ok, 0 damaged, 6 dropped (5 consumer, 0 no buffer); 8767433 packets placed, 0 lost in 0 events; rx 8768849 packets, 0 drops, 0 kernel-tap drops
+  [the-brain · Gradient] 2030 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer); 8769806 packets placed, 0 lost in 0 events; rx 8770269 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 15.8 s mid-run):
+    58.8 %  viewer-render            3124934
+    42.8 %  lunalux-rx               3124850
+    42.2 %  lunalux-rx               3124849
+    40.7 %  lunalux-rx               3124848
+    30.8 %  lunalux-rx               3124851
+    23.3 %  lunalux-session          3124935
+    23.0 %  lunalux-session          3124933
+    22.8 %  lunalux-session          3124936
+    22.8 %  lunalux-session          3124932
+     2.1 %  lunalux-multivi          3124847

@@ -91,8 +91,8 @@ grep -q -- '--policyscript=' "$R/etc/systemd/system/irqbalance.service.d/lunalux
 grep -qF "ens6 receive on CPUs 0-1,8-9 (17 interrupts pinned)" <<<"$out" || fail "setup said: $out"
 # LX-17: the ring, deepened, and the size it was recorded for unpin.
 grep -q '^rx_ring=$' "$R/etc/lunalux/receive-cpus.conf" || fail "the conf has no rx_ring line"
-grep -qF "ens6's receive ring 512 -> 4096" <<<"$out" || fail "setup said: $out"
-[ "$(cat "$R/rings/ens6")" = 4096 ] || fail "ens6's ring is $(cat "$R/rings/ens6")"
+grep -qF "ens6's receive ring 512 -> 2048" <<<"$out" || fail "setup said: $out"
+[ "$(cat "$R/rings/ens6")" = 2048 ] || fail "ens6's ring is $(cat "$R/rings/ens6")"
 [ "$(cat "$R/rings/eno1")" = 512 ] || fail "eno1's ring was changed"
 [ "$(cat "$R/var/lib/lunalux/receive-rings")" = "ens6 512" ] || fail "the old ring was not recorded"
 want=(0 1 8 9)
@@ -108,7 +108,7 @@ kernel_follows
 echo 15 > "$R/proc/irq/91/effective_affinity_list"
 says "ens6: interrupts on CPUs 0-1,8-9 (pinned)" show ||
     fail "show after setup: $(bash "$SCRIPT" show)"
-says "ens6: receive ring 4096" show || fail "show's ring: $(bash "$SCRIPT" show)"
+says "ens6: receive ring 2048" show || fail "show's ring: $(bash "$SCRIPT" show)"
 # Every boot runs apply: a ring already right is not reset (each change
 # drops the link), and its own size is never recorded as the old one.
 before=$(changes)
@@ -136,7 +136,7 @@ says "on CPUs 0-3,8-11" apply || fail "25 Gb/s: $(bash "$SCRIPT" apply)"
 # 7. LX-17: the operator's ring. Past the card's largest is the largest;
 #    `keep` leaves it alone.
 sed -i.bak 's/^rx_ring=$/rx_ring=16384/' "$R/etc/lunalux/receive-cpus.conf"
-says "ens6's receive ring 4096 -> 8192" apply || fail "rx_ring past the max: $(bash "$SCRIPT" apply)"
+says "ens6's receive ring 2048 -> 8192" apply || fail "rx_ring past the max: $(bash "$SCRIPT" apply)"
 sed -i.bak 's/^rx_ring=16384$/rx_ring=keep/' "$R/etc/lunalux/receive-cpus.conf"
 before=$(changes)
 bash "$SCRIPT" apply >/dev/null

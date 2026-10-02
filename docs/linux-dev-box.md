@@ -171,11 +171,12 @@ its receive threads (readers, sessions, decoders) on the others:
 |---|---|---|
 | The interrupts | two cores (both threads) per 10 Gb/s of media link, at most half the CPUs; the-brain: `0-1,8-9` | `lunalux-receive-cpus`, from `/etc/lunalux/receive-cpus.conf` (`interfaces=`, `interrupt_cpus=`) |
 | The readers | every other CPU | LunaLux, from where the interrupts actually are; `reader_cpus=` in the same file, or `LUNALUX_RX_CPUS` for one process (`auto`, `off`, a CPU list) |
+| The receive ring (LX-17) | 2048 descriptors, or the card's largest if smaller | `lunalux-receive-cpus`, `rx_ring=` in the same file (`keep` leaves it) |
 
 ```sh
 lunalux-receive-cpus show                # where everything is (no root)
 sudo lunalux-receive-cpus apply          # pin as the conf says, now
-sudo lunalux-receive-cpus unpin          # back on every CPU, as the kernel had them
+sudo lunalux-receive-cpus unpin          # back on every CPU, and the rings back to their size
 ```
 
 The `.deb` does it at install and at every boot (`lunalux-receive-cpus.service`).
@@ -191,6 +192,22 @@ leaves no CPU free of them, and Settings' Machines says "receive work on
 every CPU" in red. A real-time session on a softirq CPU starves the
 kernel's `ksoftirqd` too, which is why sessions follow the readers: with
 only readers placed, the NIC dropped 225 packets for want of a descriptor.
+
+**The ring** (LX-17) is the card's room to wait for that softirq. The
+X540 ships with 512 descriptors a queue, ~2 ms of a 1080p60 flow; a
+softirq CPU held up longer than that and the card drops
+(`rx_no_dma_resources`), whatever the socket has room for. On the-brain,
+pinned, four sources lost 54-4,464 packets in 34 s at 512 (three runs of
+three) and none at 2048, 4096 or 8192. A deeper ring holds more memory: each queue gets it, and at MTU
+9000 each descriptor holds a large buffer (see LX-17's SESSION-NOTES for
+the-brain's figures). Changing it resets the link for ~6 s, so `apply`
+changes it only when it differs, and records the size it found
+(`/var/lib/lunalux/receive-rings`) for `unpin`. Settings shows "receive
+CPUs 0-1,8-9 · rings 2048", and the ring in red when it is shorter.
+
+Only the queues' interrupts count, by their handlers' names (ens6's are
+`ens6-TxRx-N`): the misc vector, named `ens6`, keeps its old CPU until it
+next fires, and is not where packets are received.
 
 ## Sending: segmented, and the multicast route
 

@@ -413,7 +413,7 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
 
 /// What `lunalux-receive-cpus` sets a media NIC's receive ring to (LX-17):
 /// keep equal to the script's `RING_DEFAULT`.
-const RECEIVE_RING_INSTALLED: u32 = 4096;
+const RECEIVE_RING_INSTALLED: u32 = 2048;
 
 /// LX-16: a machine's receive CPUs as `/api/v1/engine` says them — kernel
 /// CPU lists (`0-1,8-9`), what decided the readers' (`auto`,
