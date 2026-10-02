@@ -3974,6 +3974,20 @@ function loadCell(u) {
   return parts.join('<br>');
 }
 
+// LX-16: where a Linux machine's network receive work runs. Its
+// receivers keep off those CPUs. Red when it runs on every CPU: a receiver
+// can then share one with it and lose packets.
+function receiveCpusLine(r) {
+  if (!r) return '';
+  if (r.warning) {
+    return `<br><span class="util-hot" title="${escapeHtml(r.warning)}">receive work on every CPU</span>`;
+  }
+  if (!r.interrupts) return '';
+  const readers = r.from === 'off' ? 'anywhere' : `on CPUs ${r.readers}`;
+  const title = `Network receive work runs on CPUs ${r.interrupts}.\nLunaLux's receivers run ${readers}.`;
+  return `<br><span title="${escapeHtml(title)}">receive CPUs ${escapeHtml(r.interrupts)}</span>`;
+}
+
 function ptpCell(ptp) {
   if (!ptp) return UNKNOWN;
   if (!ptp.enabled) return '<span class="util-unknown">Off</span>';
@@ -4072,7 +4086,7 @@ function renderMachines(data) {
         `<td class="version">${escapeHtml(e.version || '')}</td>` +
         `<td class="mtu">${mtuCell(e.media_interface_mtu)}</td>` +
         `<td>${ptpCell(e.ptp)}</td>` +
-        `<td class="list">${loadCell(e.utilization)}</td>` +
+        `<td class="list">${loadCell(e.utilization)}${receiveCpusLine(e.receive_cpus)}</td>` +
         `<td class="list">${sendersCell(e.senders)}</td>` +
         `<td class="list">${receiversCell(e.receivers)}</td>` +
         `<td class="list">${appsCell(e.apps, base, e.attached, e.version)}</td>`;

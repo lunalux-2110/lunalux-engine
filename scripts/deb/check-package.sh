@@ -11,7 +11,8 @@
 #   1. The maintainer scripts parse in dash, the shell dpkg runs them in.
 #   2. Every packaged binary starts (stripping broke nothing, and the
 #      libraries it links are found).
-#   3. The unit, the udev rule and the launchers pass their own validators.
+#   3. The unit, the udev rule and the launchers pass their own validators,
+#      and lunalux-receive-cpus pins a machine like the-brain (LX-16).
 #   4. prerm stops exactly what runs from the package's /usr/bin — a
 #      binary deleted while running included, and the Settings window,
 #      a script — and leaves a dev copy of the same name, and anything
@@ -39,7 +40,7 @@ for bin in lunalux-bench lunalux-viewer-dev lunalux-multiview lunalux-probe luna
     "$R/usr/bin/$bin" --version >/dev/null || fail "$bin does not start"
 done
 
-echo "  3. unit, udev rule and launchers validate"
+echo "  3. units, udev rule and launchers validate; receive CPUs pin"
 sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
     "$R/usr/lib/systemd/user/lunalux-bench.service" >"$W/lunalux-bench.service"
 # Only this unit's own findings: verify also reports on unrelated units
@@ -56,6 +57,17 @@ if systemd-analyze verify "$W/lunalux-headless@$(id -un).service" 2>&1 | grep -F
     fail "the headless unit does not verify"
 fi
 bash -n "$R/usr/bin/lunalux-headless" || fail "lunalux-headless does not parse"
+# LX-16: the receive-interrupt pinning, its boot unit, and the installer's
+# own test of it on a machine laid out like the-brain.
+sed "s|/usr/bin/lunalux-receive-cpus|$R/usr/bin/lunalux-receive-cpus|" \
+    "$R/usr/lib/systemd/system/lunalux-receive-cpus.service" >"$W/lunalux-receive-cpus.service"
+if systemd-analyze verify "$W/lunalux-receive-cpus.service" 2>&1 | grep -F "$W/"; then
+    fail "the receive-cpus unit does not verify"
+fi
+bash -n "$R/usr/bin/lunalux-receive-cpus" || fail "lunalux-receive-cpus does not parse"
+cmp -s "$R/usr/bin/lunalux-receive-cpus" "$HERE/lunalux-receive-cpus" ||
+    fail "the packaged lunalux-receive-cpus is not this checkout's"
+bash "$HERE/test-receive-cpus.sh" >/dev/null || fail "lunalux-receive-cpus fails its own test"
 udevadm verify "$R/usr/lib/udev/rules.d/70-lunalux-ptp.rules" >/dev/null ||
     fail "the udev rule does not verify"
 if command -v desktop-file-validate >/dev/null 2>&1; then

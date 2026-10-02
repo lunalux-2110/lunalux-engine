@@ -99,6 +99,8 @@ mod pacer;
 #[cfg(target_os = "macos")]
 mod bpf;
 #[cfg(unix)]
+mod cpus;
+#[cfg(unix)]
 mod describe;
 #[cfg(unix)]
 mod duty;
@@ -118,6 +120,8 @@ pub use link::{unwrap_ethernet, unwrap_frame, LinkType, SkipReason, UdpPacket};
 pub use packet::{FlowId, RxPacket, TxPacket};
 pub use pool::{BufferPool, PoolBuf};
 
+#[cfg(unix)]
+pub use cpus::{cpu_list, receive_cpus, ReaderCpusFrom, ReceiveCpus, RECEIVE_CPUS_CONF};
 #[cfg(unix)]
 pub use describe::LinkState;
 #[cfg(unix)]

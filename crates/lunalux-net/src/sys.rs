@@ -2274,8 +2274,12 @@ pub(crate) fn elevate_receive_thread(_flows: usize) -> Option<ThreadReservation>
 ///
 /// Until LX-14 this was a no-op on Linux, because the pacer asked for it
 /// too and a pacer spins; the pacer now asks for its own.
+///
+/// LX-16: it also puts the thread where this process's receive or send
+/// threads were placed, off the media NIC's receive-interrupt CPUs.
 #[cfg(target_os = "linux")]
 pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadReservation> {
+    crate::cpus::place_like_the_readers();
     request_fifo(TX_FEEDER_FIFO_PRIORITY)
 }
 
@@ -2290,10 +2294,16 @@ pub fn reserve_realtime(_period_ns: u64, _computation_ns: u64) -> Option<ThreadR
 /// `SCHED_FIFO` at [`RX_SESSION_FIFO_PRIORITY`] on Linux, where the
 /// reservation has no counterpart. Receive threads block between packets,
 /// which is the condition both classes demand.
+///
+/// On Linux it also puts the thread where this process's receive readers
+/// were placed, off the CPUs the media NIC's receive interrupts run on
+/// (LX-16): a real-time thread there starves `ksoftirqd`.
 pub fn reserve_receive_thread(period_ns: u64, computation_ns: u64) -> Option<ThreadReservation> {
     #[cfg(target_os = "linux")]
     {
         let _ = (period_ns, computation_ns);
+        // LX-16: off the receive interrupts' CPUs, with the readers.
+        crate::cpus::place_like_the_readers();
         request_fifo(RX_SESSION_FIFO_PRIORITY)
     }
     #[cfg(not(target_os = "linux"))]
@@ -2317,6 +2327,8 @@ pub fn reserve_decode_thread(period_ns: u64, computation_ns: u64) -> Option<Thre
     #[cfg(target_os = "linux")]
     {
         let _ = (period_ns, computation_ns);
+        // LX-16: off the receive interrupts' CPUs, with the readers.
+        crate::cpus::place_like_the_readers();
         request_fifo(RX_DECODE_FIFO_PRIORITY)
     }
     #[cfg(not(target_os = "linux"))]

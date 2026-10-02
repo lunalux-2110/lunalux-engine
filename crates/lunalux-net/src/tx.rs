@@ -1256,6 +1256,12 @@ pub fn spawn_tx(
         return Err(NetError::InvalidBurstPeriod);
     }
 
+    // LX-16: a real-time pacer on a CPU doing the media NIC's receive
+    // softirq starves it (the NIC then drops for want of descriptors), so
+    // it keeps off them as the receive threads do.
+    let placement =
+        crate::cpus::placement_off_interrupts(sockets.iter().map(TxSocket::interface_name));
+
     let (producer, consumer) = spsc::channel::<TxPacket>(config.queue_capacity);
     let stats = Arc::new(TxStats::default());
     let pacer_counters = Arc::new(PacerCounters::default());
@@ -1286,6 +1292,9 @@ pub fn spawn_tx(
             // wants CPU, unlike the RX thread whose reservation is a floor
             // on CPU share rather than a wakeup timer.
             let reservation = if elevate {
+                if let Some(cpus) = &placement {
+                    crate::cpus::place_this_thread(cpus);
+                }
                 sys::elevate_pacer_thread(burst_period_ns, computation_ns)
             } else {
                 None

@@ -483,6 +483,18 @@ impl App {
         large_packets_unavailable(self.media_interface_mtu())
     }
 
+    /// Where this machine's receive work runs (LX-16): the CPUs its media
+    /// interface's receive interrupts are delivered to, and the CPUs
+    /// LunaLux's receive readers take. Read fresh every call, like the MTU.
+    /// `None` off Linux, or when no interface is configured.
+    pub(crate) fn receive_cpus(&self) -> Option<lunalux_net::ReceiveCpus> {
+        let name = self.interface();
+        if name.is_empty() {
+            return None;
+        }
+        lunalux_net::receive_cpus(&name)
+    }
+
     /// This machine's own receiver cap (ADR 0035 decision 4), derived from
     /// [`App::media_interface_mtu`].
     fn media_interface_mtu_cap(&self) -> Option<u32> {

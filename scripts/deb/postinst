@@ -120,6 +120,23 @@ raise_receive_buffer() {
     fi
 }
 
+# LX-16: the media network's receive interrupts on a few CPUs of their own,
+# so LunaLux's receivers can keep off them: a receiver sharing a CPU with
+# that work lost packets on the-brain (MV-29), and kept off it lost none.
+# `setup` writes /etc/lunalux/receive-cpus.conf once (the operator's after
+# that), tells irqbalance to leave the interrupts alone, and pins them;
+# the unit pins them again at every boot. Nothing to do without systemd
+# running for the boot half (a chroot, an image build).
+pin_receive_interrupts() {
+    /usr/bin/lunalux-receive-cpus setup 2>/dev/null | while IFS= read -r line; do say "$line"; done || true
+    [ -d /run/systemd/system ] || return 0
+    systemctl daemon-reload 2>/dev/null || true
+    if ! systemctl enable lunalux-receive-cpus.service >/dev/null 2>&1; then
+        say "Receive CPUs: could not set them to be pinned at every boot."
+        say "     Until the next install they are pinned only until a restart."
+    fi
+}
+
 # R-49: discovery. avahi-daemon is a Depends, and its own package enables
 # it on a fresh install — but LunaLux installed on a box where somebody
 # stopped or disabled it finds nothing and is found by nobody. Settings
@@ -177,6 +194,7 @@ case "$1" in
     configure)
         grant_capabilities
         raise_receive_buffer
+        pin_receive_interrupts
         join_clock_group
         apply_udev_rule
         start_discovery

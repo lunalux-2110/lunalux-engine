@@ -61,6 +61,9 @@ stop_everything() {
 case "$1" in
     remove|deconfigure)
         stop_everything
+        # LX-16: the network's receive interrupts back on every CPU, while
+        # the script that put them on their own is still here.
+        /usr/bin/lunalux-receive-cpus unpin 2>/dev/null | while IFS= read -r line; do say "$line"; done || true
         ;;
     upgrade|failed-upgrade)
         ;;

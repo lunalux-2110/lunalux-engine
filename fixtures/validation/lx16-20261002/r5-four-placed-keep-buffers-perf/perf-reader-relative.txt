@@ -1,0 +1,13 @@
+    72.96%  [kernel.kallsyms]
+    24.25%  lunalux-multiview
+     1.59%  [vdso]           
+    18.71%  [.] lunalux_net::rx::rx_loop
+    17.55%  [k] rep_movs_alternative
+     6.77%  [k] udp_recvmsg
+     5.53%  [k] skb_attempt_defer_free
+     4.87%  [.] <lunalux_net::rx::Lane>::push
+     3.37%  [k] check_heap_object
+     1.87%  [k] entry_SYSRETQ_unsafe_stack
+     1.75%  [k] __skb_datagram_iter
+     1.53%  [k] _copy_to_iter
+     1.47%  [k] __skb_recv_udp
