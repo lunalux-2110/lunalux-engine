@@ -95,7 +95,9 @@ local_pattern = None
 if KIND == "one-sdi1":
     # A source no other session's work can disturb: prawnstar was found
     # dropping its own packets while other sessions loaded it (runs m5, m7).
-    sources = [ssh("cat ~/lunalux/scratch/lx11/conv-a-sdi1.sdp").stdout] * TILES
+    # LX-11's converter SDPs live on the-brain, whichever machine runs the wall.
+    sources = [subprocess.run(["ssh", "the-brain", "cat ~/lunalux/scratch/lx11/conv-a-sdi1.sdp"],
+                              capture_output=True, text=True).stdout] * TILES
 elif KIND == "one":
     local_pattern = subprocess.Popen(
         [PATTERN, "gradient", "--size", "1920x1080", "--rate", "60", "--moving",

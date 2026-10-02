@@ -1,0 +1,12 @@
+one-sdi1, 4 tile(s) routed, run 35.3 s
+layers: softnet_dropped +0, softnet_squeezed +2, IpInReceives +8780292, IpInDiscards +0, UdpInDatagrams +8774110, UdpInErrors +10, UdpRcvbufErrors +10, rx_packets +8776449, rx_no_buffer_count +0, rx_fifo_errors +0, rx_missed_errors +0, tx_fifo_errors +0, rx_no_dma_resources +0
+  [SDI 1] 2029 frames ok, 1 damaged, 6 dropped (5 consumer, 0 no buffer); 8769590 packets placed, 10 lost in 1 events; rx 8772946 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2029 frames ok, 1 damaged, 5 dropped (4 consumer, 0 no buffer); 8769590 packets placed, 10 lost in 1 events; rx 8773005 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2029 frames ok, 1 damaged, 6 dropped (5 consumer, 0 no buffer); 8769590 packets placed, 10 lost in 1 events; rx 8773015 packets, 0 drops, 0 kernel-tap drops
+  [SDI 1] 2029 frames ok, 1 damaged, 7 dropped (6 consumer, 0 no buffer); 8771641 packets placed, 10 lost in 1 events; rx 8773224 packets, 0 drops, 0 kernel-tap drops
+threads (% of a core, 17.0 s mid-run):
+    53.4 %  viewer-render            2490967
+    52.8 %  lunalux-rx               2490926
+    37.7 %  lunalux-session          2490968
+     1.8 %  lunalux-multivi          2490925
+     0.6 %  lunalux-multivi          2490966

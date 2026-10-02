@@ -1,0 +1,24 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+viewer-dev: rendering headless on Apple M1 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (10.0.0.99).
+lunalux-multiview: tile Tile 1 was activated with transport parameters but no SDP, so there is nothing to decode; the tile stays as it was
+lunalux-multiview: tile Tile 2 was activated with transport parameters but no SDP, so there is nothing to decode; the tile stays as it was
+lunalux-multiview: tile Tile 3 was activated with transport parameters but no SDP, so there is nothing to decode; the tile stays as it was
+lunalux-multiview: tile Tile 4 was activated with transport parameters but no SDP, so there is nothing to decode; the tile stays as it was
+lunalux-multiview: tile Tile 1 ← SDI 1 (239.10.10.1:5004 · 10.0.0.2)
+lunalux-multiview: tile Tile 2 ← SDI 1 (239.10.10.1:5004 · 10.0.0.2)
+lunalux-multiview: tile Tile 3 ← SDI 1 (239.10.10.1:5004 · 10.0.0.2)
+lunalux-multiview: tile Tile 4 ← SDI 1 (239.10.10.1:5004 · 10.0.0.2)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 1.30 = 1.30, 8 % of the GPU at 60.0 passes/s (1678 of 2000 passes timed)
+lunalux-multiview: [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 1711 / repeated 296 / skipped 296; upload 0.00 ms copy + 0.52 ms submit (worst 0.15 / 2.70) over 1711 frames
+lunalux-multiview: [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 1709 / repeated 298 / skipped 298; upload 0.00 ms copy + 0.14 ms submit (worst 0.09 / 1.39) over 1709 frames
+lunalux-multiview: [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8678880 packets placed, 0 lost in 1 events; rx 8682124 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 1711 / repeated 296 / skipped 296; upload 0.00 ms copy + 0.15 ms submit (worst 0.05 / 0.95) over 1711 frames
+lunalux-multiview: [SDI 1] 2009 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 8680355 packets placed, 0 lost in 1 events; rx 8682219 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [SDI 1] shown 1711 / repeated 296 / skipped 296; upload 0.00 ms copy + 0.14 ms submit (worst 0.03 / 0.64) over 1711 frames

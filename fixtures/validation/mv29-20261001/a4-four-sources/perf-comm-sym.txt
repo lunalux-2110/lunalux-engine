@@ -1,0 +1,42 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 181K of event 'cpu/cycles/P'
+# Event count (approx.): 191355650848
+#
+# Overhead  Command          Symbol                                                                                                                                                                                                                                                                                                                                                                
+# ........  ...............  ......................................................................................................................................................................................................................................................................................................................................................................
+#
+    13.49%  lunalux-session  [.] std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::session::ReceiverSession>::spawn<lunalux_net::rx::RxFlow>::{closure#0}, ()>
+    11.44%  lunalux-rx       [.] lunalux_net::rx::rx_loop
+    10.06%  viewer-render    [.] __memmove_avx_unaligned_erms
+     7.82%  lunalux-rx       [k] rep_movs_alternative
+     7.54%  lunalux-session  [.] __memmove_avx_unaligned_erms
+     4.16%  lunalux-rx       [.] core::ptr::drop_glue::<[lunalux_net::pool::PoolBuf]>
+     2.92%  lunalux-session  [.] st2110_core::srd::parse
+     2.56%  lunalux-rx       [k] udp_recvmsg
+     2.23%  lunalux-rx       [k] skb_attempt_defer_free
+     2.01%  lunalux-rx       [.] <lunalux_net::rx::Lane>::push
+     1.45%  lunalux-rx       [k] check_heap_object
+     1.35%  lunalux-session  [.] st2110_core::rtp::parse
+     0.79%  lunalux-rx       [k] ixgbe_clean_rx_irq
+     0.69%  lunalux-rx       [k] __skb_datagram_iter
+     0.64%  lunalux-rx       [k] kernel_init_pages
+     0.61%  lunalux-rx       [k] entry_SYSRETQ_unsafe_stack
+     0.58%  lunalux-rx       [k] napi_build_skb
+     0.56%  lunalux-rx       [k] skb_consume_udp
+     0.54%  lunalux-rx       [k] _copy_to_iter
+     0.53%  lunalux-rx       [k] __check_object_size
+     0.53%  lunalux-rx       [k] __skb_recv_udp
+     0.52%  lunalux-session  [k] ixgbe_clean_rx_irq
+     0.51%  lunalux-rx       [k] ____sys_recvmsg
+     0.49%  lunalux-session  [.] <st2110_core::reassemble::FrameAssembler>::push
+     0.42%  lunalux-session  [k] napi_build_skb
+     0.41%  lunalux-rx       [k] copy_msghdr_from_user
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

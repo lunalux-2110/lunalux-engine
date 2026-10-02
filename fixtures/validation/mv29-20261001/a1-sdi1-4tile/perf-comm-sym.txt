@@ -1,0 +1,34 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 56K of event 'cpu/cycles/P'
+# Event count (approx.): 58456983999
+#
+# Overhead  Command          Symbol                                                                                                                                                                                                                                                                                                                                                                                                                   
+# ........  ...............  .........................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    28.32%  viewer-render    [.] __memmove_avx_unaligned_erms
+    14.67%  lunalux-session  [.] __memmove_avx_unaligned_erms
+     7.83%  lunalux-session  [.] std::sys::backtrace::__rust_begin_short_backtrace::<<lunalux_stream::session::ReceiverSession>::spawn<lunalux_net::rx::RxFlow>::{closure#0}, ()>
+     6.58%  lunalux-rx       [k] rep_movs_alternative
+     4.86%  lunalux-rx       [.] lunalux_net::rx::rx_loop
+     2.31%  lunalux-session  [.] st2110_core::srd::parse
+     2.19%  lunalux-rx       [k] udp_recvmsg
+     2.15%  lunalux-rx       [k] skb_attempt_defer_free
+     1.58%  lunalux-rx       [.] core::ptr::drop_glue::<[lunalux_net::pool::PoolBuf]>
+     1.54%  lunalux-session  [.] st2110_core::rtp::parse
+     1.38%  lunalux-rx       [k] check_heap_object
+     1.35%  lunalux-rx       [.] <lunalux_net::rx::Lane>::push
+     0.79%  lunalux-rx       [k] entry_SYSRETQ_unsafe_stack
+     0.62%  lunalux-rx       [k] _copy_to_iter
+     0.59%  lunalux-rx       [k] page_frag_free
+     0.56%  lunalux-rx       [k] skb_consume_udp
+     0.49%  lunalux-rx       [k] __skb_recv_udp
+     0.41%  lunalux-rx       [k] ____sys_recvmsg
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

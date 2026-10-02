@@ -1,0 +1,24 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 52K of event 'cpu/cycles/P'
+# Event count (approx.): 47756096941
+#
+# Overhead  Command        
+# ........  ...............
+#
+    42.42%  lunalux-rx     
+    30.78%  lunalux-session
+    25.49%  viewer-render  
+     1.04%  lunalux-multivi
+     0.24%  [vkps] Update  
+     0.02%  lunalux-node-wr
+     0.01%  [vkrt] Analysis
+     0.00%  lunalux-node-po
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#
