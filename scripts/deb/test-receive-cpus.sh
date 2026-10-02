@@ -1,5 +1,5 @@
 #!/bin/bash
-# The installer's own test of lunalux-receive-cpus (LX-16), without root:
+# The installer's own test of lunalux-receive-cpus (LX-16, LX-17), without root:
 # a machine laid out like the-brain under a temporary folder, and the
 # script run against it (LUNALUX_RECEIVE_CPUS_ROOT).
 #
@@ -10,12 +10,28 @@
 #
 # the-brain: 16 CPUs, CPU n and n+8 one core's two threads; ens6 at 10 Gb/s
 # with 16 queue interrupts (75-90) and a link one (91), each queue's
-# delivered to its own CPU before LX-16; eno1 at 1 Gb/s (60); lo.
+# delivered to its own CPU before LX-16; eno1 at 1 Gb/s (60); lo. Each
+# vector carries its handler's name as the kernel shows it (/proc/irq/<n>/
+# ens6-TxRx-3; the link vector is plain `ens6`). Receive rings of 512, at
+# most 8,192, behind a stand-in ethtool that logs every change.
 set -euo pipefail
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/lunalux-receive-cpus"
 R=$(mktemp -d)
 trap 'rm -rf "$R"' EXIT
 export LUNALUX_RECEIVE_CPUS_ROOT="$R"
+export LUNALUX_RECEIVE_CPUS_ETHTOOL="$R/bin/ethtool"
+mkdir -p "$R/bin" "$R/rings"
+cat > "$R/bin/ethtool" <<'FAKE'
+#!/bin/bash
+# ethtool -g IF | ethtool -G IF rx N, on files: rings/IF holds the size.
+R="$LUNALUX_RECEIVE_CPUS_ROOT"
+case "$1" in
+    -g) printf 'Ring parameters for %s:\nPre-set maximums:\nRX:\t\t8192\nRX Mini:\tn/a\nTX:\t\t8192\nCurrent hardware settings:\nRX:\t\t%s\nRX Mini:\tn/a\nTX:\t\t512\n' "$2" "$(cat "$R/rings/$2")" ;;
+    -G) echo "$4" > "$R/rings/$2"; echo "$2 rx $4" >> "$R/ethtool.log" ;;
+esac
+FAKE
+chmod +x "$R/bin/ethtool"
+changes() { if [ -f "$R/ethtool.log" ]; then wc -l < "$R/ethtool.log" | tr -d ' '; else echo 0; fi; }
 fail() { echo "test-receive-cpus: $*" >&2; exit 1; }
 # Whether a run of the script says $1 (captured first: `grep -q` in a pipe
 # under pipefail would fail the script it stopped reading).
@@ -35,9 +51,18 @@ nic() { # name speed irq...
     ln -s "$R/sys/devices/pci/$name" "$R/sys/class/net/$name/device"
     echo up > "$R/sys/class/net/$name/operstate"
     echo "$speed" > "$R/sys/class/net/$name/speed"
+    echo 512 > "$R/rings/$name"
+    local queue=0
     for irq in "$@"; do
         touch "$R/sys/devices/pci/$name/msi_irqs/$irq"
         mkdir -p "$R/proc/irq/$irq"
+        # The last of several is the link vector, named for the interface.
+        if [ $# -gt 1 ] && [ "$irq" = "${!#}" ]; then
+            mkdir -p "$R/proc/irq/$irq/$name"
+        else
+            mkdir -p "$R/proc/irq/$irq/$name-TxRx-$queue"
+            queue=$((queue + 1))
+        fi
         echo 0-15 > "$R/proc/irq/$irq/smp_affinity_list"
         echo $(((irq - 76 + 16) % 16)) > "$R/proc/irq/$irq/effective_affinity_list"
     done
@@ -64,6 +89,12 @@ grep -q '^reader_cpus=$' "$R/etc/lunalux/receive-cpus.conf" || fail "the conf ha
 grep -q -- '--policyscript=' "$R/etc/systemd/system/irqbalance.service.d/lunalux.conf" ||
     fail "irqbalance's drop-in names no policy script"
 grep -qF "ens6 receive on CPUs 0-1,8-9 (17 interrupts pinned)" <<<"$out" || fail "setup said: $out"
+# LX-17: the ring, deepened, and the size it was recorded for unpin.
+grep -q '^rx_ring=$' "$R/etc/lunalux/receive-cpus.conf" || fail "the conf has no rx_ring line"
+grep -qF "ens6's receive ring 512 -> 4096" <<<"$out" || fail "setup said: $out"
+[ "$(cat "$R/rings/ens6")" = 4096 ] || fail "ens6's ring is $(cat "$R/rings/ens6")"
+[ "$(cat "$R/rings/eno1")" = 512 ] || fail "eno1's ring was changed"
+[ "$(cat "$R/var/lib/lunalux/receive-rings")" = "ens6 512" ] || fail "the old ring was not recorded"
 want=(0 1 8 9)
 for irq in $(seq 75 91); do
     got=$(cat "$R/proc/irq/$irq/smp_affinity_list")
@@ -71,10 +102,19 @@ for irq in $(seq 75 91); do
 done
 [ "$(cat "$R/proc/irq/60/smp_affinity_list")" = 0-15 ] || fail "eno1's interrupt was moved"
 
-# 3. show, once the kernel delivers them there.
+# 3. show, once the kernel delivers them there. LX-17: the link vector
+#    (91) keeps its old CPU until it next fires; only the queues count.
 kernel_follows
+echo 15 > "$R/proc/irq/91/effective_affinity_list"
 says "ens6: interrupts on CPUs 0-1,8-9 (pinned)" show ||
     fail "show after setup: $(bash "$SCRIPT" show)"
+says "ens6: receive ring 4096" show || fail "show's ring: $(bash "$SCRIPT" show)"
+# Every boot runs apply: a ring already right is not reset (each change
+# drops the link), and its own size is never recorded as the old one.
+before=$(changes)
+bash "$SCRIPT" apply >/dev/null
+[ "$(changes)" = "$before" ] || fail "apply reset a ring that was already right"
+[ "$(cat "$R/var/lib/lunalux/receive-rings")" = "ens6 512" ] || fail "apply recorded its own ring as the old"
 
 # 4. irqbalance's policy: ban ens6's, leave eno1's.
 [ "$(bash "$SCRIPT" /sys/devices/pci/ens6 80)" = "ban=true" ] || fail "ens6's irq 80 not banned"
@@ -93,10 +133,25 @@ echo 25000 > "$R/sys/class/net/ens6/speed"
 sed -i.bak 's/^interrupt_cpus=2-3$/interrupt_cpus=/' "$R/etc/lunalux/receive-cpus.conf"
 says "on CPUs 0-3,8-11" apply || fail "25 Gb/s: $(bash "$SCRIPT" apply)"
 
-# 7. unpin: back on every CPU, as the kernel had them.
-says "17 interrupts back on every CPU (0-15)" unpin || fail "unpin: $(bash "$SCRIPT" unpin)"
+# 7. LX-17: the operator's ring. Past the card's largest is the largest;
+#    `keep` leaves it alone.
+sed -i.bak 's/^rx_ring=$/rx_ring=16384/' "$R/etc/lunalux/receive-cpus.conf"
+says "ens6's receive ring 4096 -> 8192" apply || fail "rx_ring past the max: $(bash "$SCRIPT" apply)"
+sed -i.bak 's/^rx_ring=16384$/rx_ring=keep/' "$R/etc/lunalux/receive-cpus.conf"
+before=$(changes)
+bash "$SCRIPT" apply >/dev/null
+[ "$(changes)" = "$before" ] || fail "rx_ring=keep changed the ring"
+says "ens6: receive ring 8192" show || fail "show with keep: $(bash "$SCRIPT" show)"
+
+# 8. unpin: back on every CPU, as the kernel had them, and the ring back to
+#    the size it was before LunaLux.
+out=$(bash "$SCRIPT" unpin)
+grep -qF "17 interrupts back on every CPU (0-15)" <<<"$out" || fail "unpin: $out"
+grep -qF "ens6's receive ring back to 512" <<<"$out" || fail "unpin: $out"
 for irq in $(seq 75 91); do
     [ "$(cat "$R/proc/irq/$irq/smp_affinity_list")" = 0-15 ] || fail "irq $irq not back on 0-15"
 done
+[ "$(cat "$R/rings/ens6")" = 512 ] || fail "ens6's ring is $(cat "$R/rings/ens6") after unpin"
+[ ! -e "$R/var/lib/lunalux/receive-rings" ] || fail "unpin left its record"
 
 echo "test-receive-cpus: ok"

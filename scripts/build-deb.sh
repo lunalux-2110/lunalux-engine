@@ -227,6 +227,8 @@ MANUAL=(
     avahi-daemon
     # The postinst's setcap.
     libcap2-bin
+    # LX-17: lunalux-receive-cpus deepens the media NIC's receive rings.
+    ethtool
     # The viewer and multiviewer: wgpu's Vulkan loader, and a driver for it.
     # NVIDIA's own driver provides the ICD on a box that has one; mesa is
     # what apt reaches for when nothing does.

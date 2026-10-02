@@ -222,6 +222,11 @@ pub struct ReceiveCpus {
     pub readers: Vec<u32>,
     /// What decided `readers`.
     pub readers_from: ReaderCpusFrom,
+    /// The interface's receive ring, in descriptors (LX-17): `None` where
+    /// the driver does not say.
+    pub ring: Option<u32>,
+    /// The largest ring the card allows.
+    pub ring_max: Option<u32>,
 }
 
 /// Where receive work runs for `interface` on this machine: its receive
@@ -235,11 +240,14 @@ pub fn receive_cpus(interface: &str) -> Option<ReceiveCpus> {
             .unwrap_or_default()
             .intersection(&online);
         let (readers, from) = decide(online, interrupts, configured_policy());
+        let ring = linux::ring(interface);
         Some(ReceiveCpus {
             online: online.to_vec(),
             interrupts: interrupts.to_vec(),
             readers: readers.unwrap_or(online).to_vec(),
             readers_from: from,
+            ring: ring.map(|(now, _)| now),
+            ring_max: ring.map(|(_, max)| max),
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -366,6 +374,27 @@ fn conf_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim().trim_matches('"'))
 }
 
+/// Whether an interrupt whose handler is named `action` (the entry under
+/// `/proc/irq/<n>/`) carries `interface`'s received packets (LX-17).
+///
+/// A NIC's queue vectors are where its receive softirqs run; its misc
+/// vector (link changes, mailbox) almost never fires, so its CPU is not
+/// news — and until it next fires, its effective CPU is still the one it
+/// had before pinning, which made `show` call ens6 "not pinned" and took a
+/// CPU from the readers. Names, by driver: ixgbe, igb, bnxt `ens6-TxRx-3`
+/// (misc: `ens6`); e1000e `enp8s0-rx-0`, `-tx-0`; i40e and ice
+/// `i40e-ens6-TxRx-3` (misc: `…:misc`); mlx5 `mlx5_comp3@pci:…` (misc:
+/// `mlx5_async…`); virtio `virtio0-input.0` (`-output.`, `-config`). So a
+/// vector receives unless it is named for the interface alone, or for
+/// sending only, or for the device's own business.
+pub(crate) fn is_receive_vector(action: &str, interface: &str) -> bool {
+    let lower = action.to_ascii_lowercase();
+    action != interface
+        && !["-tx-", "-output.", "misc", "async", "config", "other"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
 /// The decision itself, apart from where its inputs come from.
 ///
 /// `Auto` places readers on every CPU but the interrupts' **only when the
@@ -448,12 +477,15 @@ mod linux {
     pub(crate) fn interrupt_cpus(root: &Path, interface: &str) -> Option<CpuSet> {
         let net = root.join("sys/class/net").join(interface);
         let mut device = net.join("device");
+        // The interface whose name the vectors carry.
+        let mut owner = interface.to_string();
         if !device.exists() {
             // `ens6.100` has a `lower_ens6` link to the interface under it.
             let lower = std::fs::read_dir(&net)
                 .ok()?
                 .flatten()
                 .find(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))?;
+            owner = lower.file_name().to_string_lossy()["lower_".len()..].to_string();
             device = lower.path().join("device");
         }
         let mut irqs: Vec<String> = match std::fs::read_dir(device.join("msi_irqs")) {
@@ -468,6 +500,23 @@ mod linux {
                 .to_string()],
         };
         irqs.retain(|irq| irq.chars().all(|c| c.is_ascii_digit()) && irq != "0");
+        // LX-17: only the receive queues' vectors, by their handlers' names,
+        // where the driver names them; every vector where it names none.
+        let receiving: Vec<String> = irqs
+            .iter()
+            .filter(|irq| {
+                std::fs::read_dir(root.join("proc/irq").join(irq))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .any(|entry| is_receive_vector(&entry.file_name().to_string_lossy(), &owner))
+            })
+            .cloned()
+            .collect();
+        if !receiving.is_empty() {
+            irqs = receiving;
+        }
         let mut cpus = CpuSet::default();
         for irq in irqs {
             let dir = root.join("proc/irq").join(&irq);
@@ -482,6 +531,66 @@ mod linux {
             }
         }
         (!cpus.is_empty()).then_some(cpus)
+    }
+
+    /// `interface`'s receive ring and the largest it may be, in descriptors
+    /// (`ETHTOOL_GRINGPARAM`, which needs no privilege). A VLAN answers for
+    /// the card under it. `None` where the driver does not say.
+    pub(crate) fn ring(interface: &str) -> Option<(u32, u32)> {
+        let net = Path::new("/sys/class/net").join(interface);
+        let name = if net.join("device").exists() {
+            interface.to_string()
+        } else {
+            std::fs::read_dir(&net)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .find_map(|entry| entry.strip_prefix("lower_").map(str::to_string))?
+        };
+        // struct ethtool_ringparam (linux/ethtool.h).
+        #[repr(C)]
+        #[derive(Default)]
+        struct Ringparam {
+            cmd: u32,
+            rx_max_pending: u32,
+            rx_mini_max_pending: u32,
+            rx_jumbo_max_pending: u32,
+            tx_max_pending: u32,
+            rx_pending: u32,
+            rx_mini_pending: u32,
+            rx_jumbo_pending: u32,
+            tx_pending: u32,
+        }
+        const SIOCETHTOOL: libc::c_ulong = 0x8946;
+        const ETHTOOL_GRINGPARAM: u32 = 0x10;
+        let bytes = name.as_bytes();
+        if bytes.len() >= libc::IFNAMSIZ {
+            return None;
+        }
+        let mut param = Ringparam {
+            cmd: ETHTOOL_GRINGPARAM,
+            ..Ringparam::default()
+        };
+        // SAFETY: a zeroed ifreq is valid; the name fits with its NUL (checked
+        // above); `ifru_data` points at `param`, which outlives the call; the
+        // socket is closed on every path.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return None;
+            }
+            let mut request: libc::ifreq = std::mem::zeroed();
+            for (slot, byte) in request.ifr_name.iter_mut().zip(bytes) {
+                *slot = *byte as libc::c_char;
+            }
+            request.ifr_ifru.ifru_data = (&mut param as *mut Ringparam).cast();
+            let rc = libc::ioctl(fd, SIOCETHTOOL as _, &mut request);
+            libc::close(fd);
+            if rc != 0 {
+                return None;
+            }
+        }
+        (param.rx_max_pending > 0).then_some((param.rx_pending, param.rx_max_pending))
     }
 }
 
@@ -546,6 +655,30 @@ mod tests {
         assert_eq!((placed, from), (None, ReaderCpusFrom::Off));
     }
 
+    /// LX-17: the misc vector is not a receive queue, whatever the driver.
+    #[test]
+    fn only_receive_queue_vectors_count() {
+        for (action, interface) in [
+            ("ens6-TxRx-0", "ens6"),
+            ("enp8s0-rx-1", "enp8s0"),
+            ("i40e-ens6-TxRx-3", "ens6"),
+            ("mlx5_comp3@pci:0000:41:00.0", "enp65s0"),
+            ("virtio0-input.0", "eth0"),
+        ] {
+            assert!(is_receive_vector(action, interface), "{action}");
+        }
+        for (action, interface) in [
+            ("ens6", "ens6"),
+            ("enp8s0-tx-0", "enp8s0"),
+            ("i40e-0000:05:00.0:misc", "ens6"),
+            ("mlx5_async0@pci:0000:41:00.0", "enp65s0"),
+            ("virtio0-config", "eth0"),
+            ("virtio0-output.0", "eth0"),
+        ] {
+            assert!(!is_receive_vector(action, interface), "{action}");
+        }
+    }
+
     #[test]
     fn the_policy_reads_auto_off_and_lists() {
         assert_eq!(ReaderPolicy::parse(""), Some(ReaderPolicy::Auto));
@@ -602,6 +735,16 @@ mod tests {
         assert_eq!(linux::interrupt_cpus(&root, "ens6.100"), Some(set("0-1,8")));
         assert_eq!(linux::interrupt_cpus(&root, "lo"), None);
         assert_eq!(linux::interrupt_cpus(&root, "nothing"), None);
+
+        // LX-17: once the driver names its vectors, only the queues count.
+        // ens6's misc vector (named `ens6`) still has its old CPU 15 until
+        // it next fires; it is not where packets are received.
+        for (irq, action) in [("75", "ens6-TxRx-0"), ("76", "ens6-TxRx-1"), ("91", "ens6")] {
+            fs::create_dir_all(root.join("proc/irq").join(irq).join(action)).unwrap();
+        }
+        fs::write(root.join("proc/irq/91/effective_affinity_list"), "15\n").unwrap();
+        assert_eq!(linux::interrupt_cpus(&root, "ens6"), Some(set("0,8")));
+        assert_eq!(linux::interrupt_cpus(&root, "ens6.100"), Some(set("0,8")));
         fs::remove_dir_all(&root).unwrap();
     }
 }

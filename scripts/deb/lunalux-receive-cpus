@@ -1,6 +1,7 @@
 #!/bin/bash
 # lunalux-receive-cpus — the media network's receive work on a few named
-# CPUs, and LunaLux's receivers on the others (LX-16).
+# CPUs, and LunaLux's receivers on the others (LX-16); and room on the card
+# for that work to fall behind a moment without losing packets (LX-17).
 #
 #   lunalux-receive-cpus show          where it all is now (no root)
 #   sudo lunalux-receive-cpus apply    pin the interrupts as the conf says
@@ -12,7 +13,8 @@
 #                                      this script to /usr/local/bin, a boot
 #                                      unit, then setup
 #   sudo lunalux-receive-cpus unpin    the interrupts back on every CPU, as
-#                                      the kernel had them
+#                                      the kernel had them, and the rings back
+#                                      to the size they were
 #   sudo lunalux-receive-cpus remove   undo install/setup's files, and unpin
 #
 # Why: a NIC's receive softirq (NET_RX) runs on the CPU its queue's
@@ -30,22 +32,38 @@
 #                    every 10 Gb/s of those links, at most half the CPUs.
 #   reader_cpus=     where LunaLux's readers go. Empty or auto: every other
 #                    CPU. `off` leaves them to the scheduler.
+#   rx_ring=         each pinned interface's receive ring, in descriptors.
+#                    Empty: RING_DEFAULT below, or the card's largest if that
+#                    is smaller. `keep` leaves the ring alone.
+#
+# The ring (LX-17): a card puts each packet in a buffer its queue's ring
+# hands it, and the softirq refills the ring. A ring of 512 is ~2 ms of a
+# 1080p60 flow; a softirq CPU held up longer than that and the card drops
+# (`rx_no_dma_resources`). Changing it resets the link on most cards for a
+# few seconds, so `apply` changes it only when it differs, and records the
+# size it found (/var/lib/lunalux/receive-rings) for `unpin` to put back.
 #
 # irqbalance, where it runs, would move the interrupts back: `setup` gives
 # it this script as its --policyscript, which bans the pinned interfaces'
 # interrupts and leaves it every other one. irqbalance runs the script as
 #   lunalux-receive-cpus <sysfs device path> <irq>
 #
-# LUNALUX_RECEIVE_CPUS_ROOT puts /sys, /proc and /etc under another
-# folder, and skips systemctl: the installer's own test runs it there.
+# LUNALUX_RECEIVE_CPUS_ROOT puts /sys, /proc, /etc and /var under another
+# folder, and skips systemctl; LUNALUX_RECEIVE_CPUS_ETHTOOL names the
+# ethtool to run: the installer's own test runs it there, with a stand-in.
 set -u
+
+# LX-17's measurement on the-brain: see the rx_ring= line in the conf.
+RING_DEFAULT=4096
 
 ROOT="${LUNALUX_RECEIVE_CPUS_ROOT:-}"
 CONF="$ROOT/etc/lunalux/receive-cpus.conf"
 UNIT=lunalux-receive-cpus.service
 IRQBALANCE_DROPIN="$ROOT/etc/systemd/system/irqbalance.service.d/lunalux.conf"
+RINGS="$ROOT/var/lib/lunalux/receive-rings"
 SELF_PATH=/usr/bin/lunalux-receive-cpus
 [ -x "$SELF_PATH" ] || SELF_PATH=/usr/local/bin/lunalux-receive-cpus
+ETHTOOL="${LUNALUX_RECEIVE_CPUS_ETHTOOL:-$(command -v ethtool || echo /usr/sbin/ethtool)}"
 
 say() { echo "$*"; }
 
@@ -111,6 +129,110 @@ irqs_of() {
     fi
 }
 
+# Whether the interrupt handler named $1 carries $2's received packets
+# (LX-17). The misc vector (named for the interface alone: link changes,
+# mailbox) almost never fires, and until it next does its effective CPU is
+# the one it had before pinning: counted, it made `show` call a pinned
+# interface "not pinned". Send-only and device-business vectors are not
+# receive queues either. lunalux-net's `is_receive_vector` keeps the same rule.
+is_receive_vector() {
+    local action=$1 interface=$2 lower
+    [ "$action" != "$interface" ] || return 1
+    lower=$(echo "$action" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        *-tx-*|*-output.*|*misc*|*async*|*config*|*other*) return 1 ;;
+    esac
+    return 0
+}
+
+# The interface whose name the vectors carry: a VLAN's is the one under it.
+owner_of() {
+    local lower
+    if [ -e "$ROOT/sys/class/net/$1/device" ]; then
+        echo "$1"
+        return
+    fi
+    for lower in "$ROOT/sys/class/net/$1"/lower_*; do
+        [ -e "$lower" ] && { echo "${lower##*/lower_}"; return; }
+    done
+    echo "$1"
+}
+
+# The receive queues' interrupts, where the driver names its vectors;
+# every interrupt where it names none.
+queue_irqs_of() {
+    local irq action owner found=""
+    owner=$(owner_of "$1")
+    for irq in $(irqs_of "$1"); do
+        for action in "$ROOT/proc/irq/$irq"/*/; do
+            [ -d "$action" ] || continue
+            action=${action%/}
+            if is_receive_vector "${action##*/}" "$owner"; then
+                found+=" $irq"
+                break
+            fi
+        done
+    done
+    if [ -n "$found" ]; then
+        echo $found
+    else
+        irqs_of "$1"
+    fi
+}
+
+# The receive ring now, and the largest the card allows ("" if it does not say).
+ring_of() {
+    "$ETHTOOL" -g "$1" 2>/dev/null | awk -v want="$2" '
+        /^Pre-set maximums/ { part = "max" } /^Current hardware/ { part = "now" }
+        /^RX:/ && part == want { print $2; exit }'
+}
+
+# The ring to set: the conf's, or RING_DEFAULT; never past the card's
+# largest. Empty for `keep`, or a card that does not say.
+wanted_ring() {
+    local named max
+    named=$(conf_value rx_ring)
+    [ "$named" = keep ] && return 0
+    max=$(ring_of "$1" max)
+    [[ "$max" =~ ^[0-9]+$ ]] || return 0
+    named=${named:-$RING_DEFAULT}
+    [[ "$named" =~ ^[0-9]+$ ]] || named=$RING_DEFAULT
+    [ "$named" -le "$max" ] && echo "$named" || echo "$max"
+}
+
+# Deepen each pinned interface's ring, recording the size it found once,
+# so a later `apply` (every boot) does not record its own size as the old.
+set_rings() {
+    local interface want now
+    for interface in $1; do
+        interface=$(owner_of "$interface")
+        want=$(wanted_ring "$interface")
+        now=$(ring_of "$interface" now)
+        [ -n "$want" ] && [ -n "$now" ] || continue
+        [ "$now" = "$want" ] && continue
+        mkdir -p "$(dirname "$RINGS")"
+        grep -q "^$interface " "$RINGS" 2>/dev/null || echo "$interface $now" >> "$RINGS"
+        if "$ETHTOOL" -G "$interface" rx "$want" 2>/dev/null; then
+            say "Receive CPUs: $interface's receive ring $now -> $want (its link drops for a few seconds)."
+        else
+            say "Receive CPUs: could not set $interface's receive ring to $want (it stays $now)."
+        fi
+    done
+}
+
+# Each recorded interface's ring back to the size it was.
+restore_rings() {
+    local interface size
+    [ -f "$RINGS" ] || return 0
+    while read -r interface size; do
+        [ -n "$interface" ] || continue
+        if "$ETHTOOL" -G "$interface" rx "$size" 2>/dev/null; then
+            say "Receive CPUs: $interface's receive ring back to $size."
+        fi
+    done < "$RINGS"
+    rm -f "$RINGS"
+}
+
 speed_of() {
     local speed
     speed=$(cat "$ROOT/sys/class/net/$1/speed" 2>/dev/null || echo 0)
@@ -168,7 +290,7 @@ interrupt_cpus() {
 
 effective_cpus_of() {
     local irq dir all=""
-    for irq in $(irqs_of "$1"); do
+    for irq in $(queue_irqs_of "$1"); do
         dir="$ROOT/proc/irq/$irq"
         all+=" $(expand_list "$(cat "$dir/effective_affinity_list" 2>/dev/null || cat "$dir/smp_affinity_list" 2>/dev/null)")"
     done
@@ -182,6 +304,9 @@ apply() {
         say "Receive CPUs: no interface up at 10 Gb/s or more to pin (set interfaces= in $CONF)."
         return 0
     fi
+    # The ring first: on some cards a ring change brings the queues down and
+    # up again, and the pinning goes on after it.
+    set_rings "$interfaces"
     for interface in $interfaces; do
         i=0
         for irq in $(irqs_of "$interface"); do
@@ -208,6 +333,7 @@ unpin() {
         done
     done
     say "Receive CPUs: $n interrupts back on every CPU ($all)."
+    restore_rings
 }
 
 write_conf() {
@@ -236,6 +362,10 @@ interrupt_cpus=
 # Which CPUs LunaLux's receivers run on. Default (auto): every other CPU.
 # `off` leaves them wherever the system puts them.
 reader_cpus=
+
+# LX-17: each interface's receive ring, in descriptors. Default: RING_DEFAULT,
+# or the card's largest if that is smaller. `keep` leaves it alone.
+rx_ring=
 EOF
     say "Receive CPUs: wrote $CONF."
 }
@@ -271,7 +401,7 @@ EOF
 }
 
 show() {
-    local interfaces interface cpus readers wanted
+    local interfaces interface cpus readers wanted ring want_ring
     say "Receive CPUs ($CONF$( [ -f "$CONF" ] || echo ', not written yet'))"
     interfaces=$(pinned_interfaces)
     wanted=$(compress_list "$(interrupt_cpus)")
@@ -284,6 +414,15 @@ show() {
             say "  $interface: interrupts on CPUs $cpus (pinned)"
         else
             say "  $interface: interrupts on CPUs ${cpus:-?}, not pinned (wanted $wanted: sudo lunalux-receive-cpus apply)"
+        fi
+        ring=$(ring_of "$(owner_of "$interface")" now)
+        want_ring=$(wanted_ring "$(owner_of "$interface")")
+        if [ -z "$ring" ]; then
+            :
+        elif [ -z "$want_ring" ] || [ "$ring" = "$want_ring" ]; then
+            say "  $interface: receive ring $ring"
+        else
+            say "  $interface: receive ring $ring (wanted $want_ring: sudo lunalux-receive-cpus apply)"
         fi
     done
     readers=$(conf_value reader_cpus)
