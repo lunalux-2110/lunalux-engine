@@ -115,9 +115,9 @@ impl LeadNeeded {
     }
 }
 
-/// Frames a live take watches before it places its grid (LAT-03): about
-/// 133 ms at 60 fps.
-pub(crate) const LIVE_START_FRAMES: u32 = 8;
+/// Frames a live take watches before it places its grid (LAT-03; 16 since
+/// OBS-20): about 267 ms at 60 fps.
+pub(crate) const LIVE_START_FRAMES: u32 = 16;
 
 /// Where a live take's grid goes, from the first frames a producer hands
 /// over (LAT-03).
@@ -129,20 +129,25 @@ pub(crate) const LIVE_START_FRAMES: u32 = 8;
 /// the frames after it, and the steady frames then landed too close to
 /// their deadline to be taken in the slot they arrived before. So a live
 /// take watches [`LIVE_START_FRAMES`] frames, sends none of them, and puts
-/// the slots `room` after the latest of them lands on the producer's
-/// cadence.
+/// the slots `room` after where the **median** of them lands on the
+/// producer's cadence.
+///
+/// The median, not the latest (OBS-20): one of OBS's start-up frames came
+/// ~7 ms late, which with the room put the grid a whole period on, right on
+/// OBS's own cadence. Every frame then landed at a slot boundary, its phase
+/// wandering across it, and each crossing cost a slot. A frame later than
+/// the room is `LivePhase`'s business, not the grid's.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LiveStart {
     first_ns: Option<i64>,
     seen: u32,
-    earliest_ns: i64,
-    latest_ns: i64,
+    offsets_ns: [i64; LIVE_START_FRAMES as usize],
 }
 
 impl LiveStart {
-    /// A frame landed at `at_ns`. Once enough have, the epoch: the first
-    /// moment at least `lead_ns` after `now_ns` that is `room_ns` after
-    /// where the producer's latest frames land.
+    /// A frame landed at `at_ns`. Once enough have, the epoch: `room_ns`
+    /// after where the producer's next frame will land (the median of
+    /// these, on its cadence), and at least `lead_ns` after `now_ns`.
     pub(crate) fn observe(
         &mut self,
         at_ns: i64,
@@ -156,16 +161,27 @@ impl LiveStart {
         // Where this frame landed against the producer's own cadence, the
         // short way round.
         let off = (at_ns - first + period / 2).rem_euclid(period) - period / 2;
-        self.earliest_ns = self.earliest_ns.min(off);
-        self.latest_ns = self.latest_ns.max(off);
+        self.offsets_ns[self.seen as usize % LIVE_START_FRAMES as usize] = off;
         self.seen += 1;
         if self.seen < LIVE_START_FRAMES {
             return None;
         }
-        let landed = first + self.latest_ns + room_ns;
-        let wanted = now_ns + lead_ns;
-        let periods = ((wanted - landed).max(0) as u64).div_ceil(period as u64) as i64;
-        Some(landed + periods * period)
+        let mut sorted = self.offsets_ns;
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        // Slot 0 is the next frame's (OBS-20): its place on the cadence is
+        // the first one after this frame's, and the slot goes `room` after
+        // it. Placed from this frame's instead, slot 0 always went empty.
+        // Rounded to this frame's own place, then one on: a frame early on
+        // the cadence (OBS bunches its first frames) is still this one.
+        let cadence = first + median;
+        let this = ((now_ns - cadence).max(0) + period / 2) / period;
+        let next = cadence + (this + 1) * period;
+        let mut epoch = next + room_ns;
+        while epoch < now_ns + lead_ns {
+            epoch += period;
+        }
+        Some(epoch)
     }
 }
 
@@ -215,12 +231,15 @@ pub(crate) struct LivePhase {
 /// catch-up (whose frames land anywhere, once).
 const STRAYS_TO_MOVE: u32 = 8;
 
-/// A following peak: at once to a value further out, a 64th of the way
-/// back toward a nearer one.
+/// A following edge: an eighth of the way out toward a value further out,
+/// a 64th of the way back toward a nearer one. Not at once outward
+/// (OBS-20): one late frame of OBS's moved the edge past the deadline and
+/// sent every frame a slot later, and back, a slot lost each way. A frame
+/// that late misses its own slot; it should not move the others.
 fn follow(edge: i64, seen: i64) -> i64 {
     let seen = seen.max(0);
     match seen >= edge {
-        true => seen,
+        true => edge + (seen - edge + 7) / 8,
         false => edge - (edge - seen) / 64,
     }
 }
@@ -477,23 +496,48 @@ mod tests {
     }
 
     #[test]
-    fn a_live_start_places_the_grid_after_the_latest_frame_not_the_first() {
+    fn a_live_start_places_the_grid_after_where_most_frames_land() {
         let mut start = LiveStart::default();
         let period = PERIOD as i64;
-        // The first frame comes 3 ms early against the seven after it.
+        // The first frame comes 3 ms early and the third 7 ms late against
+        // the rest (OBS's start-up).
         let mut epoch = None;
         for i in 0..LIVE_START_FRAMES as i64 {
-            let at = 100 * MS + i * period + if i == 0 { -3 * MS } else { 0 };
+            let off = match i {
+                0 => -3 * MS,
+                2 => 7 * MS,
+                _ => 0,
+            };
+            let at = 100 * MS + i * period + off;
             epoch = start.observe(at, at, PERIOD, 5 * MS, 2 * MS);
             if i + 1 < LIVE_START_FRAMES as i64 {
                 assert_eq!(epoch, None);
             }
         }
         let epoch = epoch.expect("placed");
-        let last = 100 * MS + 7 * period;
-        // 5 ms after the steady frames land, in the next period.
-        assert_eq!((epoch - 100 * MS).rem_euclid(period), 5 * MS);
-        assert!(epoch > last && epoch - last <= period);
+        // Slot 0 is 5 ms after the next frame lands on the cadence.
+        assert_eq!(epoch, 100 * MS + LIVE_START_FRAMES as i64 * period + 5 * MS);
+    }
+
+    #[test]
+    fn a_live_start_gives_slot_0_to_the_next_frame_even_if_the_last_watched_came_early() {
+        let mut start = LiveStart::default();
+        let period = PERIOD as i64;
+        let mut epoch = None;
+        for i in 0..LIVE_START_FRAMES as i64 {
+            // The last watched frame comes 6 ms early.
+            let early = if i == LIVE_START_FRAMES as i64 - 1 {
+                6 * MS
+            } else {
+                0
+            };
+            let at = 100 * MS + i * period - early;
+            epoch = start.observe(at, at, PERIOD, 5 * MS, 2 * MS);
+        }
+        assert_eq!(
+            epoch,
+            Some(100 * MS + LIVE_START_FRAMES as i64 * period + 5 * MS)
+        );
     }
 
     #[test]

@@ -118,10 +118,12 @@
 //! - **Room at start.** A live take watches the producer's first
 //!   [`LIVE_START_FRAMES`](crate::take::LIVE_START_FRAMES) frames without
 //!   sending them ([`LiveStart`]; counted as passed over) and puts the grid
-//!   the startup lead and [`LIVE_JITTER_ROOM`](crate::take::LIVE_JITTER_ROOM) after where the latest of
-//!   them lands — not after the first, which a producer may hand over off
-//!   its cadence (OBS's came early). That room is the figure a live take's
-//!   stages 5 and 6 come to once settled: about 5 ms.
+//!   the startup lead and [`LIVE_JITTER_ROOM`](crate::take::LIVE_JITTER_ROOM)
+//!   after where most of them land (their median) — not after the first,
+//!   which a producer may hand over off its cadence (OBS's came early), nor
+//!   the latest, which one late start-up frame can push a period on
+//!   (OBS-20). That room is the figure a live take's stages 5 and 6 come to
+//!   once settled.
 //!
 //! # RTCP to a destination nobody is listening on
 //!
@@ -418,6 +420,7 @@ impl SenderSession {
             lead_needed: LeadNeeded::default(),
             live: LivePhase::new(schedule.period_ns),
             live_start: LiveStart::default(),
+            live_passed: 0,
             live_ahead_ns: 0,
             audio_ahead,
             next_audio_build: MediaTime(i64::MIN),
@@ -830,6 +833,8 @@ struct Core {
     live: LivePhase,
     /// A live take's first frames, watched to place its grid (LAT-03).
     live_start: LiveStart,
+    /// Slots a live take let go by empty since its last frame (OBS-20).
+    live_passed: u64,
     /// How long before its slot a live take takes the next frame, chosen
     /// once a pass from `lead_needed` and `live`.
     live_ahead_ns: i64,
@@ -906,6 +911,7 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
                 continue;
             }
             core.note_arrival(taken.waited);
+            core.count_live_passes();
         }
         core.send_frame(taken.frame.data, queueing);
         core.publish_tx_stats();
@@ -1031,8 +1037,19 @@ impl Core {
             .live_deadline()
             .is_some_and(|deadline| self.timebase.now().0 >= deadline)
         {
-            self.stats.slots_skipped(1);
+            self.live_passed += 1;
             self.frame_index += 1;
+        }
+    }
+
+    /// The slots a live take let go by empty, counted now that a frame is
+    /// going out after them (OBS-20) — as a queued take counts the slots it
+    /// skips when the next frame arrives. Counted as they went by, a
+    /// producer that had stopped was charged a skip a slot until teardown.
+    fn count_live_passes(&mut self) {
+        if self.live_passed > 0 {
+            self.stats.slots_skipped(self.live_passed);
+            self.live_passed = 0;
         }
     }
 

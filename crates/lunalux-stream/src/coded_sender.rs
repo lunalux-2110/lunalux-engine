@@ -362,6 +362,7 @@ impl CodedSenderSession {
             lead_needed: LeadNeeded::default(),
             live: LivePhase::new(schedule.period_ns),
             live_start: LiveStart::default(),
+            live_passed: 0,
             live_ahead_ns: 0,
             media_clock_referenced,
         };
@@ -577,6 +578,8 @@ struct Core {
     live: LivePhase,
     /// A live take's first frames, watched to place its grid (LAT-03).
     live_start: LiveStart,
+    /// Slots a live take let go by empty since its last frame (OBS-20).
+    live_passed: u64,
     /// How long before its slot a live take takes the next frame, chosen
     /// once a pass.
     live_ahead_ns: i64,
@@ -610,6 +613,7 @@ fn run(mut core: Core, stop: Arc<AtomicBool>) {
                         continue;
                     }
                     core.note_arrival(queueing.waited_ns);
+                    core.count_live_passes();
                 }
                 core.send_frame(frame, queueing)
             }
@@ -821,8 +825,18 @@ impl Core {
             .live_deadline()
             .is_some_and(|deadline| self.timebase.now().0 >= deadline)
         {
-            self.stats.slots_skipped(1);
+            self.live_passed += 1;
             self.frame_index += 1;
+        }
+    }
+
+    /// The slots a live take let go by empty, counted now that a frame is
+    /// going out after them (OBS-20), as the uncompressed sender counts
+    /// them: never for a producer that has stopped.
+    fn count_live_passes(&mut self) {
+        if self.live_passed > 0 {
+            self.stats.slots_skipped(self.live_passed);
+            self.live_passed = 0;
         }
     }
 
