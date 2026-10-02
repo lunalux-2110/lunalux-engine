@@ -125,7 +125,7 @@ use crate::handover::{FrameHandOver, Queueing};
 use crate::queue::{FrameReceiver, FrameSender};
 use crate::session::SessionId;
 use crate::steady_clock::SteadyClock;
-use crate::take::{LeadNeeded, LivePhase, LiveStart, LIVE_GUARD, LIVE_JITTER_ROOM};
+use crate::take::{live_jitter_room, LeadNeeded, LivePhase, LiveStart, LIVE_GUARD};
 use crate::TakeMode;
 
 /// How long the thread waits for a frame before looking at the clock and
@@ -756,12 +756,12 @@ impl Core {
 
     /// One of a live take's first frames, which had waited `waited_ns`:
     /// once enough have landed, the grid goes half a period and
-    /// [`LIVE_JITTER_ROOM`] after where they land — room for any lead
+    /// [`LIVE_JITTER_ROOM`](crate::take::LIVE_JITTER_ROOM) after where they land — room for any lead
     /// MV-25's rule asks ([`LiveStart`]).
     fn start_live(&mut self, waited_ns: u64) {
         let now = self.timebase.now().0;
         let landed = now - waited_ns.min(i64::MAX as u64) as i64;
-        let room = (self.schedule.period_ns / 2) as i64 + LIVE_JITTER_ROOM.as_nanos() as i64;
+        let room = (self.schedule.period_ns / 2) as i64 + live_jitter_room().as_nanos() as i64;
         if let Some(epoch) = self.live_start.observe(
             landed,
             now,
@@ -871,7 +871,7 @@ impl Core {
                 // (LAT-03).
                 if self.config.take == TakeMode::Live {
                     let room =
-                        (self.schedule.period_ns / 2) as i64 + LIVE_JITTER_ROOM.as_nanos() as i64;
+                        (self.schedule.period_ns / 2) as i64 + live_jitter_room().as_nanos() as i64;
                     epoch = epoch.max(now.0 + room);
                 }
                 let epoch = MediaTime(epoch);

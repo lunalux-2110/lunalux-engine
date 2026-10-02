@@ -52,6 +52,25 @@ pub(crate) const LIVE_HYSTERESIS: Duration = Duration::from_micros(500);
 /// before.
 pub(crate) const LIVE_JITTER_ROOM: Duration = Duration::from_millis(3);
 
+/// Environment variable naming the live take's room in milliseconds, in
+/// place of its default (OBS-20): the room for a producer's wander a live
+/// take's grid is placed with, beyond the lead its first frame needs. A measuring seam, like the null
+/// codec's delays: OBS-20 swept it through a real OBS without a rebuild per
+/// value. Read once per process; unset or unparsable is the default.
+pub const LIVE_ROOM_ENV: &str = "LUNALUX_LIVE_ROOM_MS";
+
+/// The live take's room: [`LIVE_ROOM_ENV`] if set, else [`LIVE_JITTER_ROOM`].
+pub(crate) fn live_jitter_room() -> Duration {
+    static ROOM: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| {
+        std::env::var(LIVE_ROOM_ENV)
+            .ok()
+            .and_then(|ms| ms.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(LIVE_JITTER_ROOM)
+    })
+}
+
 /// The lead a frame needs to go out whole in its slot: the slowest recent
 /// time from taking a frame to queueing its first packet (MV-25).
 ///
@@ -230,7 +249,7 @@ impl LivePhase {
         // The short way round: a frame just before a boundary and one just
         // after it are a little apart, not a period apart.
         let off = (landed - phase + period / 2).rem_euclid(period) - period / 2;
-        let room = LIVE_JITTER_ROOM.as_nanos() as i64;
+        let room = live_jitter_room().as_nanos() as i64;
         if off > self.late_ns + room || -off > self.early_ns + room {
             self.strays += 1;
             if self.strays >= STRAYS_TO_MOVE {

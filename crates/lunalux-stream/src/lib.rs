@@ -174,6 +174,7 @@ mod source;
 mod stats;
 mod steady_clock;
 mod take;
+pub use take::LIVE_ROOM_ENV;
 
 pub mod rtcp;
 
