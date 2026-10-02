@@ -405,6 +405,38 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
         // (N-12) shows it per row; it is also what decision 4's receiver
         // cap is derived from.
         "media_interface_mtu": app.media_interface_mtu(),
+        // LX-16: where this machine's receive work runs. Machines shows it
+        // in the row's Load cell; `null` off Linux.
+        "receive_cpus": app.receive_cpus().as_ref().map(receive_cpus_json),
+    })
+}
+
+/// LX-16: a machine's receive CPUs as `/api/v1/engine` says them — kernel
+/// CPU lists (`0-1,8-9`), what decided the readers' (`auto`,
+/// `not_pinned`, `configured`, `off`), and one line for the operator when
+/// readers can share a CPU with the network's receive work.
+pub(crate) fn receive_cpus_json(cpus: &lunalux_net::ReceiveCpus) -> Value {
+    use lunalux_net::ReaderCpusFrom;
+    let from = match cpus.readers_from {
+        ReaderCpusFrom::Auto => "auto",
+        ReaderCpusFrom::NotPinned => "not_pinned",
+        ReaderCpusFrom::Configured => "configured",
+        ReaderCpusFrom::Off => "off",
+    };
+    // Only when the interrupts were read and are everywhere: a virtual
+    // interface with none to read is not a fault.
+    let warning = (cpus.readers_from == ReaderCpusFrom::NotPinned && !cpus.interrupts.is_empty())
+        .then_some(
+            "Network receive work runs on every CPU here.\n\
+             A receiver can share a CPU with it and lose packets.\n\
+             Installing LunaLux again gives it CPUs of its own.",
+        );
+    json!({
+        "interrupts": lunalux_net::cpu_list(&cpus.interrupts),
+        "readers": lunalux_net::cpu_list(&cpus.readers),
+        "cpus": cpus.online.len(),
+        "from": from,
+        "warning": warning,
     })
 }
 
@@ -951,6 +983,46 @@ pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    /// LX-16: the-brain pinned (interrupts on two cores, readers on the
+    /// rest), and the-brain before (a queue's interrupt on every CPU).
+    #[test]
+    fn receive_cpus_say_where_the_interrupts_and_readers_are() {
+        use lunalux_net::{ReaderCpusFrom, ReceiveCpus};
+        let all: Vec<u32> = (0..16).collect();
+        let pinned = super::receive_cpus_json(&ReceiveCpus {
+            online: all.clone(),
+            interrupts: vec![0, 1, 8, 9],
+            readers: vec![2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15],
+            readers_from: ReaderCpusFrom::Auto,
+        });
+        assert_eq!(pinned["interrupts"], "0-1,8-9");
+        assert_eq!(pinned["readers"], "2-7,10-15");
+        assert_eq!(pinned["from"], "auto");
+        assert_eq!(pinned["cpus"], 16);
+        assert!(pinned["warning"].is_null());
+
+        let spread = super::receive_cpus_json(&ReceiveCpus {
+            online: all.clone(),
+            interrupts: all.clone(),
+            readers: all.clone(),
+            readers_from: ReaderCpusFrom::NotPinned,
+        });
+        assert_eq!(spread["from"], "not_pinned");
+        assert!(spread["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Installing LunaLux again"));
+
+        // Nothing to read (no device under the interface): no warning.
+        let unknown = super::receive_cpus_json(&ReceiveCpus {
+            online: all.clone(),
+            interrupts: Vec::new(),
+            readers: all,
+            readers_from: ReaderCpusFrom::NotPinned,
+        });
+        assert!(unknown["warning"].is_null());
+    }
+
     use super::*;
     use crate::connections::{DeviceView, SourceView};
 

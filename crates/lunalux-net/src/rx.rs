@@ -47,6 +47,7 @@ use lunalux_timebase::MediaTime;
 use lunalux_timebase::TimeBase;
 use socket2::{Domain, Protocol, Socket, Type};
 
+use crate::cpus::CpuSet;
 use crate::duty::{RxLoopSnapshot, RxLoopStats};
 use crate::error::NetError;
 use crate::iface::{InterfaceSelector, ResolvedInterface};
@@ -1499,6 +1500,10 @@ struct JoinRequest {
     /// RX thread's half of a join allocates nothing at all.
     #[cfg(target_os = "macos")]
     filter_flows: Option<Box<[crate::bpf::FlowFilter]>>,
+    /// LX-16: the CPUs the flow's reader is to run on, worked out on the
+    /// caller's thread from where the join's interface takes its receive
+    /// interrupts. `None` leaves the reader where it is.
+    placement: Option<CpuSet>,
 }
 
 /// The consumer's handle on a running RX thread.
@@ -2091,7 +2096,10 @@ impl RxThread {
             stats: Arc::clone(&stats),
         };
 
-        let request = build_join_request(control, slot, vec![lane], socket)?;
+        let mut request = build_join_request(control, slot, vec![lane], socket)?;
+        // Read now, at each join, so a machine whose interrupts were
+        // pinned after the wall opened is followed from the next patch.
+        request.placement = crate::cpus::reader_placement([interface.name.as_str()]);
 
         // With a reader per flow, the slot's own reader: it started with
         // the thread and is parked in `poll`, whether its slot is new or
@@ -2431,13 +2439,16 @@ fn spawn_rx_inner(
         .map(|socket| watch.link_for(&socket.interface.name))
         .collect();
 
+    let placement = placement_for(&sockets, config);
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
     let (producer, consumer) = spsc::channel::<RxPacket>(config.queue_capacity);
     let stats = Arc::new(RxStats::default());
     let sink = Sink::shared_lane(producer, Arc::clone(&stats));
 
-    let started = start_rx_thread(backend, pool, timebase, sink, config, watch, RECV_BURST)?;
+    let started = start_rx_thread(
+        backend, pool, timebase, sink, config, watch, RECV_BURST, placement,
+    )?;
 
     Ok(RxReceiver {
         queue: consumer,
@@ -2598,6 +2609,7 @@ fn spawn_rx_fanout_inner(
         .unwrap_or(DEFAULT_RECV_BUFFER_BYTES);
     // What each flow receives, for a later join to recognise (MV-28).
     let keys: Vec<FlowKey> = sockets.iter().map(FlowKey::of).collect();
+    let placement = placement_for(&sockets, config);
     let (backend, path, path_note) = select_backend(sockets, &pool, config)?;
 
     // **Reserved once, here, for the whole life of the thread** (MV-03).
@@ -2670,6 +2682,7 @@ fn spawn_rx_fanout_inner(
                 // emptied by one of them mid-batch while another's
                 // datagrams were discarded for want of a buffer.
                 burst: (pool.capacity() / slots.max(1)).clamp(1, RECV_BURST),
+                placement,
             };
             let mut readers = Vec::with_capacity(slots);
             for (index, (socket, lanes)) in sockets.into_iter().zip(flow_lanes).enumerate() {
@@ -2684,7 +2697,7 @@ fn spawn_rx_fanout_inner(
             let sink = Sink::per_flow(flow_lanes, Arc::clone(&shared), growable);
             (
                 vec![start_rx_thread(
-                    backend, pool, timebase, sink, config, watch, RECV_BURST,
+                    backend, pool, timebase, sink, config, watch, RECV_BURST, placement,
                 )?],
                 false,
             )
@@ -2848,6 +2861,18 @@ fn validate_consumers(consumers: &[usize], flow_count: usize) -> Result<(), NetE
     Ok(())
 }
 
+/// LX-16: where a thread's readers run, from the interfaces it receives on
+/// — its sockets', and the tap's for a thread opened empty. Every reader of
+/// a thread gets the same set: a wall's flows share one media interface.
+fn placement_for(sockets: &[RxSocket], config: &RxConfig) -> Option<CpuSet> {
+    crate::cpus::reader_placement(
+        sockets
+            .iter()
+            .map(|socket| socket.interface.name.as_str())
+            .chain(config.tap_interface.as_deref()),
+    )
+}
+
 /// What [`start_rx_thread`] hands back: everything about the running
 /// thread that is not its queues.
 struct StartedThread {
@@ -2876,6 +2901,8 @@ struct ReaderSpawn<'a> {
     interfaces: &'a InterfaceSource,
     /// Datagrams one read may take: see where this is built.
     burst: usize,
+    /// LX-16: where every reader of the thread runs.
+    placement: Option<CpuSet>,
 }
 
 impl std::fmt::Debug for StartedThread {
@@ -2912,6 +2939,7 @@ impl ReaderSpawn<'_> {
             self.config,
             watch,
             self.burst,
+            self.placement,
         )
     }
 }
@@ -2920,6 +2948,7 @@ impl ReaderSpawn<'_> {
 ///
 /// The one place the thread is created, so the two spawn entry points
 /// cannot drift apart on the reservation, the waker or the rendezvous.
+#[allow(clippy::too_many_arguments)]
 fn start_rx_thread(
     backend: Backend,
     pool: BufferPool,
@@ -2928,6 +2957,7 @@ fn start_rx_thread(
     config: &RxConfig,
     watch: LinkWatch,
     burst: usize,
+    placement: Option<CpuSet>,
 ) -> Result<StartedThread, NetError> {
     let waker = Arc::new(Waker::new()?);
     let thread_waker = Arc::clone(&waker);
@@ -2972,6 +3002,11 @@ fn start_rx_thread(
                 to_spawner: policy_tx,
                 policy: crate::sys::elevate_receive_thread(flows),
             };
+            // LX-16: off the CPUs doing the interface's receive softirqs,
+            // before the first read.
+            if let Some(cpus) = &placement {
+                crate::cpus::place_this_thread(cpus);
+            }
             match backend {
                 Backend::Sockets(sockets) => rx_loop(
                     sockets,
@@ -3226,6 +3261,9 @@ fn apply_control(
         match message {
             Control::Join(request) => {
                 let request = *request;
+                if let Some(cpus) = &request.placement {
+                    crate::cpus::place_this_thread(cpus);
+                }
                 let slot = sink.local(request.slot);
                 if slot >= sockets.len() {
                     sockets.resize_with(slot + 1, || None);
@@ -4149,6 +4187,7 @@ fn build_join_request(
             route: None,
             program: None,
             filter_flows: None,
+            placement: None,
         });
     }
 
@@ -4201,6 +4240,7 @@ fn build_join_request(
         }),
         program: Some((tap, program)),
         filter_flows: Some(flows.into_boxed_slice()),
+        placement: None,
     })
 }
 
@@ -4216,6 +4256,7 @@ fn build_join_request(
         slot,
         lanes,
         socket: Some(socket),
+        placement: None,
     })
 }
 
