@@ -430,7 +430,7 @@ fn decide(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::CpuSet;
+    use super::{is_receive_vector, CpuSet};
     use std::path::Path;
 
     /// The CPUs the calling thread may run on — the process's, unless a
@@ -698,6 +698,37 @@ mod tests {
         assert_eq!(conf_value(file, "reader_cpus"), Some("3"));
         assert_eq!(conf_value(file, "interfaces"), Some("ens6"));
         assert_eq!(conf_value(file, "interrupt_cpus"), None);
+    }
+
+    /// LX-17: the ring as the card says it, for every interface with a
+    /// device; agreeing with `ethtool -g` where that is installed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rings_are_read_without_privilege() {
+        assert_eq!(linux::ring("lo"), None, "lo has no ring");
+        for entry in std::fs::read_dir("/sys/class/net").unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((now, max)) = linux::ring(&name) else {
+                continue;
+            };
+            assert!(now > 0 && now <= max, "{name}: ring {now} of {max}");
+            let Ok(out) = std::process::Command::new("ethtool")
+                .args(["-g", &name])
+                .output()
+            else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out.stdout);
+            let rx: Vec<u32> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("RX:"))
+                .filter_map(|value| value.trim().parse().ok())
+                .collect();
+            if rx.len() == 2 {
+                assert_eq!((now, max), (rx[1], rx[0]), "{name} against ethtool -g");
+            }
+            eprintln!("{name}: ring {now} of {max}");
+        }
     }
 
     /// The-brain's layout, rebuilt under a temporary root: ens6 with its
