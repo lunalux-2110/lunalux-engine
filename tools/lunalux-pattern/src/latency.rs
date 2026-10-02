@@ -141,7 +141,36 @@ impl TextBox {
             return false;
         };
         let glyph_row = ((row - self.y0) / self.scale) as usize;
-        glyph(ch)[glyph_row] & (1 << (GLYPH_COLS - 1 - col)) != 0
+        glyph_of(ch)[glyph_row] & (1 << (GLYPH_COLS - 1 - col)) != 0
+    }
+
+    /// Paint `row` of this box showing `text`: `on` where [`Self::lit`]
+    /// is true, `off` everywhere else in the box, nothing outside it.
+    ///
+    /// The same pixels as asking `lit` of every one (a test holds the two
+    /// together), at one glyph lookup a character rather than one a
+    /// pixel. P-09: the counter is ~385 x 1,600 pixels at 1080p, and
+    /// asking per pixel cost the-brain's frame loop most of a 60 Hz frame
+    /// period — so a busy machine pushed it past one and skipped slots.
+    fn paint_row(&self, groups: &mut [PixelGroup], text: &[char], row: u32, on: u16, off: u16) {
+        if !self.rows().contains(&row) {
+            return;
+        }
+        let glyph_row = ((row - self.y0) / self.scale) as usize;
+        let end = self.columns().end;
+        for place in 0..self.chars {
+            let bits = text
+                .get(place as usize)
+                .map_or(0, |&ch| glyph_of(ch)[glyph_row]);
+            for col in 0..CHAR_PITCH {
+                let x = self.x0 + (place * CHAR_PITCH + col) * self.scale;
+                if x >= end {
+                    break; // no gap after the last character
+                }
+                let lit = col < GLYPH_COLS && bits & (1 << (GLYPH_COLS - 1 - col)) != 0;
+                fill_luma(groups, x..x + self.scale, if lit { on } else { off });
+            }
+        }
     }
 }
 
@@ -397,27 +426,20 @@ impl Latency {
     pub fn draw_row(&self, groups: &mut [PixelGroup], row: u32, tick: u64) {
         if self.counter.rows().contains(&row) {
             let text = counter_chars(tick);
-            for x in self.counter.columns() {
-                let on = self.counter.lit(&text, x, row);
-                set_luma(groups, x, if on { LUMA_WHITE } else { LUMA_BLACK });
-            }
+            self.counter
+                .paint_row(groups, &text, row, LUMA_WHITE, LUMA_BLACK);
         } else if self.timecode.rows().contains(&row) {
             let text = timecode_chars(tick, self.rate);
-            for x in self.timecode.columns() {
-                let on = self.timecode.lit(&text, x, row);
-                set_luma(groups, x, if on { LUMA_WHITE } else { LUMA_BLACK });
-            }
+            self.timecode
+                .paint_row(groups, &text, row, LUMA_WHITE, LUMA_BLACK);
         } else if (self.track_rows.0..self.track_rows.1).contains(&row) {
-            for x in self.bar_columns(tick) {
-                set_luma(groups, x, LUMA_WHITE);
-            }
+            fill_luma(groups, self.bar_columns(tick), LUMA_WHITE);
         } else if (self.strip_rows.0..self.strip_rows.1).contains(&row) {
             let value = tick & ((1 << STRIP_BITS) - 1);
             for bit in 0..STRIP_BITS {
                 let on = value >> (STRIP_BITS - 1 - bit) & 1 == 1;
-                for x in self.strip_cell_columns(STRIP_GUARDS + bit) {
-                    set_luma(groups, x, if on { LUMA_WHITE } else { LUMA_BLACK });
-                }
+                let cells = self.strip_cell_columns(STRIP_GUARDS + bit);
+                fill_luma(groups, cells, if on { LUMA_WHITE } else { LUMA_BLACK });
             }
         }
     }
@@ -484,6 +506,37 @@ fn set_luma(groups: &mut [PixelGroup], x: u32, y: u16) {
     group.cr = CHROMA_ZERO;
 }
 
+/// A character's glyph rows. Every lookup this pattern makes goes through
+/// here, so a test can count them: the count is the frame path's cost in
+/// a form no loaded machine can make flaky (P-09).
+fn glyph_of(ch: char) -> [u8; GLYPH_ROWS as usize] {
+    #[cfg(test)]
+    tests::GLYPH_LOOKUPS.with(|n| n.set(n.get() + 1));
+    glyph(ch)
+}
+
+/// [`set_luma`] over a run of columns, a whole pgroup at a time where the
+/// run covers both its pixels. The frame path paints with this; columns
+/// past the row's end are ignored, as `set_luma` ignores them.
+fn fill_luma(groups: &mut [PixelGroup], pixels: Range<u32>, y: u16) {
+    let end = pixels.end.min(groups.len() as u32 * 2);
+    if pixels.start >= end {
+        return;
+    }
+    let mut x = pixels.start;
+    if !x.is_multiple_of(2) {
+        set_luma(groups, x, y);
+        x += 1;
+    }
+    let whole = (end - x) / 2;
+    let first = (x / 2) as usize;
+    groups[first..first + whole as usize].fill(grey(y));
+    x += whole * 2;
+    if x < end {
+        set_luma(groups, x, y);
+    }
+}
+
 /// Read the counter back out of the strip on a row of unpacked pgroups —
 /// the machine half of the pattern, and what the tests hold the picture
 /// against. `None` when the guard cells are not white, which is how a
@@ -526,6 +579,122 @@ mod tests {
             latency.draw_row(&mut pgroups[at..at + per_row], row, tick);
         }
         pgroups
+    }
+
+    thread_local! {
+        /// Glyph lookups this thread has made; see [`glyph_of`].
+        pub(super) static GLYPH_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `draw_row` as it was before P-09: every pixel of the moving parts
+    /// asked of `lit` and set one at a time. The picture the run painter
+    /// must keep drawing, pixel for pixel.
+    fn draw_row_per_pixel(latency: &Latency, groups: &mut [PixelGroup], row: u32, tick: u64) {
+        let text_row = |boxed: &TextBox, text: &[char], groups: &mut [PixelGroup]| {
+            for x in boxed.columns() {
+                let on = boxed.lit(text, x, row);
+                set_luma(groups, x, if on { LUMA_WHITE } else { LUMA_BLACK });
+            }
+        };
+        if latency.counter.rows().contains(&row) {
+            text_row(&latency.counter, &counter_chars(tick), groups);
+        } else if latency.timecode.rows().contains(&row) {
+            text_row(
+                &latency.timecode,
+                &timecode_chars(tick, latency.rate),
+                groups,
+            );
+        } else if (latency.track_rows.0..latency.track_rows.1).contains(&row) {
+            for x in latency.bar_columns(tick) {
+                set_luma(groups, x, LUMA_WHITE);
+            }
+        } else if (latency.strip_rows.0..latency.strip_rows.1).contains(&row) {
+            let value = tick & ((1 << STRIP_BITS) - 1);
+            for bit in 0..STRIP_BITS {
+                let on = value >> (STRIP_BITS - 1 - bit) & 1 == 1;
+                for x in latency.strip_cell_columns(STRIP_GUARDS + bit) {
+                    set_luma(groups, x, if on { LUMA_WHITE } else { LUMA_BLACK });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painting_in_runs_draws_the_same_pixels_as_asking_each_one() {
+        // Odd sizes put text and cells on odd columns, where a run starts
+        // or ends half way through a pgroup.
+        for (width, height) in [
+            (1920, 1080),
+            (1280, 720),
+            (1366, 768),
+            (641, 361),
+            (128, 72),
+        ] {
+            let steps = if width < 640 {
+                MIN_STEPS
+            } else {
+                DEFAULT_STEPS
+            };
+            let latency = Latency::new(width, height, 60, steps).expect("readable");
+            let per_row = (width / 2) as usize;
+            let mut base = vec![PixelGroup::default(); per_row * height as usize];
+            latency.paint_static(&mut base);
+            // Every digit in every counter place, every timecode field,
+            // the bar in every step, and a strip with high bits set.
+            for tick in (0..64).chain([99_999, 123_456, 3_599 * 60 + 59, (1 << 24) - 1]) {
+                let mut runs = base.clone();
+                let mut pixels = base.clone();
+                for row in 0..height {
+                    let at = row as usize * per_row..(row as usize + 1) * per_row;
+                    latency.draw_row(&mut runs[at.clone()], row, tick);
+                    draw_row_per_pixel(&latency, &mut pixels[at], row, tick);
+                }
+                assert!(
+                    runs == pixels,
+                    "{width}x{height} tick {tick}: the run painter drew a different picture"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fill_luma_is_set_luma_over_a_run() {
+        let groups = 6usize;
+        for start in 0..=14u32 {
+            for end in 0..=14u32 {
+                let mut filled = vec![grey(LUMA_BLACK); groups];
+                let mut set = filled.clone();
+                fill_luma(&mut filled, start..end, LUMA_WHITE);
+                for x in start..end {
+                    set_luma(&mut set, x, LUMA_WHITE);
+                }
+                assert!(filled == set, "{start}..{end}");
+            }
+        }
+    }
+
+    /// The test that would have caught P-09 without a machine to miss a
+    /// slot on. Asking every pixel of the counter "am I lit?" was ~700k
+    /// glyph lookups a 1080p frame, most of a 60 Hz frame period on the
+    /// project's oldest CPU, so a busy machine pushed the frame loop past
+    /// its slot. A lookup a character a row is the cost the frame path is
+    /// allowed; counting them is that cost with no clock in it.
+    #[test]
+    fn a_frame_looks_each_character_up_once_a_row() {
+        let latency = Latency::new(1920, 1080, 60, DEFAULT_STEPS).expect("readable");
+        let per_row = (latency.width / 2) as usize;
+        let mut row = vec![PixelGroup::default(); per_row];
+        let before = GLYPH_LOOKUPS.with(|n| n.get());
+        for y in 0..latency.height {
+            latency.draw_row(&mut row, y, 12_345);
+        }
+        let lookups = GLYPH_LOOKUPS.with(|n| n.get()) - before;
+        let allowed = latency.counter.height() * latency.counter.chars
+            + latency.timecode.height() * latency.timecode.chars;
+        assert!(
+            lookups <= u64::from(allowed),
+            "a 1080p frame made {lookups} glyph lookups; one a character a row is {allowed}"
+        );
     }
 
     fn row_of(latency: &Latency, pgroups: &[PixelGroup], row: u32) -> Vec<PixelGroup> {

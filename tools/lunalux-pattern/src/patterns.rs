@@ -1398,12 +1398,17 @@ mod tests {
         const FRAMES: u64 = 300;
 
         let overlay = test_overlay();
-        let cases: [(&str, Pattern, bool); 5] = [
+        let latency = || Pattern::latency(Latency::new(W, H, 60, 30).expect("readable"), W, H);
+        let cases: [(&str, Pattern, bool); 7] = [
             ("bars", Pattern::bars(100, W), false),
             ("bars+overlay", Pattern::bars(100, W), true),
             ("grid still", Pattern::grid(W, 64, 0), false),
             ("grid scroll 2", Pattern::grid(W, 64, 2), false),
             ("grid scroll 2+overlay", Pattern::grid(W, 64, 2), true),
+            // P-09: its counter, painted a pixel at a time, was most of
+            // this slot on the-brain.
+            ("latency", latency(), false),
+            ("latency+overlay", latency(), true),
         ];
         // One frame slot at 1080p60, the budget the brief says generation
         // must not miss.
