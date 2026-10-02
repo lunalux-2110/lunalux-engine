@@ -220,8 +220,8 @@ pub struct HandOverSnapshot {
     /// Summed time from building each audio packet — taking its samples
     /// from their source — to its departure, nanoseconds (OBS-19). A host
     /// that pushes sound into a ring sees it leave this much later than the
-    /// ring's level alone says. Since LAT-03 each packet is built about
-    /// half a burst period before it leaves; before, it was built a frame
+    /// ring's level alone says. Since LAT-03 each packet is built about a
+    /// burst period before its departure; before, it was built a frame
     /// period ahead, with the frame it was packetized beside.
     pub audio_lead_ns_total: u64,
 }

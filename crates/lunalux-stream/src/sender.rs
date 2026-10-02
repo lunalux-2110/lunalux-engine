@@ -79,8 +79,8 @@
 //! 20 ms at 1080p60 (OBS-19 measured it).
 //!
 //! Now each audio packet is built [`AudioAhead`] before its departure —
-//! half a burst period, plus however late this thread has lately been to
-//! build one — wherever the thread is: waiting for a slot, waiting for a
+//! a burst period, plus however late this thread has lately been to build
+//! one, so it is in the queue for the boundary that carries it — wherever the thread is: waiting for a slot, waiting for a
 //! frame, packetizing one, or waiting on a full queue. The video essence
 //! still queues a frame ahead, and the TX queue's contract is
 //! non-decreasing departures (packet-model.md), so a packet built just in
@@ -224,7 +224,7 @@ const MIN_LOOKAHEAD_NS: u64 = 2_000_000;
 const MAX_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Slots in the TX thread's just-in-time lane, for a sender carrying sound
-/// beside its picture (LAT-03). Sound is built about half a burst period
+/// beside its picture (LAT-03). Sound is built about a burst period
 /// before it leaves, so the lane holds a few packets at most; this is room
 /// for a 125 µs packet time and a thread that has fallen behind.
 const JIT_LANE_PACKETS: usize = 256;

@@ -1153,10 +1153,10 @@ impl TxSender {
     /// departs first, so this one does not wait behind packets queued
     /// earlier for later. The lane keeps the main queue's rules among its
     /// own packets (non-decreasing `depart`, never blocks, never
-    /// allocates). A packet handed over less than a burst period before
-    /// its target leaves on the first boundary after it was queued, which
-    /// can be just after the target; [`TxConfig::late_threshold_ns`] is a
-    /// burst period, so that is not counted late.
+    /// allocates), and the same departure contract: a packet queued a
+    /// burst period or more before its target leaves at the boundary at or
+    /// before it. One handed over later leaves on the first boundary after
+    /// it was queued, which can be after its target.
     ///
     /// Without a lane this is [`try_send`](Self::try_send): one queue, the
     /// caller keeps the order.

@@ -9,8 +9,8 @@
 //!   live take ([`TakeMode::Live`](crate::TakeMode::Live)) takes a frame at
 //!   the slot less this, in both senders.
 //! - **[`AudioAhead`]** — how long before its departure an audio packet is
-//!   built, which is when its samples leave their source. Half a burst
-//!   period, plus however late this thread has recently been to build one.
+//!   built, which is when its samples leave their source. A burst period,
+//!   plus however late this thread has recently been to build one.
 //!
 //! - **[`LivePhase`]** — where a live producer's frames land against the
 //!   slots, and how much they wander: what a live take's moment is chosen
@@ -283,10 +283,17 @@ impl LivePhase {
 /// How long before its departure an audio packet is built (LAT-03).
 ///
 /// The TX thread emits, on each burst boundary, everything due before the
-/// next one. A packet built half a burst period before its departure
-/// therefore leaves within half a period of it, either side: on average,
-/// exactly on time, where a packet queued a frame ahead leaves up to a
-/// whole period early and its samples are a frame older than they need be.
+/// next one. A packet built one burst period before its departure is
+/// therefore in the queue for the boundary that carries it, and leaves at
+/// or before its departure, never after — the pacer's contract
+/// (packet-model.md) — on average half a burst after it was built. A
+/// packet queued a frame ahead leaves the same way, but its samples are a
+/// frame older than they need be.
+///
+/// Half a burst would leave the same packets a little later instead: within
+/// half a burst of their departure either side. A receiver pairing the two
+/// essences by arrival saw that on the-brain as 0.86 ms of unexplained
+/// skew (`av_sync_loopback`), so a whole burst it is.
 ///
 /// Building that late leaves little room for this thread being late
 /// itself, so the figure follows it: the latest recent build, measured
@@ -303,7 +310,7 @@ pub(crate) struct AudioAhead {
 
 impl AudioAhead {
     pub(crate) fn new(burst_period_ns: u64, ceiling_ns: i64) -> Self {
-        let base_ns = (burst_period_ns / 2) as i64;
+        let base_ns = burst_period_ns as i64;
         Self {
             base_ns,
             ceiling_ns: ceiling_ns.max(base_ns),
@@ -471,23 +478,23 @@ mod tests {
     }
 
     #[test]
-    fn sound_is_built_half_a_burst_ahead_when_the_thread_is_punctual() {
+    fn sound_is_built_a_burst_ahead_when_the_thread_is_punctual() {
         let mut ahead = AudioAhead::new(1_000_000, PERIOD as i64);
-        assert_eq!(ahead.ahead_ns(), 500_000);
+        assert_eq!(ahead.ahead_ns(), 1_000_000);
         ahead.observe(-20_000);
-        assert_eq!(ahead.ahead_ns(), 500_000, "early is on time");
+        assert_eq!(ahead.ahead_ns(), 1_000_000, "early is on time");
     }
 
     #[test]
     fn a_late_build_moves_the_next_ones_earlier_and_is_forgotten_slowly() {
         let mut ahead = AudioAhead::new(1_000_000, PERIOD as i64);
         ahead.observe(300_000);
-        assert_eq!(ahead.ahead_ns(), 800_000);
+        assert_eq!(ahead.ahead_ns(), 1_300_000);
         for _ in 0..128 {
             ahead.observe(0);
         }
         let ns = ahead.ahead_ns();
-        assert!((500_000..700_000).contains(&ns), "{ns}");
+        assert!((1_000_000..1_200_000).contains(&ns), "{ns}");
     }
 
     #[test]

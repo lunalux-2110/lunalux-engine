@@ -665,9 +665,10 @@ pub struct LlSenderStats {
     /// [`lunalux_sender_audio_push`] leaves `audio_buffer_frames` *plus*
     /// this after it was pushed; a host lining its picture up with its
     /// sound needs both. Since LAT-03 each packet is built just before it
-    /// leaves — about half a burst period, 0.5 ms by default — where before
-    /// it was built a frame period ahead, ~20 ms at 1080p60. Zero with no
-    /// audio essence.
+    /// leaves — a burst period ahead, 1 ms by default, so it leaves at or
+    /// before its departure; it reaches the wire about 0.5 ms after it was
+    /// built — where before it was built a frame period ahead, ~20 ms at
+    /// 1080p60. Zero with no audio essence.
     pub audio_lead_mean_ns: u64,
     /// Frames a live take passed over for a newer one waiting behind them
     /// (LAT-03, [`LL_TAKE_LIVE`]): the picture the host has now went out

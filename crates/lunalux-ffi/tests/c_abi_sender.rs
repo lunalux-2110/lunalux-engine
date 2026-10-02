@@ -816,7 +816,7 @@ fn host_audio_crosses_the_c_abi_and_reaches_the_wire() {
     // the frame it was packetized beside, a period (16.7 ms) ahead. The
     // bound is half a period, so a loaded test machine that makes the
     // sender build earlier still passes; the bench measures the real
-    // figure (~0.5 ms).
+    // figure (~1 ms: a burst period, so it leaves at or before its time).
     println!("audio lead: {} ns mean", stats.audio_lead_mean_ns);
     assert!(
         stats.audio_lead_mean_ns > 0 && stats.audio_lead_mean_ns < 8_333_333,
