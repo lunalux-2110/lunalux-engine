@@ -66,7 +66,7 @@ use crate::planar_stage::PlanarStage;
 use lunalux_net::{
     reserve_decode_thread, reserve_receive_thread, FlowId, RxPacket, ThreadReservation,
 };
-use lunalux_timebase::MediaTime;
+use lunalux_timebase::{MediaTime, TimeBase};
 use st2110_core::coded::{self, UnitAssembler};
 use st2110_core::reassemble::{
     DiscardReason, FrameAssembler, FrameReport, PacketMeta, PacketOutcome,
@@ -296,6 +296,7 @@ impl CodedReceiverSession {
         prepared: PreparedCodedReceiver,
         source: S,
         flow: FlowId,
+        timebase: Arc<dyn TimeBase>,
     ) -> Result<(Self, FrameReceiver, Option<FrameReceiver<GpuVideoFrame>>), StreamError> {
         let PreparedCodedReceiver {
             config,
@@ -323,6 +324,7 @@ impl CodedReceiverSession {
             output,
             stats: Arc::clone(&stats),
             config,
+            timebase,
         };
         let (decode_policy_tx, decode_policy_rx) =
             mpsc::sync_channel::<Option<ThreadReservation>>(1);

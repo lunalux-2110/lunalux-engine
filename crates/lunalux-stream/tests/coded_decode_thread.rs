@@ -166,6 +166,11 @@ fn a_slow_decoder_costs_whole_frames_and_never_holds_up_the_packets() {
     config.frame_queue_capacity = HANDOFF_FRAMES;
     config.frame_pool_frames = 8;
 
+    // TOOL-08: the packets are stamped on the engine's own clock, as a
+    // real packet source stamps them, so each frame's `receive` — first
+    // packet to hand-over — is a real figure on that clock.
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let stamped = timebase.now().0;
     let pool = BufferPool::new(datagrams.len(), 2048).expect("one buffer per datagram");
     let packets = datagrams
         .iter()
@@ -176,7 +181,7 @@ fn a_slow_decoder_costs_whole_frames_and_never_holds_up_the_packets() {
             data.set_len(datagram.len());
             RxPacket {
                 data,
-                rx_time: MediaTime(index as i64 * 100_000),
+                rx_time: MediaTime(stamped + index as i64 * 1_000),
                 flow: FlowId(0),
             }
         })
@@ -189,7 +194,6 @@ fn a_slow_decoder_costs_whole_frames_and_never_holds_up_the_packets() {
         drained_at: Arc::clone(&drained_at),
     };
 
-    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
     let receiver = engine
         .add_coded_receiver_with_source(config, source, FlowId(0), &plugin)
@@ -260,4 +264,16 @@ fn a_slow_decoder_costs_whole_frames_and_never_holds_up_the_packets() {
         "{s:?}"
     );
     assert!(finished >= Duration::from_millis(DECODE_MS), "{finished:?}");
+
+    // TOOL-08: every frame handed over is timed from its first packet, and
+    // that time holds the wait for the decoder and the decode inside it.
+    assert_eq!(s.receive.count, s.frames_delivered, "{s:?}");
+    assert!(
+        s.receive.mean_ns >= Duration::from_millis(DECODE_MS).as_nanos() as u64,
+        "a frame decoded for {DECODE_MS} ms after its packets arrived: {s:?}"
+    );
+    assert!(
+        s.receive.mean_ns >= s.decode.mean_ns + s.decode_wait.mean_ns,
+        "receive holds decode_wait and decode: {s:?}"
+    );
 }

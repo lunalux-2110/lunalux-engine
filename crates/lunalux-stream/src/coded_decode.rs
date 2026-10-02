@@ -63,7 +63,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lunalux_codec_host::{CodecError, CodecFrameMut, Decoder};
-use lunalux_timebase::MediaTime;
+use lunalux_timebase::{MediaTime, TimeBase};
 
 use crate::coded_config::CodedReceiverConfig;
 use crate::coded_stats::CodedSessionStats;
@@ -281,6 +281,9 @@ pub(crate) struct Decode {
     pub(crate) output: Output,
     pub(crate) stats: Arc<CodedSessionStats>,
     pub(crate) config: CodedReceiverConfig,
+    /// The engine's clock, which every frame's `arrival` is on: what a
+    /// frame's `receive` time is read against as it is handed over.
+    pub(crate) timebase: Arc<dyn TimeBase>,
 }
 
 /// Warm `decoder` before its socket opens (LX-15): one empty `finish` into
@@ -461,6 +464,7 @@ impl Decode {
                 let Output::Packed { tx, .. } = &self.output else {
                     unreachable!("matched above");
                 };
+                self.note_received(facts.arrival);
                 let delivery = tx.send(frame);
                 self.count_delivery(delivery);
             }
@@ -568,8 +572,17 @@ impl Decode {
         let Output::Gpu { tx, .. } = &self.output else {
             return;
         };
+        self.note_received(facts.arrival);
         let delivery = tx.send(frame);
         self.count_delivery(delivery);
+    }
+
+    /// First packet → handed over, taken just before the hand-over as the
+    /// -20 path takes it (after that the frame is the consumer's). TOOL-08.
+    fn note_received(&self, arrival: MediaTime) {
+        let now = self.timebase.now();
+        self.stats
+            .received(now.0.saturating_sub(arrival.0).max(0) as u64);
     }
 
     /// Ask the decoder for the frame, then hand back -20 wire bytes.

@@ -64,18 +64,33 @@ struct Seen {
 /// these, so it says what *this* second cost rather than the run so far.
 #[derive(Default, Clone, Copy)]
 struct StageTotals {
-    /// First packet arrived → frame handed to the wall (raw tiles: the
-    /// reassembly). A compressed tile has no such meter; its frame is
-    /// timed by the decode stages instead.
+    /// First packet arrived → frame handed to the wall: a raw tile's
+    /// reassembly, and a compressed tile's (TOOL-08) with its decode in it.
     receive: (u64, u64),
-    /// A compressed frame's wait for its decoder.
+    /// A compressed frame's wait for its decoder — a part of `receive`.
     decode_wait: (u64, u64),
-    /// The decode itself.
+    /// The decode itself, also a part of `receive`.
     decode: (u64, u64),
     /// The frame's copy into the GPU's staging ring.
     upload: (u64, u64),
     /// Recording and submitting its unpack pass.
     dispatch: (u64, u64),
+}
+
+/// A tile's `receive` totals. One stage, one meaning (TOOL-08): a
+/// compressed tile's own first-packet-to-hand-over meter, else the raw
+/// session's arrival→delivery latency.
+fn receive_of(
+    latency: &lunalux_stream::LatencySnapshot,
+    coded: Option<&lunalux_stream::CodedSessionStatsSnapshot>,
+) -> (u64, u64) {
+    match coded {
+        Some(c) => (c.receive.count, c.receive.total_ns),
+        None => (
+            latency.samples,
+            latency.mean_ns.unwrap_or(0).saturating_mul(latency.samples),
+        ),
+    }
 }
 
 impl StageTotals {
@@ -84,10 +99,7 @@ impl StageTotals {
         let coded = stream.coded_stats();
         let upload = view.stats.upload();
         StageTotals {
-            receive: (
-                latency.samples,
-                latency.mean_ns.unwrap_or(0).saturating_mul(latency.samples),
-            ),
+            receive: receive_of(&latency, coded.as_ref()),
             decode_wait: coded
                 .as_ref()
                 .map_or((0, 0), |c| (c.decode_wait.count, c.decode_wait.total_ns)),
@@ -383,5 +395,23 @@ mod tests {
         assert!((ms("dispatch") - 0.1).abs() < 1e-9, "{stages:?}");
         // A second in which no frame arrived says nothing.
         assert!(after.since(&after).is_empty());
+    }
+
+    /// TOOL-08: a compressed tile has a `receive` stage too — its own
+    /// meter, first packet to hand-over — so a raw tile and a PyroWave one
+    /// are compared by the same stage. The raw session's latency, which a
+    /// compressed tile does not keep, is not read for it.
+    #[test]
+    fn a_compressed_tiles_receive_is_its_own_first_packet_to_hand_over() {
+        let mut coded = lunalux_stream::CodedSessionStatsSnapshot::default();
+        coded.receive.count = 60;
+        coded.receive.total_ns = 60 * 21_000_000;
+        let raw = lunalux_stream::LatencySnapshot {
+            samples: 60,
+            mean_ns: Some(16_000_000),
+            ..Default::default()
+        };
+        assert_eq!(receive_of(&raw, Some(&coded)), (60, 60 * 21_000_000));
+        assert_eq!(receive_of(&raw, None), (60, 60 * 16_000_000));
     }
 }
