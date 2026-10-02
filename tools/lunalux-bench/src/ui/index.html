@@ -1240,7 +1240,8 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   </section>
   <section>
     <h2>Site token</h2>
-    <p class="advice">Set the same token on every machine.<br>
+    <p class="advice">One lowercase word, the same on every machine.<br>
+      New token makes one you can say.<br>
       Then each one's Settings can open the others.</p>
     <div class="row">
       <input id="site-token" type="text" autocomplete="off" spellcheck="false"
@@ -4119,16 +4120,77 @@ function renderMachines(data) {
   }
 }
 
+// N-25: *New token* makes a word you can say on a headset and type on a
+// machine with no shared clipboard: an adjective and an animal, one
+// lowercase word (`bravefox`, `quietotter`). The lists are short, common
+// words that are easy to spell and to hear, with no homophone a listener
+// could write the other way (`deer`/`dear`, `horse`/`hoarse`, `great`/
+// `grate`) and nothing unkind. 120 x 120, about 14,000 tokens of eight
+// letters or more. `lunalux-bench`'s ui.rs holds the lists to those rules.
+const TOKEN_ADJECTIVES = `
+  amber bouncy brave breezy bright brisk bubbly calm cheery clean clear
+  clever cloudy cool cosmic crisp curly daring deep dusty eager early
+  easy epic fancy fast fearless fizzy fluffy free fresh friendly frisky
+  frosty funny gentle glad glossy glowing golden grand green happy
+  helpful honest humble icy jolly joyful keen kind lively lofty loyal
+  lucky lunar magic mellow mighty minty misty mossy nimble noble peppy
+  perky plucky polar proud quick quiet radiant rainy rapid regal rocky
+  rosy royal rugged rustic sandy sharp shiny silky silver sleek sleepy
+  smart smooth snappy snowy solar solid sonic speedy spicy sporty starry
+  steady stellar stormy strong sturdy sunny super swift tender tidy tiny
+  trusty upbeat vivid warm wavy wild windy wise witty zesty zippy
+`.trim().split(/\s+/);
+const TOKEN_ANIMALS = `
+  alpaca badger beagle beaver beetle bison bobcat bunny camel cat
+  chicken chipmunk cobra collie condor corgi cow crab crane cricket crow
+  dingo dog dolphin donkey duck eagle egret elk emu falcon ferret finch
+  fox frog gecko gerbil goat goose gull hamster hawk hedgehog heron
+  hippo hornet hound kitten kiwi koala lamb lark lemur lion lizard
+  lobster magpie mallard marmot meerkat mink minnow mole monkey moth
+  mouse narwhal newt ocelot octopus orca osprey ostrich otter owl panda
+  panther parrot peacock pelican penguin pony poodle possum puffin pug
+  puma python quail rabbit raven robin rooster seal shark sheep shrimp
+  skunk sloth snail snake sparrow spider squid starling tiger toucan
+  trout tuna turkey turtle viper vulture walrus wasp weasel wolf wombat
+  yak zebra
+`.trim().split(/\s+/);
+
+// A uniform index below `n`, from the platform's secure generator: a site
+// token gates every machine's Settings, so it is never `Math.random`.
+// Rejection sampling, so no word is likelier than another.
+function secureIndex(n) {
+  const limit = Math.floor(0x100000000 / n) * n;
+  const draw = new Uint32Array(1);
+  do { crypto.getRandomValues(draw); } while (draw[0] >= limit);
+  return draw[0] % n;
+}
+
+// One adjective-animal word of at least eight letters (the contract's
+// minimum): a pairing shorter than that is picked again.
+function newSiteToken() {
+  for (;;) {
+    const token = TOKEN_ADJECTIVES[secureIndex(TOKEN_ADJECTIVES.length)] +
+      TOKEN_ANIMALS[secureIndex(TOKEN_ANIMALS.length)];
+    if (token.length >= 8) return token;
+  }
+}
+
 $('site-token-save').addEventListener('click', async () => {
-  const answer = await postJSON('api/v1/site-token', {token: $('site-token').value.trim()});
+  // One lowercase word, as the server keeps it (network.rs): trimmed and
+  // lowercased here too, so the box shows what was saved.
+  const token = $('site-token').value.trim().toLowerCase();
+  if (/\s/.test(token)) {
+    toast('A site token is one word, with no spaces.');
+    return;
+  }
+  $('site-token').value = token;
+  const answer = await postJSON('api/v1/site-token', {token});
   if (answer && answer.message) toast(answer.message);
   SITE_TOKEN_SHOWN = null;
   refreshMachines();
 });
 $('site-token-new').addEventListener('click', () => {
-  const bytes = new Uint8Array(12);
-  crypto.getRandomValues(bytes);
-  $('site-token').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  $('site-token').value = newSiteToken();
   $('site-token').focus();
 });
 

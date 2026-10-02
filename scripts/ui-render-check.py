@@ -889,6 +889,20 @@ DRIVER = r"""
             text: tr.textContent, shared: tr.classList.contains('shared'),
             color: getComputedStyle(tr.querySelector('td')).color})),
           token: document.getElementById('site-token').value,
+          // N-25: ten presses of New token, read back off the box.
+          newTokens: (() => {
+            const before = document.getElementById('site-token').value;
+            const made = [];
+            for (let i = 0; i < 10; i++) {
+              document.getElementById('site-token-new').click();
+              made.push(document.getElementById('site-token').value);
+            }
+            document.getElementById('site-token').value = before;
+            document.activeElement.blur();
+            return made;
+          })(),
+          tokenAdvice: document.querySelector('#site-token').closest('section')
+            .querySelector('.advice').textContent,
         };
       } catch (e) {
         results[scenario.name] = {error: String(e && e.stack || e)};
@@ -1853,6 +1867,16 @@ def check(results, tokens):
             fail(s, "the converter's group is not marked as not LunaLux")
         if r["token"] != "studio-b-7f3a":
             fail(s, f"the token field shows {r['token']!r}")
+        # N-25: New token makes one lowercase adjective-animal word you can
+        # say: ten presses, ten words of at least eight letters, a-z only.
+        made = r.get("newTokens") or []
+        if len(made) != 10 or len(set(made)) < 9:
+            fail(s, f"ten presses of New token made {made}")
+        bad = [t for t in made if not (t.isascii() and t.isalpha() and t.islower() and len(t) >= 8)]
+        if bad:
+            fail(s, f"New token made {bad}, not one lowercase word of 8+ letters")
+        if "One lowercase word" not in r.get("tokenAdvice", ""):
+            fail(s, f"the token advice reads {r.get('tokenAdvice')!r}")
         # N-20 (ADR 0035 decision 6): each machine's MTU; a large-packet
         # sender is marked in Groups in use.
         if me and "9000" not in me["cells"][2]:
@@ -2844,6 +2868,7 @@ def summarise(results):
                 f"{key}: {(shape['problem'] or {}).get('text', '').splitlines()[0] if shape['problem'] else shape['cells'][1]}"
                 for key, shape in result["rows"].items())
             print(f"  {name:<24} {rows} · {len(result['groups'])} groups")
+            print(f"  {'':<24} New token x10: {' '.join(result.get('newTokens') or [])}")
             continue
         rows = " · ".join(
             f"{row} [{', '.join(b['label'] + ('×' if b['disabled'] else '') for b in shape['buttons'])}]"
