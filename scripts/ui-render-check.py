@@ -514,6 +514,17 @@ window.fetch = async function (url, options) {
   if (path === '/api/v1/machines') return reply(window.__FAKE.machines || {});
   // UI-08: this machine's clock, as the node service reports it.
   if (path === '/api/v1/ptp') return reply(window.__FAKE.ptp || {});
+  // TOOL-05: the Timing page's list, and one log's text.
+  if (path === '/api/timing') {
+    const t = window.__FAKE.timing || {root: '/results', logs: []};
+    return reply({root: t.root, logs: t.logs.map(({text, ...log}) => log)});
+  }
+  if (path === '/api/timing/log') {
+    const id = decodeURIComponent((String(url).match(/[?&]id=([^&]*)/) || [])[1] || '');
+    const log = ((window.__FAKE.timing || {}).logs || []).find((l) => l.id === id);
+    if (!log) return reply({error: `There is no log ${id}.`}, 404);
+    return new Response(log.text, {status: 200, headers: {'Content-Type': 'text/plain'}});
+  }
   if (path === '/api/v1/utilization') {
     const u = window.__FAKE.utilization;
     if (u && u.status) return reply(u.body, u.status);
@@ -964,6 +975,52 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'timing') {
+      try {
+        window.__FAKE.timing = scenario.timing;
+        TIMING.loaded.clear();
+        drawTiming();
+        const was = location.hash;
+        location.hash = '#timing';
+        showSection();
+        await refreshTiming();
+        for (const id of scenario.tick || []) {
+          const row = [...document.querySelectorAll('#timing-list label')]
+            .find((l) => l.querySelector('.what').title === id);
+          if (!row) throw new Error(`no row for ${id}`);
+          row.querySelector('input').click();
+          await sleep(150);
+        }
+        const canvases = [...document.querySelectorAll('#timing-charts canvas')];
+        const inked = (canvas) => {
+          // How many different colours the chart drew: a blank canvas is one.
+          const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+          const seen = new Set();
+          for (let i = 0; i < data.length; i += 4 * 97) seen.add(`${data[i]},${data[i + 1]},${data[i + 2]}`);
+          return seen.size;
+        };
+        const table = document.getElementById('timing-budget-table');
+        results[scenario.name] = {
+          panel: 'timing',
+          rows: [...document.querySelectorAll('#timing-list label')].map((l) => l.textContent),
+          root: document.getElementById('timing-root').textContent,
+          empty: shown('timing-empty'),
+          charts: [...document.querySelectorAll('#timing-charts .timing-chart')].map((c) => c.id),
+          canvases: canvases.map((c) => ({id: c.parentNode.id, width: c.width, height: c.height,
+                                          colours: inked(c), png: c.toDataURL('image/png').slice(0, 22)})),
+          saves: [...document.querySelectorAll('#timing-charts .timing-save')].map((b) => b.textContent),
+          table: table ? [...table.querySelectorAll('tr')].map((tr) =>
+            [...tr.children].map((td) => td.textContent)) : null,
+          series: [...TIMING.loaded.values()].flatMap((src) => src.series.map((x) => ({
+            chart: x.chart, name: x.name, last: x.points[x.points.length - 1][1],
+            count: x.points.length}))),
+        };
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      }
+      continue;
+    }
     if (scenario.panel === 'utilization') {
       try {
         window.__FAKE.utilization = scenario.utilization;
@@ -1266,6 +1323,80 @@ IDENT_STEREO = {**GRID_720P, "tone": True, "channel_id": True, "shape": "standar
                 "antiphase": False}
 
 
+# TOOL-05: LAT-02's own runs, raw in → PyroWave out, before and after its
+# cuts — the budget lines exactly as OBS wrote them at the end of each
+# transmission (lunalux-obs/docs/evidence/lat-02-20261001-*/obs.log). The
+# "before" log also carries the mid-run budget its Save report printed,
+# first, so the check proves the page takes the run's *last* budget.
+LAT02_BEFORE = """\
+Latency budget, in frames of 16.67 ms (LAT-02):
+Latency 1 first packet → in OBS: 1.91 frames (1.33–2.03). Of it, the engine's reassembly: 0.99.
+Latency 2 in OBS → on the canvas: 1.88 frames (1.77–2.48).
+Latency 3 canvas → output: 1.70 frames (1.45–7.16).
+Latency 4 output → sender: 0.09 frames (0.03–0.37).
+Latency 5 sender's queue: 3.08 frames.
+Latency 6 taken → slot: 1.00 frames. Of it, encode 0.45 and unpack 0.00.
+Latency total on this machine: 9.66 frames, first packet in to first packet out.
+info: [lunalux] transmission ended: frames from OBS 2474, submitted 2474, sent 2470
+info: [lunalux] Latency budget, in frames of 16.67 ms (LAT-02):
+info: [lunalux] Latency 1 first packet → in OBS: 1.91 frames (1.33–2.03). Of it, the engine's reassembly: 0.99.
+info: [lunalux] Latency 2 in OBS → on the canvas: 1.88 frames (1.77–2.48).
+info: [lunalux] Latency 3 canvas → output: 1.67 frames (1.38–7.16).
+info: [lunalux] Latency 4 output → sender: 0.08 frames (0.03–0.37).
+info: [lunalux] Latency 5 sender's queue: 3.28 frames.
+info: [lunalux] Latency 6 taken → slot: 1.00 frames. Of it, encode 0.44 and unpack 0.00.
+info: [lunalux] Latency total on this machine: 9.83 frames, first packet in to first packet out.
+"""
+LAT02_AFTER = """\
+info: [lunalux] Latency budget, in frames of 16.67 ms (LAT-02):
+info: [lunalux] Latency 1 first packet → in OBS: 1.88 frames (0.99–2.11). Of it, the engine's reassembly: 0.99.
+info: [lunalux] Latency 2 in OBS → on the canvas: 0.00 frames (0.00–0.00).
+info: [lunalux] Latency 3 canvas → output: 1.56 frames (1.35–7.80).
+info: [lunalux] Latency 4 output → sender: 0.04 frames (0.03–0.31).
+info: [lunalux] Latency 5 sender's queue: 0.02 frames.
+info: [lunalux] Latency 6 taken → slot: 0.89 frames. Of it, encode 0.28 and unpack 0.00.
+info: [lunalux] Latency total on this machine: 4.39 frames, first packet in to first packet out.
+"""
+
+
+def timing_log(id, text, kind="budget", tool=None):
+    folder, _, name = id.rpartition("/")
+    return {"id": id, "name": name, "folder": folder, "kind": kind, "bytes": len(text),
+            "modified_ms": 1790900000000, "tool": tool, "text": text}
+
+
+def timing_run_log():
+    """A wall's run log, three seconds of it: SDI 1 writes `stages`; SDI 2
+    is an older log's tile with only its receiver ticks, so its receive
+    time is worked out from the latency meter; a sender goes late."""
+    lines = [{"kind": "header", "at": "2026-10-01T21:00:00.000Z", "uptime_ms": 0,
+              "tool": "multiview"}]
+    for second in range(1, 4):
+        ms = second * 1000
+        lines.append({"kind": "event", "at": "", "uptime_ms": ms, "event": "stages",
+                      "subject": "SDI 1", "unit": "ms", "frame_ms": 16.667,
+                      "order": "receive,upload,dispatch",
+                      "receive": 16.0 + second, "upload": 0.6, "dispatch": 0.1})
+        lines.append({"kind": "receiver_tick", "uptime_ms": ms, "name": "SDI 2",
+                      "packets_lost": 100 * second,
+                      "latency": {"samples": 60 * second, "mean_ns": 20_000_000},
+                      "rate": {"drift_ppb": -20_000}})
+        lines.append({"kind": "sender_tick", "uptime_ms": ms, "name": "Pattern 1",
+                      "frames_sent": 60 * second,
+                      "tx": {"packets_late": 120 * second},
+                      "pacer": {"emit_ns_total": 60 * second * 300_000}})
+    lines.append({"kind": "closed", "uptime_ms": 3500})
+    return "\n".join(json.dumps(l) for l in lines) + "\n"
+
+
+TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
+    timing_log("lat-02-20261001-174941-raw-pyrowave/obs.log", LAT02_BEFORE),
+    timing_log("lat-02-20261001-175403-raw-pyrowave/obs.log", LAT02_AFTER),
+    timing_log("logs/multiview/multiview-2026-10-01T21-00-00Z.jsonl", timing_run_log(),
+               kind="jsonl", tool="multiview"),
+]}
+
+
 SCENARIOS = [
     {"name": "sender-every-picture", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "everyPicture": True}]},
@@ -1325,6 +1456,15 @@ SCENARIOS = [
      "steps": [{"choose": SHORT_NAME}]},
     {"name": "processes-lunalux-itself", "panel": "processes", "ps": ps_lunalux_itself()},
     {"name": "processes-and-a-stray", "panel": "processes", "ps": ps_with_a_stray()},
+    # TOOL-05: LAT-02's before and after, ticked from the list; a run log;
+    # and a machine with nothing logged yet.
+    {"name": "timing-lat02-before-after", "panel": "timing", "timing": TIMING_LAT02,
+     "tick": ["lat-02-20261001-174941-raw-pyrowave/obs.log",
+              "lat-02-20261001-175403-raw-pyrowave/obs.log"]},
+    {"name": "timing-run-log", "panel": "timing", "timing": TIMING_LAT02,
+     "tick": ["logs/multiview/multiview-2026-10-01T21-00-00Z.jsonl"]},
+    {"name": "timing-nothing-logged", "panel": "timing",
+     "timing": {"root": "/results", "logs": []}},
     {"name": "utilization-3in-3out", "panel": "utilization", "utilization": utilization()},
     {"name": "utilization-hot", "panel": "utilization",
      "utilization": utilization(rx=9_500_000_000, cpu=0.97, gpu=None)},
@@ -2012,6 +2152,88 @@ def check(results, tokens):
         green(s, "SDI 1", offers(s, "SDI 1", "Patch"))
         green(s, "MultiviewTopLeft", offers(s, "MultiviewTopLeft", "Patch"))
 
+    # TOOL-05: LAT-02's runs, before and after, read where the frames went
+    # by stage: the six stages it named, each run's last budget, the cut
+    # stages (2 and 5) falling to nothing, and a chart that saves as PNG.
+    s = "timing-lat02-before-after"
+    if s in ran:
+        r = results[s]
+        table = r.get("table") or []
+        if not table:
+            fail(s, "no budget table was drawn")
+        else:
+            head = table[0]
+            if head[1:] != ["174941-raw-pyrowave/obs.log", "175403-raw-pyrowave/obs.log"] and \
+               head[1:] != ["174941-raw-pyrowave", "175403-raw-pyrowave"]:
+                fail(s, f"the runs are labelled {head[1:]!r}, not by what tells them apart")
+            want = {"1 first packet → in OBS": ["1.91", "1.88"],
+                    "2 in OBS → on the canvas": ["1.88", "0.00"],
+                    "3 canvas → output": ["1.67", "1.56"],
+                    "4 output → sender": ["0.08", "0.04"],
+                    "5 sender's queue": ["3.28", "0.02"],
+                    "6 taken → slot": ["1.00", "0.89"],
+                    "Total": ["9.83", "4.39"]}
+            got = {row[0]: row[1:] for row in table[1:]}
+            for stage, values in want.items():
+                if got.get(stage) != values:
+                    fail(s, f"{stage!r} reads {got.get(stage)!r}, not {values!r} "
+                            "(the mid-run 3.08 is not the run's budget)")
+        if r["charts"] != ["timing-budget"]:
+            fail(s, f"charts drawn: {r['charts']!r}, not the one budget chart")
+        for canvas in r["canvases"]:
+            if not canvas["png"].startswith("data:image/png;base64"):
+                fail(s, f"{canvas['id']} does not export as PNG: {canvas['png']!r}")
+            if canvas["colours"] < 8:
+                fail(s, f"{canvas['id']} drew {canvas['colours']} colours: is it blank?")
+        if r["saves"] != ["Save PNG"]:
+            fail(s, f"the chart's export button reads {r['saves']!r}")
+        if r["empty"]:
+            fail(s, "'Nothing loaded yet' still shows with two runs loaded")
+
+    # A run log: SDI 1's `stages` as written, SDI 2's receive worked out
+    # from the latency meter, late packets and loss per second, drift in
+    # ppm, on four charts that share one time axis.
+    s = "timing-run-log"
+    if s in ran:
+        r = results[s]
+        series = {(x["chart"], x["name"]): x for x in r["series"]}
+        def last(chart, name):
+            return series.get((chart, name), {}).get("last")
+        if last("stage", "SDI 1 · receive") != 19.0:
+            fail(s, f"SDI 1's receive stage ends at {last('stage', 'SDI 1 · receive')!r}, not 19 ms")
+        if last("stage", "SDI 1 · upload") != 0.6:
+            fail(s, "SDI 1's upload stage is not drawn from its stages record")
+        if last("stage", "SDI 2 · receive") != 20.0:
+            fail(s, f"SDI 2's receive time from its latency meter is "
+                    f"{last('stage', 'SDI 2 · receive')!r}, not 20 ms")
+        if last("late", "Pattern 1") != 120.0:
+            fail(s, f"late packets read {last('late', 'Pattern 1')!r}/s, not 120/s")
+        if last("lost", "SDI 2") != 100.0:
+            fail(s, f"packets lost read {last('lost', 'SDI 2')!r}/s, not 100/s")
+        if last("drift", "SDI 2") != -20.0:
+            fail(s, f"drift reads {last('drift', 'SDI 2')!r} ppm, not -20")
+        if abs((last("stage", "Pattern 1 · send") or 0) - 0.3) > 1e-9:
+            fail(s, f"the sender's time per frame is {last('stage', 'Pattern 1 · send')!r} ms, not 0.3")
+        want = ["timing-stage", "timing-late", "timing-lost", "timing-drift"]
+        if r["charts"] != want:
+            fail(s, f"charts drawn: {r['charts']!r}, not {want!r}")
+        widths = {c["width"] for c in r["canvases"]}
+        if len(widths) != 1:
+            fail(s, f"the line charts are different widths ({widths}): their time axes do not line up")
+        for canvas in r["canvases"]:
+            if canvas["colours"] < 6:
+                fail(s, f"{canvas['id']} drew {canvas['colours']} colours: is it blank?")
+
+    s = "timing-nothing-logged"
+    if s in ran:
+        r = results[s]
+        if r["rows"]:
+            fail(s, f"logs listed on a machine with none: {r['rows']!r}")
+        if "Turn logging on in Settings" not in r["root"]:
+            fail(s, f"nothing says how to get a log: {r['root']!r}")
+        if not r["empty"]:
+            fail(s, "'Nothing loaded yet' is not shown")
+
     # TOOL-06: 3 in + 3 out on 10 Gb/s is 30 % each way, drawn in the
     # accent colour, with the link named; Wi-Fi has no speed and says so.
     s = "utilization-3in-3out"
@@ -2468,6 +2690,11 @@ def summarise(results):
             print(f"  {name:<24} {result['open']['label']} ({result['open']['background']}) · "
                   f"{result['link']['label']} → {result['link']['href']} · "
                   f"asked {result['opened']}")
+            continue
+        if result.get("panel") == "timing":
+            print(f"  {name:<24} {len(result['rows'])} listed · charts "
+                  f"{', '.join(c.replace('timing-', '') for c in result['charts']) or 'none'} · "
+                  f"{len(result['series'])} series")
             continue
         if result.get("panel") == "utilization":
             nics = " · ".join(

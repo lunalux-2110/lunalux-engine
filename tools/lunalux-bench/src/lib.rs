@@ -76,6 +76,7 @@ pub mod settings;
 mod started;
 pub mod startup;
 pub mod status;
+mod timing;
 pub mod ui;
 pub mod utilization;
 pub mod verdict;
