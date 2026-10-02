@@ -28,6 +28,7 @@ ENV = []
 TASKSET = ""
 PERF = True
 PERF_STAT = False
+SIDE = ""
 args = sys.argv[3:]
 while args:
     if args[0] == "--bin":
@@ -36,6 +37,8 @@ while args:
         ENV.append(args[1]); args = args[2:]
     elif args[0] == "--taskset":
         TASKSET = args[1]; args = args[2:]
+    elif args[0] == "--side-pattern":
+        SIDE = args[1]; args = args[2:]
     elif args[0] == "--perf-stat":
         PERF_STAT = True; args = args[1:]
     elif args[0] == "--no-perf":
@@ -156,6 +159,13 @@ try:
     for i, s in enumerate(sources):
         open(f"{OUT}/tile{i + 1}.sdp", "w").write(s)
 
+    # A sender on the box beside the wall, not routed to it: what a pattern
+    # row or another session's pattern is (LX-16, runs o1, o7).
+    if SIDE:
+        ssh(f"nohup {' '.join(ENV)} {SIDE} gradient --size 1920x1080 --rate 60 --moving "
+            f"--dest 239.21.30.48:5048 --duration 44 --no-nmos --label LX-16 --interval 5 "
+            f"> {REMOTE_OUT}/side-pattern.txt 2>&1 &")
+        time.sleep(2)
     before = counters()
     started = time.time()
     wall = subprocess.Popen(["ssh", HOST, WALL], stdout=open(f"{OUT}/wall.txt", "w"),
@@ -225,7 +235,7 @@ snap > {REMOTE_OUT}/cpu-after.txt
             f"--percent-limit 0.3 2>/dev/null > perf-reader.txt")
         for name in ("perf-comm-sym.txt", "perf-reader.txt"):
             open(f"{OUT}/{name}", "w").write(ssh(f"cat {REMOTE_OUT}/{name}").stdout)
-    for name in ("samples.txt", "own-pattern.txt", "perf-stat.txt"):
+    for name in ("samples.txt", "own-pattern.txt", "perf-stat.txt", "side-pattern.txt"):
         open(f"{OUT}/{name}", "w").write(ssh(f"cat {REMOTE_OUT}/{name} 2>/dev/null").stdout)
 finally:
     release()
@@ -267,6 +277,9 @@ for line in open(f"{OUT}/perf-stat.txt"):
     if "sys_enter_" in line:
         n, event = line.split()[0].replace(",", ""), line.split()[1]
         summary.append(f"{event.split(':')[1]}: {int(n) / 15:,.0f}/s")
+side_tx = [l.rstrip() for l in open(f"{OUT}/side-pattern.txt") if "drops" in l][-1:]
+if side_tx:
+    summary.append("side pattern: " + side_tx[0].split("lunalux-pattern: ")[-1])
 if own_tx:
     summary.append("own pattern: " + own_tx[0].split("lunalux-pattern: ")[-1])
 for line in open(f"{OUT}/wall.txt", errors="replace"):
