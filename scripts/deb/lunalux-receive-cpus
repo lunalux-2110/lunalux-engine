@@ -1,0 +1,358 @@
+#!/bin/bash
+# lunalux-receive-cpus — the media network's receive work on a few named
+# CPUs, and LunaLux's receivers on the others (LX-16).
+#
+#   lunalux-receive-cpus show          where it all is now (no root)
+#   sudo lunalux-receive-cpus apply    pin the interrupts as the conf says
+#   sudo lunalux-receive-cpus setup    write the conf if there is none, keep
+#                                      irqbalance off the pinned interrupts,
+#                                      and apply (what the .deb's postinst runs)
+#   sudo bash lunalux-receive-cpus install
+#                                      a source build's box (linux-dev-update.sh):
+#                                      this script to /usr/local/bin, a boot
+#                                      unit, then setup
+#   sudo lunalux-receive-cpus remove   undo install/setup's files (not the
+#                                      pinning, which lasts until a restart)
+#
+# Why: a NIC's receive softirq (NET_RX) runs on the CPU its queue's
+# interrupt is delivered to, and a receive reader on that CPU loses packets
+# at the socket (MV-29). On the-brain each 1080p60 flow's softirq took
+# 31-36 % of its CPU (LX-16). With the interrupts on a few named CPUs,
+# LunaLux puts its readers, sessions and decoders on the rest: it reads
+# where the interrupts are, so this script is all a machine needs.
+#
+# /etc/lunalux/receive-cpus.conf (written once, then the operator's):
+#   interfaces=      which interfaces' interrupts to pin. Empty: every
+#                    interface that is up at 10 Gb/s or more (the media
+#                    network; a 1 Gb/s management port is left alone).
+#   interrupt_cpus=  where. Empty: two cores, both threads of each, for
+#                    every 10 Gb/s of those links, at most half the CPUs.
+#   reader_cpus=     where LunaLux's readers go. Empty or auto: every other
+#                    CPU. `off` leaves them to the scheduler.
+#
+# irqbalance, where it runs, would move the interrupts back: `setup` gives
+# it this script as its --policyscript, which bans the pinned interfaces'
+# interrupts and leaves it every other one. irqbalance runs the script as
+#   lunalux-receive-cpus <sysfs device path> <irq>
+#
+# LUNALUX_RECEIVE_CPUS_ROOT puts /sys, /proc and /etc under another
+# folder, and skips systemctl: the installer's own test runs it there.
+set -u
+
+ROOT="${LUNALUX_RECEIVE_CPUS_ROOT:-}"
+CONF="$ROOT/etc/lunalux/receive-cpus.conf"
+UNIT=lunalux-receive-cpus.service
+IRQBALANCE_DROPIN="$ROOT/etc/systemd/system/irqbalance.service.d/lunalux.conf"
+SELF_PATH=/usr/bin/lunalux-receive-cpus
+[ -x "$SELF_PATH" ] || SELF_PATH=/usr/local/bin/lunalux-receive-cpus
+
+say() { echo "$*"; }
+
+conf_value() {
+    [ -f "$CONF" ] || return 0
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$CONF" | tail -1
+}
+
+# "0-2,8" -> "0 1 2 8"
+expand_list() {
+    local part out=""
+    for part in $(echo "$1" | tr ',' ' '); do
+        if [[ "$part" == *-* ]]; then
+            out+=" $(seq -s ' ' "${part%-*}" "${part#*-}")"
+        else
+            out+=" $part"
+        fi
+    done
+    echo $out
+}
+
+# "2 0 1 8 9" -> "0-2,8-9"
+compress_list() {
+    local sorted out="" start="" prev=""
+    sorted=$(printf '%s\n' $1 | sort -n | uniq)
+    for cpu in $sorted; do
+        if [ -z "$start" ]; then
+            start=$cpu
+        elif [ "$cpu" -ne $((prev + 1)) ]; then
+            out+="${out:+,}$start$([ "$prev" != "$start" ] && echo "-$prev")"
+            start=$cpu
+        fi
+        prev=$cpu
+    done
+    [ -n "$start" ] && out+="${out:+,}$start$([ "$prev" != "$start" ] && echo "-$prev")"
+    echo "$out"
+}
+
+online_cpus() {
+    expand_list "$(cat "$ROOT/sys/devices/system/cpu/online" 2>/dev/null || echo 0)"
+}
+
+# The device under an interface: its own, or a VLAN's lower one.
+device_of() {
+    local net="$ROOT/sys/class/net/$1" lower
+    if [ -e "$net/device" ]; then
+        echo "$net/device"
+        return
+    fi
+    for lower in "$net"/lower_*; do
+        [ -e "$lower/device" ] && { echo "$lower/device"; return; }
+    done
+}
+
+irqs_of() {
+    local device
+    device=$(device_of "$1")
+    [ -n "$device" ] || return 0
+    if [ -d "$device/msi_irqs" ]; then
+        ls "$device/msi_irqs" | sort -n
+    elif [ -f "$device/irq" ]; then
+        cat "$device/irq"
+    fi
+}
+
+speed_of() {
+    local speed
+    speed=$(cat "$ROOT/sys/class/net/$1/speed" 2>/dev/null || echo 0)
+    [[ "$speed" =~ ^[0-9]+$ ]] || speed=0
+    echo "$speed"
+}
+
+# The interfaces to pin: the conf's, or every one up at 10 Gb/s or more.
+pinned_interfaces() {
+    local named
+    named=$(conf_value interfaces)
+    if [ -n "$named" ]; then
+        echo "${named//,/ }"
+        return
+    fi
+    local net name out=()
+    for net in "$ROOT"/sys/class/net/*; do
+        name=${net##*/}
+        [ -n "$(device_of "$name")" ] || continue
+        [ "$(cat "$net/operstate" 2>/dev/null)" = up ] || continue
+        [ "$(speed_of "$name")" -ge 10000 ] || continue
+        out+=("$name")
+    done
+    echo "${out[*]:-}"
+}
+
+# Where to pin them: the conf's, or two whole cores per 10 Gb/s.
+interrupt_cpus() {
+    local named
+    named=$(conf_value interrupt_cpus)
+    if [ -n "$named" ]; then
+        expand_list "$named"
+        return
+    fi
+    local online count gbits=0 interface cores taken=() cpu siblings
+    online=($(online_cpus))
+    for interface in $(pinned_interfaces); do
+        gbits=$((gbits + $(speed_of "$interface") / 1000))
+    done
+    cores=$(( (gbits + 9) / 10 * 2 ))
+    [ "$cores" -ge 1 ] || cores=1
+    for cpu in "${online[@]}"; do
+        [ "$cores" -gt 0 ] || break
+        [[ " ${taken[*]:-} " == *" $cpu "* ]] && continue
+        # At most half the CPUs: the readers need the rest.
+        siblings=$(expand_list "$(cat "$ROOT/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list" 2>/dev/null || echo "$cpu")")
+        count=$(( ${#taken[@]} + $(wc -w <<<"$siblings") ))
+        [ $((count * 2)) -le ${#online[@]} ] || break
+        taken+=($siblings)
+        cores=$((cores - 1))
+    done
+    [ ${#taken[@]} -gt 0 ] || taken=("${online[0]}")
+    printf '%s\n' "${taken[@]}" | sort -n | tr '\n' ' '
+}
+
+effective_cpus_of() {
+    local irq dir all=""
+    for irq in $(irqs_of "$1"); do
+        dir="$ROOT/proc/irq/$irq"
+        all+=" $(expand_list "$(cat "$dir/effective_affinity_list" 2>/dev/null || cat "$dir/smp_affinity_list" 2>/dev/null)")"
+    done
+    compress_list "$all"
+}
+
+apply() {
+    local cpus=($(interrupt_cpus)) interface irq i n=0 failed=0 interfaces
+    interfaces=$(pinned_interfaces)
+    if [ -z "$interfaces" ]; then
+        say "Receive CPUs: no interface up at 10 Gb/s or more to pin (set interfaces= in $CONF)."
+        return 0
+    fi
+    for interface in $interfaces; do
+        i=0
+        for irq in $(irqs_of "$interface"); do
+            if echo "${cpus[$((i % ${#cpus[@]}))]}" > "$ROOT/proc/irq/$irq/smp_affinity_list" 2>/dev/null; then
+                n=$((n + 1))
+            else
+                failed=$((failed + 1))
+            fi
+            i=$((i + 1))
+        done
+    done
+    say "Receive CPUs: $interfaces receive on CPU$( [ ${#cpus[@]} -gt 1 ] && echo s) $(compress_list "${cpus[*]:-}") ($n interrupts pinned$( [ "$failed" -gt 0 ] && echo ", $failed refused"))."
+    say "     LunaLux's receivers run on the other CPUs."
+}
+
+write_conf() {
+    [ -f "$CONF" ] && return 0
+    mkdir -p "$(dirname "$CONF")"
+    cat > "$CONF" <<'EOF'
+# LunaLux (LX-16): the media network's receive work on a few CPUs of its
+# own, and LunaLux's receivers on the others.
+#
+# A network card's receive work runs on the CPU its queue's interrupt is
+# delivered to. A receiver on that CPU loses packets. So the interrupts go
+# to the CPUs below, and LunaLux keeps its receivers off them.
+#
+# Leave a line empty for the default. Apply a change with:
+#     sudo lunalux-receive-cpus apply
+# See where everything is with:
+#     lunalux-receive-cpus show
+
+# Which interfaces. Default: every interface up at 10 Gb/s or more.
+interfaces=
+
+# Which CPUs their interrupts go to. Default: two cores (both threads of
+# each) for every 10 Gb/s, at most half the CPUs.
+interrupt_cpus=
+
+# Which CPUs LunaLux's receivers run on. Default (auto): every other CPU.
+# `off` leaves them wherever the system puts them.
+reader_cpus=
+EOF
+    say "Receive CPUs: wrote $CONF."
+}
+
+# irqbalance's policy: ban the pinned interfaces' interrupts, so it leaves
+# them where `apply` put them, and balance everything else as before.
+policy() {
+    local irq=$2 interface
+    for interface in $(pinned_interfaces); do
+        if irqs_of "$interface" | grep -qx "$irq"; then
+            echo "ban=true"
+            return 0
+        fi
+    done
+    return 0
+}
+
+keep_irqbalance_off() {
+    [ -n "$ROOT" ] || systemctl cat irqbalance.service >/dev/null 2>&1 || return 0
+    mkdir -p "$(dirname "$IRQBALANCE_DROPIN")"
+    cat > "$IRQBALANCE_DROPIN" <<EOF
+# LunaLux (LX-16): irqbalance leaves the media network's receive interrupts
+# where lunalux-receive-cpus put them. An IRQBALANCE_ARGS set in
+# /etc/default/irqbalance replaces this; add the same option there.
+[Service]
+Environment=IRQBALANCE_ARGS=--policyscript=$SELF_PATH
+EOF
+    if [ -z "$ROOT" ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl try-restart irqbalance.service 2>/dev/null || true
+    fi
+    say "Receive CPUs: irqbalance leaves those interrupts alone."
+}
+
+show() {
+    local interfaces interface cpus readers wanted
+    say "Receive CPUs ($CONF$( [ -f "$CONF" ] || echo ', not written yet'))"
+    interfaces=$(pinned_interfaces)
+    wanted=$(compress_list "$(interrupt_cpus)")
+    if [ -z "$interfaces" ]; then
+        say "  no interface up at 10 Gb/s or more"
+    fi
+    for interface in $interfaces; do
+        cpus=$(effective_cpus_of "$interface")
+        if [ "$cpus" = "$wanted" ]; then
+            say "  $interface: interrupts on CPUs $cpus (pinned)"
+        else
+            say "  $interface: interrupts on CPUs ${cpus:-?}, not pinned (wanted $wanted: sudo lunalux-receive-cpus apply)"
+        fi
+    done
+    readers=$(conf_value reader_cpus)
+    case "${readers:-auto}" in
+        auto) say "  readers: every CPU but the interrupts'" ;;
+        off) say "  readers: wherever the system puts them (reader_cpus=off)" ;;
+        *) say "  readers: CPUs $readers (reader_cpus)" ;;
+    esac
+    if systemctl cat irqbalance.service >/dev/null 2>&1; then
+        if [ -f "$IRQBALANCE_DROPIN" ]; then
+            say "  irqbalance: $(systemctl is-active irqbalance 2>/dev/null), told to leave them"
+        else
+            say "  irqbalance: $(systemctl is-active irqbalance 2>/dev/null), may move them (sudo lunalux-receive-cpus setup)"
+        fi
+    fi
+    if [ -z "$ROOT" ]; then
+        say "  at boot: $(systemctl is-enabled "$UNIT" 2>/dev/null || echo 'not set up')"
+    fi
+}
+
+unit_text() {
+    cat <<EOF
+[Unit]
+Description=LunaLux: the media network's receive interrupts on CPUs of their own
+Documentation=file:///etc/lunalux/receive-cpus.conf
+# A NIC's queue interrupts exist once its interface is up.
+After=network-online.target irqbalance.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$1 apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+case "${1:-show}" in
+    show)
+        show
+        ;;
+    apply)
+        apply
+        ;;
+    setup)
+        write_conf
+        keep_irqbalance_off
+        apply
+        ;;
+    install)
+        # A source build's box: the same files the .deb ships, in /usr/local
+        # and /etc, then the .deb's setup.
+        install -m 0755 "$0" /usr/local/bin/lunalux-receive-cpus || exit 1
+        SELF_PATH=/usr/local/bin/lunalux-receive-cpus
+        unit_text "$SELF_PATH" > "/etc/systemd/system/$UNIT"
+        systemctl daemon-reload
+        systemctl enable "$UNIT" >/dev/null 2>&1
+        write_conf
+        keep_irqbalance_off
+        apply
+        ;;
+    remove)
+        rm -f "$IRQBALANCE_DROPIN"
+        rmdir "$(dirname "$IRQBALANCE_DROPIN")" 2>/dev/null
+        if [ -f "/etc/systemd/system/$UNIT" ]; then
+            systemctl disable "$UNIT" >/dev/null 2>&1
+            rm -f "/etc/systemd/system/$UNIT" /usr/local/bin/lunalux-receive-cpus
+        fi
+        systemctl daemon-reload 2>/dev/null
+        systemctl try-restart irqbalance.service 2>/dev/null
+        say "Receive CPUs: the interrupts stay where they are until the next restart."
+        ;;
+    unit)
+        unit_text "${2:-/usr/bin/lunalux-receive-cpus}"
+        ;;
+    /*)
+        # irqbalance: <sysfs device path> <irq>
+        policy "$@"
+        ;;
+    *)
+        sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+        exit 2
+        ;;
+esac

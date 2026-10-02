@@ -370,7 +370,8 @@ def machines_doc():
     with a hot CPU, a wall and a broken route, and the-brain refusing the
     token; two senders on one group. N-18: prawnstar's OBS and wall on its
     own build, plus an OBS too old to say; lab-brat's OBS plugin and wall
-    built with an older library."""
+    built with an older library. LX-16: prawnstar's receive work pinned to
+    four CPUs, lab-brat's on every CPU (the fixture's, not the Macs')."""
     engine = lambda label, cpu, **more: {
         "machine": label, "label": label, "version": "v0.4.0-12-gabc",
         "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
@@ -378,7 +379,9 @@ def machines_doc():
         "utilization": {**utilization(cpu=cpu), "host": label}, **more}
     return {
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
-        "self": engine("prawnstar", 0.2, senders=[
+        "self": engine("prawnstar", 0.2, receive_cpus={
+            "interrupts": "0-1,8-9", "readers": "2-7,10-15", "cpus": 16, "from": "auto",
+            "warning": None}, senders=[
             {"id": "p1", "name": "Pattern 1", "essence": "video",
              "destination": "239.21.10.1:5004", "sending": True}],
             apps=[{"kind": "wall", "name": "Desk wall", "port": 7820, "page": "apps/7820/"}],
@@ -393,6 +396,9 @@ def machines_doc():
             {"key": "n-lab", "label": "lab-brat", "href": "http://10.0.0.99:7810/",
              "is_self": False, "found_by": ["dns-sd"], "problem": None,
              "engine": engine("lab-brat", 0.95, media_interface_mtu=1500,
+                 receive_cpus={"interrupts": "0-7", "readers": "0-7", "cpus": 8,
+                               "from": "not_pinned",
+                               "warning": "Network receive work runs on every CPU here."},
                  apps=[{"kind": "wall", "name": "Studio wall", "port": 7820,
                         "page": "apps/7820/"}],
                  attached=[
@@ -1793,6 +1799,14 @@ def check(results, tokens):
         large = [g for g in r["groups"] if "large packets" in g["text"]]
         if len(large) != 1 or "Pattern 2" not in large[0]["text"]:
             fail(s, f"the large-packet sender is not marked once: {r['groups']}")
+        # LX-16: where the receive work runs, in the Load cell; red when
+        # it is on every CPU.
+        if me and ("receive CPUs 0-1,8-9" not in me["cells"][4]
+                   or any("receive" in h["text"] for h in me["hot"])):
+            fail(s, f"prawnstar's Load cell reads {me['cells'][4]!r}, hot {me['hot']}")
+        if lab and not any(h["text"] == "receive work on every CPU" and h["color"] == tokens["bad"]
+                           for h in lab["hot"]):
+            fail(s, f"lab-brat's unpinned receive work is not red: {lab['hot']}")
         # N-18: which build each attached app is — red when stale.
         tag = lambda row, text: next((t for t in (row or {}).get("tags", [])
                                       if t["text"] == text), None)

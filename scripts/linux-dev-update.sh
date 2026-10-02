@@ -26,7 +26,11 @@
 #    `--no-caps` skips it. Without the capabilities everything still runs,
 #    at ordinary priority. The same sudo step installs the .deb's
 #    60-lunalux.conf as /etc/sysctl.d/60-lunalux.conf when the running
-#    net.core.rmem_max is below it (LX-13), and `setup` reports the ceiling. The launchers and icons go to
+#    net.core.rmem_max is below it (LX-13), and `setup` reports the ceiling.
+#    It also pins the media NIC's receive interrupts to CPUs of their own,
+#    at once and at every boot, as the .deb does (LX-16:
+#    scripts/deb/lunalux-receive-cpus install), when that is not done yet;
+#    `setup` says where they are. The launchers and icons go to
 #    ~/.local/share/applications and ~/.local/share/icons (LX-05), so
 #    Viewer and Bench are in the app grid with the Mac's icons.
 #  - **Bench runs as the .deb's does (LX-07)**: a systemd user service,
@@ -89,6 +93,13 @@ CHECKOUT="${LUNALUX_CHECKOUT:-$LAYOUT_ENGINE}"
 BIN_DIR="${LUNALUX_BIN_DIR:-$HOME/.local/bin}"
 # LX-13: the receive-buffer ceiling scripts/deb/60-lunalux.conf sets.
 RECEIVE_CEILING=16777216
+
+# LX-16: whether this checkout's lunalux-receive-cpus is the one pinning
+# this box's receive interrupts at boot (installed by its `install`).
+receive_cpus_installed() {
+    cmp -s "$CHECKOUT/scripts/deb/lunalux-receive-cpus" /usr/local/bin/lunalux-receive-cpus &&
+        [ "$(systemctl is-enabled lunalux-receive-cpus.service 2>/dev/null)" = enabled ]
+}
 
 # Every CLI this workspace produces except `lunalux-bench-app`, which is
 # the macOS .app bundle's menu-bar wrapper and means nothing here.
@@ -294,6 +305,14 @@ if [ "${1:-}" = "setup" ]; then
     else
         say "  Receive-buffer ceiling: $((ceiling / 1024)) KB  (LX-13 wants $((RECEIVE_CEILING / 1048576)) MB; the next update asks sudo to raise it)"
     fi
+    # LX-16: where the media network's receive interrupts run, and so which
+    # CPUs LunaLux's receivers keep off.
+    if [ -f "$CHECKOUT/scripts/deb/lunalux-receive-cpus" ]; then
+        bash "$CHECKOUT/scripts/deb/lunalux-receive-cpus" show 2>/dev/null | sed 's/^/  /'
+        if ! receive_cpus_installed; then
+            say "    (the next update asks sudo to pin them, at once and at every boot)"
+        fi
+    fi
     if [ -f "$UNIT_DIR/$UNIT" ] && [ ! -L "$UNIT_DIR/$UNIT" ]; then
         say "  Bench service: $UNIT_DIR/$UNIT ($(systemctl --user is-active "$UNIT" 2>/dev/null || echo unknown))"
     else
@@ -414,6 +433,12 @@ if [ "$CAPS" = 1 ]; then
     if [ "$ceiling" -lt "$RECEIVE_CEILING" ]; then
         CAP_COMMANDS+=("install -m 0644 $CHECKOUT/scripts/deb/60-lunalux.conf /etc/sysctl.d/60-lunalux.conf"
                        "sysctl -q -w net.core.rmem_max=$RECEIVE_CEILING")
+    fi
+    # LX-16: the .deb's receive-interrupt pinning, for a source build: the
+    # script to /usr/local/bin, its boot unit, the conf if there is none,
+    # irqbalance told to leave them, and the pinning now.
+    if ! receive_cpus_installed; then
+        CAP_COMMANDS+=("bash $CHECKOUT/scripts/deb/lunalux-receive-cpus install")
     fi
 fi
 if [ "$CAPS" = 1 ]; then

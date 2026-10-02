@@ -18,6 +18,10 @@
 #                             desktop; off until `lunalux-headless on`)
 #   /usr/lib/udev/rules.d/    70-lunalux-ptp.rules
 #   /usr/lib/sysctl.d/        60-lunalux.conf (LX-13: the receive-buffer ceiling)
+#   /usr/bin/lunalux-receive-cpus and /usr/lib/systemd/system/
+#                             lunalux-receive-cpus.service (LX-16: the
+#                             media NIC's receive interrupts on CPUs of
+#                             their own, LunaLux's receivers on the rest)
 #   /usr/share/applications/  Bench, Viewer, Multiviewer launchers
 #   /usr/share/icons/hicolor/ the Mac's icons
 #
@@ -150,6 +154,13 @@ scripts/assets/linux/lunalux-headless unit /usr/bin/lunalux-bench \
 chmod 0644 "$ROOT/usr/lib/systemd/system/lunalux-headless@.service"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
 install -m 0644 scripts/deb/60-lunalux.conf "$ROOT/usr/lib/sysctl.d/"
+# LX-16: the media network's receive interrupts on CPUs of their own, at
+# install and at every boot. The helper prints its own unit, as
+# lunalux-headless does.
+install -m 0755 scripts/deb/lunalux-receive-cpus "$ROOT/usr/bin/"
+scripts/deb/lunalux-receive-cpus unit /usr/bin/lunalux-receive-cpus \
+    >"$ROOT/usr/lib/systemd/system/lunalux-receive-cpus.service"
+chmod 0644 "$ROOT/usr/lib/systemd/system/lunalux-receive-cpus.service"
 
 # The launchers: LX-05's, and Bench's (shared with linux-dev-update.sh
 # since LX-07, so a source build has Bench in the app grid too). Exec is

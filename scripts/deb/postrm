@@ -15,6 +15,23 @@ case "$1" in
             user_systemctl "$account" daemon-reload 2>/dev/null || true
         done
 
+        # LX-16: the boot unit went with the package; its enablement and
+        # irqbalance's instruction to leave the interrupts alone go too.
+        if [ -d /run/systemd/system ]; then
+            systemctl disable lunalux-receive-cpus.service >/dev/null 2>&1 || true
+        fi
+        rm -f /etc/systemd/system/multi-user.target.wants/lunalux-receive-cpus.service
+        rm -f /etc/systemd/system/irqbalance.service.d/lunalux.conf
+        rmdir /etc/systemd/system/irqbalance.service.d 2>/dev/null || true
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload 2>/dev/null || true
+            systemctl try-restart irqbalance.service 2>/dev/null || true
+        fi
+        if [ "$1" = purge ]; then
+            rm -f /etc/lunalux/receive-cpus.conf
+            rmdir /etc/lunalux 2>/dev/null || true
+        fi
+
         # 70-lunalux-ptp.rules is gone; put the clocks back as the
         # system's own rules have them.
         udevadm control --reload-rules 2>/dev/null || true
@@ -23,6 +40,8 @@ case "$1" in
         if [ "$1" = remove ]; then
             say "LunaLux is removed. Left in place, on purpose:"
             say "  - the receive-buffer ceiling LunaLux raised stays until the next restart."
+            say "  - the network's receive interrupts stay on their CPUs until the next restart."
+            say "    Your choice of CPUs (/etc/lunalux/receive-cpus.conf) is kept; purge removes it."
             say "  - clock group membership. It is the system's own group, and harmless."
             say "    To leave it: sudo gpasswd -d <account> clock"
             say "  - each account's settings (~/.config/lunalux) and results (~/.local/share/lunalux)."
