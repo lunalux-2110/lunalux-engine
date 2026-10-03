@@ -263,7 +263,11 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
         "/api/nodes/forget" => forget_node(app, &body),
-        "/api/connections" => Ok(connections_json(&app.routing())),
+        "/api/connections" => {
+            // N-26: a page is looking, so the poll keeps its 5 s pace.
+            app.connections_watched();
+            Ok(connections_json(&app.routing()))
+        }
         "/api/connections/patch" => patch_connection(app, &body),
         "/api/connections/unpatch" => unpatch_connection(app, &body),
         "/api/history" => Ok(history_json(app, &query)),

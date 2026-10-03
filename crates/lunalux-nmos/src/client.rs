@@ -55,7 +55,13 @@ const ASSUMED_CONNECTION_API: &str = "/x-nmos/connection/v1.1";
 /// Reads are safe to repeat, so they are. Writes are not retried here even
 /// though this device's `master_enable` change happens to be idempotent:
 /// deciding that for every NMOS device is not this layer's call.
-const READ_ATTEMPTS: u32 = 3;
+///
+/// Two since N-26 (it was three): a device that has started refusing is a
+/// device that is struggling, and three connections where one failed is
+/// three times the load exactly then. One retry still covers the blip
+/// above. A caller that polls in the background asks for one attempt
+/// ([`NmosClient::with_read_attempts`]).
+const READ_ATTEMPTS: u32 = 2;
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
 
 /// How long to wait on a device before calling it unreachable. Long enough
@@ -152,6 +158,9 @@ pub struct NmosClient<T: HttpTransport> {
     /// `IP-Video-Converter-3x3G`. Falls back to the endpoint, which is
     /// true but is not what the operator picked from a list.
     label: Option<String>,
+    /// How many times a read is attempted ([`READ_ATTEMPTS`] unless a
+    /// caller says otherwise — see [`NmosClient::with_read_attempts`]).
+    read_attempts: u32,
 }
 
 impl NmosClient<TcpTransport> {
@@ -177,7 +186,17 @@ impl<T: HttpTransport> NmosClient<T> {
             devices: Arc::new(Mutex::new(None)),
             flows: Arc::new(Mutex::new(None)),
             label: None,
+            read_attempts: READ_ATTEMPTS,
         }
+    }
+
+    /// The same client, attempting each read `attempts` times (at least
+    /// once) instead of [`READ_ATTEMPTS`] (N-26). A background poll asks
+    /// for one: a device that did not answer this pass is asked again next
+    /// pass, or later, never three times in a second.
+    pub fn with_read_attempts(mut self, attempts: u32) -> Self {
+        self.read_attempts = attempts.max(1);
+        self
     }
 
     /// The same client, naming this node the way the operator's list does.
@@ -270,6 +289,8 @@ impl<T: HttpTransport> NmosClient<T> {
                 device_id: text(entry, "device_id"),
                 group: group_hint(entry),
                 manifest_href: text(entry, "manifest_href"),
+                version: text(entry, "version"),
+                subscription_active: subscription_active(entry),
             });
         }
         Ok(senders)
@@ -688,6 +709,8 @@ impl<T: HttpTransport> NmosClient<T> {
                 // ADR 0035 decision 4: the largest datagram it takes, so a
                 // controller does not offer it large packets it cannot.
                 max_udp: max_udp_cap(entry),
+                version: text(entry, "version"),
+                subscription_active: subscription_active(entry),
             });
         }
         Ok(receivers)
@@ -1038,7 +1061,7 @@ impl<T: HttpTransport> NmosClient<T> {
                 // device busy enough to refuse one is a device that can
                 // also be slow enough to miss a deadline.
                 Err(TransportError::Unreachable(_) | TransportError::TimedOut(_))
-                    if attempt < READ_ATTEMPTS =>
+                    if attempt < self.read_attempts =>
                 {
                     attempt += 1;
                     std::thread::sleep(RETRY_PAUSE);
@@ -1059,7 +1082,7 @@ impl<T: HttpTransport> NmosClient<T> {
             match self.transport.request_url(Method::Get, url, None) {
                 Ok(response) => return Ok(response),
                 Err(TransportError::Unreachable(_) | TransportError::TimedOut(_))
-                    if attempt < READ_ATTEMPTS =>
+                    if attempt < self.read_attempts =>
                 {
                     attempt += 1;
                     std::thread::sleep(RETRY_PAUSE);
@@ -1201,6 +1224,17 @@ fn first_receiver_destination(value: &Value) -> Option<Destination> {
 }
 
 /// A string field of a JSON object, empty when the device left it out.
+/// IS-04's `subscription.active` on a sender or receiver (N-26): for a
+/// sender, what IS-05 `master_enable` says; for a receiver, whether it is
+/// switched on. False when the node does not say.
+fn subscription_active(entry: &Value) -> bool {
+    entry
+        .get("subscription")
+        .and_then(|subscription| subscription.get("active"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn text(entry: &Value, field: &str) -> String {
     entry
         .get(field)

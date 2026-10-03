@@ -65,6 +65,23 @@ use crate::discovery::NodeDirectory;
 /// so this cadence only has to catch changes *somebody else* made.
 const POLL: Duration = Duration::from_secs(5);
 
+/// How often every node is read while no page is watching (N-26): nobody
+/// reads `/api/connections`, so nobody waits on a fresh answer, and the
+/// converters — small embedded HTTP servers that began failing once three
+/// engines asked them 32 things every 5 s, day and night — get a rest. A
+/// page reading it brings [`POLL`] back at once ([`Connections::watched`]).
+const IDLE_POLL: Duration = Duration::from_secs(30);
+
+/// How long after a page last read `/api/connections` it still counts as
+/// watching (N-26).
+const WATCHED_FOR: Duration = Duration::from_secs(30);
+
+/// A node that failed or answered slowly is not asked again for this long,
+/// doubling each time to [`BACKOFF_CAP`] (N-26). The first good answer
+/// resets it.
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
 /// How patient one node is allowed to be. Same reasoning as discovery's
 /// peek: this happens to every node in turn, so a device that has gone
 /// away must cost a couple of seconds rather than five.
@@ -393,6 +410,20 @@ struct Shared {
     wanted: AtomicBool,
     /// Every route this controller has made and not yet undone.
     routes: Mutex<Vec<Route>>,
+    /// When a page last read `/api/connections` (N-26): the poll runs at
+    /// [`POLL`] while one has within [`WATCHED_FOR`], at [`IDLE_POLL`]
+    /// otherwise.
+    page_read: Mutex<Option<std::time::Instant>>,
+}
+
+impl Shared {
+    /// Whether a page has read the view recently enough to be watching.
+    fn watched(&self) -> bool {
+        self.page_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < WATCHED_FOR)
+    }
 }
 
 /// The live picture of what is routed where.
@@ -447,6 +478,21 @@ impl Connections {
     /// Rebuilds on the next tick rather than at the next [`POLL`].
     pub fn refresh_now(&self) {
         self.shared.wanted.store(true, Ordering::Release);
+    }
+
+    /// A page read the view (N-26). The poll keeps [`POLL`]'s pace while
+    /// pages keep reading it; one arriving after a quiet spell gets a pass
+    /// at once rather than the up-to-30-s-old answer an idle poll left.
+    pub fn watched(&self) {
+        let was_watched = self.shared.watched();
+        *self
+            .shared
+            .page_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
+        if !was_watched {
+            self.refresh_now();
+        }
     }
 
     /// Points `receiver` on `to_node` at what `sender` on `from_node` is
@@ -2113,6 +2159,8 @@ fn stale_with_note(previous: NodeView, fresh: NodeView) -> NodeView {
 }
 
 fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
+    // What the poll remembers of each node between passes (N-26), by key.
+    let mut memories: HashMap<String, NodeMemory> = HashMap::new();
     // The first pass happens immediately: a page opened while the poll
     // timer is halfway through should not show an empty panel for five
     // seconds and let the operator conclude there is nothing there.
@@ -2120,7 +2168,9 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
         if shared.stop.load(Ordering::Acquire) {
             return;
         }
-        shared.wanted.store(false, Ordering::Release);
+        // An action asked for this pass: what it switched is read back
+        // from IS-05 once, in case a device's IS-04 lags (N-26).
+        let after_action = shared.wanted.swap(false, Ordering::AcqRel);
         let found = directory.directory();
         // What was published before this pass started, so a node discovery
         // still lists never has to sit at "not read yet" — it starts this
@@ -2149,12 +2199,26 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
                 .cloned()
                 .collect(),
         };
+        // A node discovery has stopped listing is forgotten here too.
+        memories.retain(|key, _| found.nodes.iter().any(|summary| &summary.name == key));
         for summary in &found.nodes {
             let Some(node) = directory.node(&summary.name) else {
                 continue;
             };
+            let memory = memories.entry(summary.name.clone()).or_default();
+            // Backed off after failing or answering slowly (N-26): it keeps
+            // what it last showed, and is not asked until its pause is over.
+            // An action still gets a pass at once, but not a backed-off
+            // node's: the click's own reads told it what they found.
+            if memory.backoff.resting() {
+                continue;
+            }
             let stale = previous.iter().find(|node| node.key == summary.name);
-            let fresh = read_node(&node, summary.is_self);
+            let asked = std::time::Instant::now();
+            let fresh = read_node(&node, summary.is_self, memory, after_action);
+            memory
+                .backoff
+                .judge(&fresh.label, fresh.reachable, asked.elapsed());
             // A node that failed to answer this time round is worse off
             // shown empty than shown as it last was: the read that just
             // failed is not the read that filled in what is on it. Only a
@@ -2182,12 +2246,158 @@ fn run(shared: &Arc<Shared>, directory: &Arc<NodeDirectory>) {
         judge_signal(&mut routing);
         publish(shared, &routing);
 
-        let deadline = std::time::Instant::now() + POLL;
+        // N-26: the converters' pace is set by whether anybody is looking.
+        let pause = if shared.watched() { POLL } else { IDLE_POLL };
+        let deadline = std::time::Instant::now() + pause;
         while std::time::Instant::now() < deadline {
             if shared.stop.load(Ordering::Acquire) || shared.wanted.load(Ordering::Acquire) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// What the poll remembers of one node between passes (N-26), so a steady
+/// pass asks it only for its lists: `/self`, `/devices`, `/senders`,
+/// `/flows`, `/receivers` — five requests, where every pass used to cost a
+/// converter 32 (a transport file and an IS-05 `active` per sender, an
+/// IS-05 `active` per receiver, each a new connection, each retried twice).
+#[derive(Debug, Default)]
+struct NodeMemory {
+    /// Each sender's IS-04 `version` as last listed.
+    sender_versions: HashMap<String, String>,
+    /// Each sender's transport file, read at an IS-04 `version`.
+    streams: HashMap<String, Remembered<StreamFacts>>,
+    /// Each receiver's IS-05 `active`, read at an IS-04 `version`.
+    receivers: HashMap<String, Remembered<ReceiverFacts>>,
+    /// Which refreshable read this pass makes ([`NodeMemory::refresh_pick`]).
+    cursor: usize,
+    backoff: Backoff,
+}
+
+impl NodeMemory {
+    /// The one read this pass refreshes whatever IS-04 says, round-robin:
+    /// every receiver's IS-05 `active`, and every transport file that
+    /// could not be read (N-26).
+    ///
+    /// A receiver because a device need not move a receiver's IS-04
+    /// `version` when another controller patches it — the converters'
+    /// fixtures show IS-05 patched beside `subscription.active: false` — so
+    /// a route made elsewhere is still seen within a pass per receiver. A
+    /// failed transport file because a converter's input coming alive need
+    /// not move it either. One a pass keeps a steady pass at six requests.
+    fn refresh_pick(&mut self, receivers: &[String], failed_streams: &[String]) -> Option<String> {
+        let count = receivers.len() + failed_streams.len();
+        if count == 0 {
+            return None;
+        }
+        let pick = self.cursor % count;
+        self.cursor = self.cursor.wrapping_add(1);
+        receivers.iter().chain(failed_streams).nth(pick).cloned()
+    }
+}
+
+/// Something read off a node at one IS-04 `version` of its resource.
+#[derive(Debug, Clone)]
+struct Remembered<T> {
+    version: String,
+    value: T,
+    /// Whether the read failed, which makes it a candidate for
+    /// [`NodeMemory::refresh_pick`].
+    failed: bool,
+}
+
+/// What a sender's transport file says, in the shape a [`SourceView`]
+/// takes it.
+#[derive(Debug, Clone, Default)]
+struct StreamFacts {
+    format: Option<String>,
+    destination: Option<String>,
+    media_type: Option<String>,
+    max_udp: Option<u32>,
+    note: Option<String>,
+}
+
+impl StreamFacts {
+    fn of(read: &Result<lunalux_nmos::SentStream, NmosError>) -> StreamFacts {
+        StreamFacts {
+            format: read.as_ref().ok().map(|f| f.label()),
+            destination: read
+                .as_ref()
+                .ok()
+                .and_then(|f| f.destination())
+                .map(ToString::to_string),
+            media_type: read.as_ref().ok().map(|f| f.media_type()),
+            // A sender with nothing plugged into it is the normal state of
+            // an idle bench, so it is described rather than reported as a
+            // failure.
+            max_udp: match read {
+                Ok(lunalux_nmos::SentStream::Video(video)) => video.max_udp,
+                _ => None,
+            },
+            note: read.as_ref().err().map(ToString::to_string),
+        }
+    }
+}
+
+/// What a receiver's IS-05 `active` says: what it is listening to, and
+/// whether it is switched on.
+#[derive(Debug, Clone, Default)]
+struct ReceiverFacts {
+    listening_to: Option<Destination>,
+    enabled: bool,
+}
+
+/// How long the poll leaves a node that failed or answered slowly (N-26).
+#[derive(Debug, Default)]
+struct Backoff {
+    /// The current pause; zero while the node answers well.
+    pause: Duration,
+    /// Not asked again before this.
+    until: Option<std::time::Instant>,
+}
+
+impl Backoff {
+    /// Whether the node is still resting.
+    fn resting(&self) -> bool {
+        self.until
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// One read of the node, `reachable` or not, that took `took`: a
+    /// failure or a slow answer (over half [`NODE_TIMEOUT`]) doubles the
+    /// pause, said once in the log; the first good answer resets it.
+    fn judge(&mut self, label: &str, reachable: bool, took: Duration) {
+        let slow = took > NODE_TIMEOUT / 2;
+        if reachable && !slow {
+            if !self.pause.is_zero() {
+                lunalux_log::say!(
+                    "connections: {label} answers again; reading it every pass again"
+                );
+            }
+            *self = Backoff::default();
+            return;
+        }
+        let first = self.pause.is_zero();
+        self.pause = if first {
+            BACKOFF_FIRST
+        } else {
+            (self.pause * 2).min(BACKOFF_CAP)
+        };
+        self.until = Some(std::time::Instant::now() + self.pause);
+        if first {
+            let what = if reachable {
+                format!("answered slowly ({} ms)", took.as_millis())
+            } else {
+                "did not answer".to_string()
+            };
+            lunalux_log::say!(
+                "connections: {label} {what}; leaving it {} s, then longer each time until \
+                 it answers well (at most {} s)",
+                self.pause.as_secs(),
+                BACKOFF_CAP.as_secs()
+            );
         }
     }
 }
@@ -2212,7 +2422,20 @@ fn publish(shared: &Arc<Shared>, routing: &Routing) {
 }
 
 /// Reads one node into the shape the panel renders.
-fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
+///
+/// N-26: from `memory`, everything that cannot have changed since the last
+/// pass — a transport file whose sender's IS-04 `version` has not moved, a
+/// receiver's IS-05 `active` likewise — and a sender's on/off from IS-04's
+/// `subscription.active`, not a request per sender. Plus one round-robin
+/// refresh a pass ([`NodeMemory::refresh_pick`]). `after_action` reads a
+/// sender whose `version` moved back from IS-05 once, in case the device's
+/// IS-04 lags its own switch, and every receiver's `active` again.
+fn read_node(
+    node: &DiscoveredNode,
+    is_self: bool,
+    memory: &mut NodeMemory,
+    after_action: bool,
+) -> NodeView {
     let mut view = NodeView {
         key: node.name.clone(),
         label: node.name.clone(),
@@ -2226,37 +2449,123 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
     };
 
     let client = match node.client_with_timeout(NODE_TIMEOUT) {
-        Ok(client) => client,
+        // N-26: one attempt a read. A node that did not answer is asked
+        // again on a later pass — after a pause — never thrice in a second.
+        Ok(client) => client.with_read_attempts(1),
         Err(error) => {
             view.note = Some(format!("{error} {}", error.what_to_do()));
             view.detail = Some(error.detail()).filter(|d| !d.is_empty());
             return view;
         }
     };
-    if let Ok(label) = client.node_label() {
-        view.label = label;
+    // One at a time, and the first that fails ends this node's pass
+    // (N-26): asking a node for its senders after it could not list its
+    // devices is two more connections to a box that is already struggling.
+    let failed = |view: &mut NodeView, error: NmosError| {
+        view.note = Some(format!("{error} {}", error.what_to_do()));
+        view.detail = Some(error.detail()).filter(|d| !d.is_empty());
+    };
+    match client.node_label() {
+        Ok(label) => view.label = label,
+        // Not answering, or not answering in HTTP: nothing after this
+        // would either. A refusal (no `/self` served) carries on.
+        Err(error @ (NmosError::Unreachable { .. } | NmosError::NotAnNmosDevice { .. })) => {
+            failed(&mut view, error);
+            return view;
+        }
+        // Answering, but not with a name: the address stands in for one.
+        Err(_) => {}
     }
     let client = client.called(&view.label);
-
-    let (devices, senders, receivers) =
-        match (client.devices(), client.senders(), client.receivers()) {
-            (Ok(devices), Ok(senders), Ok(receivers)) => (devices, senders, receivers),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-                view.note = Some(format!("{error} {}", error.what_to_do()));
-                view.detail = Some(error.detail()).filter(|d| !d.is_empty());
-                return view;
-            }
-        };
+    let devices = match client.devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            failed(&mut view, error);
+            return view;
+        }
+    };
+    let senders = match client.senders() {
+        Ok(senders) => senders,
+        Err(error) => {
+            failed(&mut view, error);
+            return view;
+        }
+    };
+    let receivers = match client.receivers() {
+        Ok(receivers) => receivers,
+        Err(error) => {
+            failed(&mut view, error);
+            return view;
+        }
+    };
     view.reachable = true;
 
+    // Which senders moved since the last pass: a moved one may have a new
+    // transport file, and after an action is read back from IS-05.
+    let moved: Vec<String> = senders
+        .iter()
+        .filter(|sender| memory.sender_versions.get(&sender.id) != Some(&sender.version))
+        .map(|sender| sender.id.clone())
+        .collect();
+    memory.sender_versions = senders
+        .iter()
+        .map(|sender| (sender.id.clone(), sender.version.clone()))
+        .collect();
+    memory
+        .streams
+        .retain(|id, _| senders.iter().any(|sender| &sender.id == id));
+    memory
+        .receivers
+        .retain(|id, _| receivers.iter().any(|receiver| &receiver.id == id));
+
+    // This pass's one refresh, whatever IS-04 says (N-26).
+    let receiver_ids: Vec<String> = receivers.iter().map(|r| r.id.clone()).collect();
+    let failed_streams: Vec<String> = senders
+        .iter()
+        .filter(|sender| {
+            memory
+                .streams
+                .get(&sender.id)
+                .is_some_and(|known| known.failed)
+        })
+        .map(|sender| sender.id.clone())
+        .collect();
+    let refresh = memory.refresh_pick(&receiver_ids, &failed_streams);
+
     // What every receiver here is listening to, read once so a source can
-    // be matched to it below.
+    // be matched to it below — from IS-05 when it is new to this poll, when
+    // its IS-04 `version` moved, after an action, or on its round-robin
+    // turn (N-26); from memory otherwise.
     let mut listening: Vec<(String, Option<Destination>, bool)> = Vec::new();
     for receiver in &receivers {
-        match client.receiver_active(receiver) {
-            Ok(state) => listening.push((receiver.id.clone(), state.listening_to, state.enabled)),
-            Err(_) => listening.push((receiver.id.clone(), None, false)),
-        }
+        let known = memory
+            .receivers
+            .get(&receiver.id)
+            .filter(|known| known.version == receiver.version)
+            .filter(|_| !after_action && refresh.as_ref() != Some(&receiver.id));
+        let facts = match known {
+            Some(known) => known.value.clone(),
+            None => {
+                let read = client.receiver_active(receiver);
+                let facts = match &read {
+                    Ok(state) => ReceiverFacts {
+                        listening_to: state.listening_to.clone(),
+                        enabled: state.enabled,
+                    },
+                    Err(_) => ReceiverFacts::default(),
+                };
+                memory.receivers.insert(
+                    receiver.id.clone(),
+                    Remembered {
+                        version: receiver.version.clone(),
+                        value: facts.clone(),
+                        failed: read.is_err(),
+                    },
+                );
+                facts
+            }
+        };
+        listening.push((receiver.id.clone(), facts.listening_to, facts.enabled));
     }
 
     for device in &devices {
@@ -2275,35 +2584,56 @@ fn read_node(node: &DiscoveredNode, is_self: bool) -> NodeView {
                 // "not sending a picture" — which made the *manual* audio
                 // patch impossible as well as the automatic one
                 // (NMOS-FIX-01).
-                let format = client.sent_stream(sender);
+                // The transport file only when it can have changed (N-26).
+                let format = match memory
+                    .streams
+                    .get(&sender.id)
+                    .filter(|known| known.version == sender.version)
+                    .filter(|_| refresh.as_ref() != Some(&sender.id))
+                {
+                    Some(known) => known.value.clone(),
+                    None => {
+                        let read = client.sent_stream(sender);
+                        let facts = StreamFacts::of(&read);
+                        memory.streams.insert(
+                            sender.id.clone(),
+                            Remembered {
+                                version: sender.version.clone(),
+                                value: facts.clone(),
+                                failed: read.is_err(),
+                            },
+                        );
+                        facts
+                    }
+                };
                 let (name, also_called) = listing_name(&sender.label, &sender.description);
-                // Asked only of a device that has a connection API: one
-                // without it cannot say, and asking would cost every poll a
-                // request that is certain to fail.
-                let sending = asks
-                    .then(|| client.active(sender).ok())
-                    .flatten()
-                    .map(|state| state.transmitting);
+                // Said only of a device that has a connection API: one
+                // without it cannot be switched, and its rows offer no
+                // switch. IS-04's `subscription.active` is what IS-05
+                // `master_enable` says (N-26), so it costs no request —
+                // except right after an action, for a sender whose IS-04
+                // moved, which is read back from IS-05 in case a device's
+                // IS-04 lags its own switch.
+                let sending = asks.then(|| {
+                    if after_action && moved.contains(&sender.id) {
+                        client
+                            .active(sender)
+                            .map(|state| state.transmitting)
+                            .unwrap_or(sender.subscription_active)
+                    } else {
+                        sender.subscription_active
+                    }
+                });
                 SourceView {
                     id: sender.id.clone(),
                     name,
                     also_called,
                     essence: sender.essence.to_string(),
-                    format: format.as_ref().ok().map(|f| f.label()),
-                    destination: format
-                        .as_ref()
-                        .ok()
-                        .and_then(|f| f.destination())
-                        .map(ToString::to_string),
-                    media_type: format.as_ref().ok().map(|f| f.media_type()),
-                    // A sender with nothing plugged into it is the normal
-                    // state of an idle bench, so it is described rather
-                    // than reported as a failure.
-                    max_udp: match &format {
-                        Ok(lunalux_nmos::SentStream::Video(video)) => video.max_udp,
-                        _ => None,
-                    },
-                    note: format.err().map(|error| error.to_string()),
+                    format: format.format,
+                    destination: format.destination,
+                    media_type: format.media_type,
+                    max_udp: format.max_udp,
+                    note: format.note,
                     sending,
                     received_by: Vec::new(),
                     // Said by `classify`, which knows which nodes are
@@ -2851,6 +3181,12 @@ pub(crate) fn judge_broken(routing: &mut Routing) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One read of a node by a poll that has never seen it (N-26) — what
+    /// every pass was before the poll remembered anything.
+    fn read_node_fresh(node: &DiscoveredNode, is_self: bool) -> NodeView {
+        read_node(node, is_self, &mut NodeMemory::default(), false)
+    }
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
@@ -2915,6 +3251,11 @@ mod tests {
         /// Receivers that advertise a max_udp cap, by id (ADR 0035
         /// decision 4). Every other receiver says nothing: 1460.
         caps: Vec<(String, u32)>,
+        /// Every request, `METHOD path`, in the order it came (N-26).
+        requests: Vec<String>,
+        /// Drops every connection unanswered — a converter whose control
+        /// port has stopped answering (N-26).
+        silent: bool,
     }
 
     const DEVICE: &str = "device-0";
@@ -2945,6 +3286,13 @@ mod tests {
                     let method = head.next().unwrap_or_default().to_string();
                     let path = head.next().unwrap_or("/").to_string();
                     let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    {
+                        let mut state = thread_state.lock().unwrap();
+                        state.requests.push(format!("{method} {path}"));
+                        if state.silent {
+                            continue;
+                        }
+                    }
                     let (status, kind, answer) = respond(&method, &path, body, port, &thread_state);
                     let _ = stream.write_all(
                         format!(
@@ -3125,16 +3473,23 @@ mod tests {
             );
         }
         if path.ends_with("/senders") {
+            let state = state.lock().unwrap();
             let listed = state
-                .lock()
-                .unwrap()
                 .senders
                 .iter()
-                .map(|(id, name, _, _, _)| {
+                .map(|(id, name, sending, group, sender_port)| {
+                    // As a real device does (N-26): IS-04's subscription
+                    // says what IS-05 `master_enable` says, and `version`
+                    // moves whenever the sender — or its transport file —
+                    // changes.
+                    let jumbo = state.jumbo.contains(id);
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
                              "device_id":"{DEVICE}","flow_id":"flow-{id}",
-                             "manifest_href":"http://127.0.0.1:{port}/x-manifest/{id}.sdp"}}"#
+                             "version":"{}:{sender_port}:{group}:{jumbo}",
+                             "subscription":{{"active":{sending},"receiver_id":null}},
+                             "manifest_href":"http://127.0.0.1:{port}/x-manifest/{id}.sdp"}}"#,
+                        u8::from(*sending)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -3159,12 +3514,20 @@ mod tests {
         }
         if path.ends_with("/receivers") {
             let caps_of = state.lock().unwrap().caps.clone();
+            let routed = state.lock().unwrap().routed.clone();
             let listed = state
                 .lock()
                 .unwrap()
                 .receivers
                 .iter()
                 .map(|(id, name)| {
+                    // As a real device does (N-26): `version` moves when the
+                    // receiver is patched, and its subscription says on.
+                    let (on, to) = routed
+                        .iter()
+                        .find(|(held, _, _)| held == id)
+                        .map(|(_, on, to)| (*on, to.clone().unwrap_or_default()))
+                        .unwrap_or((false, String::new()));
                     let format = if is_audio(name) {
                         "urn:x-nmos:format:audio"
                     } else {
@@ -3182,7 +3545,10 @@ mod tests {
                         .unwrap_or_default();
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
-                             "format":"{format}","device_id":"{DEVICE}"{caps}}}"#
+                             "format":"{format}","device_id":"{DEVICE}",
+                             "version":"{}:{to}",
+                             "subscription":{{"active":{on},"sender_id":null}}{caps}}}"#,
+                        u8::from(on)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -3472,7 +3838,7 @@ mod tests {
                 ..a_sender("s1", "Bars", true, "239.20.20.1", 6000)
             },
         );
-        let view = read_node(&a.discovered("the-brain"), false);
+        let view = read_node_fresh(&a.discovered("the-brain"), false);
         let device = &view.devices[0];
         assert_eq!(device.sources[0].max_udp, Some(8020));
         assert!(is_large(device.sources[0].max_udp));
@@ -4401,6 +4767,8 @@ mod tests {
             group: None,
             media_types: vec!["video/raw".into()],
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         let why = cannot_decode(
             &converter,
@@ -4441,6 +4809,8 @@ mod tests {
                 }),
                 media_types: Vec::new(),
                 max_udp: None,
+                version: String::new(),
+                subscription_active: false,
             };
         // Two channels on one device, named so that a name-only reading
         // would have a choice to get wrong, and grouped so that the
@@ -4500,6 +4870,8 @@ mod tests {
             group: None,
             media_types: Vec::new(),
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         let slot = "A viewer window on this machine.";
         let all = vec![
@@ -4532,6 +4904,8 @@ mod tests {
             group: None,
             media_types: Vec::new(),
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         let tile = |wall: &str, name: &str| {
             format!("A tile of the LunaLux multiviewer on this machine ({wall}): {name}")
@@ -4604,6 +4978,8 @@ mod tests {
                 role: String::new(),
             }),
             manifest_href: String::new(),
+            version: String::new(),
+            subscription_active: false,
         };
         let found =
             |all: &[lunalux_nmos::Sender], anchor: usize, sdp: &str, files: &[(&str, String)]| {
@@ -4746,6 +5122,8 @@ mod tests {
             device_id: device.into(),
             group: None,
             manifest_href: String::new(),
+            version: String::new(),
+            subscription_active: false,
         };
         let video = session_sdp_for("7", "239.1.1.1", 5004);
         let same = audio_session_sdp_for("7", "239.1.1.1", 5006);
@@ -5352,7 +5730,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let view = read_node(&node.discovered("bmd_nmos_10-0-0-2"), false);
+        let view = read_node_fresh(&node.discovered("bmd_nmos_10-0-0-2"), false);
 
         // The name in the list is the node's own, not the one mDNS spells
         // it with — one of those is a name, the other is an address.
@@ -5409,7 +5787,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let view = read_node(&node.discovered("box"), false);
+        let view = read_node_fresh(&node.discovered("box"), false);
         let names: Vec<&str> = view.devices[0]
             .sources
             .iter()
@@ -5466,7 +5844,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let view = read_node(&node.discovered("LunaLux"), true);
+        let view = read_node_fresh(&node.discovered("LunaLux"), true);
         assert!(view.is_self);
         assert!(view.reachable);
         assert!(!view.can_be_routed);
@@ -5497,7 +5875,7 @@ mod tests {
             interface_indices: vec![1],
             changes: 0,
         };
-        let view = read_node(&node, false);
+        let view = read_node_fresh(&node, false);
         assert!(!view.reachable);
         let note = view.note.expect("an unreachable node says why");
         assert!(note.contains("powered on"), "{note}");
@@ -6542,5 +6920,212 @@ mod tests {
         assert_eq!(status, 200, "{answer}");
         assert_eq!(answer["message"], "SDI 2 on BMD Unit A is off.");
         assert!(!a.sending("s2") && a.sending("s1"));
+    }
+
+    // -----------------------------------------------------------------
+    // N-26: what the poll costs a converter
+    // -----------------------------------------------------------------
+
+    /// A converter's shape: three SDI channels, each a video, an audio and
+    /// an ancillary sender and receiver — nine of each, as the bench units
+    /// list them. SDI 1 transmitting, the rest off.
+    fn converter() -> FakeNode {
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        for channel in 1..=3u16 {
+            for (suffix, offset) in [("", 0u16), ("/Audio", 2), ("/Ancillary", 4)] {
+                let name = format!("SDI {channel}{suffix}");
+                let id = format!("s{channel}{offset}");
+                senders.push((
+                    id,
+                    name.clone(),
+                    channel == 1,
+                    format!("239.10.10.{channel}"),
+                    5004 + offset,
+                ));
+                receivers.push((format!("r{channel}{offset}"), name));
+            }
+        }
+        FakeNode::start(
+            "2110 IP Video Converter 3x3G",
+            FakeState {
+                senders,
+                receivers,
+                routable: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn requests(node: &FakeNode) -> Vec<String> {
+        std::mem::take(&mut node.state.lock().unwrap().requests)
+    }
+
+    /// The acceptance's first count: a steady pass asks a converter for
+    /// its lists and one round-robin refresh — six requests, where every
+    /// pass used to cost 32 — and shows exactly what a first pass shows.
+    #[test]
+    fn a_steady_pass_costs_a_converter_six_requests_and_shows_the_same() {
+        let node = converter();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        let first = read_node(&discovered, false, &mut memory, false);
+        let first_cost = requests(&node).len();
+        let steady = read_node(&discovered, false, &mut memory, false);
+        let asked = requests(&node);
+        assert!(
+            asked.len() <= 6,
+            "a steady pass asked {} things: {asked:#?}",
+            asked.len()
+        );
+        assert!(
+            asked.iter().all(|request| request.starts_with("GET ")),
+            "the poll only reads: {asked:?}"
+        );
+        assert!(
+            first_cost > asked.len(),
+            "a first pass reads everything once"
+        );
+        assert_eq!(
+            format!("{:?}", steady.devices),
+            format!("{:?}", first.devices),
+            "what the page shows does not change"
+        );
+        // And what it shows is still right: SDI 1 on, SDI 2 off.
+        let sources: Vec<_> = steady.devices.iter().flat_map(|d| &d.sources).collect();
+        let named = |name: &str| sources.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(named("SDI 1").sending, Some(true));
+        assert_eq!(named("SDI 2").sending, Some(false));
+        assert_eq!(named("SDI 1").format.as_deref(), Some("1920x1080p60"));
+    }
+
+    /// A sender switched on another way — at the box, or by another
+    /// controller — reads on in the next pass, from IS-04 alone.
+    #[test]
+    fn a_sender_switched_on_another_way_shows_on_in_the_next_pass() {
+        let node = converter();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        read_node(&discovered, false, &mut memory, false);
+        requests(&node);
+        node.set_sending("s20", true);
+        let view = read_node(&discovered, false, &mut memory, false);
+        let sdi2 = view
+            .devices
+            .iter()
+            .flat_map(|d| &d.sources)
+            .find(|s| s.name == "SDI 2")
+            .unwrap();
+        assert_eq!(sdi2.sending, Some(true));
+        let asked = requests(&node);
+        assert!(
+            !asked
+                .iter()
+                .any(|r| r.contains("/single/senders/") && r.ends_with("/active")),
+            "on/off came from IS-04, not a request per sender: {asked:?}"
+        );
+        // Its transport file was read again, because its version moved.
+        assert!(
+            asked.iter().any(|r| r.contains("/x-manifest/s20.sdp")),
+            "{asked:?}"
+        );
+    }
+
+    /// Right after an action, a sender whose IS-04 moved is read back from
+    /// IS-05 once — in case a device's IS-04 lags its own switch — and every
+    /// receiver's state is read again.
+    #[test]
+    fn after_an_action_what_moved_is_read_back_from_is_05() {
+        let node = converter();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        read_node(&discovered, false, &mut memory, false);
+        requests(&node);
+        node.set_sending("s30", true);
+        read_node(&discovered, false, &mut memory, true);
+        let asked = requests(&node);
+        let actives: Vec<_> = asked
+            .iter()
+            .filter(|r| r.contains("/single/senders/") && r.ends_with("/active"))
+            .collect();
+        assert_eq!(actives.len(), 1, "only the sender that moved: {asked:?}");
+        assert!(actives[0].contains("/s30/"), "{actives:?}");
+        let receiver_reads = asked
+            .iter()
+            .filter(|r| r.contains("/single/receivers/") && r.ends_with("/active"))
+            .count();
+        assert_eq!(receiver_reads, 9, "{asked:?}");
+    }
+
+    /// A node that stops answering is asked once — no retries — then left
+    /// alone for a doubling pause, and comes back on its first good answer.
+    #[test]
+    fn a_node_that_stalls_is_left_alone_and_comes_back_on_its_first_good_answer() {
+        let node = converter();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        node.state.lock().unwrap().silent = true;
+
+        let view = read_node(&discovered, false, &mut memory, false);
+        assert!(!view.reachable);
+        assert_eq!(
+            requests(&node).len(),
+            1,
+            "one request, no retry, and a failure ends the pass"
+        );
+        memory
+            .backoff
+            .judge(&view.label, view.reachable, Duration::ZERO);
+        assert!(memory.backoff.resting());
+        assert_eq!(memory.backoff.pause, BACKOFF_FIRST);
+        // Each failure doubles the pause, to the cap.
+        for _ in 0..6 {
+            memory.backoff.judge(&view.label, false, Duration::ZERO);
+        }
+        assert_eq!(memory.backoff.pause, BACKOFF_CAP);
+        // A slow answer counts as a failure too.
+        let mut slow = Backoff::default();
+        slow.judge("box", true, NODE_TIMEOUT);
+        assert!(slow.resting());
+
+        // Its pause over, it answers: the first good read resets it.
+        node.state.lock().unwrap().silent = false;
+        memory.backoff.until = Some(std::time::Instant::now());
+        assert!(!memory.backoff.resting());
+        let view = read_node(&discovered, false, &mut memory, false);
+        assert!(view.reachable);
+        memory
+            .backoff
+            .judge(&view.label, view.reachable, Duration::from_millis(5));
+        assert!(!memory.backoff.resting());
+        assert!(memory.backoff.pause.is_zero());
+    }
+
+    /// The poll keeps its 5 s pace only while a page reads the view; a page
+    /// arriving after a quiet spell asks for a pass at once.
+    #[test]
+    fn the_poll_slows_when_nobody_watches_and_a_page_brings_it_back() {
+        let shared = Arc::new(Shared::default());
+        assert!(!shared.watched(), "nobody has looked yet");
+        let connections = Connections {
+            shared: Arc::clone(&shared),
+            directory: Arc::new(NodeDirectory::for_test(Vec::new())),
+            thread: None,
+        };
+        connections.watched();
+        assert!(shared.watched());
+        assert!(
+            shared.wanted.load(Ordering::Acquire),
+            "a page after a quiet spell gets a pass at once"
+        );
+        shared.wanted.store(false, Ordering::Release);
+        connections.watched();
+        assert!(
+            !shared.wanted.load(Ordering::Acquire),
+            "a page that keeps reading just keeps the pace"
+        );
+        *shared.page_read.lock().unwrap() =
+            Some(std::time::Instant::now() - WATCHED_FOR - Duration::from_secs(1));
+        assert!(!shared.watched(), "30 s without a read is nobody looking");
     }
 }

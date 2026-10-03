@@ -688,10 +688,23 @@ impl HttpTransport for Flaky {
 fn a_single_refused_connection_does_not_lose_the_device() {
     let device = NmosClient::with_transport(Flaky {
         inner: Recorded::device(),
-        refusals: Mutex::new(2),
+        refusals: Mutex::new(1),
     });
-    // Two refusals, then the real answer: a read gets through.
+    // One refusal, then the real answer: a read gets through. One retry
+    // since N-26 (it was two): a struggling device is asked less, not more.
     assert_eq!(device.video_senders().unwrap().len(), 3);
+}
+
+#[test]
+fn a_background_poll_asks_once() {
+    // N-26: a poll's client attempts each read once — a device that did
+    // not answer is asked again on a later pass, not thrice in a second.
+    let device = NmosClient::with_transport(Flaky {
+        inner: Recorded::device(),
+        refusals: Mutex::new(1),
+    })
+    .with_read_attempts(1);
+    assert!(device.video_senders().is_err());
 }
 
 #[test]
