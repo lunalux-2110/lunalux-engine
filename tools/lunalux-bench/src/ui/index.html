@@ -3985,7 +3985,12 @@ function receiveCpusLine(r) {
   if (!r.interrupts) return '';
   const readers = r.from === 'off' ? 'anywhere' : `on CPUs ${r.readers}`;
   const title = `Network receive work runs on CPUs ${r.interrupts}.\nLunaLux's receivers run ${readers}.`;
-  return `<br><span title="${escapeHtml(title)}">receive CPUs ${escapeHtml(r.interrupts)}</span>`;
+  // LX-17: the card's receive ring beside them; red when shorter than the
+  // installer sets.
+  const ring = r.ring === null || r.ring === undefined ? ''
+    : r.ring_warning ? ` · <span class="util-hot" title="${escapeHtml(r.ring_warning)}">rings ${r.ring}</span>`
+    : ` · rings ${r.ring}`;
+  return `<br><span title="${escapeHtml(title)}">receive CPUs ${escapeHtml(r.interrupts)}</span>${ring}`;
 }
 
 function ptpCell(ptp) {
