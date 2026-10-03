@@ -267,9 +267,9 @@ fn coded(plugin: &CodecPlugin, take: TakeMode) -> Run {
 }
 
 /// The contrast both senders must show. `bound_ms` is where a live take's
-/// grid puts the producer's frames: a few milliseconds before their slot
-/// for an uncompressed sender, half a period and a few for a compressed one,
-/// whose lead MV-25 lets grow to half a period.
+/// grid puts the producer's frames: the startup lead and the room before
+/// their slot for an uncompressed sender (8 ms), half a period more for a
+/// compressed one, whose lead MV-25 lets grow to half a period.
 fn judge(kind: &str, bound_ms: f64, live: Run, queued: Run) {
     assert!(
         live.superseded >= 1,
@@ -312,7 +312,8 @@ fn judge(kind: &str, bound_ms: f64, live: Run, queued: Run) {
 fn a_live_raw_sender_sheds_a_stalls_backlog_and_a_queued_one_keeps_it() {
     judge(
         "raw",
-        PERIOD_MS / 2.0,
+        // The startup lead and the room (2 + 6 ms since OBS-20), and some.
+        10.0,
         raw(TakeMode::Live),
         raw(TakeMode::Queued),
     );

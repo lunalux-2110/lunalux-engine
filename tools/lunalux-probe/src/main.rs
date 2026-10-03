@@ -212,8 +212,11 @@ enum Command {
         /// by arrival (what one that plays on arrival plays). One line a
         /// pair and a summary; positive means the sound is late.
         ///
-        /// Needs a description with both essences, uncompressed video. It
-        /// reads every frame rather than the newest, and polls every 2 ms.
+        /// Needs a description with both essences. A compressed picture
+        /// (PyroWave out of OBS) is decoded and packed, and the flash read
+        /// off the decoded frame (OBS-20); `--consumer gpu` is refused with
+        /// it. It reads every frame rather than the newest, and polls every
+        /// 2 ms.
         #[arg(long)]
         sync_test: bool,
         /// With --sync-test: blips to a bar, as the pattern was given it.

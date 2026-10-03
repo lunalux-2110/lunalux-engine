@@ -222,7 +222,7 @@ pub struct SenderStatsSnapshot {
     /// Frames a live take passed over for a newer one waiting behind them
     /// (LAT-03, [`TakeMode::Live`](crate::TakeMode::Live)): the picture the
     /// producer has now goes out, not the one before — and the first
-    /// eight frames, which a live take watches to place its grid rather
+    /// sixteen frames, which a live take watches to place its grid rather
     /// than sends. Zero for a queued take. Not a health signal: like a
     /// skipped slot, it is the producer's timing against the slots.
     pub frames_superseded: u64,

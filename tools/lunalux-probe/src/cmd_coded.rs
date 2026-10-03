@@ -81,8 +81,11 @@ use lunalux_stream::{
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
-use crate::cmd_live::{Consumer, LiveOptions, SdpInput, MIN_POLL_INTERVAL};
+use crate::cmd_live::{
+    Consumer, LiveOptions, SdpInput, MIN_POLL_INTERVAL, SYNC_TEST_POLL_INTERVAL,
+};
 use crate::json;
+use crate::sync_read::SyncReader;
 
 /// The version of the `coded` JSON object this build emits.
 ///
@@ -135,7 +138,30 @@ pub fn run(
     if let Some(dir) = &opts.png_dir {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
-    if !opts.no_audio && has_audio(&sdp.text) {
+    // OBS-20: a sync test reads the flash off the decoded picture, packed,
+    // and pairs it with the beep in the sound beside it — the uncompressed
+    // path's audio half, started on this engine.
+    let sync_audio = match &opts.sync_test {
+        Some(_) if opts.consumer == Consumer::Gpu => {
+            return Err(
+                "--sync-test reads the flash off the decoded picture's pixels: use \
+                 --consumer packed (or auto) with it"
+                    .to_string(),
+            )
+        }
+        Some(_) => {
+            let outcome =
+                lunalux_sdp::parse(&sdp.text).map_err(|e| format!("parsing {}: {e}", sdp.what))?;
+            Some(crate::cmd_live::sync_test_audio(
+                &outcome.description,
+                &sdp.what,
+                opts,
+                settings,
+            )?)
+        }
+        None => None,
+    };
+    if sync_audio.is_none() && !opts.no_audio && has_audio(&sdp.text) {
         // Said rather than silently skipped: a description declaring
         // `m=audio` is describing a stream with audio in it, and a tool
         // that watched half of one without saying so would be the same
@@ -157,6 +183,7 @@ pub fn run(
     let plugin = resolve_plugin(&registry, &config.media_subtype)?;
 
     let (group, width, height) = (config.group, config.width, config.height);
+    let rate = config.frame_rate;
     let subtype = config.media_subtype.clone();
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut engine = Engine::new(timebase);
@@ -169,6 +196,7 @@ pub fn run(
                     .to_string(),
             )
         }
+        (_, _) if sync_audio.is_some() => false,
         (Consumer::Gpu, false) => true,
         (Consumer::Packed, _) => false,
         // What the viewer on this platform takes (LX-09, V-06).
@@ -253,10 +281,36 @@ pub fn run(
         ),
     }
 
+    let mut audio_side = match sync_audio {
+        Some((audio, rtcp, sync)) => {
+            crate::cmd_live::start_audio_side(&mut engine, Some(audio), rtcp, sync)?
+        }
+        None => None,
+    };
+    if let (Some(options), Some(side)) = (&opts.sync_test, audio_side.as_mut()) {
+        let frame_ns = match rate.num {
+            0 => 16_666_667,
+            num => (1_000_000_000u64 * u64::from(rate.den) / u64::from(num)) as i64,
+        };
+        side.reader = Some(SyncReader::new(
+            options,
+            side.audio.format(),
+            frame_ns,
+            opts.json,
+        )?);
+        lunalux_log::say!(
+            "probe live: reading a sync-test off the decoded picture: each flash against its \
+             beep, by RTP timestamp and by arrival (positive: the sound is late)"
+        );
+    }
+
     let start = Instant::now();
     let stats_interval = Duration::from_secs_f64(opts.interval_secs.max(0.01));
     let poll_interval = stats_interval
-        .min(MIN_POLL_INTERVAL)
+        .min(match audio_side {
+            Some(_) => SYNC_TEST_POLL_INTERVAL,
+            None => MIN_POLL_INTERVAL,
+        })
         .max(Duration::from_millis(1));
     let deadline = opts
         .duration_secs
@@ -273,11 +327,24 @@ pub fn run(
             // Taken and dropped: dropping hands the planes back to the
             // decoder, which is all a measuring consumer owes it.
             Some(frames) => drop(frames.try_recv_latest()),
+            // A sync test reads every decoded frame, in order: the flash is
+            // the first lit one, and a newest-wins take would skip it.
+            None if audio_side.is_some() => {
+                while let Some(frame) = receiver.frames().try_recv() {
+                    if let Some(side) = audio_side.as_mut() {
+                        side.note_video(&frame);
+                    }
+                    crate::cmd_live::maybe_write_png(opts, &frame)?;
+                }
+            }
             None => {
                 if let Some((frame, _skipped)) = receiver.frames().try_recv_latest() {
                     crate::cmd_live::maybe_write_png(opts, &frame)?;
                 }
             }
+        }
+        if let Some(side) = audio_side.as_mut() {
+            side.drain();
         }
         let now = Instant::now();
         join_words.observe(now.duration_since(start), &receiver.stats().rx);
@@ -289,6 +356,9 @@ pub fn run(
                 &subtype,
                 &receiver.stats(),
             );
+            if let Some(side) = audio_side.as_ref() {
+                crate::cmd_live::print_audio_stats(opts.json, now.duration_since(start), side);
+            }
             last_print = now;
         }
         if deadline.is_some_and(|dl| now >= dl) {
@@ -325,11 +395,27 @@ pub fn run(
     // The compressed sessions have no per-session stop on `Engine` — that
     // surface is MV-05's — so the whole engine goes down, which here owns
     // exactly this one session.
+    // The sound's session is stopped before the engine is, so its last
+    // counters describe a finished session (the uncompressed path's order).
+    if let Some(side) = audio_side.as_mut() {
+        side.drain();
+        side.finish(&mut engine);
+    }
     engine.shutdown();
     let final_stats = receiver.stats();
     print_stats(opts.json, elapsed, receiver.name(), &subtype, &final_stats);
+    let audio_clean = match audio_side.as_mut() {
+        Some(side) => {
+            crate::cmd_live::print_audio_stats(opts.json, elapsed, side);
+            if let Some(reader) = side.reader.as_mut() {
+                reader.finish();
+            }
+            !side.stats().has_unexplained_drops() && !side.rtcp_stats().has_unexplained_drops()
+        }
+        None => true,
+    };
     let heard = join_words.finish(elapsed, &final_stats.rx);
-    Ok(heard && !has_unexplained_drops(&final_stats))
+    Ok(heard && !has_unexplained_drops(&final_stats) && audio_clean)
 }
 
 /// Which GPU the planes are on, for the consumer line.
