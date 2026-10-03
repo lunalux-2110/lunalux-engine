@@ -1618,4 +1618,91 @@ mod tests {
              of what the operator would see differently"
         );
     }
+
+    /// One of the page's site-token word lists (N-25), as the page splits it.
+    fn token_words(name: &str) -> Vec<&'static str> {
+        let start = PAGE
+            .find(&format!("const {name} = `"))
+            .unwrap_or_else(|| panic!("the page has {name}"))
+            + name.len()
+            + 10;
+        let end = start + PAGE[start..].find('`').expect("the list ends");
+        PAGE[start..end].split_whitespace().collect()
+    }
+
+    /// The owner, 2026-10-02: a token "humans can remember and talk about
+    /// on headset", "one word and lowercase", with no words "difficult to
+    /// spell". What a test can hold: the shape, the sizes, and the
+    /// homophones the brief names and their kind.
+    #[test]
+    fn the_site_token_words_are_short_lowercase_and_distinct() {
+        let adjectives = token_words("TOKEN_ADJECTIVES");
+        let animals = token_words("TOKEN_ANIMALS");
+        for (list, words) in [("adjectives", &adjectives), ("animals", &animals)] {
+            assert!(
+                (100..=160).contains(&words.len()),
+                "about 120 {list}, not {}",
+                words.len()
+            );
+            for word in words.iter() {
+                assert!(
+                    word.chars().all(|c| c.is_ascii_lowercase()),
+                    "{list}: {word:?} is not only a-z"
+                );
+                assert!(
+                    (3..=8).contains(&word.len()),
+                    "{list}: {word:?} is not 3-8 letters"
+                );
+            }
+            let unique: std::collections::BTreeSet<_> = words.iter().collect();
+            assert_eq!(unique.len(), words.len(), "{list} has a word twice");
+        }
+        let both: Vec<_> = adjectives.iter().filter(|w| animals.contains(w)).collect();
+        assert!(both.is_empty(), "both an adjective and an animal: {both:?}");
+
+        // Each of these has a twin a listener could write instead.
+        let homophones = [
+            "dear", "deer", "hoarse", "horse", "great", "grate", "bare", "bear", "hare", "hair",
+            "whale", "wail", "blue", "blew", "red", "read", "fair", "fare", "plain", "plane",
+            "new", "gnu", "knew", "boar", "bore", "flea", "flee", "doe", "dough", "ewe", "moose",
+            "mousse", "stork", "stalk", "koi", "coy", "merry", "marry", "teal", "tern", "turn",
+            "toad", "towed", "hearty", "hardy", "mussel", "muscle", "lynx", "links",
+        ];
+        for word in adjectives.iter().chain(animals.iter()) {
+            assert!(!homophones.contains(word), "{word:?} has a homophone");
+        }
+
+        // Every pairing is one token; a short one is picked again, so
+        // nearly all must be long enough or a press could spin.
+        let pairs = adjectives.len() * animals.len();
+        let long = adjectives
+            .iter()
+            .flat_map(|a| animals.iter().map(move |b| a.len() + b.len()))
+            .filter(|&n| n >= 8)
+            .count();
+        assert!(
+            long * 10 >= pairs * 9,
+            "only {long} of {pairs} pairings reach 8 letters"
+        );
+        assert!(long >= 10_000, "only {long} tokens");
+    }
+
+    /// *New token*: the platform's secure generator, and a pairing under
+    /// the contract's eight characters picked again rather than offered.
+    #[test]
+    fn a_new_token_is_picked_securely_and_never_short() {
+        let start = PAGE.find("function secureIndex(n) {").expect("secureIndex");
+        let end = start
+            + PAGE[start..]
+                .find("\n$('site-token-save')")
+                .expect("the picker comes before Save");
+        let picker = &PAGE[start..end];
+        assert!(picker.contains("crypto.getRandomValues"));
+        assert!(!picker.contains("Math.random"));
+        assert!(picker.contains("if (token.length >= 8) return token;"));
+        assert!(PAGE.contains("$('site-token').value = newSiteToken();"));
+        // Save sends one lowercase word, and refuses spaces in one sentence.
+        assert!(PAGE.contains("const token = $('site-token').value.trim().toLowerCase();"));
+        assert!(PAGE.contains("toast('A site token is one word, with no spaces.');"));
+    }
 }

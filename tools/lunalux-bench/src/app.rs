@@ -2631,11 +2631,10 @@ impl App {
     /// it, and then no other machine may open this one's Settings. Takes
     /// effect at once: the door reads it on every request.
     pub fn set_site_token(&self, token: &str) -> Result<String, String> {
-        let token = token.trim();
-        crate::network::check_token(token)?;
+        let token = crate::network::site_token_to_store(token)?;
         let config = {
             let mut settings = self.settings.lock().unwrap();
-            settings.config.bench.site_token = token.to_string();
+            settings.config.bench.site_token = token.clone();
             settings.config.clone()
         };
         config.write(&self.config_path).map_err(|e| {

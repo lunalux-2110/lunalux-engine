@@ -151,11 +151,22 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Whether `token` is one an operator may set: empty (none), or at least
-/// eight printable characters with no spaces — it travels in a header.
-pub fn check_token(token: &str) -> Result<(), String> {
+/// The token an operator's entry stores, or why it cannot be one: empty
+/// (none), or one lowercase word of at least eight printable characters.
+///
+/// N-25: a token is said on a headset and typed on machines that share no
+/// clipboard, so it is one word and case does not matter when it is
+/// typed — the edges are trimmed and it is lowercased here, the same as
+/// the page does before it sends it. A token stored before this rule is
+/// still compared as stored ([`admit`]); only setting one goes through
+/// here.
+pub fn site_token_to_store(entered: &str) -> Result<String, String> {
+    let token = entered.trim();
     if token.is_empty() {
-        return Ok(());
+        return Ok(String::new());
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Err("A site token is one word, with no spaces.".to_string());
     }
     if token.chars().count() < 8 {
         return Err("A site token needs at least 8 characters.".to_string());
@@ -163,7 +174,7 @@ pub fn check_token(token: &str) -> Result<(), String> {
     if !token.chars().all(|c| c.is_ascii_graphic()) {
         return Err("A site token is letters, digits and punctuation, with no spaces.".to_string());
     }
-    Ok(())
+    Ok(token.to_ascii_lowercase())
 }
 
 // ------------------------------------------------------------ HTTP client
@@ -1103,11 +1114,36 @@ mod tests {
     }
 
     #[test]
-    fn a_token_is_eight_printable_characters_or_none() {
-        assert!(check_token("").is_ok());
-        assert!(check_token("short").is_err());
-        assert!(check_token("has a space").is_err());
-        assert!(check_token("studio-b-7f3a").is_ok());
+    fn a_token_is_one_lowercase_word_of_eight_characters_or_none() {
+        assert_eq!(site_token_to_store(""), Ok(String::new()));
+        assert_eq!(site_token_to_store("   "), Ok(String::new()));
+        assert!(site_token_to_store("short").is_err());
+        assert!(site_token_to_store("café-mocha").is_err());
+        assert_eq!(
+            site_token_to_store("brave fox"),
+            Err("A site token is one word, with no spaces.".to_string())
+        );
+        assert_eq!(
+            site_token_to_store("studio-b-7f3a"),
+            Ok("studio-b-7f3a".to_string())
+        );
+        // Trimmed and lowercased, the same as the page sends it.
+        assert_eq!(
+            site_token_to_store("  QuietOtter \n"),
+            Ok("quietotter".to_string())
+        );
+        // N-12's tokens are hex: already one lowercase word, unchanged.
+        assert_eq!(
+            site_token_to_store("3fa9c01b7d2e44a8b6c5e0f1"),
+            Ok("3fa9c01b7d2e44a8b6c5e0f1".to_string())
+        );
+    }
+
+    #[test]
+    fn a_token_stored_before_the_rule_is_still_compared_as_stored() {
+        // A mixed-case token saved before N-25 is never rewritten: the door
+        // compares what is stored, so every machine that has it agrees.
+        assert_eq!(admit("Studio-B-7F3A", Some("Studio-B-7F3A")), Ok(()));
     }
 
     #[test]
