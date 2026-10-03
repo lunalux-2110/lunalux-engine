@@ -1,0 +1,37 @@
+r44: results in /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230149-smoke/p4-F-8000-full/wall
+stamp 20261002-230233
+build 0.3.1-399-gadc0ded
+debug.bpf_maxbufsize: 33554432
+debug.bpf_bufsize_cap: 33554432
+hw.model: Mac14,2
+machdep.cpu.brand_string: Apple M2
+duration 10s resend yes iface en5 rate full
+resend 3840x2160 at auto fps, codec from /Users/engineer/Library/Application Support/LunaLux/codecs
+r44: wall for 10s…
+r44: wall exit 0
+
+tap: lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 8156, batched reads, 1 ms poll cadence)
+tr07-tb1                                 lost         0 of     380349 (  0.00%)  kernel-tap drops         0
+tr07-tb2                                 lost         0 of     380783 (  0.00%)  kernel-tap drops         0
+tr07-lb1                                 lost         0 of     180873 (  0.00%)  kernel-tap drops         0
+tr07-lb2                                 lost         0 of     180970 (  0.00%)  kernel-tap drops         0
+
+loss per 30 s (kt = kernel-tap drops):
+  tr07-tb1                  0s   0.0%
+  tr07-tb2                  0s   0.0%
+  tr07-lb1                  0s   0.0%
+  tr07-lb2                  0s   0.0%
+
+interface counted 1,127,627 packets in; the tiles' sequence numbers say 1,122,975 were sent — 0 never reached the interface
+the tap handed the wall 1,123,806 packets
+skywalk netif en5: rx 1,127,626, drop 0
+clock probe (fixed work, ms) per 30 s: 0s:142.0
+kernel_task        CPU mean   53.6%  max   55.0%  (8 samples)
+lunalux-multiview  CPU mean   76.3%  max   77.5%  (7 samples)
+
+GPU budget, ours (ms/frame, mean over 9 s): tiles 1.34  clear 0.06  compose 2.59  words_paint 0.01  words_burn 0.08  window 0.75  total 4.84  | 29 % of the GPU at 59.6 passes/s
+lunalux-multiview: re-send — 586 frames sent, 831459 packets, 6455295648 coded bits (11015862 bits/frame, 1418 packets/frame); encode 9.425 ms mean / 29.545 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 586 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 0 slots the producer missed, 1 slots deferred (a frame with less lead than its encode went out whole a slot later)
+Utilization page per 30 s (CPU / GPU / en5 in, Gb/s; GPU clock); en5 missing from 0 of 11 samples:
+     0s  CPU  42.6%  GPU  64.6%  in  5.94  clock unknown

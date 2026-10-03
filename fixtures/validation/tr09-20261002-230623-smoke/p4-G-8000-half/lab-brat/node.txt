@@ -1,0 +1,12 @@
+host lab-brat
+iface en0
+bin /Users/engineer/Applications/LunaLux/bin
+build 0.3.1-399-gadc0ded
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
+	options=567<RXCSUM,TXCSUM,VLAN_MTU,TSO4,TSO6,AV,CHANNEL_IO>
+hw.model: Macmini9,1
+debug.bpf_maxbufsize: 33554432
+load 23:08  up 7 days,  4:10, 1 user, load averages: 1.49 1.41 1.35
+command pid 51080 exit 0
+command pid 51082 exit 0
+node done 1790997026

@@ -1,0 +1,2 @@
+sleep 2; "$BIN/lunalux-viewer-dev" --sdp "$DIR/view1.sdp" --sdp "$DIR/view2.sdp" --iface $IFACE --duration 14 --node-service-port 9 --page-port 7898 --log "$DIR/viewer-tr09.jsonl" >"$DIR/viewer.out" 2>"$DIR/viewer.err"
+sleep 3; "$BIN/lunalux-pattern" bars --size 1920x1080 --rate 60 --dest 239.20.29.22:5004 --iface $IFACE --no-nmos --name tr07-tx --payload-budget 8000 --duration 10 --interval 1 --json --log "$DIR/tx-tx.jsonl" --sdp-out "$DIR/tx-tx.sdp" --moving >"$DIR/tx-tx.out" 2>"$DIR/tx-tx.err"

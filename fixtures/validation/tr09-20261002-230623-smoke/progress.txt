@@ -1,0 +1,32 @@
+2026-10-02 23:06:23 tr07: start (smoke), phases 4, folder /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230623-smoke
+2026-10-02 23:06:23 tr07: build 0.3.1-399-gadc0ded, script v0.3.1-401-gf17563e-dirty
+2026-10-02 23:06:24 preflight: MTUs and don't-fragment pings
+prawnstar en5: 9000
+lab-brat en0: 9000
+the-brain ens6: 9000
+the-brain -> prawnstar: 3 packets transmitted, 3 received, 0% packet loss, time 2081ms rtt min/avg/max/mdev = 0.283/0.359/0.426/0.058 ms 
+the-brain -> lab-brat: 3 packets transmitted, 3 received, 0% packet loss, time 2039ms rtt min/avg/max/mdev = 0.286/0.306/0.318/0.014 ms 
+prawnstar -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.441/0.500/0.592/0.066 ms 
+prawnstar -> lab-brat: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.734/0.796/0.873/0.058 ms 
+lab-brat -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.399/0.497/0.550/0.069 ms 
+lab-brat -> prawnstar: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.500/0.546/0.579/0.034 ms 
+2026-10-02 23:06:38 preflight: pairs passing: the-brain>prawnstar the-brain>lab-brat prawnstar>the-brain prawnstar>lab-brat lab-brat>the-brain lab-brat>prawnstar
+2026-10-02 23:06:41 tr07: first idle probe reading 262.9 ms (load 2.03, battery 30.1 C)
+2026-10-02 23:06:41 === phase 4 (TR-09): the wall at 8000 for 30 minutes (60s each, 10s idle before)
+  prawnstar: on_air sending=[] receiving=[]
+  lab-brat: on_air sending=[] receiving=[]
+  the-brain: on_air sending=[] receiving=[]
+  bench check done
+2026-10-02 23:06:45 idle 10s before the run (cooling by time)
+2026-10-02 23:07:00 p4 F (8000, full rate): start, 60s
+2026-10-02 23:08:35 p4 F: end — per-tile loss 0.00% 0.00% 0.00% 0.00% · far end: 
+2026-10-02 23:08:38 idle 10s before the run (cooling by time)
+2026-10-02 23:08:54 p4 G (8000, half rate): start, 60s
+2026-10-02 23:10:29 p4 G: end — per-tile loss 0.00% 0.00% 0.00% 0.00% · far end: 
+2026-10-02 23:10:29 === phase 4 done
+  prawnstar: on_air sending=[] receiving=[]
+  lab-brat: on_air sending=[] receiving=[]
+  the-brain: on_air sending=[] receiving=[]
+  bench check done
+2026-10-02 23:10:30 tr07: all runs done; analysis in /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230623-smoke/analysis.txt
+2026-10-02 23:10:30 tr07: done

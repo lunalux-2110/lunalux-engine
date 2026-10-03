@@ -1,0 +1,46 @@
+2026-10-02 23:01:49 tr07: start (smoke), phases 4 5, folder /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230149-smoke
+2026-10-02 23:01:49 tr07: build 0.3.1-399-gadc0ded, script v0.3.1-401-gf17563e
+2026-10-02 23:01:50 preflight: MTUs and don't-fragment pings
+prawnstar en5: 9000
+lab-brat en0: 9000
+the-brain ens6: 9000
+the-brain -> prawnstar: 3 packets transmitted, 3 received, 0% packet loss, time 2064ms rtt min/avg/max/mdev = 0.210/0.241/0.258/0.021 ms 
+the-brain -> lab-brat: 3 packets transmitted, 3 received, 0% packet loss, time 2085ms rtt min/avg/max/mdev = 0.187/0.252/0.291/0.046 ms 
+prawnstar -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.409/0.499/0.563/0.066 ms 
+prawnstar -> lab-brat: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.417/0.468/0.520/0.042 ms 
+lab-brat -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.380/0.489/0.636/0.108 ms 
+lab-brat -> prawnstar: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.446/0.587/0.763/0.132 ms 
+2026-10-02 23:02:03 preflight: pairs passing: the-brain>prawnstar the-brain>lab-brat prawnstar>the-brain prawnstar>lab-brat lab-brat>the-brain lab-brat>prawnstar
+2026-10-02 23:02:06 tr07: first idle probe reading 275.8 ms (load 2.13, battery 30.2 C)
+2026-10-02 23:02:06 === phase 4 (TR-09): the wall at 8000 for 30 minutes (10s each, 10s idle before)
+  prawnstar: on_air sending=['Pattern 1'] receiving=[]
+    STOPPED prawnstar pattern row 1: {"ok":true}
+    FOUND process (left alone, runs on prawnstar disturbed): 35133 /Users/engineer/Applications/LunaLux/bin/lunalux-pattern bars --level 100 --ptp --ptp-wait 2 --no-nmos --size 1920x1080 --rate 60 --dest 239.21.10.1:5004 --sdp-out /Users/engineer/Library/Application Support/LunaLux/results/bench-20261002-212553/pattern.sdp --iface en5 --json --name prawnstar · Pattern 1 --watch-parent 90935 --log
+  lab-brat: on_air sending=[] receiving=[]
+  the-brain: on_air sending=[] receiving=[]
+  bench check done
+2026-10-02 23:02:11 idle 10s before the run (cooling by time)
+2026-10-02 23:02:27 p4 F (8000, full rate): start, 10s
+2026-10-02 23:03:12 p4 F: end — per-tile loss 0.00% 0.00% 0.00% 0.00% · far end: 
+2026-10-02 23:03:15 idle 10s before the run (cooling by time)
+2026-10-02 23:03:30 p4 G (8000, half rate): start, 10s
+2026-10-02 23:04:15 p4 G: end — per-tile loss 0.00% 0.00% 0.00% 0.00% · far end: 
+2026-10-02 23:04:15 === phase 4 done
+2026-10-02 23:04:15 === phase 5 (TR-09): send and receive at once (18s each, 10s idle before)
+  prawnstar: on_air sending=[] receiving=[]
+  lab-brat: on_air sending=[] receiving=[]
+  the-brain: on_air sending=[] receiving=[]
+  bench check done
+2026-10-02 23:04:19 idle 10s before the run (cooling by time)
+2026-10-02 23:04:33 p5 H (1208): start, 18s
+2026-10-02 23:04:54 p5 H: end — {"elapsed_s":9.089,"name":"tr07-tx","frames_sent":546,"frames_dropped":0,"slots_skipped":0,"packets_queued":2359640,"payload_bytes":2850445120,"tx_packets":2354
+2026-10-02 23:04:57 idle 10s before the run (cooling by time)
+2026-10-02 23:05:11 p5 I (8000): start, 18s
+2026-10-02 23:05:31 p5 I: end — {"elapsed_s":9.089,"name":"tr07-tx","frames_sent":546,"frames_dropped":0,"slots_skipped":0,"packets_queued":355098,"payload_bytes":2838412108,"tx_packets":35429
+2026-10-02 23:05:31 === phase 5 done
+  prawnstar: on_air sending=[] receiving=[]
+  lab-brat: on_air sending=[] receiving=[]
+  the-brain: on_air sending=[] receiving=[]
+  bench check done
+2026-10-02 23:05:32 tr07: all runs done; analysis in /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230149-smoke/analysis.txt
+2026-10-02 23:05:33 tr07: done

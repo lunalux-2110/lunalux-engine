@@ -1,0 +1,12 @@
+host prawnstar
+iface en5
+bin /Users/engineer/Applications/LunaLux/bin
+build 0.3.1-399-gadc0ded
+en5: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 9000
+	options=567<RXCSUM,TXCSUM,VLAN_MTU,TSO4,TSO6,AV,CHANNEL_IO>
+hw.model: Mac14,2
+debug.bpf_maxbufsize: 33554432
+load  1:52  up 2 days, 19:55, 2 users, load averages: 1.52 1.90 2.40
+command pid 50327 exit 0
+command pid 50329 exit 0
+node done 1791008543

@@ -1,0 +1,11 @@
+label TR-09 phase 4 run F payload 8000 rate full
+begin 1790997103 2026-10-02 23:11:43
+prawnstar battery_c 30.1 load1 2.36
+quiet_wait_s 583 load1_start 1.84
+cool_by_time 900s from probe 254.3 ms battery 30.0 C
+probe_start_ms 266.5 idle_ms 267.8 battery_after_idle 29.9
+gate_lock held (prawnstar)
+sdp MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 
+measure_start 1790998594 2026-10-02 23:36:34
+end 1791000401 2026-10-03 00:06:41 length_s 1807
+foreign_builds no
