@@ -5,7 +5,8 @@
 #
 #   bash scripts/tr07-jumbo-runs.sh                 # every phase, full length
 #   bash scripts/tr07-jumbo-runs.sh --smoke         # every phase at 10 s
-#   bash scripts/tr07-jumbo-runs.sh --phase 2       # one phase (1, 1b, 2 or 3)
+#   bash scripts/tr07-jumbo-runs.sh --phase 2       # one phase (1, 1b, 2, 3, 4 or 5)
+#   bash scripts/tr07-jumbo-runs.sh --phase "4 5"   # TR-09's runs (folder tr09-<stamp>)
 #   bash scripts/tr07-jumbo-runs.sh --analyze DIR   # every table, from a folder
 #
 # Run on prawnstar (the M2 Air). It drives lab-brat (M1 Mini) and the-brain
@@ -20,6 +21,19 @@
 #            5 minutes each, through scripts/r44-wall-loss.sh.
 #   Phase 3  prawnstar sends one 1080p60 moving pattern to lab-brat, as the
 #            P-06 soak's sender did: D 1208, E 8000. 30 minutes each.
+#
+# TR-09 adds two phases, 30 minutes a run, each after 15 minutes idle
+# (cooled by time: TR-07 found the probe reads the clock, which recovers in
+# seconds, not the chassis):
+#   Phase 4  phase 2's wall at 8000 for 30 minutes: F full rate, G half.
+#            A LunaLux receiver on the-brain takes the wall's 4K output, to
+#            see what reaches a far end (MV-22 fixed its truncation).
+#   Phase 5  P-06's soak geometry: prawnstar sends one moving 1080p60 to
+#            lab-brat AND receives and shows two 1080p60 from lab-brat in a
+#            viewer window. H at 1208, then I at 8000 (any bias is then
+#            against jumbo).
+# TR-09's groups are 239.20.29.17-32. Its runs also need lab-brat and
+# the-brain free of builds, and hold the-brain's gate lock while it sends.
 #
 # The rules it keeps (the brief's):
 # - Own groups only, 239.20.29.1-16, never advertised (--no-nmos). Nothing
@@ -228,12 +242,14 @@ analyze() { # DIR
 
 SMOKE=""
 PHASES="1 2 3"
+TAG=""
 ANALYZE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --smoke) SMOKE=yes; shift ;;
         --phase) PHASES="$2"; shift 2 ;;
         --analyze) ANALYZE="$2"; shift 2 ;;
+        --tag) TAG="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -244,19 +260,28 @@ fi
 
 [ "$(hostname -s)" = prawnstar ] || { echo "tr07: run this on prawnstar" >&2; exit 2; }
 
+# TR-09's phases name their folder tr09- unless told otherwise.
+if [ -z "$TAG" ]; then
+    case " $PHASES " in *" 1 "*|*" 1b "*|*" 2 "*|*" 3 "*) TAG=tr07 ;; *) TAG=tr09 ;; esac
+fi
 if [ -n "$SMOKE" ]; then
-    P1_SECS=10; P2_SECS=10; P3_SECS=10
+    P1_SECS=10; P2_SECS=10; P3_SECS=10; P4_SECS=10; P5_SECS=10; COOL_SECS=10
 else
     P1_SECS=45; P2_SECS=300
     # 30 minutes, the brief's longest: the receiver starts ~3 s before the
     # sender and is given 8 s more, so the whole run is 1800 s.
     P3_SECS=1792
+    # TR-09: the wall for 1770 s, its tile senders for 30 s more: 30 minutes.
+    P4_SECS=1770
+    P5_SECS=1792
+    # 15 minutes idle before each TR-09 run.
+    COOL_SECS=900
 fi
 
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 MAIN_CHECKOUT="$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT="$MAIN_CHECKOUT/fixtures/validation/tr07-$STAMP$([ -z "$SMOKE" ] || echo -smoke)"
+OUT="$MAIN_CHECKOUT/fixtures/validation/$TAG-$STAMP$([ -z "$SMOKE" ] || echo -smoke)"
 REMOTE_BASE="tr07-scratch/$STAMP"
 mkdir -p "$OUT" || exit 1
 PROGRESS="$OUT/progress.txt"
@@ -307,6 +332,7 @@ LOCK_HELD=""
 cleanup() {
     kill "$WATCHER" 2>/dev/null
     [ -z "$LOCK_HELD" ] || gate_lock_release
+    [ -z "${BRAIN_LOCK:-}" ] || brain_unlock
     for h in lab-brat the-brain; do
         "${SSH[@]}" "$h" "rm -rf ~/$REMOTE_BASE; rmdir ~/tr07-scratch 2>/dev/null" </dev/null 2>/dev/null
     done
@@ -434,14 +460,14 @@ leftovers() { # RUNDIR
     local h found
     for h in $HOSTS; do
         if [ "$h" = the-brain ]; then
-            found=$(on_host "$h" "pgrep -fa 'lunalux-(pattern|probe|multiview)' | grep tr07")
+            found=$(on_host "$h" "pgrep -fa 'lunalux-(pattern|probe|multiview|viewer)' | grep -E 'tr0[79]'")
         else
-            found=$(on_host "$h" "pgrep -fl 'lunalux-(pattern|probe|multiview)' | grep tr07")
+            found=$(on_host "$h" "pgrep -fl 'lunalux-(pattern|probe|multiview|viewer)' | grep -E 'tr0[79]'")
         fi
         if [ -n "$found" ]; then
             echo "$h: $found" >>"$1/leftovers.txt"
             say "LEFTOVER on $h, killed: $(echo "$found" | head -3 | tr '\n' ' ')"
-            on_host "$h" "pkill -KILL -f 'lunalux-(pattern|probe|multiview).*tr07'"
+            on_host "$h" "pkill -KILL -f 'lunalux-(pattern|probe|multiview|viewer).*tr0[79]'"
         fi
     done
 }
@@ -775,6 +801,225 @@ phase3() {
 }
 
 # ---------------------------------------------------------------------
+# TR-09: cooled by time, the other two machines quiet, the-brain locked.
+# ---------------------------------------------------------------------
+
+# Builds on lab-brat or the-brain right now (their names, or nothing).
+remote_builds() {
+    local h b
+    for h in lab-brat the-brain; do
+        b=$(on_host "$h" "ps -axo comm= 2>/dev/null || ps -eo comm=" 2>/dev/null |
+            awk '{n = $1; sub(".*/", "", n)} n == "cargo" || n == "rustc" || n ~ /nextest/ {print n}' |
+            sort -u | tr '\n' ' ')
+        [ -z "$b" ] || echo "$h: $b"
+    done
+}
+# Every 30 s while a run lasts, into foreign-remote.log (run_end reads it).
+REMOTE_WATCH=""
+watch_remote() { # SECS
+    (
+        end=$(($(date +%s) + $1))
+        while [ "$(date +%s)" -lt "$end" ]; do
+            b=$(remote_builds)
+            [ -z "$b" ] || echo "$(date +%s) $b" | tr '\n' ' ' >>"$OUT/foreign-remote.log"
+            [ -z "$b" ] || echo >>"$OUT/foreign-remote.log"
+            sleep 30
+        done
+    ) &
+    REMOTE_WATCH=$!
+}
+
+# the-brain's gate lock, held in an ssh session for the run (flock: it is
+# released if the session dies), so no gate or other session's run starts
+# beside its senders. lab-brat is not locked: a Mac's lock is a directory
+# that a dropped session would leave behind, blocking every later gate
+# there. Its builds are watched instead.
+BRAIN_LOCK=""
+BRAIN_SLEEP=""
+brain_lock() { # SECS LABEL
+    local log="$OUT/.brain-lock.log"
+    : >"$log"
+    # A sleep of a length nothing else uses, so the unlock kills only it.
+    BRAIN_SLEEP="$(($1 + 120)).909"
+    "${SSH[@]}" the-brain "flock -w 1800 /tmp/lunalux-gate.lock sh -c 'echo \"TR-09 $2 (tr07-jumbo-runs.sh) since \$(date +%H:%M:%S)\" > /tmp/lunalux-gate.lock.info; echo held; exec sleep $BRAIN_SLEEP'" \
+        >"$log" 2>&1 </dev/null &
+    BRAIN_LOCK=$!
+    local i
+    for i in $(seq 1 1800); do
+        grep -q held "$log" && return 0
+        kill -0 "$BRAIN_LOCK" 2>/dev/null || break
+        sleep 1
+    done
+    say "could not take the-brain's gate lock; running without it"
+    return 1
+}
+brain_unlock() {
+    [ -n "$BRAIN_LOCK" ] || return 0
+    kill "$BRAIN_LOCK" 2>/dev/null
+    "${SSH[@]}" the-brain "pkill -u \$(id -u) -f '^sleep $BRAIN_SLEEP\$'; true" </dev/null
+    BRAIN_LOCK=""
+}
+
+# Before a TR-09 run: prawnstar quiet (wait_quiet), then 15 minutes idle
+# holding its gate lock, then lab-brat and the-brain free of builds (up to
+# 3 hours, then the run goes ahead disturbed). The probe and the battery
+# are recorded at the start and the end of the idle time.
+settle_time() { # RUNDIR
+    local rd=$1 start b
+    if [ -z "$SMOKE" ]; then
+        wait_quiet "$rd"
+    fi
+    gate_lock_acquire
+    LOCK_HELD=yes
+    trap cleanup EXIT
+    run_meta "$rd" "cool_by_time ${COOL_SECS}s from probe $(probe_once) ms battery $(batt_temp) C"
+    say "idle ${COOL_SECS}s before the run (cooling by time)"
+    sleep "$COOL_SECS"
+    run_meta "$rd" "probe_start_ms $(probe_once) idle_ms $IDLE_PROBE battery_after_idle $(batt_temp)"
+    start=$(date +%s)
+    while b=$(remote_builds); [ -n "$b" ]; do
+        if [ $(($(date +%s) - start)) -ge 10800 ]; then
+            say "builds on the other machines after 3 hours ($b); running anyway, disturbed"
+            touch "$rd/.disturbed"
+            run_meta "$rd" "remote_builds_at_start $b"
+            break
+        fi
+        [ $((($(date +%s) - start) % 300)) -lt 30 ] && say "waiting for builds elsewhere to end: $b"
+        sleep 30
+    done
+    [ -n "$(foreign_now)" ] && { touch "$rd/.disturbed"; run_meta "$rd" "foreign_build_at_start yes"; }
+    run_meta "$rd" "gate_lock held (prawnstar)"
+}
+remote_disturbed() { # RUNDIR FROM TO
+    [ -f "$OUT/foreign-remote.log" ] || return 1
+    awk -v a="$2" -v b="$3" '$1 >= a && $1 <= b {found = 1} END {exit !found}' "$OUT/foreign-remote.log"
+}
+
+# Phase 4: phase 2's wall at 8000 for 30 minutes, and a far receiver.
+p4_run() { # RUN RATE
+    local run=$1 rate=$2 budget=8000 rd start secs=$P4_SECS
+    rd="$OUT/p4-$run-$budget-$rate"
+    if ! pair_ok the-brain prawnstar || ! pair_ok lab-brat prawnstar; then
+        say "p4 $run: SKIPPED, a sender -> prawnstar pair failed the jumbo ping"
+        return
+    fi
+    run_begin "$rd" "TR-09 phase 4 run $run payload $budget rate $rate"
+    settle_time "$rd"
+    pattern_sdp the-brain 1920x1080 60 239.20.29.17:5004 "$budget" tb1 "" ens6 "$rd/sdp/tile1.sdp" &&
+        pattern_sdp the-brain 1920x1080 60 239.20.29.18:5004 "$budget" tb2 "" ens6 "$rd/sdp/tile2.sdp" &&
+        pattern_sdp lab-brat 1280x720 60 239.20.29.19:5004 "$budget" lb1 "" en0 "$rd/sdp/tile3.sdp" &&
+        pattern_sdp lab-brat 1280x720 60 239.20.29.20:5004 "$budget" lb2 "" en0 "$rd/sdp/tile4.sdp" ||
+        { say "p4 $run: FAILED, a tile's SDP did not come"; unsettle; return; }
+    run_meta "$rd" "sdp $(grep -ho 'MAXUDP=[0-9]*' "$rd"/sdp/tile?.sdp | tr '\n' ' ')"
+    local tsecs=$((secs + 30))
+    { pattern_cmd the-brain 1920x1080 60 239.20.29.17:5004 "$budget" tb1 "$tsecs" ""
+      pattern_cmd the-brain 1920x1080 60 239.20.29.18:5004 "$budget" tb2 "$tsecs" ""; } >"$rd/cmds-the-brain.sh"
+    { pattern_cmd lab-brat 1280x720 60 239.20.29.19:5004 "$budget" lb1 "$tsecs" ""
+      pattern_cmd lab-brat 1280x720 60 239.20.29.20:5004 "$budget" lb2 "$tsecs" ""; } >"$rd/cmds-lab-brat.sh"
+    brain_lock $((tsecs + 60)) "p4-$run"
+    watch_remote $((tsecs + 15))
+    start=$(date +%s)
+    say "p4 $run (8000, $rate rate): start, ${secs}s"
+    start_node "$rd" the-brain $((tsecs + 5)) "$rd/cmds-the-brain.sh"
+    start_node "$rd" lab-brat $((tsecs + 5)) "$rd/cmds-lab-brat.sh"
+    sleep 5
+    mkdir -p "$rd/prawnstar" "$rd/far-end"
+    node_sampler "$rd/prawnstar" $((secs + 15)) en5 &
+    local smp=$!
+    (
+        end=$(($(date +%s) + secs + 15))
+        while [ "$(date +%s)" -lt "$end" ]; do
+            echo "$(date +%s) $(ps -axo rss=,comm= | awk '/lunalux-multiview/ {print $1; exit}')"
+            sleep 5
+        done
+    ) >"$rd/prawnstar/wall-rss.txt" 2>&1 &
+    local rss=$!
+    # The far end: once the wall has written its output's SDP, a LunaLux
+    # receiver on the-brain takes it until 15 s before the wall stops.
+    (
+        for i in $(seq 1 60); do [ -s "$rd/far-end/out.sdp" ] && break; sleep 1; done
+        if [ -s "$rd/far-end/out.sdp" ]; then
+            fdir="$REMOTE_BASE/$(basename "$rd")-far"
+            "${SSH[@]}" the-brain "mkdir -p ~/$fdir" </dev/null &&
+                scp -q "$rd/far-end/out.sdp" "the-brain:$fdir/out.sdp" &&
+                "${SSH[@]}" the-brain "\$HOME/.local/bin/lunalux-probe live ~/$fdir/out.sdp --iface ens6 --duration $((secs - 15 - i)) --interval 1 --json --log ~/$fdir/rx-far.jsonl" \
+                    >"$rd/far-end/rx-far.out" 2>"$rd/far-end/rx-far.err" </dev/null
+            scp -q "the-brain:$fdir/rx-far.jsonl" "$rd/far-end/" 2>/dev/null
+            "${SSH[@]}" the-brain "rm -rf ~/$fdir" </dev/null
+        else
+            echo "the wall wrote no output SDP in 60 s" >"$rd/far-end/rx-far.err"
+        fi
+    ) &
+    local far=$!
+    local args=(--sdp-dir "$rd/sdp" --no-patterns --out "$rd/wall" --duration "$secs"
+                --iface en5 --resend-dest 239.20.29.21:20000 --resend-sdp "$rd/far-end/out.sdp")
+    [ "$rate" = full ] || args+=(--rate "$rate")
+    bash "$ROOT/scripts/r44-wall-loss.sh" "${args[@]}" >"$rd/r44.txt" 2>&1
+    sleep 3
+    kill "$smp" "$rss" 2>/dev/null
+    wait "$far"
+    finish_nodes "$rd"
+    brain_unlock
+    unsettle
+    run_end "$rd" "$start"
+    remote_disturbed "$rd" "$start" "$(date +%s)" && { run_meta "$rd" "remote_builds yes"; touch "$rd/.disturbed"; run_meta "$rd" "disturbed yes"; }
+    say "p4 $run: end — per-tile loss $(grep -o '([ 0-9.]*%)' "$rd/r44.txt" | head -4 | tr -d '( )' | tr '\n' ' ')· far end: $(tail -n 1 "$rd/far-end/rx-far.out" 2>/dev/null | cut -c1-120)"
+}
+
+phase4() {
+    say "=== phase 4 (TR-09): the wall at 8000 for 30 minutes (${P4_SECS}s each, ${COOL_SECS}s idle before)"
+    bench_check p4
+    p4_run F full
+    p4_run G half
+    say "=== phase 4 done"
+}
+
+# Phase 5: P-06's soak geometry. prawnstar sends one moving 1080p60 to
+# lab-brat, and receives and shows two 1080p60 from lab-brat in a viewer
+# window. Every stream at the run's payload.
+p5_run() { # RUN BUDGET
+    local run=$1 budget=$2 rd start secs=$P5_SECS
+    rd="$OUT/p5-$run-$budget"
+    if ! pair_ok prawnstar lab-brat || ! pair_ok lab-brat prawnstar; then
+        say "p5 $run: SKIPPED, prawnstar <-> lab-brat failed the jumbo ping"
+        return
+    fi
+    run_begin "$rd" "TR-09 phase 5 run $run payload $budget"
+    settle_time "$rd"
+    pattern_sdp prawnstar 1920x1080 60 239.20.29.22:5004 "$budget" tx --moving en5 "$rd/sdp/rx.sdp" &&
+        pattern_sdp lab-brat 1920x1080 60 239.20.29.23:5004 "$budget" v1 "" en0 "$rd/sdp/view1.sdp" &&
+        pattern_sdp lab-brat 1920x1080 60 239.20.29.24:5004 "$budget" v2 "" en0 "$rd/sdp/view2.sdp" ||
+        { say "p5 $run: FAILED, an SDP did not come"; unsettle; return; }
+    run_meta "$rd" "sdp $(grep -ho 'MAXUDP=[0-9]*' "$rd"/sdp/*.sdp | tr '\n' ' ')"
+    # lab-brat: the receiver of prawnstar's stream, and the two it sends.
+    { probe_cmd rx.sdp $((secs + 8)) rx
+      pattern_cmd lab-brat 1920x1080 60 239.20.29.23:5004 "$budget" v1 $((secs + 8)) ""
+      pattern_cmd lab-brat 1920x1080 60 239.20.29.24:5004 "$budget" v2 $((secs + 8)) ""; } >"$rd/cmds-lab-brat.sh"
+    # prawnstar: the viewer showing both (kept off NMOS by pointing it at
+    # a node service that is not there), and its sender.
+    { echo "sleep 2; \"\$BIN/lunalux-viewer-dev\" --sdp \"\$DIR/view1.sdp\" --sdp \"\$DIR/view2.sdp\" --iface \$IFACE --duration $((secs + 4)) --node-service-port 9 --page-port 7898 --log \"\$DIR/viewer-tr09.jsonl\" >\"\$DIR/viewer.out\" 2>\"\$DIR/viewer.err\""
+      echo "sleep 3; $(pattern_cmd prawnstar 1920x1080 60 239.20.29.22:5004 "$budget" tx "$secs" --moving)"; } >"$rd/cmds-prawnstar.sh"
+    watch_remote $((secs + 15))
+    start=$(date +%s)
+    say "p5 $run ($budget): start, $((secs + 8))s"
+    start_node "$rd" lab-brat $((secs + 10)) "$rd/cmds-lab-brat.sh"
+    start_node "$rd" prawnstar $((secs + 10)) "$rd/cmds-prawnstar.sh"
+    finish_nodes "$rd"
+    unsettle
+    run_end "$rd" "$start"
+    remote_disturbed "$rd" "$start" "$(date +%s)" && { run_meta "$rd" "remote_builds yes"; touch "$rd/.disturbed"; run_meta "$rd" "disturbed yes"; }
+    say "p5 $run: end — $(tail -n 1 "$rd/prawnstar/tx-tx.out" 2>/dev/null | cut -c1-160)"
+}
+
+phase5() {
+    say "=== phase 5 (TR-09): send and receive at once ($((P5_SECS + 8))s each, ${COOL_SECS}s idle before)"
+    bench_check p5
+    p5_run H 1208
+    p5_run I 8000
+    say "=== phase 5 done"
+}
+
+# ---------------------------------------------------------------------
 say "tr07: start$([ -z "$SMOKE" ] || echo ' (smoke)'), phases $PHASES, folder $OUT"
 say "tr07: build $(cat "$HOME/Applications/LunaLux/VERSION" 2>/dev/null), script $(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null)"
 for h in lab-brat the-brain; do
@@ -796,6 +1041,8 @@ for ph in $PHASES; do
         1b) say "=== phase 1b: the-brain receives (${P1_SECS}s each)"; bench_check p1b; phase1b ;;
         2) phase2 ;;
         3) phase3 ;;
+        4) phase4 ;;
+        5) phase5 ;;
     esac
 done
 bench_check end

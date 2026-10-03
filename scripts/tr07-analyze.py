@@ -202,7 +202,7 @@ def ticks(path, kind):
 
 # ------------------------------------------------------------- the runs
 def run_dirs(prefix):
-    return sorted(d for d in glob.glob(f"{OUT}/{prefix}*-*") if os.path.isdir(d) and re.match(r"p[123]-", os.path.basename(d)))
+    return sorted(d for d in glob.glob(f"{OUT}/{prefix}*-*") if os.path.isdir(d) and re.match(r"p[1-5]-", os.path.basename(d)))
 
 
 def host_dirs(rd):
@@ -359,9 +359,10 @@ if p1:
     print()
 
 # ---------------------------------------------------------------- phase 2
-p2 = run_dirs("p2")
+# TR-09's phase 4 is phase 2's wall, 30 minutes long: the same tables.
+p2 = run_dirs("p2") + run_dirs("p4")
 if p2:
-    print("## Phase 2 — the wall on prawnstar, fed by jumbo\n")
+    print("## The wall on prawnstar, fed by jumbo (TR-07 phase 2; TR-09 phase 4, runs F and G)\n")
     for rd in p2:
         m = meta(rd)
         name = os.path.basename(rd)
@@ -492,6 +493,18 @@ if p2:
         rss = [int(x[1]) for x in rss if len(x) == 2]
         if rss:
             print(f"Wall resident memory: max {max(rss) / 1024:,.0f} MiB")
+        # TR-09: what reached a far receiver of the wall's 4K output.
+        far = f"{rd}/far-end/rx-far.out"
+        if os.path.exists(far):
+            lines = [l.strip() for l in open(far, errors="replace") if l.strip()]
+            closing = [l for l in lines if not l.startswith("{")]
+            print(f"Far end (the-brain, the 4K output): "
+                  f"{(closing or lines or ['no line'])[-1][:400]}")
+            err = f"{rd}/far-end/rx-far.err"
+            if os.path.exists(err):
+                tail = [l.strip() for l in open(err, errors="replace") if l.strip()][-3:]
+                if tail:
+                    print("Far end, last words: " + " | ".join(t[:200] for t in tail))
         for h in ("the-brain", "lab-brat"):
             for f in sorted(glob.glob(f"{rd}/{h}/tx-*.jsonl")):
                 s = sender_summary(f)
@@ -532,12 +545,13 @@ def onset(rows, frac=0.0):
     return next((r["min"] for r in rows if r["late"] > 0 and r["late_frac"] > frac), None)
 
 
-p3 = run_dirs("p3")
+# TR-09's phase 5 is phase 3 with prawnstar also receiving: the same tables.
+p3 = run_dirs("p3") + run_dirs("p5")
 soak = os.path.join(HERE, "..", "fixtures", "validation", "2026-09-03-p-06-98min-soak", "pattern.jsonl")
 if not os.path.exists(soak):
     soak = os.path.join(os.path.dirname(OUT), "2026-09-03-p-06-98min-soak", "pattern.jsonl")
 if p3:
-    print("## Phase 3 — does the throttle move\n")
+    print("## Does the throttle move (TR-07 phase 3; TR-09 phase 5, runs H and I: also receiving two)\n")
     summary = []
     for rd in p3:
         m = meta(rd)
@@ -593,6 +607,12 @@ if p3:
             print(f"lab-brat received: lost {rsum['lost']:,}, damaged {rsum['damaged']} of {rsum['frames']} "
                   f"frames, {fmt(rsum['lost_per_damaged'], '.1f')} packets lost per damaged frame "
                   f"({fmt(None if rsum['frac_of_frame'] is None else 100 * rsum['frac_of_frame'], '.2f')} % of it)")
+        # TR-09: the viewer's own counters, from its closing lines.
+        vout = f"{rd}/prawnstar/viewer.out"
+        if os.path.exists(vout):
+            vl = [l.strip() for l in open(vout, errors="replace") if l.strip() and not l.startswith("{")]
+            for l in vl[-4:]:
+                print(f"prawnstar's viewer: {l[:300]}")
         t0 = rows[0]["turns"] if rows else None
         tl = [r["turns"] for r in rows[-5:] if r["turns"]]
         if t0 and tl:
@@ -613,7 +633,7 @@ if p3:
         print(f"Soak: first late packet in minute {o}; first minute over 0.1 %: {o1}; "
               f"late in 30 minutes {late:,}.\n")
     if summary:
-        print("### D against E\n")
+        print("### The runs against each other\n")
         table(["run", "first late (min)", "first >0.1 % (min)", "late over the run", "mean send call",
                "turns/µs min 0 → last 5"],
               [[n, "never" if o is None else o, "never" if o1 is None else o1,
