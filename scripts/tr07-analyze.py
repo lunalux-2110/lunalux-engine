@@ -496,10 +496,30 @@ if p2:
         # TR-09: what reached a far receiver of the wall's 4K output.
         far = f"{rd}/far-end/rx-far.out"
         if os.path.exists(far):
-            lines = [l.strip() for l in open(far, errors="replace") if l.strip()]
-            closing = [l for l in lines if not l.startswith("{")]
-            print(f"Far end (the-brain, the 4K output): "
-                  f"{(closing or lines or ['no line'])[-1][:400]}")
+            # One JSON line a second, cumulative; the last is the run's.
+            coded = []
+            for line in open(far, errors="replace"):
+                if line.startswith("{"):
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(d.get("coded"), dict):
+                        coded.append((d.get("elapsed_ms", 0) / 1000, d["coded"], d["coded"].get("decode") or d.get("decode") or {}))
+            if coded:
+                t, c, dec = coded[-1]
+                first = next((tt for tt, cc, _ in coded if cc.get("packets_lost", 0) or cc.get("units_lost", 0)), None)
+                print(f"Far end (the-brain, the wall's 4K output, {t:.0f} s): "
+                      f"{c['frames_delivered']:,} frames delivered ({c['frames_delivered'] / max(t, 1):.1f}/s), "
+                      f"{c['frames_damaged']} damaged, packets lost {c['packets_lost']:,} of "
+                      f"{c['packets_placed'] + c['packets_lost']:,}, units lost {c['units_lost']:,}, "
+                      f"refused {c['units_refused']}, dropped (decode {c['frames_dropped_decode']}, "
+                      f"decoder behind {c['frames_dropped_decoder_behind']}, no buffer "
+                      f"{c['frames_dropped_no_buffer']}); decode mean "
+                      f"{dec.get('mean_ns', 0) / 1e6:.1f} ms; first loss "
+                      f"{'never' if first is None else f'at {first:.0f} s'}")
+            else:
+                print("Far end (the-brain, the wall's 4K output): no record")
             err = f"{rd}/far-end/rx-far.err"
             if os.path.exists(err):
                 tail = [l.strip() for l in open(err, errors="replace") if l.strip()][-3:]
@@ -608,11 +628,12 @@ if p3:
                   f"frames, {fmt(rsum['lost_per_damaged'], '.1f')} packets lost per damaged frame "
                   f"({fmt(None if rsum['frac_of_frame'] is None else 100 * rsum['frac_of_frame'], '.2f')} % of it)")
         # TR-09: the viewer's own counters, from its closing lines.
-        vout = f"{rd}/prawnstar/viewer.out"
+        vout = f"{rd}/prawnstar/viewer.err"
         if os.path.exists(vout):
-            vl = [l.strip() for l in open(vout, errors="replace") if l.strip() and not l.startswith("{")]
-            for l in vl[-4:]:
-                print(f"prawnstar's viewer: {l[:300]}")
+            vl = [l.strip() for l in open(vout, errors="replace")
+                  if "frames ok" in l or "display" in l]
+            for l in vl:
+                print(f"prawnstar's viewer: {l.replace('viewer-dev: ', '')[:300]}")
         t0 = rows[0]["turns"] if rows else None
         tl = [r["turns"] for r in rows[-5:] if r["turns"]]
         if t0 and tl:

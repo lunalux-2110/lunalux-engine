@@ -265,7 +265,9 @@ if [ -z "$TAG" ]; then
     case " $PHASES " in *" 1 "*|*" 1b "*|*" 2 "*|*" 3 "*) TAG=tr07 ;; *) TAG=tr09 ;; esac
 fi
 if [ -n "$SMOKE" ]; then
-    P1_SECS=10; P2_SECS=10; P3_SECS=10; P4_SECS=10; P5_SECS=10; COOL_SECS=10
+    # TR09_SMOKE_P4_SECS: a longer smoke wall, so the far receiver (which
+    # stops 15 s before the wall) gets to run.
+    P1_SECS=10; P2_SECS=10; P3_SECS=10; P4_SECS=${TR09_SMOKE_P4_SECS:-10}; P5_SECS=10; COOL_SECS=10
 else
     P1_SECS=45; P2_SECS=300
     # 30 minutes, the brief's longest: the receiver starts ~3 s before the
@@ -414,11 +416,13 @@ for h in hosts:
     except Exception as e:
         print(f"{h}: status unreadable ({e})"); continue
     print(f"{h}: on_air sending={on_air.get('sending')} receiving={on_air.get('receiving')}")
+    stopped = []
     for name in on_air.get("sending") or []:
         m = re.search(r"Pattern (\d+)", str(name))
         if m:
             row = int(m.group(1)) - 1
             print(f"  STOPPED {h} pattern row {row + 1}: {post(h, '/api/demo/stop', {'sender': row})}")
+            stopped.append(f"Pattern {row + 1}")
         else:
             print(f"  FOUND sending, not a pattern row, left alone: {name}")
     for name in on_air.get("receiving") or []:
@@ -427,6 +431,10 @@ for h in hosts:
     procs = open(f"{d}/{h}-procs.txt").read().strip().splitlines()
     for p in procs:
         if "tr07" in p:
+            continue
+        # TR-09: the row just stopped above was listed before it stopped.
+        if any(f"· {s} " in p + " " for s in stopped):
+            print(f"  (its process, stopping with the row: {p[:120]})")
             continue
         print(f"  FOUND process (left alone, runs on {h} disturbed): {p}")
         print(f"DISTURB {h}")
