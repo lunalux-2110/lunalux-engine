@@ -8,6 +8,7 @@
 #   bash scripts/r44-wall-loss.sh --rate half      # MV-20: every other frame
 #   bash scripts/r44-wall-loss.sh --analyze DIR    # the table again, from a run's folder
 #   bash scripts/r44-wall-loss.sh --resend-dest G:P # the output's group (TR-07)
+#   bash scripts/r44-wall-loss.sh --resend-sdp FILE # its SDP, for a far receiver (TR-09)
 #
 # The wall is the one from the 2026-09-27 bench day: wall 1's saved routes
 # (two 720p60 patterns from lab-brat, two 1080p60 converter feeds) in one
@@ -56,6 +57,7 @@ RESEND_FPS=""
 RATE=full
 # Where the PyroWave output goes. TR-07 moves it onto its own groups.
 RESEND_DEST=239.20.2.9:20000
+RESEND_SDP=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --duration) DURATION="$2"; shift 2 ;;
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
         --resend-fps) RESEND_FPS="$2"; shift 2 ;;
         --rate) RATE="$2"; shift 2 ;;
         --resend-dest) RESEND_DEST="$2"; shift 2 ;;
+        --resend-sdp) RESEND_SDP="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -356,6 +359,7 @@ if [ -n "$RESEND" ]; then
     WALL+=(--resend --no-resend-nmos --codec pyrowave --codec-dir "${CODEC_DIR:-$SUPPORT/codecs}"
            --resend-size "$RESEND_SIZE" --resend-dest "$RESEND_DEST")
     [ -z "$RESEND_FPS" ] || WALL+=(--resend-fps "$RESEND_FPS")
+    [ -z "$RESEND_SDP" ] || WALL+=(--resend-sdp "$RESEND_SDP")
 fi
 echo "wall_start_unix $(date +%s)" >>"$OUT/machine.txt"
 echo "r44: wall for ${DURATION}s…"
