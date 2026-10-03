@@ -770,6 +770,14 @@ impl App {
         }
     }
 
+    /// A page read the Connections view (N-26): the poll keeps its 5 s
+    /// pace while one does, and slows to 30 s when none has for 30 s.
+    pub fn connections_watched(&self) {
+        if let Some(connections) = self.connections.lock().unwrap().as_ref() {
+            connections.watched();
+        }
+    }
+
     /// What is routed where, as the Connections panel shows it. Empty
     /// until [`App::spawn_discovery`] has been called.
     pub fn routing(&self) -> Routing {

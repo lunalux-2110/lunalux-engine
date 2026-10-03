@@ -234,6 +234,14 @@ pub struct Sender {
     /// when the node published none, which is the only case that falls back
     /// to the IS-05 location this client used to assume.
     pub manifest_href: String,
+    /// IS-04's `version` (`<seconds>:<nanoseconds>`), which a node moves
+    /// whenever the resource changes (N-26): what a poll compares to know
+    /// whether the transport file can have changed.
+    pub version: String,
+    /// IS-04's `subscription.active`: whether the sender is transmitting —
+    /// what IS-05 `master_enable` says, on the converters and on LunaLux's
+    /// own node alike (N-26 checked both), without asking IS-05.
+    pub subscription_active: bool,
 }
 
 impl Sender {
@@ -318,6 +326,11 @@ pub struct Receiver {
     /// decision 4). `None` when it said nothing, which is the standard's
     /// [`STANDARD_UDP_SIZE_LIMIT`]: see [`Receiver::takes_datagram`].
     pub max_udp: Option<u32>,
+    /// IS-04's `version` (N-26): moved whenever the receiver changes,
+    /// which is when a poll reads its IS-05 `active` again.
+    pub version: String,
+    /// IS-04's `subscription.active`: whether it is switched on (N-26).
+    pub subscription_active: bool,
 }
 
 /// The IS-04 receiver capability a LunaLux receiver advertises the largest
@@ -939,6 +952,8 @@ mod tests {
             device_id: String::new(),
             group: None,
             manifest_href: String::new(),
+            version: String::new(),
+            subscription_active: false,
         };
         assert_eq!(sender.display_name(), "Output 1");
     }
@@ -954,6 +969,8 @@ mod tests {
             group: None,
             media_types: Vec::new(),
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         assert_eq!(receiver.display_name(), "Input 1");
     }
@@ -972,6 +989,8 @@ mod tests {
             group: None,
             media_types: vec!["video/raw".into()],
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         assert!(converter.accepts("video/raw"));
         assert!(!converter.accepts("video/pyrowave"));
@@ -1002,6 +1021,8 @@ mod tests {
             group: None,
             media_types: vec!["video/raw".into()],
             max_udp: None,
+            version: String::new(),
+            subscription_active: false,
         };
         let tile = Receiver {
             max_udp: Some(8960),
