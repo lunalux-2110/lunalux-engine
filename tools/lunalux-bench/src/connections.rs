@@ -2502,9 +2502,16 @@ fn read_node(
 
     // Which senders moved since the last pass: a moved one may have a new
     // transport file, and after an action is read back from IS-05.
+    // A sender this poll has not seen before has not moved: its first
+    // read is a list, not something an action changed.
     let moved: Vec<String> = senders
         .iter()
-        .filter(|sender| memory.sender_versions.get(&sender.id) != Some(&sender.version))
+        .filter(|sender| {
+            memory
+                .sender_versions
+                .get(&sender.id)
+                .is_some_and(|known| known != &sender.version)
+        })
         .map(|sender| sender.id.clone())
         .collect();
     memory.sender_versions = senders
@@ -7055,6 +7062,24 @@ mod tests {
             .filter(|r| r.contains("/single/receivers/") && r.ends_with("/active"))
             .count();
         assert_eq!(receiver_reads, 9, "{asked:?}");
+    }
+
+    /// The first pass after a page arrives counts as one after an action;
+    /// a sender the poll has never seen has not moved, so no converter is
+    /// asked for every sender's IS-05 on a fresh engine.
+    #[test]
+    fn a_sender_seen_for_the_first_time_has_not_moved() {
+        let node = converter();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        read_node(&discovered, false, &mut memory, true);
+        let asked = requests(&node);
+        assert!(
+            !asked
+                .iter()
+                .any(|r| r.contains("/single/senders/") && r.ends_with("/active")),
+            "{asked:?}"
+        );
     }
 
     /// A node that stops answering is asked once — no retries — then left
