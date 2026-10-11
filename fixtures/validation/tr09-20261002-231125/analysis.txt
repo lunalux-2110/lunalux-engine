@@ -1,0 +1,466 @@
+# TR-07 analysis — tr09-20261002-231125
+
+First idle probe reading on prawnstar: 267.8 ms
+
+## Every run
+
+| run            | started             | length | battery at start | probe at start (ms) | warm? | waited for quiet (s) | builds seen | disturbed | SDP                                             |
+|----------------|---------------------|--------|------------------|---------------------|-------|----------------------|-------------|-----------|-------------------------------------------------|
+| p4-F-8000-full | 2026-10-02 23:36:34 | 1807 s | 30.1 °C          | 266.5               |       | 583                  | no          | no        | MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 |
+| p4-G-8000-half | 2026-10-03 00:22:00 | 1806 s | 30.5 °C          | 260.6               |       | 10                   | no          | no        | MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 MAXUDP=8020 |
+| p5-H-1208      | 2026-10-03 01:07:15 | 1802 s | 30.4 °C          | 270.0               |       | 0                    | no          | no        |                                                 |
+| p5-I-8000      | 2026-10-03 01:52:24 | 1802 s | 30.5 °C          | 272.5               |       | 0                    | no          | no        | MAXUDP=8020 MAXUDP=8020 MAXUDP=8020             |
+
+## The wall on prawnstar, fed by jumbo (TR-07 phase 2; TR-09 phase 4, runs F and G)
+
+### p4-F-8000-full
+
+```
+tap: lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 8156, batched reads, 1 ms poll cadence)
+tr07-tb1                                 lost       168 of   69023183 (  0.00%)  kernel-tap drops         0
+tr07-tb2                                 lost        88 of   69023189 (  0.00%)  kernel-tap drops         0
+tr07-lb1                                 lost        45 of   32812872 (  0.00%)  kernel-tap drops         0
+tr07-lb2                                 lost        40 of   32812839 (  0.00%)  kernel-tap drops         0
+
+loss per 30 s (kt = kernel-tap drops):
+  tr07-tb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-tb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+
+interface counted 203,939,484 packets in; the tiles' sequence numbers say 203,672,083 were sent — 0 never reached the interface
+the tap handed the wall 203,672,816 packets
+skywalk netif en5: rx 203,939,551, drop 0
+clock probe (fixed work, ms) per 30 s: 0s:177.2 30s:178.0 60s:176.9 90s:178.0 120s:177.0 150s:177.7 180s:179.3 210s:174.4 240s:176.4 270s:177.4 300s:175.4 330s:178.3 390s:175.1 420s:177.2 450s:176.1 480s:173.9 510s:175.4 540s:175.4 570s:174.6 600s:176.5 630s:178.1 660s:210.0 720s:202.6 750s:231.8 780s:209.9 810s:230.9 840s:221.3 870s:242.9 900s:241.5 930s:243.8 960s:275.9 1020s:242.6 1050s:312.6 1080s:252.0 1110s:254.6 1140s:244.6 1170s:233.8 1200s:222.4 1260s:229.3 1290s:238.7 1320s:252.5 1350s:279.2 1380s:278.3 1410s:276.6 1440s:288.3 1470s:245.7 1530s:270.7 1560s:275.0 1590s:262.3 1620s:270.3 1650s:274.1 1680s:276.3 1710s:282.3
+kernel_task        CPU mean   58.0%  max  120.3%  (1659 samples)
+lunalux-multiview  CPU mean   85.1%  max  150.7%  (1658 samples)
+
+GPU budget, ours (ms/frame, mean over 1752 s): tiles 1.36  clear 0.00  compose 2.83  words_paint 0.00  words_burn 0.09  window 0.75  total 5.03  | 30 % of the GPU at 59.9 passes/s
+lunalux-multiview: re-send — 105860 frames sent, 151267331 packets, 1175127665760 coded bits (11100771 bits/frame, 1428 packets/frame); encode 9.123 ms mean / 25.295 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 105860 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 86 slots the producer missed, 243 slots deferred (a frame with less lead than its encode went out whole a slot later)
+Utilization page per 30 s (CPU / GPU / en5 in, Gb/s; GPU clock); en5 missing from 0 of 1737 samples:
+     0s  CPU  36.2%  GPU  72.8%  in  7.12  clock unknown
+    30s  CPU  23.6%  GPU  74.1%  in  7.26  clock unknown
+    60s  CPU  23.6%  GPU  73.2%  in  7.26  clock unknown
+    90s  CPU  23.6%  GPU  72.4%  in  7.26  clock unknown
+   120s  CPU  23.8%  GPU  72.4%  in  7.26  clock unknown
+   150s  CPU  23.5%  GPU  73.3%  in  7.26  clock unknown
+   180s  CPU  23.3%  GPU  70.8%  in  7.26  clock unknown
+   210s  CPU  23.4%  GPU  74.0%  in  7.26  clock unknown
+   240s  CPU  23.4%  GPU  74.8%  in  7.26  clock unknown
+   270s  CPU  22.9%  GPU  75.3%  in  7.26  clock unknown
+   300s  CPU  23.2%  GPU  72.8%  in  7.26  clock unknown
+   330s  CPU  27.3%  GPU  71.6%  in  7.26  clock unknown
+   360s  CPU  23.7%  GPU  72.1%  in  7.26  clock unknown
+   390s  CPU  23.1%  GPU  75.4%  in  7.26  clock unknown
+   420s  CPU  23.1%  GPU  76.7%  in  7.26  clock unknown
+   450s  CPU  22.8%  GPU  77.9%  in  7.25  clock unknown
+   480s  CPU  23.1%  GPU  77.0%  in  7.25  clock unknown
+   510s  CPU  23.4%  GPU  76.4%  in  7.26  clock unknown
+   540s  CPU  23.3%  GPU  73.4%  in  7.26  clock unknown
+   570s  CPU  22.7%  GPU  77.3%  in  7.26  clock unknown
+   600s  CPU  22.7%  GPU  76.8%  in  7.26  clock unknown
+   630s  CPU  22.9%  GPU  69.9%  in  7.26  clock unknown
+   660s  CPU  24.6%  GPU  78.8%  in  7.25  clock unknown
+   690s  CPU  25.2%  GPU  79.4%  in  7.26  clock unknown
+   720s  CPU  24.8%  GPU  78.3%  in  7.25  clock unknown
+   750s  CPU  25.6%  GPU  75.1%  in  7.26  clock unknown
+   780s  CPU  31.1%  GPU  74.9%  in  7.25  clock unknown
+   810s  CPU  34.3%  GPU  75.4%  in  7.26  clock unknown
+   840s  CPU  32.1%  GPU  75.9%  in  7.26  clock unknown
+   870s  CPU  36.3%  GPU  73.0%  in  7.25  clock unknown
+   900s  CPU  36.2%  GPU  61.7%  in  7.26  clock unknown
+   930s  CPU  37.4%  GPU  69.4%  in  7.26  clock unknown
+   960s  CPU  27.6%  GPU  69.9%  in  7.25  clock unknown
+   990s  CPU  39.4%  GPU  71.2%  in  7.26  clock unknown
+  1020s  CPU  40.5%  GPU  71.5%  in  7.26  clock unknown
+  1050s  CPU  43.8%  GPU  71.2%  in  7.26  clock unknown
+  1080s  CPU  30.9%  GPU  70.9%  in  7.25  clock unknown
+  1110s  CPU  27.3%  GPU  70.1%  in  7.25  clock unknown
+  1140s  CPU  26.6%  GPU  71.5%  in  7.26  clock unknown
+  1170s  CPU  26.3%  GPU  75.7%  in  7.26  clock unknown
+  1200s  CPU  26.0%  GPU  79.1%  in  7.26  clock unknown
+  1230s  CPU  25.0%  GPU  87.3%  in  7.26  clock unknown
+  1260s  CPU  25.6%  GPU  89.0%  in  7.26  clock unknown
+  1290s  CPU  26.1%  GPU  88.0%  in  7.25  clock unknown
+  1320s  CPU  27.5%  GPU  74.1%  in  7.26  clock unknown
+  1350s  CPU  28.2%  GPU  80.9%  in  7.25  clock unknown
+  1380s  CPU  30.8%  GPU  79.4%  in  7.26  clock unknown
+  1410s  CPU  28.0%  GPU  79.5%  in  7.26  clock unknown
+  1440s  CPU  29.1%  GPU  79.8%  in  7.26  clock unknown
+  1470s  CPU  27.7%  GPU  70.2%  in  7.26  clock unknown
+  1500s  CPU  28.0%  GPU  76.0%  in  7.26  clock unknown
+  1530s  CPU  28.2%  GPU  77.2%  in  7.25  clock unknown
+  1560s  CPU  28.8%  GPU  75.2%  in  7.26  clock unknown
+  1590s  CPU  28.1%  GPU  76.2%  in  7.25  clock unknown
+  1620s  CPU  29.2%  GPU  74.0%  in  7.26  clock unknown
+  1650s  CPU  28.9%  GPU  73.0%  in  7.26  clock unknown
+  1680s  CPU  29.4%  GPU  73.6%  in  7.26  clock unknown
+  1710s  CPU  34.1%  GPU  73.3%  in  7.25  clock unknown
+  1740s  CPU  29.4%  GPU  72.7%  in  7.26  clock unknown
+```
+
+| 30 s from | loss, all tiles | never reached en5 | kernel_task | wall CPU | GPU  | probe min ms (r44's) | battery °C |
+|-----------|-----------------|-------------------|-------------|----------|------|----------------------|------------|
+| 0s        | 0.00 %          | 0                 | 46 %        | 70 %     | 73 % | 173                  | 29.9       |
+| 30s       | 0.00 %          | 0                 | 51 %        | 75 %     | 74 % | 175                  | 29.9       |
+| 60s       | 0.00 %          | 0                 | 53 %        | 77 %     | 73 % | 176                  | 29.9       |
+| 90s       | 0.00 %          | 0                 | 52 %        | 77 %     | 72 % | 175                  | 29.9       |
+| 120s      | 0.00 %          | 0                 | 52 %        | 76 %     | 72 % | 176                  | 29.9       |
+| 150s      | 0.00 %          | 0                 | 52 %        | 76 %     | 73 % | 176                  | 29.9       |
+| 180s      | 0.00 %          | 0                 | 51 %        | 76 %     | 71 % | 175                  | 29.9       |
+| 210s      | 0.00 %          | 0                 | 51 %        | 75 %     | 74 % | 174                  | 30.0       |
+| 240s      | 0.00 %          | 0                 | 50 %        | 75 %     | 75 % | 175                  | 30.0       |
+| 270s      | 0.00 %          | 0                 | 50 %        | 75 %     | 75 % | 174                  | 30.0       |
+| 300s      | 0.00 %          | 0                 | 51 %        | 75 %     | 73 % | 175                  | 30.0       |
+| 330s      | 0.00 %          | 0                 | 51 %        | 75 %     | 72 % | 174                  | 30.0       |
+| 360s      | 0.00 %          | 0                 | 51 %        | 75 %     | 72 % | 175                  | 30.1       |
+| 390s      | 0.00 %          | 0                 | 50 %        | 74 %     | 75 % | 175                  | 30.1       |
+| 420s      | 0.00 %          | 0                 | 50 %        | 74 %     | 77 % | 174                  | 30.1       |
+| 450s      | 0.00 %          | 0                 | 50 %        | 74 %     | 78 % | 173                  | 30.1       |
+| 480s      | 0.00 %          | 0                 | 50 %        | 74 %     | 77 % | 174                  | 30.1       |
+| 510s      | 0.00 %          | 0                 | 50 %        | 74 %     | 76 % | 175                  | 30.2       |
+| 540s      | 0.00 %          | 0                 | 51 %        | 74 %     | 73 % | 175                  | 30.2       |
+| 570s      | 0.00 %          | 0                 | 50 %        | 74 %     | 77 % | 174                  | 30.2       |
+| 600s      | 0.00 %          | 0                 | 50 %        | 74 %     | 77 % | 175                  | 30.2       |
+| 630s      | 0.00 %          | 0                 | 50 %        | 74 %     | 70 % | 174                  | 30.2       |
+| 660s      | 0.00 %          | 0                 | 52 %        | 78 %     | 79 % | 190                  | 30.2       |
+| 690s      | 0.00 %          | 0                 | 53 %        | 79 %     | 79 % | 200                  | 30.3       |
+| 720s      | 0.00 %          | 0                 | 54 %        | 80 %     | 78 % | 203                  | 30.3       |
+| 750s      | 0.00 %          | 0                 | 54 %        | 81 %     | 75 % | 209                  | 30.3       |
+| 780s      | 0.00 %          | 0                 | 58 %        | 85 %     | 75 % | 210                  | 30.3       |
+| 810s      | 0.00 %          | 0                 | 60 %        | 88 %     | 75 % | 225                  | 30.3       |
+| 840s      | 0.00 %          | 0                 | 59 %        | 88 %     | 76 % | 219                  | 30.3       |
+| 870s      | 0.00 %          | 0                 | 64 %        | 94 %     | 73 % | 232                  | 30.3       |
+| 900s      | 0.00 %          | 0                 | 67 %        | 97 %     | 62 % | 242                  | 30.4       |
+| 930s      | 0.00 %          | 0                 | 68 %        | 99 %     | 69 % | 242                  | 30.4       |
+| 960s      | 0.00 %          | 0                 | 59 %        | 86 %     | 70 % | 224                  | 30.4       |
+| 990s      | 0.00 %          | 0                 | 66 %        | 97 %     | 71 % | 238                  | 30.4       |
+| 1020s     | 0.00 %          | 0                 | 70 %        | 103 %    | 72 % | 239                  | 30.4       |
+| 1050s     | 0.00 %          | 0                 | 73 %        | 107 %    | 71 % | 297                  | 30.4       |
+| 1080s     | 0.00 %          | 0                 | 66 %        | 96 %     | 71 % | 244                  | 30.4       |
+| 1110s     | 0.00 %          | 0                 | 62 %        | 90 %     | 70 % | 243                  | 30.4       |
+| 1140s     | 0.00 %          | 0                 | 59 %        | 88 %     | 72 % | 238                  | 30.4       |
+| 1170s     | 0.00 %          | 0                 | 59 %        | 87 %     | 76 % | 226                  | 30.4       |
+| 1200s     | 0.00 %          | 0                 | 57 %        | 85 %     | 79 % | 222                  | 30.4       |
+| 1230s     | 0.00 %          | 0                 | 55 %        | 82 %     | 87 % | 218                  | 30.4       |
+| 1260s     | 0.00 %          | 0                 | 56 %        | 84 %     | 89 % | 222                  | 30.4       |
+| 1290s     | 0.00 %          | 0                 | 58 %        | 86 %     | 88 % | 238                  | 30.4       |
+| 1320s     | 0.00 %          | 0                 | 61 %        | 90 %     | 74 % | 245                  | 30.4       |
+| 1350s     | 0.00 %          | 0                 | 65 %        | 93 %     | 81 % | 249                  | 30.5       |
+| 1380s     | 0.00 %          | 0                 | 69 %        | 99 %     | 79 % | 248                  | 30.5       |
+| 1410s     | 0.00 %          | 0                 | 63 %        | 93 %     | 80 % | 243                  | 30.5       |
+| 1440s     | 0.00 %          | 0                 | 65 %        | 94 %     | 80 % | 247                  | 30.5       |
+| 1470s     | 0.00 %          | 0                 | 63 %        | 92 %     | 70 % | 245                  | 30.5       |
+| 1500s     | 0.00 %          | 0                 | 63 %        | 92 %     | 76 % | 242                  | 30.5       |
+| 1530s     | 0.00 %          | 0                 | 64 %        | 93 %     | 77 % | 258                  | 30.5       |
+| 1560s     | 0.00 %          | 0                 | 65 %        | 95 %     | 75 % | 265                  | 30.5       |
+| 1590s     | 0.00 %          | 0                 | 64 %        | 93 %     | 76 % | 258                  | 30.5       |
+| 1620s     | 0.00 %          | 0                 | 67 %        | 95 %     | 74 % | 262                  | 30.5       |
+| 1650s     | 0.00 %          | 0                 | 66 %        | 96 %     | 73 % | 269                  | 30.5       |
+| 1680s     | 0.00 %          | 0                 | 66 %        | 95 %     | 74 % | 260                  | 30.5       |
+| 1710s     | 0.00 %          | 0                 | 74 %        | 103 %    | 73 % | 267                  | 30.5       |
+| 1740s     | 0.00 %          | 0                 | 67 %        | 97 %     | 73 % | 270                  | 30.5       |
+
+Loss begins (first second whose next 30 s lose over 1 %): never
+Wall resident memory: max 699 MiB
+Far end (the-brain, the wall's 4K output, 1753 s): 104,855 frames delivered (59.8/s), 0 damaged, packets lost 0 of 149,835,553, units lost 0, refused 0, dropped (decode 0, decoder behind 0, no buffer 0); decode mean 6.9 ms; first loss never
+Far end, last words: probe live: session thread: SCHED_FIFO priority 25 | probe live: rx thread: SCHED_FIFO priority 30 | probe live: decode thread: SCHED_FIFO priority 22
+Sender the-brain tb1: 39.0 kpps, 7,993 B/pkt, late 0, send drops 0
+Sender the-brain tb2: 39.0 kpps, 7,993 B/pkt, late 0, send drops 0
+Sender lab-brat lb1: 18.5 kpps, 7,476 B/pkt, late 0, send drops 0
+Sender lab-brat lb2: 18.5 kpps, 7,476 B/pkt, late 0, send drops 0
+
+### p4-G-8000-half
+
+```
+tap: lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 8156, batched reads, 1 ms poll cadence)
+tr07-tb1                                 lost         0 of   69023232 (  0.00%)  kernel-tap drops         0  (34,511,750 skipped for half rate)
+tr07-tb2                                 lost         0 of   69023604 (  0.00%)  kernel-tap drops         0  (34,511,750 skipped for half rate)
+tr07-lb1                                 lost         0 of   32812989 (  0.00%)  kernel-tap drops         0  (16,406,355 skipped for half rate)
+tr07-lb2                                 lost         0 of   32812735 (  0.00%)  kernel-tap drops         0  (16,406,355 skipped for half rate)
+
+loss per 30 s (kt = kernel-tap drops):
+  tr07-tb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-tb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+
+interface counted 203,940,527 packets in; the tiles' sequence numbers say 203,672,560 were sent — 0 never reached the interface
+the tap handed the wall 203,673,910 packets
+skywalk netif en5: rx 203,940,527, drop 0
+clock probe (fixed work, ms) per 30 s: 0s:167.5 30s:181.0 60s:181.6 90s:181.1 120s:182.0 150s:178.6 180s:181.9 210s:181.6 240s:182.0 270s:183.8 300s:181.7 360s:182.5 390s:182.7 420s:182.1 450s:180.9 480s:183.1 510s:182.4 540s:182.7 570s:182.4 600s:183.5 630s:182.4 660s:181.6 720s:182.5 750s:184.9 780s:181.4 810s:183.0 840s:183.4 870s:182.2 900s:182.2 930s:181.4 960s:182.3 990s:182.9 1020s:181.9 1080s:182.2 1110s:182.6 1140s:184.7 1170s:182.2 1200s:182.1 1230s:181.6 1260s:183.7 1290s:183.1 1320s:181.9 1350s:180.6 1380s:181.7 1440s:181.7 1470s:181.2 1500s:182.7 1530s:182.1 1560s:181.2 1590s:181.8 1620s:187.4 1650s:182.9 1680s:182.7 1710s:180.5 1770s:177.7
+kernel_task        CPU mean   35.5%  max   38.8%  (1684 samples)
+lunalux-multiview  CPU mean   45.7%  max   48.2%  (1683 samples)
+
+GPU budget, ours (ms/frame, mean over 1735 s): tiles 1.15  clear 0.00  compose 3.61  words_paint 0.00  words_burn 0.10  window 0.92  total 5.79  | 17 % of the GPU at 30.0 passes/s
+lunalux-multiview: re-send — 53094 frames sent, 75863807 packets, 589327789888 coded bits (11099705 bits/frame, 1428 packets/frame); encode 9.004 ms mean / 18.592 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 53095 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 0 slots the producer missed, 1 slots deferred (a frame with less lead than its encode went out whole a slot later)
+Utilization page per 30 s (CPU / GPU / en5 in, Gb/s; GPU clock); en5 missing from 0 of 1744 samples:
+     0s  CPU  26.0%  GPU  43.3%  in  6.92  clock unknown
+    30s  CPU  16.4%  GPU  49.9%  in  7.26  clock unknown
+    60s  CPU  16.7%  GPU  55.3%  in  7.25  clock unknown
+    90s  CPU  16.3%  GPU  51.0%  in  7.25  clock unknown
+   120s  CPU  16.3%  GPU  55.7%  in  7.26  clock unknown
+   150s  CPU  16.3%  GPU  55.3%  in  7.26  clock unknown
+   180s  CPU  16.8%  GPU  51.8%  in  7.26  clock unknown
+   210s  CPU  16.4%  GPU  55.8%  in  7.26  clock unknown
+   240s  CPU  16.6%  GPU  55.8%  in  7.26  clock unknown
+   270s  CPU  16.5%  GPU  48.7%  in  7.26  clock unknown
+   300s  CPU  16.8%  GPU  48.0%  in  7.25  clock unknown
+   330s  CPU  21.3%  GPU  45.4%  in  7.26  clock unknown
+   360s  CPU  17.0%  GPU  45.0%  in  7.26  clock unknown
+   390s  CPU  16.8%  GPU  41.8%  in  7.25  clock unknown
+   420s  CPU  16.8%  GPU  45.6%  in  7.26  clock unknown
+   450s  CPU  16.8%  GPU  44.4%  in  7.26  clock unknown
+   480s  CPU  17.0%  GPU  40.5%  in  7.25  clock unknown
+   510s  CPU  17.3%  GPU  44.2%  in  7.26  clock unknown
+   540s  CPU  16.7%  GPU  42.9%  in  7.26  clock unknown
+   570s  CPU  16.8%  GPU  43.8%  in  7.26  clock unknown
+   600s  CPU  16.6%  GPU  43.2%  in  7.26  clock unknown
+   630s  CPU  16.6%  GPU  44.2%  in  7.25  clock unknown
+   660s  CPU  16.7%  GPU  39.2%  in  7.26  clock unknown
+   690s  CPU  17.0%  GPU  44.8%  in  7.25  clock unknown
+   720s  CPU  16.7%  GPU  44.2%  in  7.26  clock unknown
+   750s  CPU  17.1%  GPU  37.8%  in  7.26  clock unknown
+   780s  CPU  16.8%  GPU  43.9%  in  7.25  clock unknown
+   810s  CPU  17.1%  GPU  43.7%  in  7.25  clock unknown
+   840s  CPU  16.6%  GPU  40.8%  in  7.26  clock unknown
+   870s  CPU  16.8%  GPU  44.1%  in  7.26  clock unknown
+   900s  CPU  16.8%  GPU  48.1%  in  7.26  clock unknown
+   930s  CPU  16.5%  GPU  46.9%  in  7.25  clock unknown
+   960s  CPU  16.6%  GPU  52.1%  in  7.26  clock unknown
+   990s  CPU  16.5%  GPU  54.6%  in  7.26  clock unknown
+  1020s  CPU  17.2%  GPU  58.1%  in  7.26  clock unknown
+  1050s  CPU  16.6%  GPU  54.9%  in  7.26  clock unknown
+  1080s  CPU  16.7%  GPU  56.5%  in  7.25  clock unknown
+  1110s  CPU  16.5%  GPU  56.2%  in  7.26  clock unknown
+  1140s  CPU  16.7%  GPU  45.8%  in  7.26  clock unknown
+  1170s  CPU  16.4%  GPU  54.4%  in  7.26  clock unknown
+  1200s  CPU  16.8%  GPU  55.5%  in  7.26  clock unknown
+  1230s  CPU  16.5%  GPU  53.7%  in  7.26  clock unknown
+  1260s  CPU  16.6%  GPU  55.1%  in  7.25  clock unknown
+  1290s  CPU  16.4%  GPU  55.5%  in  7.26  clock unknown
+  1320s  CPU  16.8%  GPU  51.2%  in  7.26  clock unknown
+  1350s  CPU  16.4%  GPU  54.1%  in  7.25  clock unknown
+  1380s  CPU  16.6%  GPU  54.6%  in  7.26  clock unknown
+  1410s  CPU  16.9%  GPU  54.0%  in  7.25  clock unknown
+  1440s  CPU  16.8%  GPU  55.5%  in  7.26  clock unknown
+  1470s  CPU  16.3%  GPU  54.9%  in  7.26  clock unknown
+  1500s  CPU  16.5%  GPU  55.6%  in  7.26  clock unknown
+  1530s  CPU  16.2%  GPU  50.3%  in  7.26  clock unknown
+  1560s  CPU  16.4%  GPU  55.2%  in  7.26  clock unknown
+  1590s  CPU  16.6%  GPU  54.8%  in  7.26  clock unknown
+  1620s  CPU  16.9%  GPU  51.5%  in  7.25  clock unknown
+  1650s  CPU  16.6%  GPU  54.2%  in  7.26  clock unknown
+  1680s  CPU  19.4%  GPU  55.2%  in  7.26  clock unknown
+  1710s  CPU  22.6%  GPU  51.6%  in  7.26  clock unknown
+  1740s  CPU  21.8%  GPU  54.5%  in  7.25  clock unknown
+```
+
+| 30 s from | loss, all tiles | never reached en5 | kernel_task | wall CPU | GPU  | probe min ms (r44's) | battery °C |
+|-----------|-----------------|-------------------|-------------|----------|------|----------------------|------------|
+| 0s        | 0.00 %          | 0                 | 35 %        | 43 %     | 43 % | 168                  | 30.1       |
+| 30s       | 0.00 %          | 0                 | 36 %        | 45 %     | 50 % | 181                  | 30.1       |
+| 60s       | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 181                  | 30.1       |
+| 90s       | 0.00 %          | 0                 | 35 %        | 44 %     | 51 % | 180                  | 30.1       |
+| 120s      | 0.00 %          | 0                 | 35 %        | 44 %     | 56 % | 180                  | 30.1       |
+| 150s      | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 179                  | 30.1       |
+| 180s      | 0.00 %          | 0                 | 35 %        | 45 %     | 52 % | 181                  | 30.1       |
+| 210s      | 0.00 %          | 0                 | 35 %        | 46 %     | 56 % | 181                  | 30.1       |
+| 240s      | 0.00 %          | 0                 | 36 %        | 46 %     | 56 % | 182                  | 30.1       |
+| 270s      | 0.00 %          | 0                 | 36 %        | 46 %     | 49 % | 181                  | 30.1       |
+| 300s      | 0.00 %          | 0                 | 36 %        | 46 %     | 48 % | 182                  | 30.2       |
+| 330s      | 0.00 %          | 0                 | 36 %        | 46 %     | 45 % | 182                  | 30.2       |
+| 360s      | 0.00 %          | 0                 | 36 %        | 46 %     | 45 % | 180                  | 30.2       |
+| 390s      | 0.00 %          | 0                 | 36 %        | 46 %     | 42 % | 180                  | 30.2       |
+| 420s      | 0.00 %          | 0                 | 36 %        | 46 %     | 46 % | 180                  | 30.2       |
+| 450s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 181                  | 30.2       |
+| 480s      | 0.00 %          | 0                 | 36 %        | 47 %     | 40 % | 182                  | 30.2       |
+| 510s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 181                  | 30.2       |
+| 540s      | 0.00 %          | 0                 | 36 %        | 47 %     | 43 % | 182                  | 30.2       |
+| 570s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 182                  | 30.2       |
+| 600s      | 0.00 %          | 0                 | 36 %        | 47 %     | 43 % | 181                  | 30.2       |
+| 630s      | 0.00 %          | 0                 | 36 %        | 46 %     | 44 % | 180                  | 30.2       |
+| 660s      | 0.00 %          | 0                 | 36 %        | 46 %     | 39 % | 179                  | 30.3       |
+| 690s      | 0.00 %          | 0                 | 36 %        | 47 %     | 45 % | 181                  | 30.3       |
+| 720s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 182                  | 30.3       |
+| 750s      | 0.00 %          | 0                 | 36 %        | 47 %     | 38 % | 181                  | 30.3       |
+| 780s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 181                  | 30.3       |
+| 810s      | 0.00 %          | 0                 | 36 %        | 47 %     | 44 % | 182                  | 30.3       |
+| 840s      | 0.00 %          | 0                 | 36 %        | 46 %     | 41 % | 181                  | 30.3       |
+| 870s      | 0.00 %          | 0                 | 36 %        | 46 %     | 44 % | 181                  | 30.3       |
+| 900s      | 0.00 %          | 0                 | 36 %        | 46 %     | 48 % | 180                  | 30.3       |
+| 930s      | 0.00 %          | 0                 | 36 %        | 46 %     | 47 % | 180                  | 30.3       |
+| 960s      | 0.00 %          | 0                 | 36 %        | 46 %     | 52 % | 182                  | 30.3       |
+| 990s      | 0.00 %          | 0                 | 36 %        | 46 %     | 55 % | 181                  | 30.3       |
+| 1020s     | 0.00 %          | 0                 | 36 %        | 46 %     | 58 % | 182                  | 30.3       |
+| 1050s     | 0.00 %          | 0                 | 36 %        | 46 %     | 55 % | 182                  | 30.3       |
+| 1080s     | 0.00 %          | 0                 | 36 %        | 46 %     | 57 % | 182                  | 30.3       |
+| 1110s     | 0.00 %          | 0                 | 35 %        | 46 %     | 56 % | 181                  | 30.4       |
+| 1140s     | 0.00 %          | 0                 | 35 %        | 45 %     | 46 % | 179                  | 30.4       |
+| 1170s     | 0.00 %          | 0                 | 35 %        | 45 %     | 54 % | 180                  | 30.4       |
+| 1200s     | 0.00 %          | 0                 | 35 %        | 46 %     | 55 % | 181                  | 30.4       |
+| 1230s     | 0.00 %          | 0                 | 36 %        | 46 %     | 54 % | 182                  | 30.4       |
+| 1260s     | 0.00 %          | 0                 | 36 %        | 46 %     | 55 % | 181                  | 30.4       |
+| 1290s     | 0.00 %          | 0                 | 35 %        | 46 %     | 56 % | 181                  | 30.4       |
+| 1320s     | 0.00 %          | 0                 | 35 %        | 45 %     | 51 % | 181                  | 30.4       |
+| 1350s     | 0.00 %          | 0                 | 35 %        | 45 %     | 54 % | 179                  | 30.4       |
+| 1380s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 180                  | 30.4       |
+| 1410s     | 0.00 %          | 0                 | 35 %        | 45 %     | 54 % | 180                  | 30.4       |
+| 1440s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 181                  | 30.4       |
+| 1470s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 181                  | 30.4       |
+| 1500s     | 0.00 %          | 0                 | 35 %        | 45 %     | 56 % | 181                  | 30.4       |
+| 1530s     | 0.00 %          | 0                 | 35 %        | 45 %     | 50 % | 181                  | 30.4       |
+| 1560s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 180                  | 30.4       |
+| 1590s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 179                  | 30.4       |
+| 1620s     | 0.00 %          | 0                 | 35 %        | 45 %     | 51 % | 181                  | 30.4       |
+| 1650s     | 0.00 %          | 0                 | 35 %        | 45 %     | 54 % | 181                  | 30.4       |
+| 1680s     | 0.00 %          | 0                 | 35 %        | 45 %     | 55 % | 181                  | 30.4       |
+| 1710s     | 0.00 %          | 0                 | 34 %        | 44 %     | 52 % | 180                  | 30.4       |
+| 1740s     | 0.00 %          | 0                 | 34 %        | 44 %     | 54 % | 180                  | 30.4       |
+| 1770s     | 0.00 %          | 24,745            | 33 %        | 43 %     | — %  | 178                  | 30.4       |
+
+Loss begins (first second whose next 30 s lose over 1 %): never
+Wall resident memory: max 680 MiB
+Far end (the-brain, the wall's 4K output, 1753 s): 52,590 frames delivered (30.0/s), 0 damaged, packets lost 0 of 75,146,478, units lost 0, refused 0, dropped (decode 0, decoder behind 0, no buffer 0); decode mean 7.3 ms; first loss never
+Far end, last words: probe live: session thread: SCHED_FIFO priority 25 | probe live: rx thread: SCHED_FIFO priority 30 | probe live: decode thread: SCHED_FIFO priority 22
+Sender the-brain tb1: 39.0 kpps, 7,993 B/pkt, late 0, send drops 0
+Sender the-brain tb2: 39.0 kpps, 7,993 B/pkt, late 0, send drops 0
+Sender lab-brat lb1: 18.5 kpps, 7,476 B/pkt, late 0, send drops 0
+Sender lab-brat lb2: 18.5 kpps, 7,476 B/pkt, late 0, send drops 0
+
+## Does the throttle move (TR-07 phase 3; TR-09 phase 5, runs H and I: also receiving two)
+
+### p5-H-1208
+
+| min | packets/s | late  | missed bnd | send call | sender CPU | kernel_task | turns/µs | probe min ms | battery °C | lost at lab-brat | damaged |
+|-----|-----------|-------|------------|-----------|------------|-------------|----------|--------------|------------|------------------|---------|
+| 0   | 259.2 k   | 3,690 | 41         | 51 %      | 67 %       | 106 %       | 51.2     | 56           | 30.1       | 0                | 0       |
+| 1   | 259.2 k   | 0     | 0          | 52 %      | 70 %       | 110 %       | 51.3     | 56           | 30.1       | 0                | 0       |
+| 2   | 259.2 k   | 0     | 0          | 52 %      | 70 %       | 109 %       | 51.3     | 56           | 30.1       | 0                | 0       |
+| 3   | 259.2 k   | 0     | 0          | 52 %      | 69 %       | 108 %       | 51.2     | 56           | 30.1       | 0                | 0       |
+| 4   | 259.2 k   | 0     | 0          | 52 %      | 69 %       | 108 %       | 51.2     | 56           | 30.2       | 0                | 0       |
+| 5   | 259.2 k   | 0     | 0          | 52 %      | 69 %       | 108 %       | 51.2     | 56           | 30.2       | 0                | 0       |
+| 6   | 259.2 k   | 0     | 0          | 52 %      | 69 %       | 108 %       | 51.2     | 55           | 30.2       | 0                | 0       |
+| 7   | 259.2 k   | 0     | 0          | 53 %      | 70 %       | 110 %       | 51.3     | 56           | 30.2       | 0                | 0       |
+| 8   | 259.2 k   | 0     | 0          | 52 %      | 70 %       | 109 %       | 51.3     | 56           | 30.3       | 0                | 0       |
+| 9   | 259.2 k   | 0     | 0          | 52 %      | 70 %       | 110 %       | 51.3     | 56           | 30.3       | 0                | 0       |
+| 10  | 259.2 k   | 0     | 0          | 53 %      | 70 %       | 109 %       | 52.2     | 56           | 30.3       | 0                | 0       |
+| 11  | 259.2 k   | 0     | 0          | 56 %      | 74 %       | 117 %       | 49.8     | 60           | 30.3       | 0                | 0       |
+| 12  | 259.2 k   | 0     | 0          | 57 %      | 75 %       | 118 %       | 49.2     | 62           | 30.4       | 0                | 0       |
+| 13  | 259.2 k   | 0     | 0          | 56 %      | 74 %       | 116 %       | 49.7     | 60           | 30.4       | 0                | 0       |
+| 14  | 259.2 k   | 0     | 8          | 56 %      | 74 %       | 118 %       | 49.7     | 62           | 30.4       | 0                | 0       |
+| 15  | 259.2 k   | 0     | 0          | 56 %      | 75 %       | 117 %       | 49.7     | 63           | 30.4       | 0                | 0       |
+| 16  | 259.2 k   | 0     | 0          | 56 %      | 75 %       | 116 %       | 49.5     | 62           | 30.4       | 0                | 0       |
+| 17  | 259.2 k   | 0     | 0          | 57 %      | 76 %       | 120 %       | 48.8     | 63           | 30.4       | 0                | 0       |
+| 18  | 259.2 k   | 9     | 199        | 59 %      | 78 %       | 124 %       | 48.1     | 65           | 30.5       | 0                | 0       |
+| 19  | 259.2 k   | 1     | 104        | 59 %      | 80 %       | 123 %       | 48.5     | 66           | 30.5       | 0                | 0       |
+| 20  | 259.2 k   | 3     | 344        | 59 %      | 81 %       | 121 %       | 48.7     | 66           | 30.5       | 0                | 0       |
+| 21  | 259.2 k   | 2     | 160        | 58 %      | 80 %       | 123 %       | 47.6     | 65           | 30.5       | 0                | 0       |
+| 22  | 259.2 k   | 2     | 259        | 59 %      | 79 %       | 123 %       | 46.8     | 66           | 30.5       | 0                | 0       |
+| 23  | 259.2 k   | 0     | 99         | 60 %      | 79 %       | 127 %       | 46.3     | 67           | 30.5       | 0                | 0       |
+| 24  | 259.2 k   | 0     | 33         | 61 %      | 80 %       | 127 %       | 46.4     | 69           | 30.5       | 0                | 0       |
+| 25  | 259.2 k   | 0     | 41         | 61 %      | 80 %       | 127 %       | 46.1     | 68           | 30.5       | 0                | 0       |
+| 26  | 259.2 k   | 0     | 41         | 60 %      | 79 %       | 125 %       | 46.4     | 66           | 30.5       | 0                | 0       |
+| 27  | 259.2 k   | 0     | 0          | 61 %      | 79 %       | 125 %       | 46.3     | 69           | 30.5       | 0                | 0       |
+| 28  | 259.2 k   | 0     | 8          | 61 %      | 80 %       | 127 %       | 46.1     | 68           | 30.5       | 0                | 0       |
+| 29  | 259.2 k   | 0     | 0          | 60 %      | 67 %       | 111 %       | 46.4     | 52           | 30.5       | —                | —       |
+
+Lateness begins: first late packet in minute 0; first minute over 0.1 % late: never. Late over the run: 3,707 of 464,449,363 (0.001 %).
+lab-brat received: lost 0, damaged 0 of 107513 frames, — packets lost per damaged frame (— % of it)
+prawnstar's viewer: [tr07-v1] 107750 frames ok, 12 damaged, 8 dropped (6 consumer, 0 no buffer, 2 partial start); 465533167 packets placed, 1383 lost in 16 events; rx 465538564 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+prawnstar's viewer: [tr07-v1] sender 60.0007 fps, drift +12.3 ppm, media +0.0 ppm vs the SDP (locked state, 6934 baseline frames, 0 estimator resets); display 105513 shown / 2054 repeated / 2242 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 19.8ms over 107763 frames
+prawnstar's viewer: [tr07-v2] 107752 frames ok, 11 damaged, 11 dropped (10 consumer, 0 no buffer, 1 partial start); 465535779 packets placed, 1544 lost in 14 events; rx 465537051 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+prawnstar's viewer: [tr07-v2] sender 60.0007 fps, drift +12.2 ppm, media +0.0 ppm vs the SDP (locked state, 6935 baseline frames, 0 estimator resets); display 102865 shown / 4702 repeated / 4887 skipped / 0 resyncs; latency p50 17.4ms p99 18.4ms max 18.6ms over 107764 frames
+Clock (pacer turns/µs): 51.2 in minute 0, 46.3 over the last 5 (-10 %)
+
+### p5-I-8000
+
+| min | packets/s | late | missed bnd | send call | sender CPU | kernel_task | turns/µs | probe min ms | battery °C | lost at lab-brat | damaged |
+|-----|-----------|------|------------|-----------|------------|-------------|----------|--------------|------------|------------------|---------|
+| 0   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 28 %        | 50.2     | 52           | 30.2       | 0                | 0       |
+| 1   | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 27 %        | 50.3     | 51           | 30.1       | 0                | 0       |
+| 2   | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 28 %        | 50.3     | 51           | 30.2       | 0                | 0       |
+| 3   | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 4   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 5   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 51           | 30.2       | 0                | 0       |
+| 6   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 7   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 8   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 9   | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 10  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.2       | 0                | 0       |
+| 11  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 51           | 30.2       | 0                | 0       |
+| 12  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 51           | 30.3       | 0                | 0       |
+| 13  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.3     | 51           | 30.3       | 0                | 0       |
+| 14  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.3     | 52           | 30.3       | 0                | 0       |
+| 15  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.4     | 52           | 30.3       | 0                | 0       |
+| 16  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.4     | 52           | 30.3       | 0                | 0       |
+| 17  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.4     | 51           | 30.3       | 0                | 0       |
+| 18  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.4     | 51           | 30.3       | 0                | 0       |
+| 19  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.4     | 52           | 30.3       | 0                | 0       |
+| 20  | 39.0 k    | 0    | 0          | 10 %      | 28 %       | 29 %        | 50.4     | 52           | 30.3       | 0                | 0       |
+| 21  | 39.0 k    | 0    | 0          | 10 %      | 29 %       | 30 %        | 50.4     | 51           | 30.3       | 0                | 0       |
+| 22  | 39.0 k    | 0    | 0          | 10 %      | 28 %       | 30 %        | 50.3     | 52           | 30.3       | 0                | 0       |
+| 23  | 39.0 k    | 0    | 0          | 10 %      | 27 %       | 29 %        | 50.4     | 52           | 30.3       | 0                | 0       |
+| 24  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.3       | 0                | 0       |
+| 25  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 51           | 30.3       | 0                | 0       |
+| 26  | 39.0 k    | 0    | 0          | 10 %      | 25 %       | 29 %        | 50.3     | 52           | 30.3       | 0                | 0       |
+| 27  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.3     | 51           | 30.3       | 0                | 0       |
+| 28  | 39.0 k    | 0    | 0          | 10 %      | 26 %       | 29 %        | 50.3     | 51           | 30.3       | 0                | 0       |
+| 29  | 39.0 k    | 0    | 0          | 10 %      | 22 %       | 27 %        | 50.3     | 52           | 30.3       | —                | —       |
+
+Lateness begins: first late packet in minute never; first minute over 0.1 % late: never. Late over the run: 0 of 69,883,953 (0.000 %).
+lab-brat received: lost 0, damaged 0 of 107513 frames, — packets lost per damaged frame (— % of it)
+prawnstar's viewer: [tr07-v1] 107763 frames ok, 0 damaged, 9 dropped (7 consumer, 0 no buffer, 2 partial start); 70046446 packets placed, 0 lost in 1 events; rx 70047001 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+prawnstar's viewer: [tr07-v1] sender 60.0011 fps, drift +18.9 ppm, media +0.0 ppm vs the SDP (locked state, 6936 baseline frames, 0 estimator resets); display 106121 shown / 1375 repeated / 1635 skipped / 0 resyncs; latency p50 17.4ms p99 17.8ms max 17.8ms over 107765 frames
+prawnstar's viewer: [tr07-v2] 107763 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer, 1 partial start); 70046262 packets placed, 0 lost in 0 events; rx 70046743 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+prawnstar's viewer: [tr07-v2] sender 60.0011 fps, drift +18.8 ppm, media +0.0 ppm vs the SDP (locked state, 6935 baseline frames, 0 estimator resets); display 105885 shown / 1611 repeated / 1871 skipped / 0 resyncs; latency p50 17.4ms p99 17.8ms max 17.8ms over 107764 frames
+Clock (pacer turns/µs): 50.2 in minute 0, 50.3 over the last 5 (+0 %)
+
+### The P-06 soak, first 30 minutes (2026-09-03; the same moving 1080p60 sender, at 1208, while prawnstar also received and displayed two 1080p60 streams)
+
+| min | packets/s | late      | missed bnd | send call | turns/µs |
+|-----|-----------|-----------|------------|-----------|----------|
+| 0   | 259.1 k   | 0         | 0          | 53 %      | 51.2     |
+| 1   | 259.2 k   | 0         | 0          | 54 %      | 51.0     |
+| 2   | 259.2 k   | 0         | 0          | 55 %      | 51.1     |
+| 3   | 259.2 k   | 0         | 0          | 56 %      | 51.1     |
+| 4   | 259.2 k   | 0         | 0          | 55 %      | 50.9     |
+| 5   | 259.2 k   | 0         | 0          | 55 %      | 50.9     |
+| 6   | 259.2 k   | 0         | 0          | 54 %      | 50.9     |
+| 7   | 259.2 k   | 0         | 0          | 54 %      | 51.0     |
+| 8   | 259.2 k   | 0         | 0          | 54 %      | 50.9     |
+| 9   | 259.2 k   | 0         | 0          | 54 %      | 50.9     |
+| 10  | 259.2 k   | 0         | 0          | 53 %      | 50.9     |
+| 11  | 259.2 k   | 0         | 0          | 53 %      | 52.6     |
+| 12  | 259.2 k   | 0         | 0          | 55 %      | 51.2     |
+| 13  | 259.2 k   | 0         | 0          | 56 %      | 50.7     |
+| 14  | 259.2 k   | 0         | 0          | 56 %      | 50.6     |
+| 15  | 259.2 k   | 0         | 0          | 56 %      | 50.5     |
+| 16  | 259.2 k   | 0         | 0          | 56 %      | 50.3     |
+| 17  | 259.2 k   | 0         | 0          | 56 %      | 50.3     |
+| 18  | 259.1 k   | 0         | 0          | 60 %      | 49.1     |
+| 19  | 259.2 k   | 0         | 24         | 61 %      | 47.7     |
+| 20  | 259.2 k   | 2         | 315        | 62 %      | 46.6     |
+| 21  | 259.2 k   | 217,545   | 6,589      | 68 %      | 43.2     |
+| 22  | 259.2 k   | 18        | 2,719      | 66 %      | 44.5     |
+| 23  | 259.2 k   | 0         | 27         | 63 %      | 46.0     |
+| 24  | 259.2 k   | 0         | 166        | 61 %      | 47.2     |
+| 25  | 259.2 k   | 0         | 0          | 62 %      | 46.9     |
+| 26  | 259.2 k   | 0         | 0          | 63 %      | 45.4     |
+| 27  | 259.2 k   | 3         | 908        | 65 %      | 44.3     |
+| 28  | 259.2 k   | 0         | 8          | 64 %      | 44.2     |
+| 29  | 254.6 k   | 1,406,058 | 7,097      | 72 %      | 42.6     |
+
+Soak: first late packet in minute 20; first minute over 0.1 %: 21; late in 30 minutes 1,623,626.
+
+### The runs against each other
+
+| run       | first late (min) | first >0.1 % (min) | late over the run | mean send call | turns/µs min 0 → last 5 |
+|-----------|------------------|--------------------|-------------------|----------------|-------------------------|
+| p5-H-1208 | 0                | never              | 3,707 (0.001 %)   | 56 %           | 51.2 → 46.3             |
+| p5-I-8000 | never            | never              | 0 (0.000 %)       | 10 %           | 50.2 → 50.3             |
+

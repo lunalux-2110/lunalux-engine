@@ -1,0 +1,95 @@
+r44: results in /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-231125/p4-G-8000-half/wall
+stamp 20261003-002206
+build 0.3.1-399-gadc0ded
+debug.bpf_maxbufsize: 33554432
+debug.bpf_bufsize_cap: 33554432
+hw.model: Mac14,2
+machdep.cpu.brand_string: Apple M2
+duration 1770s resend yes iface en5 rate half
+resend 3840x2160 at auto fps, codec from /Users/engineer/Library/Application Support/LunaLux/codecs
+r44: wall for 1770s…
+r44: wall exit 0
+
+tap: lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 8156, batched reads, 1 ms poll cadence)
+tr07-tb1                                 lost         0 of   69023232 (  0.00%)  kernel-tap drops         0  (34,511,750 skipped for half rate)
+tr07-tb2                                 lost         0 of   69023604 (  0.00%)  kernel-tap drops         0  (34,511,750 skipped for half rate)
+tr07-lb1                                 lost         0 of   32812989 (  0.00%)  kernel-tap drops         0  (16,406,355 skipped for half rate)
+tr07-lb2                                 lost         0 of   32812735 (  0.00%)  kernel-tap drops         0  (16,406,355 skipped for half rate)
+
+loss per 30 s (kt = kernel-tap drops):
+  tr07-tb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-tb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb1                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+  tr07-lb2                  0s   0.0%   30s   0.0%   60s   0.0%   90s   0.0%  120s   0.0%  150s   0.0%  180s   0.0%  210s   0.0%  240s   0.0%  270s   0.0%  300s   0.0%  330s   0.0%  360s   0.0%  390s   0.0%  420s   0.0%  450s   0.0%  480s   0.0%  510s   0.0%  540s   0.0%  570s   0.0%  600s   0.0%  630s   0.0%  660s   0.0%  690s   0.0%  720s   0.0%  750s   0.0%  780s   0.0%  810s   0.0%  840s   0.0%  870s   0.0%  900s   0.0%  930s   0.0%  960s   0.0%  990s   0.0% 1020s   0.0% 1050s   0.0% 1080s   0.0% 1110s   0.0% 1140s   0.0% 1170s   0.0% 1200s   0.0% 1230s   0.0% 1260s   0.0% 1290s   0.0% 1320s   0.0% 1350s   0.0% 1380s   0.0% 1410s   0.0% 1440s   0.0% 1470s   0.0% 1500s   0.0% 1530s   0.0% 1560s   0.0% 1590s   0.0% 1620s   0.0% 1650s   0.0% 1680s   0.0% 1710s   0.0% 1740s   0.0%
+
+interface counted 203,940,527 packets in; the tiles' sequence numbers say 203,672,560 were sent — 0 never reached the interface
+the tap handed the wall 203,673,910 packets
+skywalk netif en5: rx 203,940,527, drop 0
+clock probe (fixed work, ms) per 30 s: 0s:167.5 30s:181.0 60s:181.6 90s:181.1 120s:182.0 150s:178.6 180s:181.9 210s:181.6 240s:182.0 270s:183.8 300s:181.7 360s:182.5 390s:182.7 420s:182.1 450s:180.9 480s:183.1 510s:182.4 540s:182.7 570s:182.4 600s:183.5 630s:182.4 660s:181.6 720s:182.5 750s:184.9 780s:181.4 810s:183.0 840s:183.4 870s:182.2 900s:182.2 930s:181.4 960s:182.3 990s:182.9 1020s:181.9 1080s:182.2 1110s:182.6 1140s:184.7 1170s:182.2 1200s:182.1 1230s:181.6 1260s:183.7 1290s:183.1 1320s:181.9 1350s:180.6 1380s:181.7 1440s:181.7 1470s:181.2 1500s:182.7 1530s:182.1 1560s:181.2 1590s:181.8 1620s:187.4 1650s:182.9 1680s:182.7 1710s:180.5 1770s:177.7
+kernel_task        CPU mean   35.5%  max   38.8%  (1684 samples)
+lunalux-multiview  CPU mean   45.7%  max   48.2%  (1683 samples)
+
+GPU budget, ours (ms/frame, mean over 1735 s): tiles 1.15  clear 0.00  compose 3.61  words_paint 0.00  words_burn 0.10  window 0.92  total 5.79  | 17 % of the GPU at 30.0 passes/s
+lunalux-multiview: re-send — 53094 frames sent, 75863807 packets, 589327789888 coded bits (11099705 bits/frame, 1428 packets/frame); encode 9.004 ms mean / 18.592 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 53095 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 0 slots the producer missed, 1 slots deferred (a frame with less lead than its encode went out whole a slot later)
+Utilization page per 30 s (CPU / GPU / en5 in, Gb/s; GPU clock); en5 missing from 0 of 1744 samples:
+     0s  CPU  26.0%  GPU  43.3%  in  6.92  clock unknown
+    30s  CPU  16.4%  GPU  49.9%  in  7.26  clock unknown
+    60s  CPU  16.7%  GPU  55.3%  in  7.25  clock unknown
+    90s  CPU  16.3%  GPU  51.0%  in  7.25  clock unknown
+   120s  CPU  16.3%  GPU  55.7%  in  7.26  clock unknown
+   150s  CPU  16.3%  GPU  55.3%  in  7.26  clock unknown
+   180s  CPU  16.8%  GPU  51.8%  in  7.26  clock unknown
+   210s  CPU  16.4%  GPU  55.8%  in  7.26  clock unknown
+   240s  CPU  16.6%  GPU  55.8%  in  7.26  clock unknown
+   270s  CPU  16.5%  GPU  48.7%  in  7.26  clock unknown
+   300s  CPU  16.8%  GPU  48.0%  in  7.25  clock unknown
+   330s  CPU  21.3%  GPU  45.4%  in  7.26  clock unknown
+   360s  CPU  17.0%  GPU  45.0%  in  7.26  clock unknown
+   390s  CPU  16.8%  GPU  41.8%  in  7.25  clock unknown
+   420s  CPU  16.8%  GPU  45.6%  in  7.26  clock unknown
+   450s  CPU  16.8%  GPU  44.4%  in  7.26  clock unknown
+   480s  CPU  17.0%  GPU  40.5%  in  7.25  clock unknown
+   510s  CPU  17.3%  GPU  44.2%  in  7.26  clock unknown
+   540s  CPU  16.7%  GPU  42.9%  in  7.26  clock unknown
+   570s  CPU  16.8%  GPU  43.8%  in  7.26  clock unknown
+   600s  CPU  16.6%  GPU  43.2%  in  7.26  clock unknown
+   630s  CPU  16.6%  GPU  44.2%  in  7.25  clock unknown
+   660s  CPU  16.7%  GPU  39.2%  in  7.26  clock unknown
+   690s  CPU  17.0%  GPU  44.8%  in  7.25  clock unknown
+   720s  CPU  16.7%  GPU  44.2%  in  7.26  clock unknown
+   750s  CPU  17.1%  GPU  37.8%  in  7.26  clock unknown
+   780s  CPU  16.8%  GPU  43.9%  in  7.25  clock unknown
+   810s  CPU  17.1%  GPU  43.7%  in  7.25  clock unknown
+   840s  CPU  16.6%  GPU  40.8%  in  7.26  clock unknown
+   870s  CPU  16.8%  GPU  44.1%  in  7.26  clock unknown
+   900s  CPU  16.8%  GPU  48.1%  in  7.26  clock unknown
+   930s  CPU  16.5%  GPU  46.9%  in  7.25  clock unknown
+   960s  CPU  16.6%  GPU  52.1%  in  7.26  clock unknown
+   990s  CPU  16.5%  GPU  54.6%  in  7.26  clock unknown
+  1020s  CPU  17.2%  GPU  58.1%  in  7.26  clock unknown
+  1050s  CPU  16.6%  GPU  54.9%  in  7.26  clock unknown
+  1080s  CPU  16.7%  GPU  56.5%  in  7.25  clock unknown
+  1110s  CPU  16.5%  GPU  56.2%  in  7.26  clock unknown
+  1140s  CPU  16.7%  GPU  45.8%  in  7.26  clock unknown
+  1170s  CPU  16.4%  GPU  54.4%  in  7.26  clock unknown
+  1200s  CPU  16.8%  GPU  55.5%  in  7.26  clock unknown
+  1230s  CPU  16.5%  GPU  53.7%  in  7.26  clock unknown
+  1260s  CPU  16.6%  GPU  55.1%  in  7.25  clock unknown
+  1290s  CPU  16.4%  GPU  55.5%  in  7.26  clock unknown
+  1320s  CPU  16.8%  GPU  51.2%  in  7.26  clock unknown
+  1350s  CPU  16.4%  GPU  54.1%  in  7.25  clock unknown
+  1380s  CPU  16.6%  GPU  54.6%  in  7.26  clock unknown
+  1410s  CPU  16.9%  GPU  54.0%  in  7.25  clock unknown
+  1440s  CPU  16.8%  GPU  55.5%  in  7.26  clock unknown
+  1470s  CPU  16.3%  GPU  54.9%  in  7.26  clock unknown
+  1500s  CPU  16.5%  GPU  55.6%  in  7.26  clock unknown
+  1530s  CPU  16.2%  GPU  50.3%  in  7.26  clock unknown
+  1560s  CPU  16.4%  GPU  55.2%  in  7.26  clock unknown
+  1590s  CPU  16.6%  GPU  54.8%  in  7.26  clock unknown
+  1620s  CPU  16.9%  GPU  51.5%  in  7.25  clock unknown
+  1650s  CPU  16.6%  GPU  54.2%  in  7.26  clock unknown
+  1680s  CPU  19.4%  GPU  55.2%  in  7.26  clock unknown
+  1710s  CPU  22.6%  GPU  51.6%  in  7.26  clock unknown
+  1740s  CPU  21.8%  GPU  54.5%  in  7.25  clock unknown

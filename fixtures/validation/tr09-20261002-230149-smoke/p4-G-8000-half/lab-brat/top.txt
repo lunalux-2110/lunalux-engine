@@ -1,0 +1,1107 @@
+Processes: 712 total, 2 running, 710 sleeping, 2519 threads 
+2026/10/02 23:03:32
+Load Avg: 1.08, 1.24, 1.29 
+CPU usage: 15.0% user, 20.0% sys, 65.0% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 86547 total, 2568M resident, 756M private, 1614M shared.
+PhysMem: 14G used (1342M wired, 268M compressor), 1052M unused.
+VM: 289T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190487854/22T in, 5403298098/6038G out.
+Disks: 1010100/27G read, 1887759/37G written.
+
+PID    COMMAND          %CPU
+98830  shazamd          0.0 
+87234  GameControllerCo 0.0 
+62889  com.apple.WebKit 0.0 
+62888  com.apple.WebKit 0.0 
+62180  com.apple.WebKit 0.0 
+60283  com.apple.WebKit 0.0 
+52194  Install Command  0.0 
+48756  lunalux-pattern  0.0 
+48755  lunalux-pattern  0.0 
+48753  top              0.0 
+48752  bash             0.0 
+48751  perl             0.0 
+48750  bash             0.0 
+48748  bash             0.0 
+48746  bash             0.0 
+Processes: 713 total, 3 running, 710 sleeping, 2553 threads 
+2026/10/02 23:03:33
+Load Avg: 1.15, 1.25, 1.30 
+CPU usage: 4.2% user, 6.4% sys, 89.92% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1614M shared.
+PhysMem: 14G used (1342M wired, 268M compressor), 1049M unused.
+VM: 290T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488054/22T in, 5403336763/6038G out.
+Disks: 1010116/27G read, 1887760/37G written.
+
+PID    COMMAND          %CPU
+0      kernel_task      14.5
+48755  lunalux-pattern  14.4
+48756  lunalux-pattern  14.0
+185    airportd         7.6 
+140    locationd        4.7 
+48753  top              4.5 
+250    com.apple.Driver 3.1 
+43878  lunalux-bench    2.4 
+637    com.apple.WebKit 1.3 
+188    symptomsd        0.9 
+170    runningboardd    0.6 
+14689  UserEventAgent   0.6 
+62888  com.apple.WebKit 0.6 
+92     logd             0.5 
+313    mds_stores       0.5 
+Processes: 716 total, 2 running, 714 sleeping, 2580 threads 
+2026/10/02 23:03:34
+Load Avg: 1.15, 1.25, 1.30 
+CPU usage: 7.90% user, 6.69% sys, 85.40% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 165 total, 4720K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1342M wired, 268M compressor), 1022M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488109/22T in, 5403374913/6038G out.
+Disks: 1010116/27G read, 1887765/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.7
+48756  lunalux-pattern  15.2
+0      kernel_task      14.3
+48751  perl             4.8 
+43878  lunalux-bench    2.9 
+121    mds              2.9 
+48753  top              2.7 
+48261  mdworker_shared  1.5 
+1      launchd          1.4 
+48226  mdworker_shared  1.3 
+48255  mdworker_shared  1.3 
+48090  mdworker_shared  1.2 
+48225  mdworker_shared  1.2 
+140    locationd        1.2 
+133    opendirectoryd   1.2 
+Processes: 716 total, 2 running, 714 sleeping, 2594 threads 
+2026/10/02 23:03:35
+Load Avg: 1.15, 1.25, 1.30 
+CPU usage: 3.3% user, 4.60% sys, 92.36% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1342M wired, 268M compressor), 1023M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488172/22T in, 5403413443/6039G out.
+Disks: 1010116/27G read, 1887766/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.0
+48756  lunalux-pattern  15.6
+0      kernel_task      13.6
+43878  lunalux-bench    3.1 
+48753  top              2.7 
+637    com.apple.WebKit 2.4 
+313    mds_stores       1.1 
+62888  com.apple.WebKit 1.1 
+14689  UserEventAgent   1.0 
+170    runningboardd    0.7 
+14770  nehelper         0.6 
+421    Safari           0.4 
+188    symptomsd        0.4 
+250    com.apple.Driver 0.3 
+92     logd             0.2 
+Processes: 716 total, 2 running, 714 sleeping, 2594 threads 
+2026/10/02 23:03:36
+Load Avg: 1.15, 1.25, 1.30 
+CPU usage: 3.63% user, 5.9% sys, 91.27% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1342M wired, 268M compressor), 1021M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488370/22T in, 5403451980/6039G out.
+Disks: 1010116/27G read, 1887767/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.8
+48756  lunalux-pattern  15.4
+0      kernel_task      14.3
+48751  perl             4.7 
+43878  lunalux-bench    3.9 
+48753  top              2.6 
+637    com.apple.WebKit 2.5 
+140    locationd        1.0 
+14689  UserEventAgent   0.9 
+188    symptomsd        0.9 
+62888  com.apple.WebKit 0.9 
+436    Finder           0.7 
+170    runningboardd    0.6 
+14770  nehelper         0.5 
+158    bluetoothd       0.3 
+Processes: 716 total, 2 running, 714 sleeping, 2592 threads 
+2026/10/02 23:03:37
+Load Avg: 1.15, 1.25, 1.30 
+CPU usage: 3.5% user, 5.37% sys, 91.57% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1023M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488414/22T in, 5403490150/6039G out.
+Disks: 1010116/27G read, 1887768/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.8
+48756  lunalux-pattern  15.3
+0      kernel_task      13.8
+48753  top              2.7 
+43878  lunalux-bench    2.3 
+637    com.apple.WebKit 1.1 
+62888  com.apple.WebKit 0.8 
+14689  UserEventAgent   0.7 
+185    airportd         0.5 
+188    symptomsd        0.5 
+170    runningboardd    0.5 
+638    com.apple.WebKit 0.5 
+158    bluetoothd       0.4 
+14770  nehelper         0.4 
+250    com.apple.Driver 0.3 
+Processes: 716 total, 2 running, 714 sleeping, 2578 threads 
+2026/10/02 23:03:38
+Load Avg: 1.22, 1.26, 1.30 
+CPU usage: 3.54% user, 4.88% sys, 91.57% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1023M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488628/22T in, 5403528479/6040G out.
+Disks: 1010116/27G read, 1887769/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.2
+0      kernel_task      14.3
+48751  perl             4.7 
+43878  lunalux-bench    3.8 
+48753  top              2.7 
+637    com.apple.WebKit 2.1 
+14689  UserEventAgent   0.9 
+62888  com.apple.WebKit 0.8 
+185    airportd         0.8 
+250    com.apple.Driver 0.8 
+188    symptomsd        0.8 
+170    runningboardd    0.6 
+436    Finder           0.5 
+14770  nehelper         0.5 
+Processes: 716 total, 3 running, 713 sleeping, 2564 threads 
+2026/10/02 23:03:39
+Load Avg: 1.22, 1.26, 1.30 
+CPU usage: 2.90% user, 4.60% sys, 92.48% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1022M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488772/22T in, 5403566936/6040G out.
+Disks: 1010116/27G read, 1887770/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.8
+48756  lunalux-pattern  15.6
+0      kernel_task      13.7
+48753  top              2.7 
+637    com.apple.WebKit 2.0 
+43878  lunalux-bench    1.8 
+62888  com.apple.WebKit 0.9 
+14689  UserEventAgent   0.7 
+170    runningboardd    0.6 
+188    symptomsd        0.5 
+14770  nehelper         0.4 
+638    com.apple.WebKit 0.2 
+421    Safari           0.2 
+92     logd             0.1 
+250    com.apple.Driver 0.1 
+Processes: 716 total, 3 running, 713 sleeping, 2528 threads 
+2026/10/02 23:03:40
+Load Avg: 1.22, 1.26, 1.30 
+CPU usage: 3.40% user, 5.58% sys, 91.0% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1023M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488833/22T in, 5403605386/6040G out.
+Disks: 1010135/27G read, 1888140/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.3
+0      kernel_task      14.1
+48751  perl             4.7 
+43878  lunalux-bench    2.9 
+48753  top              2.5 
+637    com.apple.WebKit 2.1 
+313    mds_stores       2.1 
+14689  UserEventAgent   1.1 
+170    runningboardd    1.1 
+62888  com.apple.WebKit 0.8 
+14770  nehelper         0.7 
+188    symptomsd        0.6 
+436    Finder           0.5 
+250    com.apple.Driver 0.3 
+Processes: 716 total, 2 running, 714 sleeping, 2539 threads 
+2026/10/02 23:03:41
+Load Avg: 1.22, 1.26, 1.30 
+CPU usage: 3.4% user, 5.10% sys, 91.84% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 756M private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1021M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190488939/22T in, 5403643698/6040G out.
+Disks: 1010135/27G read, 1888141/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.0
+0      kernel_task      15.9
+48756  lunalux-pattern  15.6
+43878  lunalux-bench    3.6 
+48753  top              2.7 
+637    com.apple.WebKit 2.2 
+313    mds_stores       1.1 
+62888  com.apple.WebKit 0.9 
+188    symptomsd        0.6 
+14689  UserEventAgent   0.5 
+170    runningboardd    0.4 
+14770  nehelper         0.4 
+250    com.apple.Driver 0.3 
+158    bluetoothd       0.3 
+121    mds              0.3 
+Processes: 716 total, 3 running, 713 sleeping, 2536 threads 
+2026/10/02 23:03:42
+Load Avg: 1.22, 1.26, 1.30 
+CPU usage: 3.53% user, 5.0% sys, 91.46% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1024M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489118/22T in, 5403683075/6041G out.
+Disks: 1010135/27G read, 1888142/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.8
+48756  lunalux-pattern  15.3
+0      kernel_task      13.8
+48751  perl             4.7 
+48753  top              2.7 
+43878  lunalux-bench    2.5 
+637    com.apple.WebKit 1.7 
+62888  com.apple.WebKit 1.0 
+170    runningboardd    0.7 
+188    symptomsd        0.5 
+436    Finder           0.5 
+14689  UserEventAgent   0.5 
+638    com.apple.WebKit 0.4 
+250    com.apple.Driver 0.4 
+185    airportd         0.4 
+Processes: 716 total, 4 running, 712 sleeping, 2543 threads 
+2026/10/02 23:03:43
+Load Avg: 1.44, 1.31, 1.32 
+CPU usage: 3.53% user, 5.65% sys, 90.81% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1023M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489232/22T in, 5403721617/6041G out.
+Disks: 1010135/27G read, 1888143/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.9
+48756  lunalux-pattern  15.5
+0      kernel_task      14.2
+48753  top              4.9 
+43878  lunalux-bench    3.4 
+185    airportd         3.2 
+637    com.apple.WebKit 2.2 
+434    ControlCenter    1.7 
+431    WiFiAgent        1.0 
+62888  com.apple.WebKit 0.8 
+14689  UserEventAgent   0.7 
+188    symptomsd        0.6 
+436    Finder           0.6 
+170    runningboardd    0.4 
+250    com.apple.Driver 0.3 
+Processes: 716 total, 3 running, 713 sleeping, 2545 threads 
+2026/10/02 23:03:45
+Load Avg: 1.44, 1.31, 1.32 
+CPU usage: 3.29% user, 4.51% sys, 92.18% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1025M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489350/22T in, 5403759791/6041G out.
+Disks: 1010135/27G read, 1888144/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.7
+48756  lunalux-pattern  15.4
+0      kernel_task      13.3
+48751  perl             4.7 
+48753  top              2.7 
+43878  lunalux-bench    2.6 
+637    com.apple.WebKit 1.7 
+62888  com.apple.WebKit 0.7 
+14689  UserEventAgent   0.3 
+158    bluetoothd       0.3 
+188    symptomsd        0.2 
+170    runningboardd    0.2 
+250    com.apple.Driver 0.2 
+638    com.apple.WebKit 0.2 
+421    Safari           0.2 
+Processes: 716 total, 2 running, 714 sleeping, 2548 threads 
+2026/10/02 23:03:46
+Load Avg: 1.44, 1.31, 1.32 
+CPU usage: 2.57% user, 4.52% sys, 92.90% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1025M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489532/22T in, 5403798045/6041G out.
+Disks: 1010135/27G read, 1888145/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.2
+48756  lunalux-pattern  15.7
+0      kernel_task      14.0
+48753  top              2.7 
+43878  lunalux-bench    2.1 
+637    com.apple.WebKit 1.3 
+140    locationd        1.1 
+250    com.apple.Driver 0.6 
+436    Finder           0.6 
+62888  com.apple.WebKit 0.6 
+158    bluetoothd       0.4 
+638    com.apple.WebKit 0.2 
+188    symptomsd        0.2 
+421    Safari           0.1 
+92     logd             0.1 
+Processes: 716 total, 2 running, 714 sleeping, 2548 threads 
+2026/10/02 23:03:47
+Load Avg: 1.44, 1.31, 1.32 
+CPU usage: 3.86% user, 5.30% sys, 90.83% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1024M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489658/22T in, 5403836570/6042G out.
+Disks: 1010135/27G read, 1888146/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.5
+48756  lunalux-pattern  15.2
+0      kernel_task      13.7
+48751  perl             4.7 
+43878  lunalux-bench    4.4 
+637    com.apple.WebKit 3.0 
+48753  top              2.5 
+62888  com.apple.WebKit 1.3 
+158    bluetoothd       0.7 
+421    Safari           0.4 
+168    WindowServer     0.4 
+638    com.apple.WebKit 0.4 
+188    symptomsd        0.4 
+622    nearbyd          0.2 
+498    sharingd         0.1 
+Processes: 716 total, 2 running, 714 sleeping, 2552 threads 
+2026/10/02 23:03:48
+Load Avg: 1.44, 1.31, 1.32 
+CPU usage: 2.81% user, 4.90% sys, 92.27% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1022M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489690/22T in, 5403874698/6042G out.
+Disks: 1010135/27G read, 1888147/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.2
+48756  lunalux-pattern  15.7
+0      kernel_task      15.1
+48753  top              2.7 
+43878  lunalux-bench    1.7 
+170    runningboardd    1.1 
+62888  com.apple.WebKit 0.8 
+637    com.apple.WebKit 0.6 
+436    Finder           0.5 
+185    airportd         0.5 
+250    com.apple.Driver 0.4 
+421    Safari           0.3 
+395    secd             0.2 
+638    com.apple.WebKit 0.2 
+92     logd             0.2 
+Processes: 716 total, 2 running, 714 sleeping, 2544 threads 
+2026/10/02 23:03:49
+Load Avg: 1.40, 1.30, 1.32 
+CPU usage: 3.17% user, 4.63% sys, 92.19% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1024M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489883/22T in, 5403912967/6042G out.
+Disks: 1010135/27G read, 1888148/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.7
+48756  lunalux-pattern  15.3
+0      kernel_task      14.0
+48751  perl             4.7 
+48753  top              2.6 
+43878  lunalux-bench    2.4 
+637    com.apple.WebKit 2.2 
+62888  com.apple.WebKit 0.9 
+188    symptomsd        0.5 
+421    Safari           0.2 
+638    com.apple.WebKit 0.2 
+330    audioclocksyncd  0.1 
+48745  bash             0.1 
+250    com.apple.Driver 0.0 
+479    WallpaperSequoia 0.0 
+Processes: 716 total, 2 running, 714 sleeping, 2530 threads 
+2026/10/02 23:03:50
+Load Avg: 1.40, 1.30, 1.32 
+CPU usage: 2.91% user, 4.98% sys, 92.10% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1347M wired, 268M compressor), 1024M unused.
+VM: 291T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190489966/22T in, 5403951422/6042G out.
+Disks: 1010135/27G read, 1888149/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.1
+48756  lunalux-pattern  15.6
+0      kernel_task      14.1
+43878  lunalux-bench    3.9 
+637    com.apple.WebKit 2.7 
+48753  top              2.6 
+62888  com.apple.WebKit 1.1 
+436    Finder           0.6 
+14689  UserEventAgent   0.4 
+188    symptomsd        0.4 
+250    com.apple.Driver 0.3 
+170    runningboardd    0.3 
+92     logd             0.3 
+421    Safari           0.2 
+418    routined         0.2 
+Processes: 707 total, 2 running, 705 sleeping, 2535 threads 
+2026/10/02 23:03:51
+Load Avg: 1.40, 1.30, 1.32 
+CPU usage: 3.43% user, 4.66% sys, 91.90% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1080M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490024/22T in, 5403989499/6043G out.
+Disks: 1010135/27G read, 1888150/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.2
+0      kernel_task      13.4
+48751  perl             4.7 
+48753  top              2.6 
+170    runningboardd    2.4 
+1      launchd          0.9 
+43878  lunalux-bench    0.7 
+92     logd             0.7 
+14689  UserEventAgent   0.7 
+159    notifyd          0.5 
+637    com.apple.WebKit 0.5 
+250    com.apple.Driver 0.5 
+62888  com.apple.WebKit 0.4 
+480    gamepolicyd      0.4 
+Processes: 707 total, 3 running, 704 sleeping, 2544 threads 
+2026/10/02 23:03:52
+Load Avg: 1.40, 1.30, 1.32 
+CPU usage: 3.40% user, 5.95% sys, 90.64% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1077M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490216/22T in, 5404027819/6043G out.
+Disks: 1010135/27G read, 1888151/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.0
+48756  lunalux-pattern  15.6
+0      kernel_task      14.6
+43878  lunalux-bench    3.7 
+637    com.apple.WebKit 2.8 
+48753  top              2.7 
+62888  com.apple.WebKit 1.3 
+158    bluetoothd       1.3 
+188    symptomsd        1.0 
+14689  UserEventAgent   0.8 
+436    Finder           0.6 
+170    runningboardd    0.5 
+14770  nehelper         0.4 
+168    WindowServer     0.4 
+421    Safari           0.4 
+Processes: 707 total, 2 running, 705 sleeping, 2539 threads 
+2026/10/02 23:03:53
+Load Avg: 1.29, 1.28, 1.31 
+CPU usage: 3.98% user, 4.82% sys, 91.19% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1078M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490306/22T in, 5404067268/6043G out.
+Disks: 1010135/27G read, 1888152/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.2
+0      kernel_task      14.0
+48751  perl             4.7 
+43878  lunalux-bench    3.5 
+637    com.apple.WebKit 2.9 
+48753  top              2.6 
+62888  com.apple.WebKit 1.1 
+185    airportd         0.5 
+188    symptomsd        0.4 
+250    com.apple.Driver 0.4 
+14689  UserEventAgent   0.3 
+170    runningboardd    0.3 
+421    Safari           0.3 
+638    com.apple.WebKit 0.3 
+Processes: 707 total, 2 running, 705 sleeping, 2547 threads 
+2026/10/02 23:03:54
+Load Avg: 1.29, 1.28, 1.31 
+CPU usage: 2.25% user, 4.98% sys, 92.76% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1078M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490404/22T in, 5404105839/6044G out.
+Disks: 1010135/27G read, 1888153/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.0
+48756  lunalux-pattern  15.5
+0      kernel_task      14.0
+48753  top              4.9 
+43878  lunalux-bench    2.8 
+188    symptomsd        0.6 
+14689  UserEventAgent   0.6 
+436    Finder           0.5 
+637    com.apple.WebKit 0.5 
+170    runningboardd    0.4 
+62888  com.apple.WebKit 0.4 
+14770  nehelper         0.3 
+135    launchservicesd  0.2 
+638    com.apple.WebKit 0.2 
+92     logd             0.1 
+Processes: 707 total, 3 running, 704 sleeping, 2544 threads 
+2026/10/02 23:03:55
+Load Avg: 1.29, 1.28, 1.31 
+CPU usage: 3.66% user, 4.63% sys, 91.69% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1078M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490545/22T in, 5404144089/6044G out.
+Disks: 1010135/27G read, 1888154/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.3
+0      kernel_task      13.4
+48751  perl             4.7 
+48753  top              2.6 
+43878  lunalux-bench    2.6 
+637    com.apple.WebKit 2.0 
+62888  com.apple.WebKit 0.9 
+14689  UserEventAgent   0.7 
+170    runningboardd    0.5 
+188    symptomsd        0.5 
+14770  nehelper         0.4 
+158    bluetoothd       0.3 
+250    com.apple.Driver 0.2 
+638    com.apple.WebKit 0.2 
+Processes: 707 total, 3 running, 704 sleeping, 2524 threads 
+2026/10/02 23:03:56
+Load Avg: 1.29, 1.28, 1.31 
+CPU usage: 2.81% user, 4.77% sys, 92.41% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1079M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490724/22T in, 5404182354/6044G out.
+Disks: 1010135/27G read, 1888155/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.9
+48756  lunalux-pattern  15.6
+0      kernel_task      14.1
+43878  lunalux-bench    3.4 
+637    com.apple.WebKit 3.0 
+48753  top              2.6 
+62888  com.apple.WebKit 1.2 
+158    bluetoothd       0.7 
+436    Finder           0.5 
+14689  UserEventAgent   0.4 
+188    symptomsd        0.3 
+170    runningboardd    0.3 
+421    Safari           0.2 
+250    com.apple.Driver 0.2 
+14770  nehelper         0.2 
+Processes: 708 total, 2 running, 706 sleeping, 2548 threads 
+2026/10/02 23:03:57
+Load Avg: 1.29, 1.28, 1.31 
+CPU usage: 4.88% user, 5.98% sys, 89.13% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 89 total, 2032K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1071M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490829/22T in, 5404220524/6044G out.
+Disks: 1010135/27G read, 1888159/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.4
+48756  lunalux-pattern  15.2
+0      kernel_task      14.2
+48751  perl             4.7 
+144    dasd             4.5 
+43878  lunalux-bench    3.6 
+48753  top              2.6 
+548    spotlightknowled 1.9 
+637    com.apple.WebKit 1.6 
+62888  com.apple.WebKit 1.1 
+188    symptomsd        0.7 
+1      launchd          0.6 
+170    runningboardd    0.6 
+393    cfprefsd         0.6 
+14689  UserEventAgent   0.4 
+Processes: 708 total, 3 running, 705 sleeping, 2541 threads 
+2026/10/02 23:03:58
+Load Avg: 1.27, 1.28, 1.31 
+CPU usage: 3.28% user, 4.99% sys, 91.71% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1073M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190490985/22T in, 5404258761/6045G out.
+Disks: 1010135/27G read, 1888160/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.1
+48756  lunalux-pattern  15.7
+0      kernel_task      14.0
+43878  lunalux-bench    3.0 
+48753  top              2.6 
+637    com.apple.WebKit 1.8 
+436    Finder           0.9 
+62888  com.apple.WebKit 0.7 
+188    symptomsd        0.6 
+14689  UserEventAgent   0.6 
+185    airportd         0.5 
+250    com.apple.Driver 0.4 
+170    runningboardd    0.4 
+395    secd             0.3 
+638    com.apple.WebKit 0.3 
+Processes: 708 total, 2 running, 706 sleeping, 2533 threads 
+2026/10/02 23:03:59
+Load Avg: 1.27, 1.28, 1.31 
+CPU usage: 3.19% user, 4.67% sys, 92.12% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1346M wired, 268M compressor), 1073M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491087/22T in, 5404296934/6045G out.
+Disks: 1010135/27G read, 1888161/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.2
+0      kernel_task      13.7
+48751  perl             4.7 
+43878  lunalux-bench    2.8 
+48753  top              2.6 
+637    com.apple.WebKit 2.4 
+62888  com.apple.WebKit 0.9 
+14689  UserEventAgent   0.6 
+158    bluetoothd       0.5 
+188    symptomsd        0.5 
+170    runningboardd    0.4 
+92     logd             0.4 
+14770  nehelper         0.3 
+421    Safari           0.2 
+Processes: 708 total, 4 running, 704 sleeping, 2525 threads 
+2026/10/02 23:04:00
+Load Avg: 1.27, 1.28, 1.31 
+CPU usage: 3.14% user, 5.8% sys, 91.76% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1478M wired, 268M compressor), 1058M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491154/22T in, 5404335418/6045G out.
+Disks: 1010135/27G read, 1888162/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.1
+0      kernel_task      15.6
+48756  lunalux-pattern  15.5
+43878  lunalux-bench    2.9 
+637    com.apple.WebKit 2.6 
+48753  top              2.5 
+168    WindowServer     1.6 
+170    runningboardd    1.3 
+62888  com.apple.WebKit 1.0 
+436    Finder           0.6 
+14689  UserEventAgent   0.5 
+434    ControlCenter    0.3 
+421    Safari           0.3 
+250    com.apple.Driver 0.2 
+188    symptomsd        0.2 
+Processes: 708 total, 2 running, 706 sleeping, 2532 threads 
+2026/10/02 23:04:01
+Load Avg: 1.27, 1.28, 1.31 
+CPU usage: 3.86% user, 5.55% sys, 90.57% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1387M wired, 268M compressor), 1058M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491308/22T in, 5404374032/6045G out.
+Disks: 1010137/27G read, 1888163/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.4
+0      kernel_task      14.3
+48751  perl             4.7 
+48753  top              2.6 
+43878  lunalux-bench    2.5 
+133    opendirectoryd   1.0 
+62888  com.apple.WebKit 1.0 
+637    com.apple.WebKit 0.6 
+1      launchd          0.6 
+188    symptomsd        0.5 
+14689  UserEventAgent   0.5 
+92     logd             0.4 
+170    runningboardd    0.3 
+250    com.apple.Driver 0.3 
+Processes: 708 total, 3 running, 705 sleeping, 2549 threads 
+2026/10/02 23:04:02
+Load Avg: 1.27, 1.28, 1.31 
+CPU usage: 3.53% user, 6.9% sys, 90.36% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1450M wired, 268M compressor), 1053M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491431/22T in, 5404412252/6046G out.
+Disks: 1010137/27G read, 1888259/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.9
+48756  lunalux-pattern  15.4
+0      kernel_task      15.3
+1      launchd          4.3 
+43878  lunalux-bench    3.8 
+637    com.apple.WebKit 2.9 
+48753  top              2.6 
+168    WindowServer     2.5 
+62888  com.apple.WebKit 1.7 
+39669  PerfPowerService 0.9 
+188    symptomsd        0.5 
+421    Safari           0.5 
+638    com.apple.WebKit 0.4 
+436    Finder           0.3 
+14689  UserEventAgent   0.3 
+Processes: 708 total, 2 running, 706 sleeping, 2548 threads 
+2026/10/02 23:04:03
+Load Avg: 1.25, 1.27, 1.30 
+CPU usage: 3.38% user, 4.95% sys, 91.65% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1382M wired, 268M compressor), 1053M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491491/22T in, 5404451682/6046G out.
+Disks: 1010137/27G read, 1888260/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.3
+0      kernel_task      13.9
+48751  perl             4.7 
+48753  top              2.7 
+49020  contactsd        1.4 
+637    com.apple.WebKit 1.4 
+43878  lunalux-bench    0.9 
+62888  com.apple.WebKit 0.6 
+185    airportd         0.5 
+250    com.apple.Driver 0.5 
+14689  UserEventAgent   0.4 
+1      launchd          0.3 
+170    runningboardd    0.3 
+92     logd             0.3 
+Processes: 708 total, 2 running, 706 sleeping, 2552 threads 
+2026/10/02 23:04:04
+Load Avg: 1.25, 1.27, 1.30 
+CPU usage: 2.60% user, 5.9% sys, 92.29% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1341M wired, 268M compressor), 1054M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491675/22T in, 5404490299/6046G out.
+Disks: 1010137/27G read, 1888261/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.9
+48756  lunalux-pattern  15.5
+0      kernel_task      14.6
+48753  top              4.8 
+43878  lunalux-bench    3.3 
+637    com.apple.WebKit 1.2 
+188    symptomsd        0.9 
+436    Finder           0.6 
+62888  com.apple.WebKit 0.5 
+14689  UserEventAgent   0.4 
+170    runningboardd    0.3 
+14770  nehelper         0.2 
+638    com.apple.WebKit 0.1 
+421    Safari           0.1 
+330    audioclocksyncd  0.1 
+Processes: 708 total, 3 running, 705 sleeping, 2548 threads 
+2026/10/02 23:04:05
+Load Avg: 1.25, 1.27, 1.30 
+CPU usage: 3.52% user, 4.61% sys, 91.85% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1341M wired, 268M compressor), 1055M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491739/22T in, 5404528483/6047G out.
+Disks: 1010137/27G read, 1888262/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.3
+0      kernel_task      13.2
+48751  perl             4.7 
+637    com.apple.WebKit 2.8 
+43878  lunalux-bench    2.7 
+48753  top              2.7 
+62888  com.apple.WebKit 1.0 
+14689  UserEventAgent   0.3 
+421    Safari           0.3 
+170    runningboardd    0.3 
+250    com.apple.Driver 0.3 
+14770  nehelper         0.2 
+188    symptomsd        0.2 
+92     logd             0.2 
+Processes: 708 total, 2 running, 706 sleeping, 2539 threads 
+2026/10/02 23:04:06
+Load Avg: 1.25, 1.27, 1.30 
+CPU usage: 2.54% user, 4.61% sys, 92.83% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1341M wired, 268M compressor), 1055M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491792/22T in, 5404566949/6047G out.
+Disks: 1010137/27G read, 1888263/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.1
+48756  lunalux-pattern  15.6
+0      kernel_task      13.4
+43878  lunalux-bench    2.6 
+48753  top              2.6 
+637    com.apple.WebKit 1.9 
+62888  com.apple.WebKit 0.7 
+436    Finder           0.7 
+158    bluetoothd       0.3 
+250    com.apple.Driver 0.3 
+92     logd             0.2 
+421    Safari           0.2 
+48745  bash             0.1 
+330    audioclocksyncd  0.1 
+124    diskarbitrationd 0.1 
+Processes: 708 total, 2 running, 706 sleeping, 2532 threads 
+2026/10/02 23:04:07
+Load Avg: 1.25, 1.27, 1.30 
+CPU usage: 3.66% user, 5.13% sys, 91.19% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 432K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1341M wired, 268M compressor), 1054M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190491986/22T in, 5404605222/6047G out.
+Disks: 1010137/27G read, 1888265/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.2
+0      kernel_task      14.1
+48751  perl             4.7 
+43878  lunalux-bench    3.1 
+48753  top              2.7 
+637    com.apple.WebKit 1.0 
+188    symptomsd        1.0 
+14689  UserEventAgent   0.8 
+62888  com.apple.WebKit 0.6 
+170    runningboardd    0.6 
+14770  nehelper         0.5 
+168    WindowServer     0.4 
+638    com.apple.WebKit 0.4 
+436    Finder           0.3 
+Processes: 708 total, 2 running, 706 sleeping, 2526 threads 
+2026/10/02 23:04:08
+Load Avg: 1.23, 1.27, 1.30 
+CPU usage: 2.93% user, 5.25% sys, 91.80% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1341M wired, 268M compressor), 1056M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492051/22T in, 5404643407/6047G out.
+Disks: 1010137/27G read, 1888266/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.1
+48756  lunalux-pattern  15.6
+0      kernel_task      14.1
+43878  lunalux-bench    2.9 
+637    com.apple.WebKit 2.9 
+48753  top              2.7 
+62888  com.apple.WebKit 1.1 
+14689  UserEventAgent   0.9 
+436    Finder           0.7 
+170    runningboardd    0.7 
+14770  nehelper         0.5 
+185    airportd         0.5 
+188    symptomsd        0.4 
+250    com.apple.Driver 0.4 
+395    secd             0.3 
+Processes: 708 total, 2 running, 706 sleeping, 2519 threads 
+2026/10/02 23:04:09
+Load Avg: 1.23, 1.27, 1.30 
+CPU usage: 3.54% user, 4.51% sys, 91.94% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1333M wired, 268M compressor), 1055M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492174/22T in, 5404681627/6048G out.
+Disks: 1010137/27G read, 1888267/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.6
+48756  lunalux-pattern  15.3
+0      kernel_task      14.1
+48751  perl             4.7 
+43878  lunalux-bench    2.9 
+48753  top              2.5 
+637    com.apple.WebKit 2.0 
+62888  com.apple.WebKit 0.9 
+14689  UserEventAgent   0.8 
+188    symptomsd        0.7 
+170    runningboardd    0.6 
+14770  nehelper         0.5 
+92     logd             0.3 
+638    com.apple.WebKit 0.2 
+250    com.apple.Driver 0.1 
+Processes: 708 total, 2 running, 706 sleeping, 2499 threads 
+2026/10/02 23:04:10
+Load Avg: 1.23, 1.27, 1.30 
+CPU usage: 2.68% user, 4.76% sys, 92.54% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1333M wired, 268M compressor), 1055M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492291/22T in, 5404719793/6048G out.
+Disks: 1010137/27G read, 1888268/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  16.0
+48756  lunalux-pattern  15.6
+0      kernel_task      13.8
+48753  top              2.6 
+43878  lunalux-bench    2.2 
+14689  UserEventAgent   1.1 
+436    Finder           0.7 
+637    com.apple.WebKit 0.6 
+170    runningboardd    0.6 
+188    symptomsd        0.6 
+14770  nehelper         0.5 
+62888  com.apple.WebKit 0.5 
+158    bluetoothd       0.4 
+250    com.apple.Driver 0.3 
+638    com.apple.WebKit 0.2 
+Processes: 708 total, 2 running, 706 sleeping, 2515 threads 
+2026/10/02 23:04:11
+Load Avg: 1.23, 1.27, 1.30 
+CPU usage: 3.52% user, 4.98% sys, 91.48% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1333M wired, 268M compressor), 1055M unused.
+VM: 287T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492357/22T in, 5404757955/6048G out.
+Disks: 1010137/27G read, 1888269/37G written.
+
+PID    COMMAND          %CPU
+48755  lunalux-pattern  15.7
+48756  lunalux-pattern  15.4
+0      kernel_task      13.5
+48751  perl             4.7 
+43878  lunalux-bench    3.4 
+48753  top              2.7 
+637    com.apple.WebKit 2.5 
+62888  com.apple.WebKit 1.1 
+14689  UserEventAgent   0.6 
+170    runningboardd    0.6 
+14770  nehelper         0.4 
+188    symptomsd        0.3 
+250    com.apple.Driver 0.3 
+421    Safari           0.2 
+92     logd             0.2 
+Processes: 700 total, 2 running, 698 sleeping, 2507 threads 
+2026/10/02 23:04:12
+Load Avg: 1.23, 1.27, 1.30 
+CPU usage: 2.43% user, 4.86% sys, 92.69% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 30 total, 400K resident, 304K private, 1615M shared.
+PhysMem: 14G used (1337M wired, 268M compressor), 1142M unused.
+VM: 284T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492594/22T in, 5404780409/6048G out.
+Disks: 1010137/27G read, 1888287/37G written.
+
+PID    COMMAND          %CPU
+0      kernel_task      10.9
+48753  top              7.4 
+43878  lunalux-bench    3.8 
+637    com.apple.WebKit 2.6 
+188    symptomsd        1.3 
+62888  com.apple.WebKit 1.2 
+365    sysmond          1.1 
+158    bluetoothd       1.0 
+436    Finder           0.9 
+14689  UserEventAgent   0.7 
+185    airportd         0.6 
+170    runningboardd    0.5 
+92     logd             0.4 
+250    com.apple.Driver 0.4 
+638    com.apple.WebKit 0.4 
+Processes: 697 total, 2 running, 695 sleeping, 2518 threads 
+2026/10/02 23:04:14
+Load Avg: 1.21, 1.26, 1.30 
+CPU usage: 3.55% user, 2.98% sys, 93.46% idle 
+SharedLibs: 1000M resident, 206M data, 202M linkedit.
+MemRegions: 0 total, 0B resident, 0B private, 1615M shared.
+PhysMem: 14G used (1337M wired, 268M compressor), 1147M unused.
+VM: 283T vsize, 6144M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 19190492812/22T in, 5404780543/6048G out.
+Disks: 1010138/27G read, 1888360/37G written.
+
+PID    COMMAND          %CPU
+48751  perl             9.2 
+48753  top              7.3 
+0      kernel_task      4.3 
+313    mds_stores       3.9 
+43878  lunalux-bench    3.1 
+121    mds              2.2 
+48261  mdworker_shared  1.7 
+48234  mdworker_shared  1.5 
+48798  mdworker_shared  1.4 
+48260  mdworker_shared  1.4 
+48652  mdworker_shared  1.3 
+48797  mdworker_shared  1.3 
+637    com.apple.WebKit 1.3 
+48258  mdworker_shared  1.2 
+48225  mdworker_shared  1.2 

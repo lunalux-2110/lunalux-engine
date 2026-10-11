@@ -1,0 +1,9 @@
+stamp 20261003-002206
+build 0.3.1-399-gadc0ded
+debug.bpf_maxbufsize: 33554432
+debug.bpf_bufsize_cap: 33554432
+hw.model: Mac14,2
+machdep.cpu.brand_string: Apple M2
+duration 1770s resend yes iface en5 rate half
+resend 3840x2160 at auto fps, codec from /Users/engineer/Library/Application Support/LunaLux/codecs
+wall_start_unix 1791001326

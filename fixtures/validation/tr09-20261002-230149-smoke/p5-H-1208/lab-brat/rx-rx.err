@@ -1,0 +1,8 @@
+probe: logging this run to /Users/engineer/tr07-scratch/20261002-230149/p5-H-1208-lab-brat/rx-rx.jsonl
+probe live: joined "tr07-tx" (session session-0)
+probe live: receive path: BPF tap (/dev/bpf*, Darwin link-layer capture)
+probe live: BPF receive path: /dev/bpf0 on en0 (Ethernet frames, 2560 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)
+probe live: session thread: 100 µs reserved per 500 µs period (constraint 200 µs)
+probe live: nothing arrived in the first second; joined the group again
+probe live: joined, nothing arriving
+probe live: packets arriving, 3.0 s after the join (2 re-joins)

@@ -1,0 +1,2 @@
+"$BIN/lunalux-pattern" bars --size 1280x720 --rate 60 --dest 239.20.29.19:5004 --iface $IFACE --no-nmos --name tr07-lb1 --payload-budget 8000 --duration 90 --interval 1 --json --log "$DIR/tx-lb1.jsonl" --sdp-out "$DIR/tx-lb1.sdp"  >"$DIR/tx-lb1.out" 2>"$DIR/tx-lb1.err"
+"$BIN/lunalux-pattern" bars --size 1280x720 --rate 60 --dest 239.20.29.20:5004 --iface $IFACE --no-nmos --name tr07-lb2 --payload-budget 8000 --duration 90 --interval 1 --json --log "$DIR/tx-lb2.jsonl" --sdp-out "$DIR/tx-lb2.sdp"  >"$DIR/tx-lb2.out" 2>"$DIR/tx-lb2.err"

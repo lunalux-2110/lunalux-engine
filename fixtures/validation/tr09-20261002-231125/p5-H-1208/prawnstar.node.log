@@ -1,0 +1,3 @@
+/Users/engineer/Desktop/Project 2110/worktrees/TR-09/scripts/tr07-jumbo-runs.sh: line 182: 25429 Terminated: 15          node_sampler "$DIR" "$secs" "$IFACE"
+/Users/engineer/Desktop/Project 2110/worktrees/TR-09/scripts/tr07-jumbo-runs.sh: line 182: 25430 Terminated: 15          node_top "$DIR" "$secs"
+/Users/engineer/Desktop/Project 2110/worktrees/TR-09/scripts/tr07-jumbo-runs.sh: line 182: 25432 Terminated: 15          node_probe "$secs" > "$DIR/probe.txt" 2>&1

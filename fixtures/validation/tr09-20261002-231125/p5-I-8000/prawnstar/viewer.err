@@ -1,0 +1,11 @@
+viewer: logging this run to /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-231125/p5-I-8000/prawnstar/viewer-tr09.jsonl
+viewer-dev: tr07-v1 — live 239.20.29.23:5004 1920x1080
+viewer-dev: tr07-v2 — live 239.20.29.24:5004 1920x1080
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+viewer-dev: GPU ms/frame: tiles 0.68 · window 0.53 = 1.21, 7 % of the GPU at 59.9 passes/s (107467 of 107469 passes timed)
+viewer-dev: [tr07-v1] 107763 frames ok, 0 damaged, 9 dropped (7 consumer, 0 no buffer, 2 partial start); 70046446 packets placed, 0 lost in 1 events; rx 70047001 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [tr07-v1] sender 60.0011 fps, drift +18.9 ppm, media +0.0 ppm vs the SDP (locked state, 6936 baseline frames, 0 estimator resets); display 106121 shown / 1375 repeated / 1635 skipped / 0 resyncs; latency p50 17.4ms p99 17.8ms max 17.8ms over 107765 frames
+viewer-dev: [tr07-v1] upload 0.00 ms copy + 0.06 ms submit (worst 0.14 / 4.06) over 106121 frames
+viewer-dev: [tr07-v2] 107763 frames ok, 0 damaged, 7 dropped (6 consumer, 0 no buffer, 1 partial start); 70046262 packets placed, 0 lost in 0 events; rx 70046743 packets, 0 drops, 0 kernel-tap drops, 0 resyncs
+viewer-dev: [tr07-v2] sender 60.0011 fps, drift +18.8 ppm, media +0.0 ppm vs the SDP (locked state, 6935 baseline frames, 0 estimator resets); display 105885 shown / 1611 repeated / 1871 skipped / 0 resyncs; latency p50 17.4ms p99 17.8ms max 17.8ms over 107764 frames
+viewer-dev: [tr07-v2] upload 0.00 ms copy + 0.06 ms submit (worst 0.13 / 17.42) over 105885 frames

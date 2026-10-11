@@ -1,0 +1,35 @@
+lunalux-multiview: Multiview 1 (opened from the command line; nothing is saved)
+multiview: logging this run to /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230149-smoke/p4-G-8000-half/wall/wall.jsonl
+lunalux-multiview: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Library/Application Support/LunaLux/codecs/lunalux-codec-pyrowave.dylib]
+lunalux-multiview: re-sending the wall as pyrowave to 239.20.29.21:20000 (3840x2160 30 fps, 4 bpp, 4:4:4 10-bit, surface path), on this machine's PTP clock, locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127
+lunalux-multiview: wrote /Users/engineer/Desktop/Project 2110/lunalux-engine/fixtures/validation/tr09-20261002-230149-smoke/p4-G-8000-half/far-end/out.sdp
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: composing the wall at 3840x2160, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: composing the wall at 3840x2160, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: tr07-tb1 — live 239.20.29.17:5004 1920x1080
+lunalux-multiview: tr07-tb2 — live 239.20.29.18:5004 1920x1080
+lunalux-multiview: tr07-lb1 — live 239.20.29.19:5004 1280x720
+lunalux-multiview: tr07-lb2 — live 239.20.29.20:5004 1280x720
+lunalux-multiview: BPF receive path: /dev/bpf1 on en5 (Ethernet frames, 16384 KiB kernel buffer, snaplen 8156, batched reads, 1 ms poll cadence)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+viewer-dev: GPU ms/frame: tiles 0.96 · clear 0.09 · compose 3.89 · words paint 0.01 · words burn 0.12 · window 0.96 = 6.03, 18 % of the GPU at 29.8 passes/s (271 of 273 passes timed)
+lunalux-multiview: [tr07-tb1] 293 frames ok, 0 damaged, 2 dropped (0 consumer, 0 no buffer); 191180 packets placed, 0 lost in 1 events; rx 382969 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [tr07-tb1] half rate: 294 frames (191100 packets) skipped, one in 2
+lunalux-multiview: [tr07-tb1] shown 229 / repeated 63 / skipped 64; upload 0.00 ms copy + 0.16 ms submit (worst 0.04 / 0.33) over 229 frames
+lunalux-multiview: [tr07-tb2] 294 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 191100 packets placed, 0 lost in 0 events; rx 382716 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [tr07-tb2] half rate: 294 frames (191015 packets) skipped, one in 2
+lunalux-multiview: [tr07-tb2] shown 219 / repeated 73 / skipped 73; upload 0.00 ms copy + 0.06 ms submit (worst 0.02 / 0.18) over 219 frames
+lunalux-multiview: [tr07-lb1] 294 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 91053 packets placed, 0 lost in 0 events; rx 181931 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [tr07-lb1] half rate: 294 frames (90846 packets) skipped, one in 2
+lunalux-multiview: [tr07-lb1] shown 219 / repeated 73 / skipped 73; upload 0.00 ms copy + 0.05 ms submit (worst 0.06 / 0.25) over 219 frames
+lunalux-multiview: [tr07-lb2] 294 frames ok, 0 damaged, 1 dropped (0 consumer, 0 no buffer); 91001 packets placed, 0 lost in 0 events; rx 181911 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [tr07-lb2] half rate: 294 frames (90846 packets) skipped, one in 2
+lunalux-multiview: [tr07-lb2] shown 219 / repeated 73 / skipped 73; upload 0.00 ms copy + 0.06 ms submit (worst 0.02 / 0.20) over 219 frames
+lunalux-multiview: re-send — compose cpu 0.212 ms mean / 0.435 worst, ready 39.716 / 78.796 (a pass is the floor) over 295 frames; 0 skipped for want of a frame, 0 failed, 0 passes left for the output's rate
+lunalux-multiview: re-send — 293 frames sent, 414692 packets, 3219210816 coded bits (10987067 bits/frame, 1415 packets/frame); encode 9.929 ms mean / 17.568 worst
+lunalux-multiview: re-send — surface path taken: yes; unpack 0.000 ms (zero means no conversion happened anywhere); 295 frames submitted by the window, 0 dropped by the queue, 0 refused by the encoder
+lunalux-multiview: re-send — 0 of 412296 packets late (worst 0.000 ms, mean 0.000 ms late)
+lunalux-multiview: re-send — 0 packets dropped for want of a buffer, 0 for a full queue, 0 slots the producer missed, 1 slots deferred (a frame with less lead than its encode went out whole a slot later)
+lunalux-multiview: re-send — hand-over: 293 frames, lead to slot 33.306 ms mean / 19.624 min, 0 within a burst of their slot, 0 after their slot; first packet queued late on 0, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue; queued 43.506 ms mean with 0.82 frames behind each when taken
+lunalux-multiview: re-send — pacer: 0 of 10020 boundaries missed, emit 0.086 ms mean / 0.143 worst a burst, 43.0 packets a send call, 2.00 µs a packet in the send call
