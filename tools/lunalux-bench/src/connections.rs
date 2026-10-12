@@ -55,6 +55,7 @@ use lunalux_nmos::{
     Activation, Destination, Essence, Explained, NmosClient, NmosError, StreamSource, TcpTransport,
 };
 
+use crate::demo::same_stream;
 use crate::discovery::NodeDirectory;
 
 /// How often the routing view is rebuilt.
@@ -420,6 +421,11 @@ struct Shared {
     /// [`POLL`] while one has within [`WATCHED_FOR`], at [`IDLE_POLL`]
     /// otherwise.
     page_read: Mutex<Option<std::time::Instant>>,
+    /// The transport file each receiver this controller patched was last
+    /// handed, by `(node, receiver)` (N-31): what a sender whose
+    /// description changes is compared with, so a receiver that already
+    /// holds the new one is not patched a second time.
+    handed: Mutex<HashMap<(String, String), String>>,
 }
 
 impl Shared {
@@ -615,6 +621,7 @@ impl Connections {
         if let Some(dropped) = &patched.dropped_audio {
             self.forget(to_node, dropped);
         }
+        self.hand(to_node, receiver_id, &patched.sdp);
         if offered.is_some() {
             patched.started_sender |= was_ours(receiver_id);
             if let Some(audio) = &mut patched.audio {
@@ -625,6 +632,7 @@ impl Connections {
         // that may have been started for it — *and* is named on the video
         // route, so one unpatch takes both halves of one gesture down.
         if let Some(audio) = &patched.audio {
+            self.hand(to_node, &audio.receiver_id, &audio.sdp);
             self.remember(Route {
                 to_node: to_node.to_string(),
                 receiver_id: audio.receiver_id.clone(),
@@ -715,6 +723,7 @@ impl Connections {
             &[],
             &Activation::Immediate,
         )?;
+        self.hand(to_node, receiver_id, &patched.sdp);
         if let Some(mut route) = self.route_to(to_node, receiver_id) {
             route.from_node = from_node.to_string();
             route.sender_id = sender_id.to_string();
@@ -791,6 +800,7 @@ impl Connections {
         }
         let fed = audio.map(|audio| {
             let id = audio.receiver_id.clone();
+            self.hand(to_node, &id, &audio.sdp);
             self.remember(Route {
                 to_node: to_node.to_string(),
                 receiver_id: audio.receiver_id,
@@ -1021,6 +1031,8 @@ impl Connections {
     ) -> Result<String, String> {
         let route = self.route_to(node_key, receiver_id);
         let mut message = unpatch_on(target, receiver_id)?;
+        self.handed()
+            .remove(&(node_key.to_string(), receiver_id.to_string()));
         if let Some(route) = route {
             self.forget(node_key, receiver_id);
             message.push(' ');
@@ -1113,6 +1125,30 @@ impl Connections {
             .retain(|held| held.to_node != node_key || held.receiver_id != receiver_id);
     }
 
+    /// Records that `receiver_id` on `to_node` was handed `sdp` (N-31).
+    fn hand(&self, to_node: &str, receiver_id: &str, sdp: &str) {
+        self.handed().insert(
+            (to_node.to_string(), receiver_id.to_string()),
+            sdp.to_string(),
+        );
+    }
+
+    /// Whether `receiver_id` on `to_node` was last handed, by this
+    /// controller, a file describing the same stream as `sdp` (N-31) — the
+    /// `o=` line aside, which no receiver fits itself to.
+    pub fn holds(&self, to_node: &str, receiver_id: &str, sdp: &str) -> bool {
+        self.handed()
+            .get(&(to_node.to_string(), receiver_id.to_string()))
+            .is_some_and(|held| same_stream(held, sdp))
+    }
+
+    fn handed(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), String>> {
+        self.shared
+            .handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn routes(&self) -> std::sync::MutexGuard<'_, Vec<Route>> {
         self.shared
             .routes
@@ -1184,6 +1220,8 @@ struct Patched {
     /// The audio receiver that had been following this source and was
     /// unpatched because the source no longer carries sound (N-16).
     dropped_audio: Option<String>,
+    /// The transport file the receiver was handed (N-31).
+    sdp: String,
 }
 
 /// The second half of one patch: the sound, on the destination's own audio
@@ -1203,6 +1241,8 @@ struct AudioLeg {
     sender_name: String,
     started_sender: bool,
     destination: Option<String>,
+    /// The transport file the audio receiver was handed (N-31).
+    sdp: String,
 }
 
 /// Points `receiver_id` on one node at what `sender_id` on another is
@@ -1503,6 +1543,7 @@ fn patch_offering(
         destination,
         audio,
         dropped_audio,
+        sdp,
     })
 }
 
@@ -1679,6 +1720,7 @@ fn follow_audio_of(
             sender_name: audio_name_out,
             started_sender,
             destination,
+            sdp: audio_sdp,
         });
     }
     std::thread::sleep(SETTLE);
@@ -1709,6 +1751,7 @@ fn follow_audio_of(
         sender_name: audio_name_out,
         started_sender,
         destination,
+        sdp: audio_sdp,
     })
 }
 
@@ -1902,6 +1945,68 @@ fn in_same_session<'a>(
         (Some(only), None) => Some(only),
         _ => None,
     }
+}
+
+/// One receiver a route from a sender reaches, for re-patching it (N-31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    pub to_node: String,
+    pub receiver_id: String,
+    /// What to call it in a sentence: `<receiver> on <node>`.
+    pub name: String,
+}
+
+/// Every receiver on the network that is switched on and listening to
+/// `sender_id` on this machine's own node (N-31): the ones the view credits
+/// to it, and any listening to `was_sending_to` — where it sent before its
+/// description changed. The second reading is what keeps a route found when
+/// the change moved the sender's group and the view has already re-read it.
+pub fn listeners_of(
+    routing: &Routing,
+    sender_id: &str,
+    was_sending_to: Option<&str>,
+) -> Vec<Listener> {
+    let Some(this) = routing.nodes.iter().find(|node| node.is_self) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for node in &routing.nodes {
+        for destination in node.devices.iter().flat_map(|device| &device.destinations) {
+            let credited = destination.source_node.as_deref() == Some(this.key.as_str())
+                && destination.source_id.as_deref() == Some(sender_id);
+            let same_group =
+                was_sending_to.is_some_and(|was| destination.listening_to.as_deref() == Some(was));
+            if destination.receiving && (credited || same_group) {
+                found.push(Listener {
+                    to_node: node.key.clone(),
+                    receiver_id: destination.id.clone(),
+                    name: format!("{} on {}", destination.name, node.label),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Where a transport file sends, as a destination's `listening_to` spells
+/// it — `239.21.10.1:5004` — or `None` when it does not parse.
+pub fn sends_to(sdp: &str) -> Option<String> {
+    let parsed = lunalux_sdp::parse(sdp).ok()?.description;
+    // The first essence: a picture's file leads with its picture, and a
+    // sound's file is only its sound.
+    let media = parsed.media.first()?;
+    let address = media
+        .connection
+        .as_ref()
+        .or(parsed.connection.as_ref())
+        .map(|connection| connection.address.clone())?;
+    Some(
+        lunalux_nmos::Destination {
+            ip: address,
+            port: media.port,
+        }
+        .to_string(),
+    )
 }
 
 /// A transport file's session identity: its `o=` line without the version,
@@ -5538,6 +5643,108 @@ mod tests {
             !undone.contains("SDI 1/Audio"),
             "nothing more to undo: {undone}"
         );
+    }
+
+    /// N-31: a sender on this machine whose description changes has every
+    /// receiver listening to it handed the new file, once — a receiver
+    /// already holding a file for the same stream is left alone, since a
+    /// re-patch is a re-join. A receiver the view no longer credits to it
+    /// is still found by the group it was listening to.
+    #[test]
+    fn a_route_follows_its_senders_new_description_once() {
+        let a = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Program".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Viewer Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Window 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), true),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        wait_until(
+            || {
+                connections
+                    .routing()
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.devices.iter().flat_map(|d| &d.destinations))
+                    .any(|d| d.id == "r1" && d.source_id.as_deref() == Some("s1"))
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(b.activations("r1").len(), 1);
+
+        let smaller = session_sdp_for("2", "239.20.20.1", 5004)
+            .replace("width=1920; height=1080", "width=1280; height=720");
+        let change = crate::follow::Changed {
+            sender_id: "s1".into(),
+            was_sending_to: Some("239.20.20.1:5004".into()),
+            sdp: smaller.clone(),
+        };
+        let said = crate::follow::follow(&connections, &connections.routing(), &change, &media);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("Window 1 on Viewer Mac was handed the new one"),
+            "{said:?}"
+        );
+        assert_eq!(b.activations("r1").len(), 2, "handed the new file");
+        assert!(connections.holds("b", "r1", &smaller));
+
+        // The same stream again, in a new session: nothing to do.
+        let again = crate::follow::Changed {
+            sdp: smaller.replace("o=- 2 ", "o=- 3 "),
+            ..change.clone()
+        };
+        crate::follow::follow(&connections, &connections.routing(), &again, &media);
+        assert_eq!(
+            b.activations("r1").len(),
+            2,
+            "never handed the same stream twice"
+        );
+
+        // Credited to nobody now, but listening where the sender was.
+        let mut routing = connections.routing();
+        for destination in routing
+            .nodes
+            .iter_mut()
+            .flat_map(|n| n.devices.iter_mut().flat_map(|d| d.destinations.iter_mut()))
+        {
+            destination.source_node = None;
+            destination.source_id = None;
+        }
+        let found = listeners_of(&routing, "s1", Some("239.20.20.1:5004"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].receiver_id, "r1");
+        assert!(listeners_of(&routing, "s1", Some("239.20.99.1:5004")).is_empty());
     }
 
     /// P-10: a pattern row's sound is a sender of its own, in its

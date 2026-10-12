@@ -177,6 +177,9 @@ pub struct App {
     /// free-running (N-15): [`demo::PTP_LOCK_WAIT`] unless a test says
     /// otherwise.
     ptp_lock_wait: Mutex<Duration>,
+    /// The senders whose routes a pattern row's Apply is moving itself, by
+    /// node key (N-31): [`crate::follow`] leaves them alone meanwhile.
+    held: Arc<crate::follow::Held>,
     /// This machine's NMOS node (ADR 0018) — one per machine, hosted here.
     ///
     /// Bench *hosts* it and nothing more: the node is
@@ -449,6 +452,7 @@ impl App {
             demo_arrival_budget,
             loopback_arrival_budget,
             ptp_lock_wait: Mutex::new(demo::PTP_LOCK_WAIT),
+            held: Arc::default(),
         });
         // ADR 0035 decision 4: every receiver registered on this machine's
         // node advertises the same cap, read fresh (never cached here) so
@@ -635,6 +639,75 @@ impl App {
             .name_senders(move |id| view.upgrade().and_then(|view| view.sender_name(id)));
         *self.connections.lock().unwrap() = Some(connections);
         *self.discovery.lock().unwrap() = Some(directory);
+        self.spawn_follow();
+    }
+
+    /// A route follows its sender (N-31): every [`crate::follow::LOOK_EVERY`]
+    /// this machine's own senders' transport files are read off its node,
+    /// and a sender whose description changed has every receiver listening
+    /// to it handed the new one. See [`crate::follow`].
+    fn spawn_follow(self: &Arc<Self>) {
+        let app = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("bench-follow".into())
+            .spawn(move || {
+                let mut watch = crate::follow::Watch::default();
+                loop {
+                    let Some(app) = app.upgrade() else {
+                        return;
+                    };
+                    app.follow_once(&mut watch);
+                    drop(app);
+                    std::thread::sleep(crate::follow::LOOK_EVERY);
+                }
+            });
+        if let Err(e) = spawned {
+            lunalux_log::say!("lunalux-bench: routes will not follow their senders: {e}");
+        }
+    }
+
+    /// One look of [`App::spawn_follow`]'s.
+    fn follow_once(self: &Arc<Self>, watch: &mut crate::follow::Watch) {
+        let node = self.node();
+        let keys = node.sender_keys();
+        let described: Vec<(String, String)> = keys
+            .iter()
+            .filter_map(|(_, id)| {
+                let answer = node.read(&format!("/x-manifest/{id}.sdp"));
+                (answer.status == 200).then(|| (id.to_string(), answer.body))
+            })
+            .collect();
+        let changes = watch.look(described);
+        if changes.is_empty() {
+            return;
+        }
+        let Ok(connections) = self.connections() else {
+            return;
+        };
+        for change in changes {
+            let key = keys
+                .iter()
+                .find(|(_, id)| id.to_string() == change.sender_id)
+                .map(|(key, _)| key.clone())
+                .unwrap_or_default();
+            if self.held.holds(&key) {
+                continue;
+            }
+            let app = Arc::clone(self);
+            let connections = Arc::clone(&connections);
+            // Its own thread: a receiver that is slow to answer must not
+            // hold up the next sender's change.
+            let _ = std::thread::Builder::new()
+                .name("bench-follow-patch".into())
+                .spawn(move || {
+                    let routing = app.routing();
+                    let local_media = app.local_media();
+                    for line in crate::follow::follow(&connections, &routing, &change, &local_media)
+                    {
+                        lunalux_log::say!("lunalux-bench: {key}: {line}");
+                    }
+                });
+        }
     }
 
     /// Starts keeping the list of every other engine on the network, and of
@@ -2084,6 +2157,13 @@ impl App {
             return Err(format!("This machine has no sender {}.", row + 1));
         };
         let live = self.demo_sending_named(&this.name);
+        // N-31: this row's routes are Apply's to move until the new stream
+        // is checked — the follower would otherwise hand the same receivers
+        // the same file a second time, and a re-patch is a re-join.
+        let hold = (
+            self.held.during(&this.key),
+            self.held.during(&this.sound_key()),
+        );
         // P-10: a change of the row's own sound alone leaves its picture
         // exactly as it is — no restart, no black.
         if let Some(handle) = self.demo_handle_named(&this.name) {
@@ -2124,7 +2204,9 @@ impl App {
             // The picture's half: the sound is a sender of its own, and is
             // followed once it is on the wire (P-10).
             Ok(sdp) => demo::picture_part(&sdp),
-            Err(problem) => return self.apply_patching_after(&this, request, routes, &problem, by),
+            Err(problem) => {
+                return self.apply_patching_after(&this, request, routes, &problem, by, hold)
+            }
         };
         let began = Instant::now();
         if live {
@@ -2162,7 +2244,10 @@ impl App {
         let name = this.name.clone();
         std::thread::Builder::new()
             .name("bench-apply-check".into())
-            .spawn(move || app.confirm_description(&name, &predicted, &routes, began, live))
+            .spawn(move || {
+                let _hold = hold;
+                app.confirm_description(&name, &predicted, &routes, began, live)
+            })
             .map_err(|e| format!("could not check the new stream: {e}"))?;
         Ok(format!(
             "{} {restarted}. Its {ok} receiver{} had the new description first.",
@@ -2181,6 +2266,7 @@ impl App {
         routes: Vec<RouteBack>,
         problem: &str,
         by: &str,
+        hold: (crate::follow::HeldGuard, crate::follow::HeldGuard),
     ) -> Result<String, String> {
         if self.demo_sending_named(&this.name) {
             self.stop_demo_named(&this.name);
@@ -2197,7 +2283,10 @@ impl App {
         let name = this.name.clone();
         std::thread::Builder::new()
             .name("bench-reroute".into())
-            .spawn(move || app.restore_routes(&name, &routes))
+            .spawn(move || {
+                let _hold = hold;
+                app.restore_routes(&name, &routes)
+            })
             .map_err(|e| format!("could not put the routes back: {e}"))?;
         Ok(format!(
             "{} restarted. Patching {count} receiver{} again once it is sending.",
