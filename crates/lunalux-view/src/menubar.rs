@@ -7,10 +7,17 @@
 //! 2026-09-27 bench day, with no way to find the wall's settings: *"⌘, did
 //! nothing … should have a shortcut to take us to settings"*.
 //!
-//! So a wall now has a menu of its own ([`crate::chrome::bar_lines`] says
+//! So a wall now has a menu of its own ([`crate::chrome::bar_menus`] says
 //! what is in it): *Settings…* on ⌘, (the Mac's Settings key, handled here
 //! as a key equivalent, before the key ever reaches the window), *Show
-//! Menu*, *Fullscreen*, the tool's outputs, and *Quit* on ⌘Q.
+//! Menu*, *Fullscreen* on ⌘F (V-07), the tool's outputs, and *Quit* on ⌘Q.
+//! A desk of windows (V-06's Viewer) has a *Window* menu beside it (V-07):
+//! *New Window…*, *Close Window*, and every window, open or closed.
+//!
+//! The *Window* menu is deliberately **not** AppKit's `windowsMenu`: that
+//! would have AppKit append its own list of `NSWindow`s, which knows
+//! nothing of the windows the operator closed (they are not windows any
+//! more, only names Viewer keeps).
 //!
 //! **Quit still asks.** Rather than dropping the menu to keep ⌘Q, this
 //! keeps AppKit's `terminate:` and intercepts it one step later:
@@ -39,7 +46,7 @@ use objc2_foundation::{
     NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSObjectProtocol, NSString,
 };
 
-use crate::chrome::{BarKey, BarLine, MenuChoice, WindowItem};
+use crate::chrome::{BarKey, BarLine, BarMenus, MenuChoice, WindowItem};
 
 /// What the menu's target needs to answer a click.
 struct TargetIvars {
@@ -91,10 +98,16 @@ impl MenuTarget {
 pub(crate) struct MenuBar {
     mtm: MainThreadMarker,
     target: Retained<MenuTarget>,
+    /// The bar itself: the app menu's item, then the *Window* menu's
+    /// while there is one.
+    bar: Retained<NSMenu>,
     /// The app menu: the one under the application's name.
     menu: Retained<NSMenu>,
-    /// What the menu says now, so an unchanged refresh touches nothing.
-    shown: Vec<BarLine>,
+    /// The *Window* menu (V-07), and its item in the bar.
+    window_menu: Retained<NSMenu>,
+    window_item: Retained<NSMenuItem>,
+    /// What the menus say now, so an unchanged refresh touches nothing.
+    shown: BarMenus,
     app: String,
 }
 
@@ -122,13 +135,21 @@ impl MenuBar {
         app_item.setSubmenu(Some(&menu));
         let bar = NSMenu::new(mtm);
         bar.addItem(&app_item);
+        let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Window"));
+        window_menu.setAutoenablesItems(false);
+        let window_item = NSMenuItem::new(mtm);
+        window_item.setTitle(&NSString::from_str("Window"));
+        window_item.setSubmenu(Some(&window_menu));
         NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
         intercept_terminate(mtm, ask_to_quit);
         Self {
             mtm,
             target,
+            bar,
             menu,
-            shown: Vec::new(),
+            window_menu,
+            window_item,
+            shown: BarMenus::default(),
             app: app_name,
         }
     }
@@ -138,14 +159,30 @@ impl MenuBar {
         &self.app
     }
 
-    /// Make the menu say `lines`, if it does not already.
-    pub fn show(&mut self, lines: Vec<BarLine>) {
-        if lines == self.shown {
+    /// Make the menus say `menus`, if they do not already.
+    pub fn show(&mut self, menus: BarMenus) {
+        if menus == self.shown {
             return;
         }
-        self.menu.removeAllItems();
         let mut choices = Vec::new();
-        for line in &lines {
+        self.fill(&self.menu, &menus.app, &mut choices);
+        self.fill(&self.window_menu, &menus.window, &mut choices);
+        // The *Window* menu is in the bar only while it has something in it.
+        let in_bar = self.bar.indexOfItem(&self.window_item) >= 0;
+        match (menus.window.is_empty(), in_bar) {
+            (false, false) => self.bar.addItem(&self.window_item),
+            (true, true) => self.bar.removeItem(&self.window_item),
+            _ => {}
+        }
+        *self.target.ivars().choices.borrow_mut() = choices;
+        self.shown = menus;
+    }
+
+    /// Put `lines` in `menu`, numbering each item's tag on from `choices`,
+    /// which collects what each tag stands for.
+    fn fill(&self, menu: &NSMenu, lines: &[BarLine], choices: &mut Vec<MenuChoice>) {
+        menu.removeAllItems();
+        for line in lines {
             let BarLine::Item {
                 title,
                 key,
@@ -155,7 +192,7 @@ impl MenuBar {
                 choice,
             } = line
             else {
-                self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+                menu.addItem(&NSMenuItem::separatorItem(self.mtm));
                 continue;
             };
             // Quit is AppKit's own `terminate:`, sent up the responder
@@ -192,10 +229,8 @@ impl MenuBar {
             if let Some(tip) = tip {
                 item.setToolTip(Some(&NSString::from_str(tip)));
             }
-            self.menu.addItem(&item);
+            menu.addItem(&item);
         }
-        *self.target.ivars().choices.borrow_mut() = choices;
-        self.shown = lines;
     }
 }
 
@@ -212,10 +247,6 @@ fn key_equivalent(key: BarKey) -> (String, NSEventModifierFlags) {
     match key {
         BarKey::None => (String::new(), NSEventModifierFlags::empty()),
         BarKey::Command(c) => (c.to_string(), NSEventModifierFlags::Command),
-        BarKey::ControlCommand(c) => (
-            c.to_string(),
-            NSEventModifierFlags::Command | NSEventModifierFlags::Control,
-        ),
         BarKey::F1 => (
             char::from_u32(NSF1FunctionKey)
                 .map(String::from)
@@ -338,11 +369,8 @@ mod tests {
             (",".to_string(), NSEventModifierFlags::Command)
         );
         assert_eq!(
-            key_equivalent(BarKey::ControlCommand('f')),
-            (
-                "f".to_string(),
-                NSEventModifierFlags::Command | NSEventModifierFlags::Control
-            )
+            key_equivalent(BarKey::Command('f')),
+            ("f".to_string(), NSEventModifierFlags::Command)
         );
         assert_eq!(
             key_equivalent(BarKey::F1),

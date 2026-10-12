@@ -170,7 +170,7 @@ function windowCard(w) {
     <div class="showing">${showingLine(w)}</div>
     ${s.problem ? `<div class="problem">${esc(s.problem)}</div>` : ""}
     <div class="row">
-      <label class="check"><input type="radio" name="sound" data-act="sound" ${plays ? "checked" : ""}> Sound here</label>
+      <label class="check" title="One window at a time plays. Untick for none."><input type="checkbox" data-act="sound" ${plays ? "checked" : ""}> Sound here</label>
       <select data-act="pair" ${plays && pairs > 1 ? "" : "disabled"}>${pairOptions}</select>
       <span class="dim small">${s.sound.routed ? (s.sound.playing ? "Playing." : "Sound routed.") : "No sound routed."}</span>
     </div>
@@ -263,7 +263,8 @@ $("windows").addEventListener("change", async (e) => {
   if (["labels", "stats", "fullscreen", "open_on_route"].includes(act)) {
     await send("PATCH", win(id), { [act]: e.target.checked }, problem);
   } else if (act === "sound") {
-    await send("PATCH", "api/v1/viewer", { sound: id }, problem);
+    // V-07: a tick, not a radio button — unticking it plays nothing.
+    await send("PATCH", "api/v1/viewer", { sound: e.target.checked ? id : null }, problem);
   } else if (act === "pair") {
     await send("PATCH", win(id), { pair: Number(e.target.value) }, problem);
   }
