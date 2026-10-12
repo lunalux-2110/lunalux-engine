@@ -40,7 +40,7 @@ source scripts/lib-gate-lock.sh
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
     # A headless Bench makes a wall of its own (MV-14): it goes too.
-    ssh the-brain "pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; pkill -f '[p]tpwatch --host-clock' ; true" \
+    ssh the-brain "kill \$(cat ~/$SCRATCH/bench.pid 2>/dev/null) 2>/dev/null; pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; pkill -f '[p]tpwatch --host-clock' ; true" \
         2>/dev/null
     wait 2>/dev/null
     gate_lock_release
@@ -79,6 +79,8 @@ open(sys.argv[2], "w").write(text)
 PY
 
 gate_lock_acquire
+# gate_lock_acquire sets its own EXIT trap; this one releases the lock too.
+trap cleanup EXIT INT TERM HUP
 ssh the-brain "cd ~/lunalux/engine && source scripts/lib-gate-lock.sh && gate_lock_acquire \
     && echo locked && sleep 120" > "$OUT/the-brain-lock.txt" 2>&1 &
 LOCK=$!
@@ -99,6 +101,7 @@ done
 
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
     ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
+    echo \$! > bench.pid
     for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/connections > /dev/null && break; sleep 0.25; done
     ~/.local/bin/lunalux-ptpwatch --host-clock --seconds 45 > ptp.txt 2>&1 &
     ~/$SCRATCH/src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
@@ -156,7 +159,7 @@ done < "$OUT/routes.txt"
 echo "routed; watching until the wall closes"
 
 wait "$WALL"
-ssh the-brain "pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux'; sleep 1; \
+ssh the-brain "kill \$(cat ~/$SCRATCH/bench.pid 2>/dev/null) 2>/dev/null; sleep 1; \
     cp ~/$SCRATCH/results/logs/bench/*.jsonl ~/$SCRATCH/bench.jsonl 2>/dev/null; true"
 scp -q "the-brain:$SCRATCH/wall.jsonl" "the-brain:$SCRATCH/wall.txt" "the-brain:$SCRATCH/ptp.txt" \
     "the-brain:$SCRATCH/bench.txt" "the-brain:$SCRATCH/bench.jsonl" "$OUT/" 2>/dev/null
