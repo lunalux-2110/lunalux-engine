@@ -269,7 +269,7 @@ fn run_every_state(size: &str, for_: Duration) {
         .collect();
     for (state, _) in &running {
         if let Some(label) = state.label {
-            let advertised = format!("Rack 3 Mac.{label}");
+            let advertised = format!("Rack 3 Mac · {label}");
             until(&format!("{} to appear on the node", state.what), || {
                 host.sender(&advertised).is_some()
             });
@@ -297,7 +297,7 @@ fn run_every_state(size: &str, for_: Duration) {
             failures.push(format!("{} ended {status:?}", state.what));
         }
         if let Some(label) = state.label {
-            if host.sender(&format!("Rack 3 Mac.{label}")).is_some() {
+            if host.sender(&format!("Rack 3 Mac · {label}")).is_some() {
                 failures.push(format!("{} is gone and still on the node", state.what));
             }
         }

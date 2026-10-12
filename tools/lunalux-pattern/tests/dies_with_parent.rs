@@ -380,7 +380,7 @@ fn an_advertised_sender_leaves_the_node_and_goes_quiet_when_its_parent_dies() {
     );
 
     until("the pattern to appear on the node", || {
-        host.sender(&format!("Rack 3 Mac.{label}")).is_some()
+        host.sender(&format!("Rack 3 Mac · {label}")).is_some()
     });
     assert!(
         hears_anything(&receiver, Duration::from_secs(5)),
@@ -388,7 +388,7 @@ fn an_advertised_sender_leaves_the_node_and_goes_quiet_when_its_parent_dies() {
     );
 
     let outcome = kill_and_time(&mut parent, &mut child);
-    assert_off_and_quiet(&host, &format!("Rack 3 Mac.{label}"), &receiver, outcome);
+    assert_off_and_quiet(&host, &format!("Rack 3 Mac · {label}"), &receiver, outcome);
 }
 
 /// The same, with the parent Bench is: one holding the read end of the
@@ -417,7 +417,7 @@ fn an_advertised_sender_leaves_the_node_even_when_its_output_died_with_its_paren
     );
 
     until("the pattern to appear on the node", || {
-        host.sender(&format!("Rack 3 Mac.{label}")).is_some()
+        host.sender(&format!("Rack 3 Mac · {label}")).is_some()
     });
     assert!(
         hears_anything(&receiver, Duration::from_secs(5)),
@@ -425,5 +425,5 @@ fn an_advertised_sender_leaves_the_node_even_when_its_output_died_with_its_paren
     );
 
     let outcome = kill_and_time(&mut parent, &mut child);
-    assert_off_and_quiet(&host, &format!("Rack 3 Mac.{label}"), &receiver, outcome);
+    assert_off_and_quiet(&host, &format!("Rack 3 Mac · {label}"), &receiver, outcome);
 }
