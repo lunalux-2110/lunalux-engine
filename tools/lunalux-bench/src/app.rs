@@ -677,13 +677,16 @@ impl App {
                 (answer.status == 200).then(|| (id.to_string(), answer.body))
             })
             .collect();
+        let roster_moved = watch.roster_moved(described.iter().map(|(id, _)| id.as_str()));
         let changes = watch.look(described);
-        if changes.is_empty() {
-            return;
-        }
         let Ok(connections) = self.connections() else {
             return;
         };
+        // N-31: a sender that came or went is on the page's next read, not
+        // the walk's next pass up to 30 s away — its switch with it.
+        if roster_moved {
+            connections.refresh_now();
+        }
         for change in changes {
             let key = keys
                 .iter()
@@ -983,15 +986,28 @@ impl App {
     /// IS-05 `active` document. [`Node::read`], so a read from the page
     /// never carries out an activation that is due (N-09).
     fn own_sender_sending(&self, id: &str) -> Option<bool> {
-        let answer = self.node().read(&format!(
+        let node = self.node();
+        let answer = node.read(&format!(
             "/x-nmos/connection/v1.1/single/senders/{id}/active"
         ));
+        if answer.status == 200 {
+            return serde_json::from_str::<serde_json::Value>(&answer.body)
+                .ok()?
+                .get("master_enable")?
+                .as_bool();
+        }
+        // N-31: a sender no controller can start — a row's sound, a
+        // terminal pattern — has no IS-05 document of its own, and is on
+        // the wire while it is on the node. IS-04 says so, and is the
+        // node's word too; without it the row kept the walk's stale answer.
+        let answer = node.read(&format!("/x-nmos/node/v1.3/senders/{id}"));
         if answer.status != 200 {
             return None;
         }
         serde_json::from_str::<serde_json::Value>(&answer.body)
             .ok()?
-            .get("master_enable")?
+            .get("subscription")?
+            .get("active")?
             .as_bool()
     }
 
@@ -3545,6 +3561,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         }

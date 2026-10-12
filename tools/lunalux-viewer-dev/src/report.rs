@@ -38,6 +38,7 @@ pub fn counters(stream: &RunningSource) -> lunalux_node_service::Counters {
             packets_lost: coded.packets_lost,
             frames_damaged: coded.frames_damaged,
             raster_mismatch: None,
+            two_senders: coded.two_senders,
         },
         None => {
             let stats = stream.stats();
@@ -48,6 +49,7 @@ pub fn counters(stream: &RunningSource) -> lunalux_node_service::Counters {
                 packets_lost: stats.packets_lost,
                 frames_damaged: stats.frames_damaged,
                 raster_mismatch: stats.raster_mismatch,
+                two_senders: stats.two_senders,
             }
         }
     }
@@ -64,6 +66,9 @@ fn counters_json(stream: &RunningSource) -> Value {
         "raster_mismatch": c
             .raster_mismatch
             .map(|(width, height)| json!({ "width": width, "height": height })),
+        "two_senders": c
+            .two_senders
+            .map(|(first, other)| json!([first.to_string(), other.to_string()])),
     })
 }
 

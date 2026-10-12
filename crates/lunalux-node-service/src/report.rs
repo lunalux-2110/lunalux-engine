@@ -33,6 +33,7 @@
 //! window that hung, an app that was killed — reads as having had no frame
 //! for longer and longer, not as frozen at its last good second.
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -85,6 +86,9 @@ pub struct Counters {
     /// found it smaller than the raster it was declared (MV-16) — not a
     /// total, the session's current word.
     pub raster_mismatch: Option<(u32, u32)>,
+    /// Two senders heard on the stream's group, `(first, other)`, as the
+    /// session judges it now (N-31) — not a total, the session's word.
+    pub two_senders: Option<(Ipv4Addr, Ipv4Addr)>,
 }
 
 impl Counters {
@@ -126,6 +130,10 @@ pub struct ReceiverReport {
     /// receiver has had nothing at all, which is more than "no signal"
     /// says, and [`reason`](Self::reason) says it.
     pub nothing_arrived: bool,
+    /// Two senders on the stream's group, `(first, other)` (N-31): their
+    /// packets interleave into one stream. Frames may still arrive, so this
+    /// is a reason that can stand beside a signal.
+    pub two_senders: Option<(Ipv4Addr, Ipv4Addr)>,
 }
 
 impl ReceiverReport {
@@ -139,6 +147,7 @@ impl ReceiverReport {
         last_frame_age: None,
         raster_mismatch: None,
         nothing_arrived: false,
+        two_senders: None,
     };
 
     /// Whether frames are arriving, by the receiver's own account.
@@ -200,6 +209,10 @@ impl ReceiverReport {
         if let Some(raster) = self.raster_mismatch {
             return Some(raster_mismatch_reason(raster));
         }
+        // N-31: the one reason that is true while frames still arrive.
+        if let Some(pair) = self.two_senders {
+            return Some(two_senders_reason(pair));
+        }
         (self.nothing_arrived && self.signal() == Some(false)).then(|| NOTHING_ARRIVING.to_string())
     }
 
@@ -224,6 +237,9 @@ pub fn report_json(report: &ReceiverReport) -> Value {
             .raster_mismatch
             .map(|(width, height)| json!({ "width": width, "height": height })),
         "nothing_arrived": report.nothing_arrived,
+        "two_senders": report
+            .two_senders
+            .map(|(first, other)| json!([first.to_string(), other.to_string()])),
         "signal": report.signal(),
         "reason": report.reason(),
     })
@@ -269,6 +285,10 @@ pub fn report_of(value: &Value) -> ReceiverReport {
             .get("nothing_arrived")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        two_senders: value.get("two_senders").and_then(|pair| {
+            let address = |n: usize| pair.get(n)?.as_str()?.parse::<Ipv4Addr>().ok();
+            Some((address(0)?, address(1)?))
+        }),
     }
 }
 
@@ -280,6 +300,13 @@ pub const NOTHING_ARRIVING: &str = "Joined, nothing arriving.";
 /// than its description (MV-16). Short, and ending in what to do.
 pub fn raster_mismatch_reason((width, height): (u32, u32)) -> String {
     format!("The stream is sending {width}x{height}, smaller than its description. Re-route it.")
+}
+
+/// What a tile, a row and a report say when two senders are heard on one
+/// group (N-31). The group is the reader's to add: the row and the tile
+/// each know it, and say "two senders on <group>".
+pub fn two_senders_reason((first, other): (Ipv4Addr, Ipv4Addr)) -> String {
+    format!("Two senders on this group: {first} and {other}.")
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -379,6 +406,7 @@ impl Meter {
             nothing_arrived: stream.latest.1.packets == stream.at_join.packets
                 && stream.latest.1.payload_bytes == stream.at_join.payload_bytes
                 && stream.latest.1.frames == stream.at_join.frames,
+            two_senders: stream.latest.1.two_senders,
         };
         // Made as of the newest sample and aged from there, so a receiver
         // that stops sampling ages exactly as one that stops reporting.
@@ -398,7 +426,36 @@ mod tests {
             packets_lost: 0,
             frames_damaged: 0,
             raster_mismatch: None,
+            two_senders: None,
         }
+    }
+
+    /// N-31: two senders on one group is said while frames still arrive,
+    /// names both, crosses the wire, and is absent from an older report.
+    #[test]
+    fn two_senders_is_a_reason_beside_a_signal_and_survives_the_wire() {
+        let (first, other) = (Ipv4Addr::new(10, 0, 0, 100), Ipv4Addr::new(10, 0, 0, 99));
+        let t0 = Instant::now();
+        let mut meter = Meter::new();
+        for tick in 0..=10u64 {
+            meter.sample(
+                t0 + Duration::from_millis(tick * 100),
+                Some(Counters {
+                    two_senders: Some((first, other)),
+                    ..counters(tick)
+                }),
+            );
+        }
+        let report = meter.report(t0 + Duration::from_millis(1_000));
+        assert_eq!(report.signal(), Some(true), "frames arrive");
+        assert_eq!(
+            report.reason().as_deref(),
+            Some("Two senders on this group: 10.0.0.100 and 10.0.0.99.")
+        );
+        let back = report_of(&report_json(&report));
+        assert_eq!(back.two_senders, Some((first, other)));
+        let older = report_of(&json!({ "listening_ms": 1000 }));
+        assert_eq!(older.two_senders, None);
     }
 
     /// R-50: a receiver that has had not one packet since its join says
@@ -630,6 +687,7 @@ mod tests {
             last_frame_age: Some(Duration::from_millis(10)),
             raster_mismatch: None,
             nothing_arrived: false,
+            two_senders: None,
         };
         let soon = report.aged(Duration::from_millis(900));
         assert_eq!(soon.bytes_per_s, 1e9);
@@ -651,6 +709,7 @@ mod tests {
             last_frame_age: Some(Duration::from_millis(16)),
             raster_mismatch: None,
             nothing_arrived: false,
+            two_senders: None,
         };
         assert_eq!(report_of(&report_json(&report)), report);
         assert_eq!(

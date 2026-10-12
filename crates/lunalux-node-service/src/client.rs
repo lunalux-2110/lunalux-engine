@@ -199,6 +199,12 @@ struct State {
     /// yet — edges, unlike registrations, so they queue rather than
     /// collapse into desired state.
     reports: Vec<Report>,
+    /// What this app last said each sender was doing on the wire (N-31),
+    /// told again to every new attachment: a host that restarted has a
+    /// node that registers each sender idle, and a wall whose output never
+    /// stopped would otherwise read off — and be switched off by its own
+    /// resync — for good.
+    transmitting: BTreeMap<String, bool>,
     /// The newest activation for each receiver, waiting for the app to
     /// collect it.
     changes: BTreeMap<String, ReceiverChange>,
@@ -530,6 +536,7 @@ impl Client {
         // Not deduplicated against the *opposite* answer: "started" then
         // "stopped" are two facts in an order that matters, and collapsing
         // them would leave the node believing the first.
+        self.shared.lock().transmitting.insert(key.to_string(), on);
         self.report(Report::SenderTransmitting(key.to_string(), on));
     }
 
@@ -813,6 +820,25 @@ fn attach_once(
             state.resynced = false;
             for desired in state.desired.values_mut() {
                 desired.accepted = None;
+            }
+            // Told again after the registrations, before the resync reads
+            // the node back (`next_task`'s order), so the node this app
+            // now talks to knows what is on the wire before it says.
+            let again: Vec<Report> = state
+                .transmitting
+                .iter()
+                .filter(|(key, _)| {
+                    state
+                        .desired
+                        .get(*key)
+                        .is_some_and(|desired| desired.gone.is_none())
+                })
+                .map(|(key, on)| Report::SenderTransmitting(key.clone(), *on))
+                .collect();
+            for report in again {
+                if !state.reports.contains(&report) {
+                    state.reports.push(report);
+                }
             }
             drop(state);
             shared.ready.notify_all();

@@ -1202,6 +1202,7 @@ fn mapped_coded_stats(coded: &lunalux_stream::CodedSessionStatsSnapshot) -> Sess
         // The receive thread's own counters are the same type on both
         // paths; R-50's re-join count lives there.
         rx: coded.rx,
+        two_senders: coded.two_senders,
         ..Default::default()
     }
 }

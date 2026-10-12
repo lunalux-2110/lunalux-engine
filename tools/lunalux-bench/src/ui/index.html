@@ -2365,22 +2365,26 @@ function drawDestination(node, destination) {
   // N-12 (MV-07): patched to something it can no longer decode — kept,
   // and never read as receiving. The reason is on hover.
   const broken = destination.receiving && destination.broken;
+  // N-31: two senders on its group glitch the picture whether or not
+  // frames arrive; the row says so in red, naming both.
+  const twoSenders = destination.receiving && !broken && destination.two_senders;
   const routed = !destination.receiving
     ? 'free'
     : broken ? `broken · patched to ${from}`
-    : noSignal ? `no signal · patched to ${from}` : `receiving ${from}`;
+    : noSignal ? `no signal · patched to ${from}`
+    : twoSenders ? `two senders · patched to ${from}` : `receiving ${from}`;
   // UI-06: name and state on the first line, never wrapping; what it is
   // and where it is listening on the second; the device's longer name and
   // the whole of both lines on hover.
   // MV-16: a receiver that knows *why* it has no signal (its stream is
   // smaller than its description) says so first, on the second line.
-  const reason = noSignal ? destination.signal_reason : null;
+  const reason = (noSignal || twoSenders) ? destination.signal_reason : null;
   const detail = [reason, destination.essence,
                   destination.receiving ? destination.listening_to : null,
                   destination.note].filter(Boolean).join(' · ');
   info.innerHTML =
     `<div class="line"><b>${escapeHtml(destination.name)}</b>` +
-    `<span class="state ${(noSignal || broken) ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
+    `<span class="state ${(noSignal || broken || twoSenders) ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
     (broken ? ` title="${escapeHtml(destination.broken)}"` :
     reason ? ` title="${escapeHtml(reason)}"` :
     // N-13: which end said so, for whoever wonders.

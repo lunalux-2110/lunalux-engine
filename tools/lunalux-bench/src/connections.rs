@@ -262,6 +262,10 @@ pub struct DestinationView {
     /// is arriving" (MV-16: its stream is sending a smaller picture than
     /// its description). Operator words, from the receiver's report.
     pub signal_reason: Option<String>,
+    /// Whether its receiver hears two senders on its group (N-31): their
+    /// packets interleave into one stream, so the row says so in red, with
+    /// [`Self::signal_reason`] naming both, frames arriving or not.
+    pub two_senders: bool,
     /// Why this route is **broken**, when it is (N-12, MV-07): patched to
     /// a sender whose media type this receiver no longer lists — a wall
     /// restarted without its codec, the route kept for it (N-08). The
@@ -3100,6 +3104,7 @@ fn read_node(
                     signal: None,
                     signal_by: None,
                     signal_reason: None,
+                    two_senders: false,
                     broken: None,
                     max_udp: receiver.max_udp,
                 }
@@ -3421,6 +3426,16 @@ pub(crate) fn judge_from_receivers(
                 destination.signal = Some(signal);
                 destination.signal_by = Some(SignalBy::Receiver);
                 destination.signal_reason = report.and_then(|r| r.reason());
+            }
+            // N-31: true whether or not frames arrive, so said either way.
+            if let (true, Some((first, other))) =
+                (destination.receiving, report.and_then(|r| r.two_senders))
+            {
+                destination.two_senders = true;
+                destination.signal_reason = Some(match &destination.listening_to {
+                    Some(group) => format!("Two senders on {group}: {first} and {other}."),
+                    None => lunalux_node_service::two_senders_reason((first, other)),
+                });
             }
         }
     }
@@ -5022,6 +5037,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -5054,6 +5070,7 @@ mod tests {
         let never = ReceiverReport {
             listening: Some(Duration::from_secs(3)),
             nothing_arrived: true,
+            two_senders: None,
             ..ReceiverReport::NOT_LISTENING
         };
         let reports = HashMap::from([
@@ -5171,6 +5188,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -5879,7 +5897,13 @@ mod tests {
         let a = FakeNode::start(
             "Converter",
             FakeState {
-                senders: vec![("s1".into(), "SDI 1".into(), false, "239.20.20.1".into(), 5004)],
+                senders: vec![(
+                    "s1".into(),
+                    "SDI 1".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
                 routable: true,
                 ..Default::default()
             },
@@ -6385,6 +6409,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -6714,6 +6739,7 @@ mod tests {
                             signal: None,
                             signal_by: None,
                             signal_reason: None,
+                            two_senders: false,
                             broken: None,
                             max_udp: None,
                         }],
@@ -6861,6 +6887,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: Some(8960),
         };
@@ -6900,6 +6927,53 @@ mod tests {
                 .signal_reason
                 .as_deref(),
             Some(NOTHING_ARRIVING_JUMBO)
+        );
+    }
+
+    /// N-31: a receiver hearing two senders on its group says so on its
+    /// row, naming the group and both, while its frames still arrive.
+    #[test]
+    fn two_senders_on_a_group_is_said_on_the_row_while_frames_arrive() {
+        use lunalux_node_service::ReceiverReport;
+        let mut routing = routing_with_an_unattributed_receiver();
+        let tile = DestinationView {
+            id: "t1".into(),
+            name: "Tile 1".into(),
+            also_called: None,
+            essence: "video".into(),
+            receiving: true,
+            listening_to: Some("239.20.31.1:5004".into()),
+            source: None,
+            source_node: None,
+            source_id: None,
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+            signal_reason: None,
+            two_senders: false,
+            broken: None,
+            max_udp: None,
+        };
+        routing.nodes[0].devices[0].destinations = vec![tile];
+        let glitching = ReceiverReport {
+            listening: Some(Duration::from_secs(20)),
+            last_frame_age: Some(Duration::from_millis(10)),
+            two_senders: Some((
+                std::net::Ipv4Addr::new(10, 0, 0, 100),
+                std::net::Ipv4Addr::new(10, 0, 0, 99),
+            )),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let reports = HashMap::from([("t1".to_string(), glitching)]);
+        judge_from_receivers(&mut routing, &reports);
+        judge_signal(&mut routing);
+        let t1 = &routing.nodes[0].devices[0].destinations[0];
+        assert_eq!(t1.signal, Some(true), "frames arrive");
+        assert!(t1.two_senders);
+        assert_eq!(
+            t1.signal_reason.as_deref(),
+            Some("Two senders on 239.20.31.1:5004: 10.0.0.100 and 10.0.0.99.")
         );
     }
 
@@ -7095,6 +7169,7 @@ mod tests {
                             signal: None,
                             signal_by: None,
                             signal_reason: None,
+                            two_senders: false,
                             broken: None,
                             max_udp: None,
                         }],

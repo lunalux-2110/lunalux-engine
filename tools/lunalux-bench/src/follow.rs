@@ -52,9 +52,21 @@ pub struct Changed {
 #[derive(Debug, Default)]
 pub struct Watch {
     known: HashMap<String, String>,
+    /// The senders on the node at the last look, sorted.
+    roster: Vec<String>,
 }
 
 impl Watch {
+    /// Whether the set of senders on the node differs from the last call's
+    /// — one came or went, so the controller's view is worth a fresh pass.
+    pub fn roster_moved<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut now: Vec<String> = ids.into_iter().map(str::to_string).collect();
+        now.sort();
+        let moved = now != self.roster;
+        self.roster = now;
+        moved
+    }
+
     /// One look at `senders` — `(id, transport file)` for every sender on
     /// the node now. Returns the ones whose stream is described differently
     /// from last time, the `o=` line aside (its session id is new on every

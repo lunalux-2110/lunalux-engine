@@ -910,6 +910,7 @@ fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
                 packets_lost: session.packets_lost,
                 frames_damaged: 0,
                 raster_mismatch: None,
+                two_senders: None,
             }
         });
         client.receiver_counters(&tiles.wall.audio_key(tile.key()), sound);
@@ -937,6 +938,7 @@ fn counters(stream: &RunningSource) -> Counters {
             packets_lost: coded.packets_lost,
             frames_damaged: coded.frames_damaged,
             raster_mismatch: None,
+            two_senders: coded.two_senders,
         },
         None => {
             let stats = stream.stats();
@@ -947,6 +949,7 @@ fn counters(stream: &RunningSource) -> Counters {
                 packets_lost: stats.packets_lost,
                 frames_damaged: stats.frames_damaged,
                 raster_mismatch: stats.raster_mismatch,
+                two_senders: stats.two_senders,
             }
         }
     }

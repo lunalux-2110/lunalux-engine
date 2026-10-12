@@ -37,7 +37,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -847,9 +847,39 @@ pub struct RxStats {
     drops_bad_checksum: AtomicU64,
     drops_bpf_kernel: AtomicU64,
     rejoins: AtomicU64,
+    /// N-31: the first address this flow's packets came from, as a
+    /// big-endian IPv4 (`0` = none yet), and how many came from it. Only
+    /// the BPF tap sees a source; the socket path never moves these.
+    source_a: AtomicU32,
+    from_a: AtomicU64,
+    /// The last other address heard on the same group, and how many came
+    /// from addresses other than the first.
+    source_b: AtomicU32,
+    from_b: AtomicU64,
 }
 
 impl RxStats {
+    /// One packet of this flow came from `source` (N-31). Two relaxed
+    /// loads and an add on the common path; a store only the first time,
+    /// and whenever a stranger is heard.
+    #[inline]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn saw_source(&self, source: Ipv4Addr) {
+        let source = u32::from(source);
+        let a = self.source_a.load(Ordering::Relaxed);
+        if a == source {
+            self.from_a.fetch_add(1, Ordering::Relaxed);
+        } else if a == 0 {
+            self.source_a.store(source, Ordering::Relaxed);
+            self.from_a.fetch_add(1, Ordering::Relaxed);
+        } else {
+            if self.source_b.load(Ordering::Relaxed) != source {
+                self.source_b.store(source, Ordering::Relaxed);
+            }
+            self.from_b.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// A consistent-enough view for reporting. Counters are read one at a
     /// time, so a snapshot taken mid-packet may show a datagram counted as
     /// received but not yet in `packets`; over any reporting interval that
@@ -867,8 +897,17 @@ impl RxStats {
             drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
             drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
             rejoins: self.rejoins.load(Ordering::Relaxed),
+            source_a: address(self.source_a.load(Ordering::Relaxed)),
+            from_a: self.from_a.load(Ordering::Relaxed),
+            source_b: address(self.source_b.load(Ordering::Relaxed)),
+            from_b: self.from_b.load(Ordering::Relaxed),
         }
     }
+}
+
+/// A stored big-endian IPv4, `0` being none.
+fn address(raw: u32) -> Option<Ipv4Addr> {
+    (raw != 0).then(|| Ipv4Addr::from(raw))
 }
 
 /// A read of [`RxStats`] at one moment.
@@ -963,6 +1002,20 @@ pub struct RxStatsSnapshot {
     /// number that moves and then stops, with packets arriving, is a join
     /// that did not take the first time and did the next.
     pub rejoins: u64,
+    /// The first address this flow's packets came from (N-31). Known only
+    /// where the receive path sees the IP header — the BPF tap; the socket
+    /// path leaves it `None` (and its source-specific join already keeps a
+    /// second sender out in the kernel).
+    pub source_a: Option<Ipv4Addr>,
+    /// Packets from [`Self::source_a`].
+    pub from_a: u64,
+    /// Another address heard sending to the same group and port — the
+    /// last one, when there were several.
+    pub source_b: Option<Ipv4Addr>,
+    /// Packets from any address but [`Self::source_a`]. Both this and
+    /// `from_a` moving is two senders on one group: their packets
+    /// interleave into one stream, which glitches.
+    pub from_b: u64,
 }
 
 impl RxStatsSnapshot {
@@ -1162,6 +1215,15 @@ impl<'a> FlowCounters<'a> {
     fn bump(self, pick: impl Fn(&RxStats) -> &AtomicU64) {
         for stats in self.iter() {
             pick(stats).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One packet came from `source` (N-31), on every consumer's counters.
+    #[inline]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn saw_source(self, source: Ipv4Addr) {
+        for stats in self.iter() {
+            stats.saw_source(source);
         }
     }
 
@@ -2370,6 +2432,11 @@ fn add_snapshots(a: RxStatsSnapshot, b: RxStatsSnapshot) -> RxStatsSnapshot {
         drops_bad_checksum: a.drops_bad_checksum.saturating_add(b.drops_bad_checksum),
         drops_bpf_kernel: a.drops_bpf_kernel.saturating_add(b.drops_bpf_kernel),
         rejoins: a.rejoins.saturating_add(b.rejoins),
+        // Only a flow's own lanes see sources; the tap's counters never do.
+        source_a: a.source_a.or(b.source_a),
+        from_a: a.from_a.saturating_add(b.from_a),
+        source_b: a.source_b.or(b.source_b),
+        from_b: a.from_b.saturating_add(b.from_b),
     }
 }
 
@@ -4879,6 +4946,7 @@ fn place_frame(
 
     // Past the demux: from here every counter has a flow to belong to.
     let stats = sink.flow(route.flow);
+    stats.saw_source(packet.src_ip);
 
     if packet.payload.len() > pool.buffer_bytes() {
         stats.bump(|s| &s.truncated);
@@ -5221,6 +5289,32 @@ mod tests {
         assert!(matches!(err, NetError::InvalidQueueCapacity), "{err:?}");
     }
 
+    /// N-31: the first address heard is a flow's own; packets from any
+    /// other are counted apart, and the last stranger is named.
+    #[test]
+    fn a_second_sender_on_a_flow_is_counted_apart_and_named() {
+        let stats = RxStats::default();
+        let (a, b, c) = (
+            Ipv4Addr::new(10, 0, 0, 100),
+            Ipv4Addr::new(10, 0, 0, 99),
+            Ipv4Addr::new(10, 0, 0, 155),
+        );
+        for _ in 0..3 {
+            stats.saw_source(a);
+        }
+        let one = stats.snapshot();
+        assert_eq!(
+            (one.source_a, one.from_a, one.source_b, one.from_b),
+            (Some(a), 3, None, 0)
+        );
+        stats.saw_source(b);
+        stats.saw_source(a);
+        stats.saw_source(c);
+        let two = stats.snapshot();
+        assert_eq!((two.source_a, two.from_a), (Some(a), 4));
+        assert_eq!((two.source_b, two.from_b), (Some(c), 2));
+    }
+
     #[test]
     fn stats_snapshot_arithmetic() {
         let snap = RxStatsSnapshot {
@@ -5235,6 +5329,7 @@ mod tests {
             drops_bad_checksum: 5,
             drops_bpf_kernel: 1000,
             rejoins: 3,
+            ..Default::default()
         };
         assert_eq!(
             snap.drops(),

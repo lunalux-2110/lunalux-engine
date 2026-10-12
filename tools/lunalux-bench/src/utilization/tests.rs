@@ -351,6 +351,7 @@ fn a_receiver_that_reports_is_measured_and_carries_its_report() {
         last_frame_age: Some(Duration::from_secs(3)),
         raster_mismatch: None,
         nothing_arrived: false,
+        two_senders: None,
     };
     let reported = SessionTraffic {
         amount: Amount::Reported(report),
