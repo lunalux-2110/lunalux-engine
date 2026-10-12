@@ -94,6 +94,21 @@ impl Hosted {
             .find(|sender| sender["label"] == label)
     }
 
+    /// The IS-04 format of the flow a sender carries:
+    /// `urn:x-nmos:format:video` or `…:audio`.
+    pub fn flow_format(&self, sender: &Value) -> String {
+        let flow = sender["flow_id"].as_str().expect("a flow_id");
+        let body = self
+            .service
+            .node()
+            .read(&format!("/x-nmos/node/v1.3/flows/{flow}"))
+            .body;
+        serde_json::from_str::<Value>(&body).expect("IS-04 answers JSON")["format"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
     /// What a controller reads at a sender's `manifest_href`.
     pub fn transport_file(&self, sender: &Value) -> String {
         let href = sender["manifest_href"].as_str().expect("a manifest_href");

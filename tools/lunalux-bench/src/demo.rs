@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 use lunalux_config::MulticastRange;
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
+use lunalux_sdp::model::MediaType;
 use serde_json::{json, Value};
 
 use crate::arrival;
@@ -338,6 +339,41 @@ impl DemoRequest {
         }
     }
 
+    /// The sound that goes out as a stream of its own (P-10): a tone under
+    /// any picture but the sync test. Its process and its sender come and
+    /// go with Tone, and the picture's are never touched by it — the owner
+    /// at bench day 3: *"stopping audio on a test pattern need not stop the
+    /// video and vice versa."*
+    ///
+    /// `None` for the two sounds that belong to their picture: the sync
+    /// test's beeps, whose whole point is their alignment with its flashes,
+    /// and the channel ident, whose numeral blinks on the picture with
+    /// each beep. Those stay in the picture's own process.
+    pub fn separate_sound(&self) -> Option<ToneRequest> {
+        match (&self.pattern, self.tone) {
+            (PatternRequest::SyncTest { .. }, _) => None,
+            (_, Some(tone)) if !tone.ident => Some(tone),
+            _ => None,
+        }
+    }
+
+    /// What the picture's own process is asked for: this request less the
+    /// sound that is sent apart from it.
+    pub fn picture(&self) -> DemoRequest {
+        let mut picture = self.clone();
+        if self.separate_sound().is_some() {
+            picture.tone = None;
+        }
+        picture
+    }
+
+    /// Whether `other` asks for exactly this picture and differs only in
+    /// its separate sound — a change Apply makes without restarting the
+    /// picture (P-10).
+    pub fn only_sound_differs(&self, other: &DemoRequest) -> bool {
+        self != other && self.picture() == other.picture()
+    }
+
     /// A request for row `row`, read from the JSON the Test Pattern Sender
     /// panel's Start sends.
     ///
@@ -609,6 +645,9 @@ pub struct DemoState {
     /// moment the sender is on the wire, so the page can show it copyable
     /// and offer to keep it in the saved-streams folder.
     pub sdp: Option<String>,
+    /// The file this row's sound is advertised with while it has one: an
+    /// audio sender of its own, in the picture's session (P-10).
+    pub sound_sdp: Option<String>,
     pub watch: bool,
     pub stats: Option<DemoStats>,
     pub log: Vec<String>,
@@ -632,15 +671,12 @@ impl DemoState {
             started_unix_ms: crate::clock::unix_ms(),
             // Large packets belong in the line an operator reads while the
             // row runs: only LunaLux receivers on a jumbo network take them.
-            pattern: if request.large_packets {
-                format!("{} · large packets", request.describe())
-            } else {
-                request.describe()
-            },
+            pattern: described(request),
             channel: request.channel.clone(),
             destination: String::new(),
             resolved: None,
             sdp: None,
+            sound_sdp: None,
             watch: request.watch,
             stats: None,
             log: Vec::new(),
@@ -686,6 +722,10 @@ struct OwnedProcesses {
     /// The viewer window this session was asked to open, if any. Owned
     /// here too so that reaping a session is one act rather than two.
     viewer: Option<Box<dyn LaunchedProcess>>,
+    /// The row's sound, when it is a stream of its own
+    /// ([`DemoRequest::separate_sound`]): a `lunalux-pattern tone` beside
+    /// the picture's process, started and stopped without it (P-10).
+    sound: Option<Box<dyn LaunchedProcess>>,
     /// Set by [`DemoHandle::reap`] and never cleared: a session that has
     /// been reaped stays reaped, so nothing spawned afterwards can be
     /// installed into it.
@@ -698,9 +738,25 @@ pub struct DemoHandle {
     state: Mutex<DemoState>,
     stop: AtomicBool,
     processes: Mutex<OwnedProcesses>,
+    /// Where this session keeps its files — the run folder its picture's
+    /// SDP is written to, and its sound's beside it. Set once by [`run`].
+    folder: Mutex<Option<std::path::PathBuf>>,
+    /// Held while the row's sound is being started or stopped, so an Apply
+    /// and the session's own thread never do it at once.
+    sound_change: Mutex<()>,
 }
 
 impl DemoHandle {
+    fn new(request: &DemoRequest) -> Self {
+        Self {
+            state: Mutex::new(DemoState::starting(request)),
+            stop: AtomicBool::new(false),
+            processes: Mutex::new(OwnedProcesses::default()),
+            folder: Mutex::new(None),
+            sound_change: Mutex::new(()),
+        }
+    }
+
     pub fn snapshot(&self) -> DemoState {
         self.state.lock().unwrap().clone()
     }
@@ -750,15 +806,18 @@ impl DemoHandle {
         // underneath it as the stop it is, rather than as a sender that
         // died on its own.
         self.stop();
-        let (mut sender, mut viewer) = {
+        let (mut sender, mut viewer, mut sound) = {
             let mut owned = self.processes.lock().unwrap();
             owned.reaped = true;
-            (owned.sender.take(), owned.viewer.take())
+            (owned.sender.take(), owned.viewer.take(), owned.sound.take())
         };
         // Killing outside the lock: `kill` waits for the child, and a
         // spawner arriving meanwhile must be able to read `reaped` and
         // deal with its own newborn rather than block behind this.
         if let Some(process) = viewer.as_mut() {
+            process.kill();
+        }
+        if let Some(process) = sound.as_mut() {
             process.kill();
         }
         if let Some(process) = sender.as_mut() {
@@ -788,6 +847,32 @@ impl DemoHandle {
         }
         owned.viewer = Some(process);
         None
+    }
+
+    /// The same, for the row's sound.
+    #[must_use]
+    fn hold_sound(&self, process: Box<dyn LaunchedProcess>) -> Option<Box<dyn LaunchedProcess>> {
+        let mut owned = self.processes.lock().unwrap();
+        if owned.reaped {
+            return Some(process);
+        }
+        owned.sound = Some(process);
+        None
+    }
+
+    /// Hands the row's sound back to be killed, if it has one.
+    fn take_sound(&self) -> Option<Box<dyn LaunchedProcess>> {
+        self.processes.lock().unwrap().sound.take()
+    }
+
+    /// The row's sound process, if it has one, and what it is doing.
+    fn poll_sound(&self) -> Option<ProcessState> {
+        self.processes
+            .lock()
+            .unwrap()
+            .sound
+            .as_mut()
+            .map(|p| p.poll())
     }
 
     /// Non-blocking: what this session's generator is doing. One reaped
@@ -897,13 +982,22 @@ impl Drop for NodeRegistration {
     }
 }
 
+/// Takes a row's sound off the node however its session ends (P-10): the
+/// sound is on the wire only while the session is, so its sender is too.
+struct SoundLeaves {
+    node: Arc<Node>,
+    key: String,
+}
+
+impl Drop for SoundLeaves {
+    fn drop(&mut self) {
+        self.node.remove_sender(&self.key);
+    }
+}
+
 /// Starts a demo on its own thread and hands back its handle.
 pub fn spawn(context: DemoContext, request: DemoRequest) -> Arc<DemoHandle> {
-    let handle = Arc::new(DemoHandle {
-        state: Mutex::new(DemoState::starting(&request)),
-        stop: AtomicBool::new(false),
-        processes: Mutex::new(OwnedProcesses::default()),
-    });
+    let handle = Arc::new(DemoHandle::new(&request));
     let thread_handle = Arc::clone(&handle);
     std::thread::Builder::new()
         .name("bench-demo".into())
@@ -965,8 +1059,11 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         Some(ClockWait::Stopped) => return stopped(handle),
     };
     let sdp_path = folder.path.join("pattern.sdp");
+    *handle.folder.lock().unwrap() = Some(folder.path.clone());
+    // The picture's own process. A tone is a process of its own beside it
+    // (P-10), started once the picture is on the node.
     let args = pattern_args(
-        request,
+        &request.picture(),
         destination,
         &sdp_path,
         &context.interface,
@@ -1048,7 +1145,11 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             "LunaLux test pattern on {destination} — {}",
             request.describe()
         ),
-        sdp: sdp_text.clone(),
+        // The picture's half: its sound, when it has any, is a sender of
+        // its own (P-10). One sender carrying both left a converter's audio
+        // input routed to a *video* sender — broken, as Connections read it,
+        // while the sound played.
+        sdp: picture_part(&sdp_text),
         interface_bindings: context.interface_bindings.clone(),
         controllable: true,
     }) {
@@ -1077,6 +1178,26 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             None
         }
     };
+
+    // The row's sound, as a sender of its own beside the picture (P-10):
+    // the picture's own beeps or ident cut out of its file, or a tone of
+    // its own started now. It leaves the node with the session, however
+    // the session ends.
+    let _sound_leaves = SoundLeaves {
+        node: Arc::clone(&context.node),
+        key: context.row.sound_key(),
+    };
+    if only(&sdp_text, MediaType::Audio).is_some() {
+        if let Err(problem) = advertise_sound(context, handle, request, &sdp_text, &sdp_text) {
+            handle.log(format!("Its sound is not advertised: {problem}"));
+        }
+    } else if request.separate_sound().is_some() {
+        if let Err(problem) = start_sound(context, handle, request) {
+            handle.log(format!(
+                "Its sound did not start: {problem}. The picture is sending."
+            ));
+        }
+    }
 
     match wait_for_arrival(context, handle, destination) {
         Arrival::Fatal => {
@@ -1111,11 +1232,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         // already decided where the stream goes (M6-07), or the operator
         // left the field blank because this Mac is the source and
         // somewhere else is the destination.
-        handle.log(
-            "No receiver was named to patch, so no box was patched. Sending — route this \
-             sender from Connections, or use the SDP above."
-                .to_string(),
-        );
+        handle.log("Sending. Route it from Connections, or use the SDP above.".to_string());
         None
     } else if !crate::status::names_a_device(&context.device.endpoint()) {
         handle.log(
@@ -1155,7 +1272,9 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         s.phase = DemoPhase::Live;
         s.message = match &resolved {
             Some(text) => text.clone(),
-            None => "Sending. No box was patched — point a receiver at the SDP above.".to_string(),
+            // Who is receiving it is the node's to say (P-10): the page
+            // reads it from Connections, beside this.
+            None => String::new(),
         };
         s.resolved = resolved;
     });
@@ -1249,6 +1368,28 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
                 ),
                 "Check the log below for why, and press Start again.",
             );
+        }
+        // The row's sound dying on its own is not the picture's business:
+        // it leaves the node and says so, and the picture keeps sending.
+        // A stop is noticed at the top of the next pass instead.
+        if let (Some(ProcessState::Exited { code }), false) =
+            (handle.poll_sound(), handle.stopping())
+        {
+            let _changing = handle.sound_change.lock().unwrap();
+            if matches!(handle.poll_sound(), Some(ProcessState::Exited { .. })) {
+                let _ = handle.take_sound();
+                withdraw_sound(context, handle);
+                handle.log(format!(
+                    "Its sound stopped on its own ({}), and {} is off the node. The picture is \
+                     still sending; Apply with Tone ticked starts the sound again.",
+                    exit_description(code),
+                    context.row.sound_label()
+                ));
+                handle.update(|s| {
+                    s.request.tone = None;
+                    s.pattern = described(&s.request);
+                });
+            }
         }
         if let Some(ProcessState::Exited { code }) = handle.poll_viewer() {
             handle.log(format!(
@@ -1468,7 +1609,7 @@ pub(crate) fn predict_sdp(context: &DemoContext, request: &DemoRequest) -> Resul
     let path = dir.join("predicted.sdp");
     let ptp = context.ptp && host_clock_locked();
     let mut args = pattern_args(
-        request,
+        &request.picture(),
         destination,
         &path,
         &context.interface,
@@ -1499,6 +1640,223 @@ pub(crate) fn same_stream(a: &str, b: &str) -> bool {
             .filter(|line| !line.starts_with("o=") && !line.is_empty())
     }
     body(a).eq(body(b))
+}
+
+/// One essence of a transport file, cut out as a complete file of its own:
+/// the session lines and that essence's `m=` section. Nothing is rewritten
+/// — every LunaLux sender writes its `c=`, `a=source-filter`, `a=ts-refclk`
+/// and `a=mediaclk` per media section, the reason the OBS output's two
+/// cuts work (`lunalux-ffi`'s `only`). `None` when there is no such
+/// essence, or the file does not parse.
+pub(crate) fn only(sdp: &str, wanted: MediaType) -> Option<String> {
+    let mut description = lunalux_sdp::parse(sdp).ok()?.description;
+    description.media.retain(|media| media.media_type == wanted);
+    (!description.media.is_empty()).then(|| description.to_sdp_string())
+}
+
+/// The picture's half of a row's transport file: what its sender is
+/// advertised with and its receivers are patched with (P-10). The whole
+/// file when it does not parse, so nothing is lost to a cut that failed.
+pub(crate) fn picture_part(sdp: &str) -> String {
+    only(sdp, MediaType::Video).unwrap_or_else(|| sdp.to_string())
+}
+
+/// `sound`'s audio, described in `picture`'s session: the picture's
+/// session lines — its `o=` above all — with the sound's `m=` section.
+///
+/// The `o=` is what pairs the two (N-16): Connections carries a picture's
+/// sound to a converter's audio input by finding the audio sender, on the
+/// same device, whose file shares the picture's session. A row's sound
+/// that comes from a process of its own has a session of its own, so it
+/// is described in the picture's — the two are one source, sent apart.
+fn in_session_of(sound: &str, picture: &str) -> Option<String> {
+    let mut described = lunalux_sdp::parse(picture).ok()?.description;
+    let audio: Vec<_> = lunalux_sdp::parse(sound)
+        .ok()?
+        .description
+        .media
+        .into_iter()
+        .filter(|media| media.media_type == MediaType::Audio)
+        .collect();
+    if audio.is_empty() {
+        return None;
+    }
+    described.media = audio;
+    Some(described.to_sdp_string())
+}
+
+/// Advertises row's sound, `sound` being any file carrying it, as an audio
+/// sender of its own in the session of `picture` (P-10).
+///
+/// Not controllable: it is on the wire from the moment it exists, and
+/// leaves the node when it stops — Tone off, the row stopping — the way a
+/// terminal pattern's senders do. A controller routes from it like any
+/// converter's audio output, and audio follows video onto it.
+fn advertise_sound(
+    context: &DemoContext,
+    handle: &Arc<DemoHandle>,
+    request: &DemoRequest,
+    picture: &str,
+    sound: &str,
+) -> Result<String, String> {
+    let sdp = in_session_of(sound, picture)
+        .ok_or_else(|| "its transport file carries no sound to advertise".to_string())?;
+    let what = match (&request.pattern, &request.tone) {
+        (PatternRequest::SyncTest { .. }, _) => "the A/V sync test's beeps".to_string(),
+        (_, Some(tone)) => tone.describe(),
+        (_, None) => "sound".to_string(),
+    };
+    context
+        .node
+        .register_sender(&SenderRegistration {
+            key: context.row.sound_key(),
+            label: context.row.sound_label(),
+            description: format!(
+                "The sound of LunaLux test pattern {}: {what}",
+                context.row.name
+            ),
+            sdp: sdp.clone(),
+            interface_bindings: context.interface_bindings.clone(),
+            controllable: false,
+        })
+        .map_err(|e| format!("{e} {}", e.what_to_do()))?;
+    handle.update(|s| s.sound_sdp = Some(sdp.clone()));
+    Ok(sdp)
+}
+
+/// Takes row's sound off the node, if it was there.
+fn withdraw_sound(context: &DemoContext, handle: &DemoHandle) {
+    context.node.remove_sender(&context.row.sound_key());
+    handle.update(|s| s.sound_sdp = None);
+}
+
+/// Where `request`'s picture goes, or why it has nowhere to go.
+fn destination_of(context: &DemoContext, request: &DemoRequest) -> Result<SocketAddrV4, String> {
+    request
+        .destination
+        .or_else(|| context.send_groups.socket(request.group_index))
+        .ok_or_else(|| format!("there is no group {} to send on", request.group_index + 1))
+}
+
+/// Starts `request`'s separate sound beside its running picture, and
+/// advertises it (P-10). Returns the file its sender is advertised with.
+///
+/// The picture is not touched: this is how Tone on reaches the wire
+/// without the half second of black the bench day saw. The sound sends to
+/// the picture's group two ports along — where `--with-tone` always put
+/// it — and on the clock the picture's own file declares, so the two
+/// carry one timeline.
+pub(crate) fn start_sound(
+    context: &DemoContext,
+    handle: &Arc<DemoHandle>,
+    request: &DemoRequest,
+) -> Result<String, String> {
+    let _changing = handle.sound_change.lock().unwrap();
+    let tone = request
+        .separate_sound()
+        .ok_or_else(|| "this request has no sound of its own to start".to_string())?;
+    let picture = handle
+        .snapshot()
+        .sdp
+        .ok_or_else(|| "the picture is not on the wire yet".to_string())?;
+    if let Some(mut old) = handle.take_sound() {
+        old.kill();
+    }
+    let destination =
+        lunalux_stream::AudioConfig::beside(destination_of(context, request)?).destination;
+    let folder = handle
+        .folder
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sdp_path = folder.join(format!(
+        "sound-{}.sdp",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let ptp = picture.contains("a=ts-refclk:ptp=");
+    let args = sound_args(
+        &tone,
+        destination,
+        &sdp_path,
+        &context.interface,
+        &context.row.stream,
+        ptp,
+    );
+    let log_handle = Arc::clone(handle);
+    let on_stderr = Arc::new(move |line: String| log_handle.log(format!("tone: {line}")));
+    let process = context
+        .launcher
+        .spawn(Binary::Pattern, &args, on_stderr, ignore())?;
+    if let Some(mut late) = handle.hold_sound(process) {
+        late.kill();
+        return Err("the row stopped while its sound was starting".to_string());
+    }
+    let sound = match read_sdp_when_written(&sdp_path) {
+        Ok(text) => text,
+        Err(e) => {
+            if let Some(mut process) = handle.take_sound() {
+                process.kill();
+            }
+            return Err(format!("its tone did not leave an SDP file behind: {e}"));
+        }
+    };
+    let advertised = advertise_sound(context, handle, request, &picture, &sound);
+    // A stop that landed meanwhile has already reaped the process; the
+    // sender must not outlive it.
+    if handle.stopping() || advertised.is_err() {
+        if let Some(mut process) = handle.take_sound() {
+            process.kill();
+        }
+        withdraw_sound(context, handle);
+    }
+    let sdp = advertised?;
+    if handle.stopping() {
+        return Err("the row stopped while its sound was starting".to_string());
+    }
+    handle.update(|s| {
+        s.request.tone = request.tone;
+        s.pattern = described(&s.request);
+    });
+    handle.log(format!(
+        "Its sound is on the wire as {}, a sender of its own on {destination}: {}.",
+        context.row.sound_label(),
+        tone.describe()
+    ));
+    Ok(sdp)
+}
+
+/// Stops row's separate sound and takes it off the node, leaving the
+/// picture exactly as it was (P-10). Nothing to do when it has none.
+pub(crate) fn stop_sound(context: &DemoContext, handle: &Arc<DemoHandle>) {
+    let _changing = handle.sound_change.lock().unwrap();
+    let had = handle
+        .take_sound()
+        .map(|mut process| process.kill())
+        .is_some();
+    withdraw_sound(context, handle);
+    handle.update(|s| {
+        if s.request.separate_sound().is_some() {
+            s.request.tone = None;
+        }
+        s.pattern = described(&s.request);
+    });
+    if had {
+        handle.log(format!(
+            "Its sound stopped, and {} is off the node. The picture was not touched.",
+            context.row.sound_label()
+        ));
+    }
+}
+
+/// The line a row shows for what it sends.
+fn described(request: &DemoRequest) -> String {
+    if request.large_packets {
+        format!("{} · large packets", request.describe())
+    } else {
+        request.describe()
+    }
 }
 
 fn read_sdp_when_written(path: &Path) -> std::io::Result<String> {
@@ -1709,6 +2067,42 @@ fn pattern_args(
     args
 }
 
+/// `lunalux-pattern tone`'s command line for a row's separate sound
+/// (P-10): the same essence `--with-tone` would have sent beside the
+/// picture — in phase unless antiphase was asked for, in the shape chosen
+/// — sent by a process of its own, so it can stop and start alone.
+fn sound_args(
+    tone: &ToneRequest,
+    destination: SocketAddrV4,
+    sdp_path: &Path,
+    iface: &str,
+    name: &str,
+    ptp: bool,
+) -> Vec<String> {
+    let mut args = vec!["tone".to_string()];
+    if !tone.antiphase {
+        args.push("--in-phase".to_string());
+    }
+    if tone.shape == ToneShape::Embed {
+        args.extend(["--channels", "16", "--ptime-us", "125"].map(String::from));
+    }
+    if ptp {
+        args.extend(["--ptp", "--ptp-wait", "2"].map(String::from));
+    }
+    // Its sender is Bench's, registered in the picture's session.
+    args.push("--no-nmos".to_string());
+    args.push("--dest".to_string());
+    args.push(destination.to_string());
+    args.push("--sdp-out".to_string());
+    args.push(sdp_path.display().to_string());
+    args.push("--iface".to_string());
+    args.push(iface.to_string());
+    args.push("--json".to_string());
+    args.push("--name".to_string());
+    args.push(name.to_string());
+    args
+}
+
 /// Whether a page-shaped request asks for large packets: `large_packets`,
 /// or — in a row remembered before N-20 ([`crate::started`]) — a
 /// `payload_budget` whose datagrams are over the standard's 1460. That
@@ -1802,7 +2196,9 @@ fn fail(handle: &Arc<DemoHandle>, problem: &str, advice: &str) {
 fn stopped(handle: &Arc<DemoHandle>) {
     handle.update(|s| {
         s.phase = DemoPhase::Stopped;
-        s.message = "Stopped.".to_string();
+        // The phase says it (P-10: "Stopped — Stopped" was the owner's
+        // "unnecessarily wordy").
+        s.message = String::new();
         s.advice = None;
     });
 }
@@ -2308,11 +2704,7 @@ mod tests {
             large_packets: false,
             tone: None,
         };
-        Arc::new(DemoHandle {
-            state: Mutex::new(DemoState::starting(&request)),
-            stop: AtomicBool::new(false),
-            processes: Mutex::new(OwnedProcesses::default()),
-        })
+        Arc::new(DemoHandle::new(&request))
     }
 
     fn tracked() -> (Box<dyn LaunchedProcess>, Arc<AtomicBool>) {

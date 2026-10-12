@@ -75,6 +75,13 @@ pub fn default_label(destination: std::net::SocketAddrV4) -> String {
     format!("Pattern {destination}")
 }
 
+/// What a picture's sound is called when it is advertised as a sender of
+/// its own (P-10): `<label>/Audio`, the converters' spelling (`SDI 1/Audio`)
+/// and a Bench row's.
+pub fn sound_label(label: &str) -> String {
+    format!("{label}/Audio")
+}
+
 /// The resource key a label is remembered under.
 ///
 /// The node files keys as lines of its identity file, so the characters

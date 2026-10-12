@@ -33,7 +33,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunalux_config::Config;
 use lunalux_net::InterfaceSelector;
 use lunalux_ptp_clock::HostClock;
-use lunalux_sdp::model::Rational;
+use lunalux_sdp::model::{MediaType, Rational};
 use lunalux_stream::{
     AudioConfig, CodedSenderStatsSnapshot, Engine, SenderConfig, SenderStatsSnapshot,
     TxPacerSnapshot,
@@ -116,6 +116,12 @@ enum Command {
         /// -6 dBFS, which leaves headroom on both sides.
         #[arg(long, value_name = "FRACTION", default_value_t = tone::DEFAULT_AMPLITUDE)]
         amplitude: f64,
+        /// Every channel in phase, as `--with-tone` sends it, instead of
+        /// odd channels in antiphase. What a pattern row's own sound is
+        /// sent as, now that it is a stream of its own (P-10): two
+        /// antiphase channels summed by a mono monitor are silence.
+        #[arg(long)]
+        in_phase: bool,
         #[command(flatten)]
         audio: AudioOpts,
         #[command(flatten)]
@@ -365,18 +371,58 @@ impl NmosOpts {
         sdp: String,
         interface: Option<String>,
     ) -> Option<advertise::Presence> {
+        let base = self.base_label(destination);
+        let label = match suffix {
+            Some(suffix) => format!("{base} ({suffix})"),
+            None => base,
+        };
+        self.attach(settings, label, description, sdp, interface)
+    }
+
+    /// The sound of a picture advertised with [`NmosOpts::advertise`], as
+    /// a sender of its own: `<label>/Audio`, the way a converter names
+    /// `SDI 1/Audio` (P-10).
+    ///
+    /// One sender carrying both essences was what this tool advertised
+    /// before, and a converter's audio input routed to it was routed to a
+    /// *video* sender: Connections called that route broken while the
+    /// sound played (bench day 3), and an audio filter found nothing to
+    /// patch. Both halves come from one description, so they share its
+    /// `o=` line — the session Connections pairs a picture and its sound
+    /// by (N-16).
+    fn advertise_sound(
+        &self,
+        settings: &Config,
+        destination: SocketAddrV4,
+        description: String,
+        sdp: String,
+        interface: Option<String>,
+    ) -> Option<advertise::Presence> {
+        let label = advertise::sound_label(&self.base_label(destination));
+        self.attach(settings, label, description, sdp, interface)
+    }
+
+    /// What a person calls the picture: `--label`, or where it is going.
+    fn base_label(&self, destination: SocketAddrV4) -> String {
+        self.label
+            .clone()
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| advertise::default_label(destination))
+            .trim()
+            .to_string()
+    }
+
+    fn attach(
+        &self,
+        settings: &Config,
+        label: String,
+        description: String,
+        sdp: String,
+        interface: Option<String>,
+    ) -> Option<advertise::Presence> {
         if self.no_nmos {
             return None;
         }
-        let base = self
-            .label
-            .clone()
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or_else(|| advertise::default_label(destination));
-        let label = match suffix {
-            Some(suffix) => format!("{} ({suffix})", base.trim()),
-            None => base.trim().to_string(),
-        };
         // Advertised as on the wire, so a stop must take it off the node
         // at once rather than a lease later.
         stop_signal::install();
@@ -555,13 +601,13 @@ fn build_timebase(opts: &PtpOpts) -> Result<Arc<dyn TimeBase>, String> {
 
 #[derive(Args)]
 struct SendOpts {
-    /// Frame geometry, WIDTHxHEIGHT (e.g. 1920x1080). Required except for
+    /// Frame geometry, WIDTHxHEIGHT. Defaults to 1920x1080, except for
     /// `image`, which defaults to the PNG's own size.
     #[arg(long, value_parser = parse_size)]
     size: Option<(u32, u32)>,
     /// Frame rate, whole frames per second. Fractional rates are out of
     /// scope until the ImagePro arrives to prove them against.
-    #[arg(long)]
+    #[arg(long, default_value_t = DEFAULT_RATE)]
     rate: u32,
     /// Destination: a multicast group or a unicast address, with port.
     /// Defaults to the first group of the settings file's send range that
@@ -866,7 +912,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
 
     let (pattern, width, height, send, audio_plan) = match command {
         Command::Bars { level, send } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             (
                 Pattern::bars(level, width),
                 width,
@@ -876,7 +922,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             )
         }
         Command::Solid { color, send } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             let (y, cb, cr) = color::parse_color(&color)?;
             (
                 Pattern::solid(y, cb, cr, width),
@@ -887,7 +933,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             )
         }
         Command::Gradient { send } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             (
                 Pattern::gradient(width),
                 width,
@@ -917,6 +963,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
         Command::Tone {
             freq,
             amplitude,
+            in_phase,
             audio,
             send,
         } => {
@@ -924,6 +971,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             return run_tone(
                 freq,
                 amplitude,
+                in_phase,
                 audio,
                 send,
                 settings,
@@ -932,7 +980,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             );
         }
         Command::Latency { steps, send } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             let latency = latency::Latency::new(width, height, send.rate, steps)?;
             (
                 Pattern::latency(latency, width, height),
@@ -947,7 +995,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             scroll,
             send,
         } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             (
                 Pattern::grid(width, pitch, scroll),
                 width,
@@ -967,7 +1015,7 @@ fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, Str
             audio,
             send,
         } => {
-            let (width, height) = require_size(&send)?;
+            let (width, height) = geometry_of(&send);
             if let Some(flag) = [
                 ("--with-tone", send.with_tone),
                 ("--tone-ident", send.tone_ident),
@@ -1037,9 +1085,28 @@ enum AudioPlan {
     },
 }
 
-fn require_size(send: &SendOpts) -> Result<(u32, u32), String> {
-    send.size
-        .ok_or_else(|| "--size WIDTHxHEIGHT is required".to_string())
+/// The geometry every picture but `image` takes when `--size` is not
+/// given (P-10: the owner typed `gradient` and was told, one flag at a
+/// time, to add `--size` and then `--rate`).
+const DEFAULT_SIZE: (u32, u32) = (1920, 1080);
+
+/// The rate every pattern takes when `--rate` is not given.
+const DEFAULT_RATE: u32 = 60;
+
+fn geometry_of(send: &SendOpts) -> (u32, u32) {
+    send.size.unwrap_or(DEFAULT_SIZE)
+}
+
+/// One essence of a description, cut out as a complete file of its own:
+/// the session lines (`o=` included) and that essence's `m=` section.
+/// Every LunaLux sender writes its `c=`, `a=source-filter`, `a=ts-refclk`
+/// and `a=mediaclk` per media section, so nothing needs rewriting — the
+/// shape the OBS output's two cuts have (`lunalux-ffi`'s `only`). `None`
+/// when the file carries no such essence, or does not parse.
+fn only(sdp: &str, wanted: MediaType) -> Option<String> {
+    let mut description = lunalux_sdp::parse(sdp).ok()?.description;
+    description.media.retain(|media| media.media_type == wanted);
+    (!description.media.is_empty()).then(|| description.to_sdp_string())
 }
 
 /// One audio essence, ready to hand to a session.
@@ -1331,7 +1398,8 @@ fn run_send(
         Some(path) => std::fs::write(path, &sdp).map_err(|e| format!("{path}: {e}"))?,
     }
     // Held for the whole run: dropping it is what takes the stream off the
-    // machine's node when the pattern stops.
+    // machine's node when the pattern stops. The picture and its sound are
+    // two senders, each with its own essence's half of the file (P-10).
     let advertised = send.nmos.advertise(
         settings,
         sender.destination(),
@@ -1341,9 +1409,22 @@ fn run_send(
             send.rate,
             sender.destination()
         ),
-        sdp.clone(),
+        only(&sdp, MediaType::Video).unwrap_or_else(|| sdp.clone()),
         interface.clone(),
     );
+    let advertised_sound = match (sender.audio(), only(&sdp, MediaType::Audio)) {
+        (Some(audio), Some(sound)) => send.nmos.advertise_sound(
+            settings,
+            sender.destination(),
+            format!(
+                "The sound of a LunaLux test pattern, {} to {}",
+                audio.format, audio.destination
+            ),
+            sound,
+            interface.clone(),
+        ),
+        _ => None,
+    };
     lunalux_log::say!(
         "pattern: sending {width}x{height}@{} to {} as '{}'",
         send.rate,
@@ -1614,7 +1695,7 @@ fn run_send(
     // tells a controller this stream is gone, so it goes back before
     // anything that could take longer.
     stop_signal::at(stop_signal::Stage::LeavingNode);
-    drop((advertised, advertised_coded));
+    drop((advertised, advertised_sound, advertised_coded));
     stop_signal::at(stop_signal::Stage::ShuttingDown);
     engine.shutdown();
     timing.mark("shutdown");
@@ -1701,9 +1782,11 @@ fn pair_misaligned(raw: &SenderStatsSnapshot, coded: &CodedSenderStatsSnapshot) 
 /// session pulls its samples from the [`Tone`] on its own schedule (see
 /// `lunalux_stream::AudioSource`). This function's whole job after
 /// starting the session is to print stats until the duration is up.
+#[allow(clippy::too_many_arguments)]
 fn run_tone(
     freq: u32,
     amplitude: f64,
+    in_phase: bool,
     audio_opts: AudioOpts,
     send: ToneSendOpts,
     settings: &Config,
@@ -1712,7 +1795,10 @@ fn run_tone(
 ) -> Result<ExitCode, String> {
     let destination = destination(settings, send.dest, &send.nmos, false);
     let audio = audio_opts.config(destination)?;
-    let tone = Tone::new(&audio.format, freq, amplitude)?;
+    let mut tone = Tone::new(&audio.format, freq, amplitude)?;
+    if in_phase {
+        tone = tone.in_phase();
+    }
     let format = audio.format;
 
     let mut config = SenderConfig::audio_only(audio)

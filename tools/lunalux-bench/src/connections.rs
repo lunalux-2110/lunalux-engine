@@ -678,6 +678,181 @@ impl Connections {
         )
     }
 
+    /// [`Connections::repatch`] for the picture alone: `receiver` is handed
+    /// `sdp` and its sound is left exactly where it is (P-10).
+    ///
+    /// A pattern row's sound is a sender of its own, and during Apply's
+    /// stop it is off the node. Following the sound from that moment would
+    /// find none and unpatch the converter's audio input (N-16's rule), so
+    /// the sound is followed again by [`Connections::follow_sound`] once the
+    /// new one is on the wire. The route this controller holds keeps its
+    /// audio leg for that; a route somebody else made stays theirs.
+    pub fn repatch_picture(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+        sdp: &str,
+        local_media: &LocalMedia,
+    ) -> Result<String, String> {
+        let (source_node, source) = self.node(from_node)?;
+        let (target_node, target) = self.node(to_node)?;
+        let target_is_self = self
+            .routing()
+            .nodes
+            .iter()
+            .find(|node| node.key == to_node)
+            .is_some_and(|node| node.is_self);
+        let patched = patch_offering(
+            (&source_node, &source),
+            sender_id,
+            (&target_node, &target),
+            receiver_id,
+            target_is_self.then_some(local_media),
+            Some(sdp),
+            false,
+            &[],
+            &Activation::Immediate,
+        )?;
+        if let Some(mut route) = self.route_to(to_node, receiver_id) {
+            route.from_node = from_node.to_string();
+            route.sender_id = sender_id.to_string();
+            route.sender_name = patched.sender_name;
+            route.destination = patched.destination;
+            self.remember(route);
+        }
+        self.refresh_now();
+        Ok(patched.message)
+    }
+
+    /// Carries the sound of the picture routed from `sender_id` to
+    /// `receiver_id` to that destination's own audio input, as a patch's
+    /// audio-follows-video does, without patching the picture again
+    /// (P-10).
+    ///
+    /// How a pattern row's Tone coming on reaches the converter with no
+    /// re-patch by hand, and how Apply's routes get their sound back once
+    /// the new one is on the wire. When the source has no sound any more,
+    /// the input that followed it is unpatched (N-16). A route made
+    /// pictures-only (UI-06) is left alone.
+    ///
+    /// Returns the audio input now fed, if any, and the sentence saying
+    /// what happened — empty when there was nothing to say.
+    pub fn follow_sound(
+        &self,
+        from_node: &str,
+        sender_id: &str,
+        to_node: &str,
+        receiver_id: &str,
+    ) -> Result<(Option<String>, String), String> {
+        if !self.route_carried_audio(to_node, receiver_id) {
+            return Ok((None, String::new()));
+        }
+        let (source_node, source) = self.node(from_node)?;
+        let (target_node, target) = self.node(to_node)?;
+        let senders = source.senders().map_err(|e| explain(&source_node, &e))?;
+        let sender = senders
+            .iter()
+            .find(|sender| sender.id == sender_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!("{source_node} no longer has that output — the list has moved on.")
+            })?;
+        let receivers = target.receivers().map_err(|e| explain(&target_node, &e))?;
+        let receiver = receivers
+            .iter()
+            .find(|receiver| receiver.id == receiver_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!("{target_node} no longer has that input — the list has moved on.")
+            })?;
+        let sdp = source
+            .transport_file(&sender)
+            .map_err(|e| explain(&source_node, &e))?;
+        let followed = self.followed(from_node, sender_id, to_node, receiver_id);
+        let mut message = String::new();
+        let mut dropped = None;
+        let audio = follow_audio_of(
+            (&source_node, &source),
+            &sender,
+            &senders,
+            (&target_node, &target),
+            &receiver,
+            &receivers,
+            &sdp,
+            &followed,
+            &mut message,
+            &mut dropped,
+            &Activation::Immediate,
+        );
+        if let Some(dropped) = &dropped {
+            self.forget(to_node, dropped);
+        }
+        let fed = audio.map(|audio| {
+            let id = audio.receiver_id.clone();
+            self.remember(Route {
+                to_node: to_node.to_string(),
+                receiver_id: audio.receiver_id,
+                from_node: from_node.to_string(),
+                sender_id: audio.sender_id,
+                sender_name: audio.sender_name,
+                started_sender: audio.started_sender,
+                destination: audio.destination,
+                audio_receiver: None,
+            });
+            if let Some(mut picture) = self.route_to(to_node, receiver_id) {
+                picture.audio_receiver = Some(id.clone());
+                self.remember(picture);
+            }
+            id
+        });
+        self.refresh_now();
+        Ok((fed, message.trim().to_string()))
+    }
+
+    /// Every receiver listening to `sender_id` on `from_node`, as
+    /// `(node, receiver)`: the routes this controller made from it, and the
+    /// ones the routing view credits to it (routes made before this
+    /// controller started, or by another).
+    pub fn listening_to(&self, from_node: &str, sender_id: &str) -> Vec<(String, String)> {
+        let mut listening: Vec<(String, String)> = self
+            .routes()
+            .iter()
+            .filter(|route| route.from_node == from_node && route.sender_id == sender_id)
+            .map(|route| (route.to_node.clone(), route.receiver_id.clone()))
+            .collect();
+        for node in &self.routing().nodes {
+            for destination in node.devices.iter().flat_map(|device| &device.destinations) {
+                let pair = (node.key.clone(), destination.id.clone());
+                if destination.source_node.as_deref() == Some(from_node)
+                    && destination.source_id.as_deref() == Some(sender_id)
+                    && !listening.contains(&pair)
+                {
+                    listening.push(pair);
+                }
+            }
+        }
+        listening
+    }
+
+    /// Unpatches an audio input whose sound has gone (P-10: a pattern row's
+    /// Tone switched off), the way audio follows video off (N-16). Only the
+    /// input moves; the picture route that carried its sound keeps the
+    /// leg, so the sound follows it again when it comes back.
+    pub fn drop_sound(
+        &self,
+        to_node: &str,
+        receiver_id: &str,
+        why: &str,
+    ) -> Result<String, String> {
+        let (node, client) = self.node(to_node)?;
+        let message = unpatch_on((&node, &client), receiver_id)?;
+        self.forget(to_node, receiver_id);
+        self.refresh_now();
+        Ok(format!("{message} {why}").trim().to_string())
+    }
+
     /// The audio receivers on `to_node` that were carrying the sound of
     /// `sender_id` on `from_node` — the ones that followed it (N-16).
     ///
@@ -5362,6 +5537,174 @@ mod tests {
         assert!(
             !undone.contains("SDI 1/Audio"),
             "nothing more to undo: {undone}"
+        );
+    }
+
+    /// P-10: a pattern row's sound is a sender of its own, in its
+    /// picture's session. Tone off unpatches the converter's audio input
+    /// and leaves the picture routed; Tone on carries the sound back to
+    /// that input without patching the picture again — and a later unpatch
+    /// of the picture still takes its sound down with it.
+    #[test]
+    fn a_rows_sound_leaves_and_follows_again_without_touching_its_picture() {
+        let sound = || {
+            (
+                "p1a".to_string(),
+                "Pattern 1/Audio".to_string(),
+                true,
+                "239.20.20.1".to_string(),
+                5006,
+            )
+        };
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![
+                    (
+                        "p1".into(),
+                        "Pattern 1".into(),
+                        true,
+                        "239.20.20.1".into(),
+                        5004,
+                    ),
+                    sound(),
+                ],
+                sessions: vec![("p1".into(), "777".into()), ("p1a".into(), "777".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "p1", "b", "r1", &media, true)
+            .expect("the patch must go through");
+        assert_eq!(b.routed("r1a"), (true, Some("239.20.20.1:5006".into())));
+        let pictures_patched = b.activations("r1").len();
+
+        // Tone off: whatever listens to the sound is unpatched, and the
+        // sound leaves the node.
+        let listening = connections.listening_to("a", "p1a");
+        assert_eq!(listening, vec![("b".to_string(), "r1a".to_string())]);
+        let said = connections
+            .drop_sound("b", "r1a", "Pattern 1 sends no sound now.")
+            .expect("the audio input unpatches");
+        assert!(said.contains("SDI 1/Audio"), "{said}");
+        a.state.lock().unwrap().senders.retain(|s| s.0 != "p1a");
+        assert!(!b.routed("r1a").0, "{said}");
+        assert_eq!(b.routed("r1"), (true, Some("239.20.20.1:5004".into())));
+
+        // Tone on: the sound is back on the node and follows its picture.
+        a.state.lock().unwrap().senders.push(sound());
+        let (fed, said) = connections
+            .follow_sound("a", "p1", "b", "r1")
+            .expect("the sound follows");
+        assert_eq!(fed.as_deref(), Some("r1a"), "{said}");
+        assert_eq!(b.routed("r1a"), (true, Some("239.20.20.1:5006".into())));
+        assert!(said.contains("Its audio followed to SDI 1/Audio"), "{said}");
+        assert_eq!(
+            b.activations("r1").len(),
+            pictures_patched,
+            "the picture was not patched again"
+        );
+
+        // One gesture made both; one gesture undoes both.
+        let undone = connections.unpatch("b", "r1").expect("the unpatch works");
+        assert!(!b.routed("r1").0 && !b.routed("r1a").0, "{undone}");
+    }
+
+    /// P-10: Apply's re-patch of a row's picture leaves its sound where it
+    /// is — the sound is off the node during the restart, and following it
+    /// then would unpatch the converter's audio (N-16). The route keeps its
+    /// audio leg, so the sound follows again once it is back.
+    #[test]
+    fn a_picture_only_repatch_keeps_the_sound_and_its_leg() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![
+                    (
+                        "p1".into(),
+                        "Pattern 1".into(),
+                        true,
+                        "239.20.20.1".into(),
+                        5004,
+                    ),
+                    (
+                        "p1a".into(),
+                        "Pattern 1/Audio".into(),
+                        true,
+                        "239.20.20.1".into(),
+                        5006,
+                    ),
+                ],
+                sessions: vec![("p1".into(), "777".into()), ("p1a".into(), "777".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Converter",
+            FakeState {
+                receivers: vec![
+                    ("r1".into(), "SDI 1".into()),
+                    ("r1a".into(), "SDI 1/Audio".into()),
+                ],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "p1", "b", "r1", &media, true)
+            .expect("the patch must go through");
+        // The restart: the sound is off the node.
+        a.state.lock().unwrap().senders.retain(|s| s.0 != "p1a");
+        connections
+            .repatch_picture("a", "p1", "b", "r1", &sdp_for("239.20.20.1", 5004), &media)
+            .expect("the re-patch must go through");
+        assert_eq!(
+            b.routed("r1a"),
+            (true, Some("239.20.20.1:5006".into())),
+            "the audio input was left where it was"
+        );
+        assert!(
+            connections.route_carried_audio("b", "r1"),
+            "the leg is kept"
         );
     }
 
