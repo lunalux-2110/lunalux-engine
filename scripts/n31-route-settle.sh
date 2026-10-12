@@ -39,7 +39,8 @@ PIDS=""
 source scripts/lib-gate-lock.sh
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
-    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; pkill -f 'ptpwatch --host-clock' ; true" \
+    # A headless Bench makes a wall of its own (MV-14): it goes too.
+    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; pkill -f 'ptpwatch --host-clock' ; true" \
         2>/dev/null
     wait 2>/dev/null
     gate_lock_release
@@ -97,10 +98,10 @@ for n in $(seq 1 "$TILES"); do
 done
 
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
-    src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
+    ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
     for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/connections > /dev/null && break; sleep 0.25; done
     ~/.local/bin/lunalux-ptpwatch --host-clock --seconds 45 > ptp.txt 2>&1 &
-    src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
+    ~/$SCRATCH/src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
         --layout 2x2 --labels on --duration 45 --log wall.jsonl > wall.txt 2>&1" &
 WALL=$!
 PIDS="$PIDS $WALL"
@@ -155,7 +156,7 @@ done < "$OUT/routes.txt"
 echo "routed; watching until the wall closes"
 
 wait "$WALL"
-ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux-bench'; sleep 1; \
+ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux'; sleep 1; \
     cp ~/$SCRATCH/results/logs/bench/*.jsonl ~/$SCRATCH/bench.jsonl 2>/dev/null; true"
 scp -q "the-brain:$SCRATCH/wall.jsonl" "the-brain:$SCRATCH/wall.txt" "the-brain:$SCRATCH/ptp.txt" \
     "the-brain:$SCRATCH/bench.txt" "the-brain:$SCRATCH/bench.jsonl" "$OUT/" 2>/dev/null

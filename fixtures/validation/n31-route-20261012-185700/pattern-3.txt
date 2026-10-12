@@ -1,0 +1,114 @@
+ptp: host clock locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127, offset within 28.0 us
+v=0
+o=- 4001502639 1 IN IP4 10.0.0.100
+s=prawnstar · Gradient
+t=0 0
+m=video 5004 RTP/AVP 96
+c=IN IP4 239.20.31.3/64
+a=source-filter: incl IN IP4 239.20.31.3 10.0.0.100
+a=rtcp:5005
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:ptp=IEEE1588-2008:7C-2E-0D-FF-FE-1B-A4-74:127
+a=mediaclk:direct=0
+a=sendonly
+pattern: sending 1920x1080@60 to 239.20.31.3:5004 as 'prawnstar · Gradient'
+pattern: NMOS — routable from Connections as LunaLux (10.0.0.100).N31 3
+[    1.01s] prawnstar · Gradient: frames 61 sent / 0 dropped / 0 skipped | packets 264609 queued, 319647672 bytes | tx 259349 sent, 2822 late, 0 drops, 55.2/syscall | rtcp 2 sent, 0 dropped
+[    2.01s] prawnstar · Gradient: frames 121 sent / 0 dropped / 0 skipped | packets 524154 queued, 633178032 bytes | tx 518551 sent, 4298 late, 0 drops, 56.6/syscall | rtcp 3 sent, 0 dropped
+[    3.02s] prawnstar · Gradient: frames 182 sent / 0 dropped / 0 skipped | packets 787039 queued, 950743112 bytes | tx 781924 sent, 4305 late, 0 drops, 56.8/syscall | rtcp 4 sent, 0 dropped
+[    4.02s] prawnstar · Gradient: frames 242 sent / 0 dropped / 0 skipped | packets 1046518 queued, 1264193744 bytes | tx 1041005 sent, 4310 late, 0 drops, 56.7/syscall | rtcp 5 sent, 0 dropped
+[    5.04s] prawnstar · Gradient: frames 303 sent / 0 dropped / 0 skipped | packets 1309251 queued, 1581575208 bytes | tx 1304605 sent, 4311 late, 0 drops, 56.6/syscall | rtcp 6 sent, 0 dropped
+[    6.06s] prawnstar · Gradient: frames 364 sent / 0 dropped / 0 skipped | packets 1572955 queued, 1900129640 bytes | tx 1568295 sent, 5938 late, 0 drops, 56.9/syscall | rtcp 7 sent, 0 dropped
+[    7.07s] prawnstar · Gradient: frames 425 sent / 0 dropped / 0 skipped | packets 1836434 queued, 2218412272 bytes | tx 1831688 sent, 5939 late, 0 drops, 56.9/syscall | rtcp 8 sent, 0 dropped
+[    8.07s] prawnstar · Gradient: frames 485 sent / 0 dropped / 0 skipped | packets 2096079 queued, 2532063432 bytes | tx 2090889 sent, 12362 late, 0 drops, 57.1/syscall | rtcp 9 sent, 0 dropped
+[    9.09s] prawnstar · Gradient: frames 546 sent / 0 dropped / 0 skipped | packets 2359348 queued, 2850092384 bytes | tx 2354481 sent, 21260 late, 0 drops, 57.2/syscall | rtcp 10 sent, 0 dropped
+[   10.11s] prawnstar · Gradient: frames 607 sent / 0 dropped / 0 skipped | packets 2623398 queued, 3169064784 bytes | tx 2618059 sent, 21265 late, 0 drops, 57.1/syscall | rtcp 11 sent, 0 dropped
+[   11.12s] prawnstar · Gradient: frames 668 sent / 0 dropped / 0 skipped | packets 2886927 queued, 3487407816 bytes | tx 2881452 sent, 21538 late, 0 drops, 56.9/syscall | rtcp 12 sent, 0 dropped
+[   12.14s] prawnstar · Gradient: frames 729 sent / 0 dropped / 0 skipped | packets 3149988 queued, 3805185504 bytes | tx 3145052 sent, 21540 late, 0 drops, 56.9/syscall | rtcp 13 sent, 0 dropped
+[   13.14s] prawnstar · Gradient: frames 789 sent / 0 dropped / 0 skipped | packets 3409373 queued, 4118522584 bytes | tx 3404255 sent, 21546 late, 0 drops, 56.8/syscall | rtcp 14 sent, 0 dropped
+[   14.14s] prawnstar · Gradient: frames 849 sent / 0 dropped / 0 skipped | packets 3668577 queued, 4431641016 bytes | tx 3663459 sent, 21549 late, 0 drops, 56.8/syscall | rtcp 15 sent, 0 dropped
+[   15.15s] prawnstar · Gradient: frames 910 sent / 0 dropped / 0 skipped | packets 3931742 queued, 4749544336 bytes | tx 3926896 sent, 21551 late, 0 drops, 56.8/syscall | rtcp 16 sent, 0 dropped
+[   16.17s] prawnstar · Gradient: frames 971 sent / 0 dropped / 0 skipped | packets 4194865 queued, 5067396920 bytes | tx 4190325 sent, 27136 late, 0 drops, 56.8/syscall | rtcp 17 sent, 0 dropped
+[   17.17s] prawnstar · Gradient: frames 1031 sent / 0 dropped / 0 skipped | packets 4454707 queued, 5381286056 bytes | tx 4449529 sent, 29571 late, 0 drops, 56.9/syscall | rtcp 18 sent, 0 dropped
+[   18.19s] prawnstar · Gradient: frames 1092 sent / 0 dropped / 0 skipped | packets 4718527 queued, 5699980616 bytes | tx 4713232 sent, 51534 late, 0 drops, 57.0/syscall | rtcp 19 sent, 0 dropped
+[   19.20s] prawnstar · Gradient: frames 1153 sent / 0 dropped / 0 skipped | packets 4981375 queued, 6017501000 bytes | tx 4976613 sent, 51541 late, 0 drops, 57.0/syscall | rtcp 20 sent, 0 dropped
+[   20.21s] prawnstar · Gradient: frames 1213 sent / 0 dropped / 0 skipped | packets 5240946 queued, 6331062768 bytes | tx 5235989 sent, 51542 late, 0 drops, 56.9/syscall | rtcp 21 sent, 0 dropped
+[   21.22s] prawnstar · Gradient: frames 1274 sent / 0 dropped / 0 skipped | packets 5504161 queued, 6649026488 bytes | tx 5499389 sent, 51542 late, 0 drops, 56.9/syscall | rtcp 22 sent, 0 dropped
+[   22.24s] prawnstar · Gradient: frames 1335 sent / 0 dropped / 0 skipped | packets 5767575 queued, 6967230600 bytes | tx 5763001 sent, 51543 late, 0 drops, 56.8/syscall | rtcp 23 sent, 0 dropped
+[   23.25s] prawnstar · Gradient: frames 1396 sent / 0 dropped / 0 skipped | packets 6030744 queued, 7285138752 bytes | tx 6026552 sent, 51553 late, 0 drops, 56.8/syscall | rtcp 24 sent, 0 dropped
+[   24.26s] prawnstar · Gradient: frames 1456 sent / 0 dropped / 0 skipped | packets 6290499 queued, 7598922792 bytes | tx 6285313 sent, 68528 late, 0 drops, 56.9/syscall | rtcp 25 sent, 0 dropped
+[   25.27s] prawnstar · Gradient: frames 1517 sent / 0 dropped / 0 skipped | packets 6554179 queued, 7917448232 bytes | tx 6548796 sent, 77672 late, 0 drops, 57.0/syscall | rtcp 26 sent, 0 dropped
+[   26.29s] prawnstar · Gradient: frames 1578 sent / 0 dropped / 0 skipped | packets 6817360 queued, 8235370880 bytes | tx 6812380 sent, 143532 late, 0 drops, 57.1/syscall | rtcp 27 sent, 0 dropped
+[   27.29s] prawnstar · Gradient: frames 1638 sent / 0 dropped / 0 skipped | packets 7076696 queued, 8548648768 bytes | tx 7071801 sent, 202214 late, 0 drops, 57.2/syscall | rtcp 28 sent, 0 dropped
+[   28.30s] prawnstar · Gradient: frames 1699 sent / 0 dropped / 0 skipped | packets 7340239 queued, 8867008712 bytes | tx 7335389 sent, 220205 late, 0 drops, 57.3/syscall | rtcp 29 sent, 0 dropped
+[   29.32s] prawnstar · Gradient: frames 1760 sent / 0 dropped / 0 skipped | packets 7603660 queued, 9185221280 bytes | tx 7598833 sent, 252867 late, 0 drops, 57.4/syscall | rtcp 30 sent, 0 dropped
+[   30.32s] prawnstar · Gradient: frames 1820 sent / 0 dropped / 0 skipped | packets 7863542 queued, 9499158736 bytes | tx 7858034 sent, 278162 late, 0 drops, 57.5/syscall | rtcp 31 sent, 0 dropped
+[   31.34s] prawnstar · Gradient: frames 1881 sent / 0 dropped / 0 skipped | packets 8126744 queued, 9817106752 bytes | tx 8121568 sent, 306553 late, 0 drops, 57.6/syscall | rtcp 32 sent, 0 dropped
+[   32.35s] prawnstar · Gradient: frames 1942 sent / 0 dropped / 0 skipped | packets 8390385 queued, 10135585080 bytes | tx 8385153 sent, 326462 late, 0 drops, 57.6/syscall | rtcp 33 sent, 0 dropped
+[   33.37s] prawnstar · Gradient: frames 2003 sent / 0 dropped / 0 skipped | packets 8653912 queued, 10453925696 bytes | tx 8648600 sent, 361412 late, 0 drops, 57.7/syscall | rtcp 34 sent, 0 dropped
+[   34.39s] prawnstar · Gradient: frames 2064 sent / 0 dropped / 0 skipped | packets 8916938 queued, 10771661104 bytes | tx 8911864 sent, 399809 late, 0 drops, 57.7/syscall | rtcp 35 sent, 0 dropped
+[   35.39s] prawnstar · Gradient: frames 2124 sent / 0 dropped / 0 skipped | packets 9176461 queued, 11085164888 bytes | tx 9171335 sent, 471765 late, 0 drops, 57.8/syscall | rtcp 36 sent, 0 dropped
+[   36.39s] prawnstar · Gradient: frames 2184 sent / 0 dropped / 0 skipped | packets 9435750 queued, 11398384792 bytes | tx 9430472 sent, 471768 late, 0 drops, 57.8/syscall | rtcp 37 sent, 0 dropped
+[   37.40s] prawnstar · Gradient: frames 2245 sent / 0 dropped / 0 skipped | packets 9699136 queued, 11716556288 bytes | tx 9694118 sent, 502157 late, 0 drops, 57.9/syscall | rtcp 38 sent, 0 dropped
+[   38.41s] prawnstar · Gradient: frames 2305 sent / 0 dropped / 0 skipped | packets 9958697 queued, 12030105976 bytes | tx 9953319 sent, 593457 late, 0 drops, 58.0/syscall | rtcp 39 sent, 0 dropped
+[   39.42s] prawnstar · Gradient: frames 2366 sent / 0 dropped / 0 skipped | packets 10221890 queued, 12348043120 bytes | tx 10216818 sent, 631957 late, 0 drops, 58.1/syscall | rtcp 40 sent, 0 dropped
+[   40.44s] prawnstar · Gradient: frames 2427 sent / 0 dropped / 0 skipped | packets 10484717 queued, 12665538136 bytes | tx 10480146 sent, 685760 late, 0 drops, 58.1/syscall | rtcp 41 sent, 0 dropped
+[   41.45s] prawnstar · Gradient: frames 2488 sent / 0 dropped / 0 skipped | packets 10748518 queued, 12984209744 bytes | tx 10743616 sent, 735994 late, 0 drops, 58.2/syscall | rtcp 42 sent, 0 dropped
+[   42.47s] prawnstar · Gradient: frames 2549 sent / 0 dropped / 0 skipped | packets 11012533 queued, 13303139864 bytes | tx 11007229 sent, 775117 late, 0 drops, 58.2/syscall | rtcp 43 sent, 0 dropped
+[   43.47s] prawnstar · Gradient: frames 2609 sent / 0 dropped / 0 skipped | packets 11271814 queued, 13616351312 bytes | tx 11266538 sent, 814988 late, 0 drops, 58.3/syscall | rtcp 44 sent, 0 dropped
+[   44.47s] prawnstar · Gradient: frames 2669 sent / 0 dropped / 0 skipped | packets 11531123 queued, 13929596584 bytes | tx 11525520 sent, 877713 late, 0 drops, 58.4/syscall | rtcp 45 sent, 0 dropped
+[   45.49s] prawnstar · Gradient: frames 2730 sent / 0 dropped / 0 skipped | packets 11794737 queued, 14248042296 bytes | tx 11789082 sent, 970389 late, 0 drops, 58.4/syscall | rtcp 46 sent, 0 dropped
+[   46.50s] prawnstar · Gradient: frames 2791 sent / 0 dropped / 0 skipped | packets 12057917 queued, 14565963736 bytes | tx 12052489 sent, 1049000 late, 0 drops, 58.5/syscall | rtcp 47 sent, 0 dropped
+[   47.52s] prawnstar · Gradient: frames 2852 sent / 0 dropped / 0 skipped | packets 12321421 queued, 14884276568 bytes | tx 12316136 sent, 1136928 late, 0 drops, 58.6/syscall | rtcp 48 sent, 0 dropped
+[   48.52s] prawnstar · Gradient: frames 2912 sent / 0 dropped / 0 skipped | packets 12581007 queued, 15197856456 bytes | tx 12575508 sent, 1208967 late, 0 drops, 58.7/syscall | rtcp 49 sent, 0 dropped
+[   49.54s] prawnstar · Gradient: frames 2973 sent / 0 dropped / 0 skipped | packets 12844066 queued, 15515631728 bytes | tx 12838822 sent, 1285228 late, 0 drops, 58.7/syscall | rtcp 50 sent, 0 dropped
+[   50.55s] prawnstar · Gradient: frames 3034 sent / 0 dropped / 0 skipped | packets 13107440 queued, 15833787520 bytes | tx 13102525 sent, 1349671 late, 0 drops, 58.8/syscall | rtcp 51 sent, 0 dropped
+[   51.55s] prawnstar · Gradient: frames 3094 sent / 0 dropped / 0 skipped | packets 13366752 queued, 16147036416 bytes | tx 13361507 sent, 1391856 late, 0 drops, 58.8/syscall | rtcp 52 sent, 0 dropped
+[   52.55s] prawnstar · Gradient: frames 3154 sent / 0 dropped / 0 skipped | packets 13625912 queued, 16460101696 bytes | tx 13620658 sent, 1447510 late, 0 drops, 58.9/syscall | rtcp 53 sent, 0 dropped
+[   53.57s] prawnstar · Gradient: frames 3215 sent / 0 dropped / 0 skipped | packets 13889828 queued, 16778912224 bytes | tx 13884461 sent, 1521217 late, 0 drops, 58.9/syscall | rtcp 54 sent, 0 dropped
+[   54.59s] prawnstar · Gradient: frames 3276 sent / 0 dropped / 0 skipped | packets 14152851 queued, 17096644008 bytes | tx 14147737 sent, 1604177 late, 0 drops, 59.0/syscall | rtcp 55 sent, 0 dropped
+[   55.59s] prawnstar · Gradient: frames 3336 sent / 0 dropped / 0 skipped | packets 14412481 queued, 17410277048 bytes | tx 14406924 sent, 1679375 late, 0 drops, 59.0/syscall | rtcp 56 sent, 0 dropped
+[   56.60s] prawnstar · Gradient: frames 3397 sent / 0 dropped / 0 skipped | packets 14675667 queued, 17728205736 bytes | tx 14670471 sent, 1767185 late, 0 drops, 59.1/syscall | rtcp 57 sent, 0 dropped
+[   57.60s] prawnstar · Gradient: frames 3457 sent / 0 dropped / 0 skipped | packets 14934805 queued, 18041244440 bytes | tx 14929352 sent, 1841711 late, 0 drops, 59.1/syscall | rtcp 58 sent, 0 dropped
+[   58.60s] prawnstar · Gradient: frames 3517 sent / 0 dropped / 0 skipped | packets 15194196 queued, 18354588768 bytes | tx 15188873 sent, 1931198 late, 0 drops, 59.2/syscall | rtcp 59 sent, 0 dropped
+[   59.60s] prawnstar · Gradient: frames 3577 sent / 0 dropped / 0 skipped | packets 15453760 queued, 18668142080 bytes | tx 15448188 sent, 2020929 late, 0 drops, 59.2/syscall | rtcp 60 sent, 0 dropped
+[   60.62s] prawnstar · Gradient: frames 3638 sent / 0 dropped / 0 skipped | packets 15716397 queued, 18985407576 bytes | tx 15711557 sent, 2099571 late, 0 drops, 59.3/syscall | rtcp 61 sent, 0 dropped
+[   61.62s] prawnstar · Gradient: frames 3698 sent / 0 dropped / 0 skipped | packets 15976501 queued, 19299613208 bytes | tx 15970772 sent, 2180347 late, 0 drops, 59.3/syscall | rtcp 62 sent, 0 dropped
+[   62.64s] prawnstar · Gradient: frames 3759 sent / 0 dropped / 0 skipped | packets 16239265 queued, 19617032120 bytes | tx 16234355 sent, 2275299 late, 0 drops, 59.4/syscall | rtcp 63 sent, 0 dropped
+[   63.65s] prawnstar · Gradient: frames 3820 sent / 0 dropped / 0 skipped | packets 16503179 queued, 19935840232 bytes | tx 16497398 sent, 2375080 late, 0 drops, 59.4/syscall | rtcp 64 sent, 0 dropped
+[   64.67s] prawnstar · Gradient: frames 3881 sent / 0 dropped / 0 skipped | packets 16766346 queued, 20253745968 bytes | tx 16761165 sent, 2475100 late, 0 drops, 59.5/syscall | rtcp 65 sent, 0 dropped
+[   65.67s] prawnstar · Gradient: frames 3941 sent / 0 dropped / 0 skipped | packets 17026113 queued, 20567544504 bytes | tx 17020266 sent, 2577600 late, 0 drops, 59.5/syscall | rtcp 66 sent, 0 dropped
+[   66.69s] prawnstar · Gradient: frames 4002 sent / 0 dropped / 0 skipped | packets 17289639 queued, 20885883912 bytes | tx 17284055 sent, 2661600 late, 0 drops, 59.5/syscall | rtcp 67 sent, 0 dropped
+[   67.70s] prawnstar · Gradient: frames 4063 sent / 0 dropped / 0 skipped | packets 17552944 queued, 21203956352 bytes | tx 17547552 sent, 2760995 late, 0 drops, 59.6/syscall | rtcp 68 sent, 0 dropped
+[   68.72s] prawnstar · Gradient: frames 4124 sent / 0 dropped / 0 skipped | packets 17816616 queued, 21522472128 bytes | tx 17811086 sent, 2850560 late, 0 drops, 59.6/syscall | rtcp 69 sent, 0 dropped
+[   69.74s] prawnstar · Gradient: frames 4185 sent / 0 dropped / 0 skipped | packets 18079854 queued, 21840463632 bytes | tx 18074414 sent, 2954115 late, 0 drops, 59.7/syscall | rtcp 70 sent, 0 dropped
+[   70.74s] prawnstar · Gradient: frames 4245 sent / 0 dropped / 0 skipped | packets 18339179 queued, 22153728232 bytes | tx 18333821 sent, 3063230 late, 0 drops, 59.7/syscall | rtcp 71 sent, 0 dropped
+[   71.75s] prawnstar · Gradient: frames 4306 sent / 0 dropped / 0 skipped | packets 18602172 queued, 22471423776 bytes | tx 18597369 sent, 3166730 late, 0 drops, 59.7/syscall | rtcp 72 sent, 0 dropped
+[   72.77s] prawnstar · Gradient: frames 4367 sent / 0 dropped / 0 skipped | packets 18865912 queued, 22790021696 bytes | tx 18860902 sent, 3265266 late, 0 drops, 59.8/syscall | rtcp 73 sent, 0 dropped
+[   73.79s] prawnstar · Gradient: frames 4428 sent / 0 dropped / 0 skipped | packets 19129470 queued, 23108399760 bytes | tx 19124435 sent, 3372424 late, 0 drops, 59.8/syscall | rtcp 74 sent, 0 dropped
+[   74.80s] prawnstar · Gradient: frames 4489 sent / 0 dropped / 0 skipped | packets 19392746 queued, 23426437168 bytes | tx 19387599 sent, 3477572 late, 0 drops, 59.8/syscall | rtcp 75 sent, 0 dropped
+[   75.80s] prawnstar · Gradient: frames 4549 sent / 0 dropped / 0 skipped | packets 19652460 queued, 23740171680 bytes | tx 19647020 sent, 3592745 late, 0 drops, 59.9/syscall | rtcp 76 sent, 0 dropped
+[   76.82s] prawnstar · Gradient: frames 4610 sent / 0 dropped / 0 skipped | packets 19915855 queued, 24058352840 bytes | tx 19910361 sent, 3719579 late, 0 drops, 59.9/syscall | rtcp 77 sent, 0 dropped
+[   77.84s] prawnstar · Gradient: frames 4671 sent / 0 dropped / 0 skipped | packets 20178881 queued, 24376088248 bytes | tx 20174100 sent, 3837596 late, 0 drops, 59.9/syscall | rtcp 78 sent, 0 dropped
+[   78.84s] prawnstar · Gradient: frames 4731 sent / 0 dropped / 0 skipped | packets 20438984 queued, 24690292672 bytes | tx 20433031 sent, 3949916 late, 0 drops, 60.0/syscall | rtcp 79 sent, 0 dropped
+[   79.85s] prawnstar · Gradient: frames 4792 sent / 0 dropped / 0 skipped | packets 20702069 queued, 25008099352 bytes | tx 20696899 sent, 4047768 late, 0 drops, 60.0/syscall | rtcp 80 sent, 0 dropped
+[   80.85s] prawnstar · Gradient: frames 4852 sent / 0 dropped / 0 skipped | packets 20961419 queued, 25321394152 bytes | tx 20956100 sent, 4151249 late, 0 drops, 60.0/syscall | rtcp 81 sent, 0 dropped
+[   81.87s] prawnstar · Gradient: frames 4913 sent / 0 dropped / 0 skipped | packets 21225137 queued, 25639965496 bytes | tx 21219598 sent, 4253490 late, 0 drops, 60.1/syscall | rtcp 82 sent, 0 dropped
+[   82.89s] prawnstar · Gradient: frames 4974 sent / 0 dropped / 0 skipped | packets 21487983 queued, 25957483464 bytes | tx 21483210 sent, 4360430 late, 0 drops, 60.1/syscall | rtcp 83 sent, 0 dropped
+[   83.89s] prawnstar · Gradient: frames 5034 sent / 0 dropped / 0 skipped | packets 21747476 queued, 26270951008 bytes | tx 21742411 sent, 4475451 late, 0 drops, 60.1/syscall | rtcp 84 sent, 0 dropped
+[   84.89s] prawnstar · Gradient: frames 5094 sent / 0 dropped / 0 skipped | packets 22006867 queued, 26584295336 bytes | tx 22001315 sent, 4600855 late, 0 drops, 60.1/syscall | rtcp 85 sent, 0 dropped
+[   85.89s] prawnstar · Gradient: frames 5154 sent / 0 dropped / 0 skipped | packets 22266439 queued, 26897858312 bytes | tx 22260723 sent, 4704588 late, 0 drops, 60.2/syscall | rtcp 86 sent, 0 dropped
+[   86.90s] prawnstar · Gradient: frames 5215 sent / 0 dropped / 0 skipped | packets 22529063 queued, 27215108104 bytes | tx 22524384 sent, 4797148 late, 0 drops, 60.2/syscall | rtcp 87 sent, 0 dropped
+[   87.90s] prawnstar · Gradient: frames 5275 sent / 0 dropped / 0 skipped | packets 22788750 queued, 27528810000 bytes | tx 22783536 sent, 4904630 late, 0 drops, 60.2/syscall | rtcp 88 sent, 0 dropped
+[   88.90s] prawnstar · Gradient: frames 5335 sent / 0 dropped / 0 skipped | packets 23047893 queued, 27841854744 bytes | tx 23042289 sent, 5036781 late, 0 drops, 60.2/syscall | rtcp 89 sent, 0 dropped
+[   89.90s] prawnstar · Gradient: frames 5395 sent / 0 dropped / 0 skipped | packets 23307161 queued, 28155050488 bytes | tx 23301824 sent, 5123725 late, 0 drops, 60.3/syscall | rtcp 90 sent, 0 dropped
+[   90.92s] prawnstar · Gradient: frames 5456 sent / 0 dropped / 0 skipped | packets 23570891 queued, 28473636328 bytes | tx 23565371 sent, 5220011 late, 0 drops, 60.3/syscall | rtcp 91 sent, 0 dropped
+[   91.92s] prawnstar · Gradient: frames 5516 sent / 0 dropped / 0 skipped | packets 23830216 queued, 28786900928 bytes | tx 23824608 sent, 5321112 late, 0 drops, 60.3/syscall | rtcp 92 sent, 0 dropped
+[   92.92s] prawnstar · Gradient: frames 5576 sent / 0 dropped / 0 skipped | packets 24089350 queued, 29099934800 bytes | tx 24083590 sent, 5431705 late, 0 drops, 60.3/syscall | rtcp 93 sent, 0 dropped
+[   93.94s] prawnstar · Gradient: frames 5637 sent / 0 dropped / 0 skipped | packets 24352846 queued, 29418237968 bytes | tx 24347293 sent, 5551971 late, 0 drops, 60.3/syscall | rtcp 94 sent, 0 dropped
+[   94.95s] prawnstar · Gradient: frames 5698 sent / 0 dropped / 0 skipped | packets 24615913 queued, 29736022904 bytes | tx 24610457 sent, 5646962 late, 0 drops, 60.4/syscall | rtcp 95 sent, 0 dropped
+[   95.97s] prawnstar · Gradient: frames 5759 sent / 0 dropped / 0 skipped | packets 24879372 queued, 30054281376 bytes | tx 24874324 sent, 5754358 late, 0 drops, 60.4/syscall | rtcp 96 sent, 0 dropped
+[   96.97s] prawnstar · Gradient: frames 5819 sent / 0 dropped / 0 skipped | packets 25138526 queued, 30367339408 bytes | tx 25133576 sent, 5852193 late, 0 drops, 60.4/syscall | rtcp 97 sent, 0 dropped
+[   97.99s] prawnstar · Gradient: frames 5880 sent / 0 dropped / 0 skipped | packets 25402805 queued, 30686588440 bytes | tx 25397151 sent, 5945120 late, 0 drops, 60.4/syscall | rtcp 98 sent, 0 dropped
+[   99.00s] prawnstar · Gradient: frames 5941 sent / 0 dropped / 0 skipped | packets 25665991 queued, 31004517128 bytes | tx 25660401 sent, 6053706 late, 0 drops, 60.4/syscall | rtcp 100 sent, 0 dropped

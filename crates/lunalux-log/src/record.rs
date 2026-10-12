@@ -402,6 +402,18 @@ fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
             line.null("raster_mismatch");
         }
     }
+    // N-31: two senders heard on the stream's group, by address.
+    match s.two_senders {
+        Some((first, other)) => {
+            line.begin_object("two_senders")
+                .str("first", &first.to_string())
+                .str("other", &other.to_string())
+                .end_object();
+        }
+        None => {
+            line.null("two_senders");
+        }
+    }
     match s.last_loss {
         Some(loss) => {
             line.begin_object("last_loss")

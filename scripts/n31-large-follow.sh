@@ -34,7 +34,8 @@ WALL_API="127.0.0.1:7840/api/v1/wall"
 source scripts/lib-gate-lock.sh
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
-    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; true" 2>/dev/null
+    # A headless Bench makes a wall of its own (MV-14): it goes too.
+    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; true" 2>/dev/null
     wait 2>/dev/null
     gate_lock_release
 }
@@ -68,9 +69,9 @@ done
 
 # The sender first (agent-workflow: a receiver starts after its sender).
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
-    src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
+    ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
     for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/connections > /dev/null && break; sleep 0.25; done
-    src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
+    ~/$SCRATCH/src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
         --layout 2x2 --labels on --duration 50 > wall.txt 2>&1" &
 WALL=$!
 PIDS="$PIDS $WALL"
