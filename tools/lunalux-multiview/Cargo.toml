@@ -68,3 +68,7 @@ lunalux-codec-null.workspace = true
 # workspace's own PNG decoder (MIT/Apache, already built for lunalux-view,
 # -probe and -pattern), so nothing new is compiled.
 png.workspace = true
+# LX-18: a wall is started in a test with the very arguments the engine
+# gives it (`walls::wall_args`, `launcher::launch_args`), so the two cannot
+# drift apart again. A crate of this workspace; nothing new is compiled.
+lunalux-bench = { path = "../lunalux-bench" }

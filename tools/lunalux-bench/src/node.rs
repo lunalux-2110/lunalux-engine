@@ -192,31 +192,8 @@ fn short_hostname() -> Option<String> {
 /// same folder, because copying a machine's LunaLux folder should copy the
 /// machine.
 pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
-    let interface_name = config.interface(None).unwrap_or_default();
-    let found = lunalux_net::find_interface(&interface_name)
-        .ok()
-        .flatten()
-        .filter(|_| !interface_name.is_empty());
-
-    // The address a controller will reach this node on, and the one that
-    // ends up in every `manifest_href`.
-    let host = host(config);
-
-    // Only the configured media interface is advertised, and only if the
-    // kernel gave it a hardware address — IS-04 identifies an interface by
-    // its MAC so that topology discovery can line it up with a switch port,
-    // and there is nothing honest to put there otherwise.
-    let interfaces = found
-        .as_ref()
-        .and_then(|interface| {
-            interface
-                .mac
-                .map(|mac| NodeInterface::from_mac(&interface.name, mac))
-        })
-        .into_iter()
-        .collect();
-
-    let host_for_label = host.clone();
+    let node_config = node_config(config, port);
+    let host_for_label = node_config.host.clone();
     let mut identity = Identity::open(config_path.with_file_name(STATE_FILE_NAME));
     // Before the node reads a single id: G-02's positional sender keys
     // become ADR 0024's named ones, once, so that a machine upgrading into
@@ -246,30 +223,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
              yet: {problem}. The next start tries again."
         ),
     }
-    let node = Arc::new(Node::new(
-        NodeConfig {
-            // Two Macs on one bench must not both be called "LunaLux",
-            // which is the entire problem M6 exists to solve. `node.label`
-            // is where an operator says which machine this is; empty — the
-            // default — generates "LunaLux (<address>)", the address being
-            // the only thing this process knows that tells them apart
-            // (M6-02 proposed the setting, M6-03 implements it).
-            label: config.node_label(&host),
-            description: "LunaLux 2110 — senders and receivers on this machine".to_string(),
-            host,
-            port,
-            interfaces,
-            device_label: "LunaLux".to_string(),
-            device_description: "LunaLux senders and receivers on this machine".to_string(),
-            // N-12: where this engine's Settings answer other machines —
-            // the network door, on the NMOS link's address. How every
-            // other engine's Settings finds this one.
-            services: crate::network::settings_service(&host_for_label, config.bench.port)
-                .into_iter()
-                .collect(),
-        },
-        identity,
-    ));
+    let node = Arc::new(Node::new(node_config, identity));
 
     // The sources it offers, declared before they are sending anything so
     // a controller can route from one in one gesture (M6-07). No
@@ -279,6 +233,67 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     let machine_label = config.node_label(&host_for_label);
     crate::pattern_sender::declare(&node, config, &machine_label);
     node
+}
+
+/// What this machine's node says about the machine it is on, from the
+/// settings and the interfaces as they are now: its address, its label,
+/// its media interface and its Settings door.
+fn node_config(config: &Config, port: u16) -> NodeConfig {
+    let interface_name = config.interface(None).unwrap_or_default();
+    let found = lunalux_net::find_interface(&interface_name)
+        .ok()
+        .flatten()
+        .filter(|_| !interface_name.is_empty());
+
+    // The address a controller will reach this node on, and the one that
+    // ends up in every `manifest_href`.
+    let host = host(config);
+
+    // Only the configured media interface is advertised, and only if the
+    // kernel gave it a hardware address — IS-04 identifies an interface by
+    // its MAC so that topology discovery can line it up with a switch port,
+    // and there is nothing honest to put there otherwise.
+    let interfaces = found
+        .as_ref()
+        .and_then(|interface| {
+            interface
+                .mac
+                .map(|mac| NodeInterface::from_mac(&interface.name, mac))
+        })
+        .into_iter()
+        .collect();
+
+    NodeConfig {
+        // Two Macs on one bench must not both be called "LunaLux",
+        // which is the entire problem M6 exists to solve. `node.label`
+        // is where an operator says which machine this is; empty — the
+        // default — generates "LunaLux (<address>)", the address being
+        // the only thing this process knows that tells them apart
+        // (M6-02 proposed the setting, M6-03 implements it).
+        label: config.node_label(&host),
+        description: "LunaLux 2110 — senders and receivers on this machine".to_string(),
+        // N-12: where this engine's Settings answer other machines —
+        // the network door, on the NMOS link's address. How every
+        // other engine's Settings finds this one.
+        services: crate::network::settings_service(&host, config.bench.port)
+            .into_iter()
+            .collect(),
+        host,
+        port,
+        interfaces,
+        device_label: "LunaLux".to_string(),
+        device_description: "LunaLux senders and receivers on this machine".to_string(),
+    }
+}
+
+/// Gives a node built before its NMOS link had an address the address it
+/// has now (LX-18) — see [`Node::reconfigure`]. Its sources keep their ids
+/// and take the machine's new name.
+pub(crate) fn address(node: &Node, config: &Config) {
+    let node_config = node_config(config, node.port());
+    let machine_label = node_config.label.clone();
+    node.reconfigure(node_config);
+    crate::pattern_sender::declare(node, config, &machine_label);
 }
 
 /// This machine's node as a registry wants to read it: the same documents

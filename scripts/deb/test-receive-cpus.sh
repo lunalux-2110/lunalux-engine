@@ -27,7 +27,17 @@ cat > "$R/bin/ethtool" <<'FAKE'
 R="$LUNALUX_RECEIVE_CPUS_ROOT"
 case "$1" in
     -g) printf 'Ring parameters for %s:\nPre-set maximums:\nRX:\t\t8192\nRX Mini:\tn/a\nTX:\t\t8192\nCurrent hardware settings:\nRX:\t\t%s\nRX Mini:\tn/a\nTX:\t\t512\n' "$2" "$(cat "$R/rings/$2")" ;;
-    -G) echo "$4" > "$R/rings/$2"; echo "$2 rx $4" >> "$R/ethtool.log" ;;
+    -G) echo "$4" > "$R/rings/$2"; echo "$2 rx $4" >> "$R/ethtool.log"
+        # A card that counts its carrier changes drops its link for a
+        # second, as a real one does for a few (LX-18).
+        net="$R/sys/class/net/$2"
+        if [ -f "$net/carrier_changes" ]; then
+            echo down > "$net/operstate"
+            echo $(($(cat "$net/carrier_changes") + 1)) > "$net/carrier_changes"
+            (sleep 1
+             echo $(($(cat "$net/carrier_changes") + 1)) > "$net/carrier_changes"
+             echo up > "$net/operstate") >/dev/null 2>&1 &
+        fi ;;
 esac
 FAKE
 chmod +x "$R/bin/ethtool"
@@ -153,5 +163,24 @@ for irq in $(seq 75 91); do
 done
 [ "$(cat "$R/rings/ens6")" = 512 ] || fail "ens6's ring is $(cat "$R/rings/ens6") after unpin"
 [ ! -e "$R/var/lib/lunalux/receive-rings" ] || fail "unpin left its record"
+
+# 9. LX-18: a ring change drops the link, and apply returns once it is back
+#    up, so whatever boots after it starts on a link that is up.
+sed -i.bak 's/^rx_ring=keep$/rx_ring=/' "$R/etc/lunalux/receive-cpus.conf"
+echo 4 > "$R/sys/class/net/ens6/carrier_changes"
+started=$(date +%s)
+out=$(bash "$SCRIPT" apply)
+took=$(($(date +%s) - started))
+grep -qF "ens6's receive ring 512 -> 2048" <<<"$out" || fail "apply: $out"
+grep -qF "ens6's link is back." <<<"$out" || fail "apply did not wait for the link: $out"
+[ "$(cat "$R/sys/class/net/ens6/operstate")" = up ] || fail "apply returned with ens6 down"
+[ "$(cat "$R/sys/class/net/ens6/carrier_changes")" = 6 ] || fail "the link did not drop and return"
+[ "$took" -le 5 ] || fail "apply took ${took} s for a one-second drop"
+# A ring already right drops nothing and waits for nothing.
+out=$(bash "$SCRIPT" apply)
+! grep -qF "link is back" <<<"$out" || fail "apply waited with no ring change: $out"
+# `wait` (the desktop service's) has no boot unit to wait for here.
+bash "$SCRIPT" wait || fail "wait failed"
+bash "$SCRIPT" unpin >/dev/null
 
 echo "test-receive-cpus: ok"

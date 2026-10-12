@@ -461,6 +461,44 @@ impl NodeRegistry {
         true
     }
 
+    /// Takes the host's facts again — address, label, interfaces, services
+    /// — keeping every id, every resource and the port (LX-18). Everything
+    /// that carries one of those facts is restamped, and only that.
+    pub(crate) fn reconfigure(&mut self, mut config: NodeConfig) {
+        config.port = self.config.port;
+        if config == self.config {
+            return;
+        }
+        self.config = config.clone();
+        self.node.core.label = config.label.clone();
+        self.node.core.description = config.description.clone();
+        self.node.config = config.clone();
+        self.node.core.version = self.clock.stamp();
+        self.counters.node = self.counters.node.wrapping_add(1);
+
+        self.device.core.label = config.device_label.clone();
+        self.device.core.description = config.device_description.clone();
+        self.device.connection_href = format!(
+            "{}/x-nmos/connection/{CONNECTION_API_VERSION}",
+            config.base_url()
+        );
+        self.restamp_device();
+
+        let base = config.base_url();
+        let mut moved = false;
+        for entry in &mut self.senders {
+            let href = format!("{base}/x-manifest/{}.sdp", entry.sender.core.id);
+            if entry.sender.manifest_href != href {
+                entry.sender.manifest_href = href;
+                entry.sender.core.version = self.clock.stamp();
+                moved = true;
+            }
+        }
+        if moved {
+            self.counters.sender = self.counters.sender.wrapping_add(1);
+        }
+    }
+
     /// The device's sender list has changed: rewrite it and say so.
     fn restamp_device(&mut self) {
         self.device.senders = self.senders.iter().map(|s| s.sender.core.id).collect();
@@ -817,6 +855,62 @@ mod tests {
             interface_bindings: vec!["en7".into()],
             controllable: false,
         }
+    }
+
+    /// LX-18: a node built before its card had an address takes the address
+    /// when it comes, and keeps its ids and its port. Everything that names
+    /// the address follows; nothing changes when nothing did.
+    #[test]
+    fn a_node_takes_its_address_when_its_card_gets_one() {
+        let mut registry = NodeRegistry::new(
+            NodeConfig {
+                label: "LunaLux (localhost)".into(),
+                host: "localhost".into(),
+                port: 7811,
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        );
+        registry.register_sender(&registration()).unwrap();
+        let ids = (registry.node.core.id, registry.device.core.id);
+        let sender = registry.senders[0].sender.clone();
+        let before = registry.counters();
+
+        let addressed = NodeConfig {
+            label: "LunaLux (10.0.0.155)".into(),
+            host: "10.0.0.155".into(),
+            // Ignored: the port is the one the node was built with.
+            port: 9999,
+            interfaces: vec![NodeInterface::from_mac("ens6", [1, 2, 3, 4, 5, 6])],
+            ..NodeConfig::default()
+        };
+        registry.reconfigure(addressed.clone());
+
+        assert_eq!((registry.node.core.id, registry.device.core.id), ids);
+        let node = registry.node.to_json();
+        assert_eq!(node["href"], "http://10.0.0.155:7811/");
+        assert_eq!(node["api"]["endpoints"][0]["host"], "10.0.0.155");
+        assert_eq!(node["label"], "LunaLux (10.0.0.155)");
+        assert_eq!(node["interfaces"][0]["name"], "ens6");
+        assert_eq!(
+            registry.device.connection_href,
+            "http://10.0.0.155:7811/x-nmos/connection/v1.1"
+        );
+        let moved = &registry.senders[0].sender;
+        assert_eq!(moved.core.id, sender.core.id);
+        assert_eq!(
+            moved.manifest_href,
+            format!("http://10.0.0.155:7811/x-manifest/{}.sdp", sender.core.id)
+        );
+        assert!(moved.core.version > sender.core.version);
+        let after = registry.counters();
+        assert_ne!(after.node, before.node);
+        assert_ne!(after.device, before.device);
+        assert_ne!(after.sender, before.sender);
+
+        // The same facts again change nothing.
+        registry.reconfigure(addressed);
+        assert_eq!(registry.counters(), after);
     }
 
     /// The panel's Start button and a generator that dies both change what

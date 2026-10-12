@@ -338,7 +338,11 @@ struct Cli {
 
     /// Write this run's counters and transitions to a JSON Lines file
     /// (L-01). With no path, one is named inside the results folder.
-    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+    ///
+    /// No `default_missing_value`: an empty one is a path clap refuses, so
+    /// a bare `--log` — what the engine passes when it logs — stopped
+    /// every wall it started with exit 2 (LX-18).
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
     log: Option<Option<PathBuf>>,
 
     // ---------------------------------------------------------------

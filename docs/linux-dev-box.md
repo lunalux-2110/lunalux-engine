@@ -180,6 +180,9 @@ sudo lunalux-receive-cpus unpin          # back on every CPU, and the rings back
 ```
 
 The `.deb` does it at install and at every boot (`lunalux-receive-cpus.service`).
+At boot it runs before LunaLux starts, and waits for a ring change's link
+drop to end (LX-18): the headless engine is ordered after it, and the
+desktop's user service runs `lunalux-receive-cpus wait` first.
 On a source-built box `linux-dev-update.sh` asks sudo to run
 `scripts/deb/lunalux-receive-cpus install`, which does the same from
 `/usr/local/bin`; `linux-dev-update.sh setup` says where they are.

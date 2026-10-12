@@ -44,15 +44,18 @@ unit() {
 # \`lunalux-headless on|off\`; nothing enables it by itself.
 #
 # The desktop's own LunaLux (lunalux-bench.service, a user service) does
-# not start while this one runs for the same account.
+# not start while this one is on for the same account.
 
 [Unit]
 Description=LunaLux, headless, for %i
 Documentation=https://github.com/lunalux-2110/lunalux-engine
 # The media network up before the walls join and send on it; discovery
-# running before the node advertises.
+# running before the node advertises. LX-18: after the receive CPUs and
+# ring are set, since a ring change drops the link (ordering only: a
+# machine without that unit starts all the same). The engine waits for
+# its media interface's address itself.
 Wants=network-online.target avahi-daemon.service
-After=network-online.target avahi-daemon.service
+After=network-online.target avahi-daemon.service lunalux-receive-cpus.service
 
 [Service]
 # The account's own settings, walls, results and groups (\`clock\` for the

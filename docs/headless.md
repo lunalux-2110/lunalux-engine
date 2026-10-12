@@ -50,10 +50,26 @@ It *is* its outputs, and its tiles on NMOS.
 | Settings and walls | the account's own: `~/.config/lunalux/config.toml`, `~/.config/lunalux/walls/` |
 | A wall | `lunalux-multiview --wall <id> --headless`, started by the engine |
 
-The desktop's LunaLux (the user service) does not start while the
-headless one runs for the same account, so the two never fight over the
-page's port. The app-grid launcher opens the page on the headless engine
-and leaves it running.
+The desktop's LunaLux (the user service) does not start while headless
+is on for the same account, whichever would start first, so the two never
+fight over the page's port. The app-grid launcher opens the page on the
+headless engine and leaves it running.
+
+## At boot (LX-18)
+
+- `lunalux-receive-cpus.service` runs first. It sets the media card's
+  receive ring, which drops the link for a few seconds, and waits for the
+  link to come back. The headless engine is ordered after it.
+- The engine **waits for its media interface**. If `ens6` has no IPv4
+  address when the engine starts, it says so once ("Waiting for ens6"),
+  and starts the node, PTP and the network listeners within a quarter of
+  a second of the address. Settings says "Waiting for ens6" meanwhile. The
+  walls start once the node is up.
+- A link that drops and comes back leaves the node up. PTP is started
+  again if it does not hear its grandmaster within 5 s of the link coming
+  back. The journal says when the link went down and came back. If it
+  comes back on a different address, Settings says so, and a restart moves
+  the node (R-24).
 
 ## By hand
 

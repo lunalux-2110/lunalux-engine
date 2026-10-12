@@ -27,7 +27,14 @@ After=graphical-session.target
 # MV-14: a machine LunaLux runs headless for this account
 # (`lunalux-headless on`) already has its engine, started at boot; a
 # desktop login there does not start a second one for the same port.
-ExecCondition=/bin/sh -c '! systemctl is-active --quiet lunalux-headless@%u.service'
+# LX-18: by whether headless is *on*, not only running — at boot the
+# desktop's could start first, take the port, and leave the headless
+# engine failing to bind every 5 s.
+ExecCondition=/bin/sh -c '! systemctl is-enabled --quiet lunalux-headless@%u.service && ! systemctl is-active --quiet lunalux-headless@%u.service'
+# LX-18: after this boot's receive-ring change, whose link drop would
+# otherwise land on a running engine. A user service cannot be ordered
+# after a system one, so it asks; at once when nothing is pending.
+ExecStartPre=-/bin/sh -c 'command -v lunalux-receive-cpus >/dev/null 2>&1 && exec lunalux-receive-cpus wait; exit 0'
 ExecStart=/usr/bin/lunalux-bench
 # Home, so results never land in whatever directory the manager started
 # in. Bench looks for a repository's fixtures/validation above its

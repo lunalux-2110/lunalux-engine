@@ -514,6 +514,21 @@ impl Node {
         self.port
     }
 
+    /// Gives a node its host's facts again — the address it is reached at,
+    /// its label, its interfaces and its services — keeping every id, every
+    /// resource and its port.
+    ///
+    /// For a node **before it is first served** (LX-18): a machine whose
+    /// media card had no address when its host started built its node on
+    /// `localhost`, and gives it the real address when the card gets one.
+    /// Nobody off the machine has seen the node yet, so it is not a node
+    /// moving (`interfaces/configuration.md`). The `href`, the device's
+    /// Connection API and every sender's `manifest_href` follow; whatever
+    /// changed is restamped and counted, and nothing else is.
+    pub fn reconfigure(&self, config: NodeConfig) {
+        self.lock().reconfigure(config);
+    }
+
     /// Anything that went wrong reading or writing the identity file — or
     /// the file beside it that remembers what was on air (N-07). Each one
     /// means this node's resources may come back different after a restart
