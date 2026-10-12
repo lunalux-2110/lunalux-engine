@@ -39,6 +39,10 @@ const POLL: Duration = Duration::from_millis(250);
 /// a controller's list rather than looking like three programs.
 const APP: &str = "lunalux-multiview";
 
+/// Where the page's line about a sender's presence names it, so a relabel
+/// can say the new name.
+const ROUTABLE_AS: &str = " routable over NMOS as ";
+
 /// What a controller is told about one re-send.
 pub struct Advert<'a> {
     /// The key the node remembers this sender by — the stable id, never
@@ -62,10 +66,15 @@ pub struct Advert<'a> {
 
 /// One sender, advertised on the machine's node and obeying IS-05.
 pub struct SenderPresence {
-    /// Held, not read: this is the registration's lifetime. Dropping it
-    /// gives the lease back and takes the sender off the machine's node,
-    /// which is the whole of what this field does.
-    _client: Arc<Client>,
+    /// The registration's lifetime: dropping it gives the lease back and
+    /// takes the sender off the machine's node. Read only to relabel.
+    client: Arc<Client>,
+    /// What the sender was registered with, so a new label can be
+    /// registered over it under the same key (N-28).
+    key: String,
+    description: String,
+    sdp: String,
+    interface: Option<String>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// What the last `presence()` said, so `identity` can answer without
@@ -122,10 +131,35 @@ impl SenderPresence {
                 .ok()
         };
         Self {
-            _client: client,
+            client,
+            key: advert.key.to_string(),
+            description: advert.description.to_string(),
+            sdp: advert.sdp.to_string(),
+            interface: advert.interface.map(str::to_string),
             stop,
             thread,
             note,
+        }
+    }
+
+    /// Call this sender `label` from now on (N-28): the same key, so the
+    /// same NMOS sender, with whatever a controller has it doing — only
+    /// its label is restamped. The stream is not touched.
+    pub fn relabel(&self, label: &str) {
+        self.client.register_sender(
+            &self.key,
+            label,
+            &self.description,
+            &self.sdp,
+            self.interface.as_deref(),
+            true,
+        );
+        let mut note = self.note.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(line) = note.as_mut() {
+            if let Some(at) = line.rfind(ROUTABLE_AS) {
+                line.truncate(at + ROUTABLE_AS.len());
+                line.push_str(label);
+            }
         }
     }
 
@@ -190,7 +224,7 @@ fn obey(
                     presence.note.replace('\n', " · ")
                 );
                 *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(match presence.node_label {
-                    Some(node) => format!("{node} · the wall is routable over NMOS as {label}"),
+                    Some(node) => format!("{node} · the wall is{ROUTABLE_AS}{label}"),
                     None => presence.note.lines().next().unwrap_or_default().to_string(),
                 });
                 said_presence = true;

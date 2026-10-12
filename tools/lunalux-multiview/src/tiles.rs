@@ -156,11 +156,22 @@ pub struct Wall {
     /// nothing for the first wall, which keeps the keys every wall had
     /// before there could be two, and `wall2/` and so on after it.
     key_prefix: String,
-    /// What a controller's list calls this wall's tiles: `multiview` for
-    /// the first wall, `multiview2` for the second.
+    /// What a controller's list calls this wall's tiles, before each
+    /// tile's name: the wall's name (N-28).
     label_prefix: String,
     /// What the window is called, when the wall has a name of its own.
     name: Option<String>,
+}
+
+/// What a controller calls tile `label` of the wall called `wall`:
+/// `Multiview 1 · Tile 3`, the wall's name and the tile's own as the
+/// operator set them (N-28). The machine's name goes in front, put there
+/// by the node service — `prawnstar · Multiview 1 · Tile 3` — so a
+/// controller's narrow column cuts the end of the name, never the machine.
+/// The wall's name says what kind of destination it is, as M6-08's
+/// literal `multiview.` once did.
+pub fn node_label(wall: &str, label: &str) -> String {
+    format!("{wall} · {label}")
 }
 
 impl Wall {
@@ -174,7 +185,7 @@ impl Wall {
             iface,
             codec_dir,
             key_prefix: String::new(),
-            label_prefix: "multiview".to_string(),
+            label_prefix: "Multiview".to_string(),
             name: None,
         }
     }
@@ -183,6 +194,13 @@ impl Wall {
     pub fn named(mut self, name: &str, key_prefix: &str, label_prefix: &str) -> Self {
         self.name = Some(name.to_string());
         self.key_prefix = key_prefix.to_string();
+        self.label_prefix = label_prefix.to_string();
+        self
+    }
+
+    /// The same wall with its tiles called for `label_prefix` — the wall's
+    /// name — and its window's title left as it was.
+    pub fn labelled(mut self, label_prefix: &str) -> Self {
         self.label_prefix = label_prefix.to_string();
         self
     }
@@ -220,15 +238,9 @@ impl Wall {
         format!("{}{key}", self.key_prefix)
     }
 
-    /// What a controller calls a tile.
-    ///
-    /// The literal middle word is M6-08's argument, carried over: a
-    /// controller shows every node's receivers in one flat list, and
-    /// `multiview.PGM` says what kind of destination it is without anyone
-    /// having to know what `PGM` means on this machine. The machine's own
-    /// name is prefixed by the node itself, so it is not repeated here.
+    /// What a controller calls a tile: see [`node_label`].
     fn node_label(&self, label: &str) -> String {
-        format!("{}.{label}", self.label_prefix)
+        node_label(&self.label_prefix, label)
     }
 
     /// A tile's sound receiver's key: its picture's, `/audio` after it —

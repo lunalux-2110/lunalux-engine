@@ -96,12 +96,27 @@ fn get(page: &str, path: &str) -> (u16, String) {
     (status, body.to_string())
 }
 
+/// What an app's resources are called on this machine's node, with the
+/// machine's own name — which the node service puts first (N-28) — taken
+/// back off, so a test reads the app's words.
 fn labels(app: &Arc<App>) -> Vec<String> {
+    let machine = format!("{} · ", app.machine_label());
     app.node()
         .receiver_states()
         .into_iter()
-        .map(|state| state.label)
+        .map(|state| {
+            state
+                .label
+                .strip_prefix(&machine)
+                .map(str::to_string)
+                .unwrap_or(state.label)
+        })
         .collect()
+}
+
+/// What a controller calls an app's `label` on this machine.
+fn named(app: &Arc<App>, label: &str) -> String {
+    format!("{} · {label}", app.machine_label())
 }
 
 fn id_of(app: &Arc<App>, label: &str) -> Option<String> {
@@ -110,7 +125,7 @@ fn id_of(app: &Arc<App>, label: &str) -> Option<String> {
         .ok()?
         .as_array()?
         .iter()
-        .find(|receiver| receiver["label"] == label)
+        .find(|receiver| receiver["label"] == named(app, label))
         .and_then(|receiver| receiver["id"].as_str().map(str::to_string))
 }
 
@@ -133,6 +148,11 @@ fn an_app_registers_with_the_node_bench_is_hosting() {
         labels(&app).contains(&"Camera 4".to_string())
     });
     assert_eq!(labels(&app), ["Camera 4"]);
+    // N-28: a controller reads it with the machine first.
+    assert_eq!(
+        app.node().receiver_states()[0].label,
+        format!("{} · Camera 4", app.machine_label())
+    );
 
     // …and is visible to a controller as one of this machine's receivers,
     // which is the whole point: Bench's own Connections panel reads its own
@@ -184,7 +204,7 @@ fn a_registered_receiver_advertises_this_machines_max_udp_cap() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["label"] == "Camera 4")
+        .find(|r| r["label"] == named(&app, "Camera 4"))
         .expect("registered");
     assert_eq!(
         camera["caps"]["constraint_sets"],

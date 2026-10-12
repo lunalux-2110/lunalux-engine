@@ -197,8 +197,8 @@ static CATALOG: [TestDefinition; 7] = [
     TestDefinition {
         id: "loopback",
         name: "Loopback check",
-        question: "Can this Mac send and receive its own video, with nothing else plugged in?",
-        detail: "Generates a test pattern on this Mac, sends it out over the network this \
+        question: "Can this machine send and receive its own video, with nothing else plugged in?",
+        detail: "Generates a test pattern on this machine, sends it out over the network this \
                      machine is configured to use, opens a window showing it, and counts every \
                      packet for 45 seconds — the same measurement every other test makes, with \
                      no converter and no cables involved.",
@@ -305,7 +305,7 @@ static CATALOG: [TestDefinition; 7] = [
         id: "visual-check",
         name: "Visual check",
         question: "Does this look right while the numbers are being counted?",
-        detail: "Opens a window on this Mac showing the picture live, then runs the standard \
+        detail: "Opens a window on this machine showing the picture live, then runs the standard \
                      45-second loss measurement while you watch — closes the window when it is \
                      done and keeps what it looked like.",
         shape: Shape::FormatLoss,

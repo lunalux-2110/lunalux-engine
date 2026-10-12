@@ -343,7 +343,7 @@ struct ToneSendOpts {
 struct NmosOpts {
     /// What a controller calls this stream, before this machine's name:
     /// `--label "Channel ID"` shows up in Connections as
-    /// `<machine>.Channel ID`. Defaults to `Pattern <dest>`. The same label
+    /// `<machine> · Channel ID`. Defaults to `Pattern <dest>`. The same label
     /// next time is the same source, so a saved route still finds it.
     #[arg(long, value_name = "NAME")]
     label: Option<String>,

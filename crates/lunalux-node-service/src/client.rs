@@ -1288,7 +1288,10 @@ fn remember_all(state: &mut State, namespace: &str, body: &Value) {
                 // The key an app reads is the key an app registered. The
                 // node's own `<app>:<key>` spelling is the node's business,
                 // and a change carrying it would be a change an app could
-                // not match against anything it knows.
+                // not match against anything it knows. The label likewise:
+                // the node's has the machine in front (N-28), and the app
+                // is handed back the words it registered.
+                change.label = own_label(state, &key, change.label);
                 change.key = key.clone();
                 state.changes.insert(key, change);
             }
@@ -1297,6 +1300,7 @@ fn remember_all(state: &mut State, namespace: &str, body: &Value) {
     if let Some(senders) = body.get("senders").and_then(Value::as_array) {
         for mut change in senders.iter().filter_map(wire::sender_change_of) {
             if let Some(key) = own_key(state, namespace, &change.key) {
+                change.label = own_label(state, &key, change.label);
                 change.key = key.clone();
                 state.sender_changes.insert(key, change);
             }
@@ -1317,6 +1321,17 @@ fn own_key(state: &State, namespace: &str, node_key: &str) -> Option<String> {
         .unwrap_or(node_key)
         .to_string();
     state.desired.contains_key(&key).then_some(key)
+}
+
+/// The label this app registered `key` with — what it calls the resource,
+/// not the node's `<machine> · …` (N-28). The node's when the app's is not
+/// known.
+fn own_label(state: &State, key: &str, node_label: String) -> String {
+    state
+        .desired
+        .get(key)
+        .map(|desired| desired.label.clone())
+        .unwrap_or(node_label)
 }
 
 /// Waits on `condvar` unless the client is already stopping, so a shutdown

@@ -1372,10 +1372,9 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A node built while its link was not here — on `localhost`, with the
-    /// label that goes with it — takes the address the link has when it
-    /// comes, before it is served: its `href`, its label and the machine's
-    /// name all follow. Here the link arrives by the operator choosing one
+    /// A node built while its link was not here — on `localhost` — takes
+    /// the address the link has when it comes, before it is served: its
+    /// `href` follows, and its name stays the machine's host name (N-28). Here the link arrives by the operator choosing one
     /// that is here, which the engine reads as it waits.
     #[test]
     fn a_node_built_before_its_link_had_an_address_takes_the_address_it_gets() {
@@ -1386,7 +1385,11 @@ mod tests {
         config.bench.results = path.parent().unwrap().join("results");
         config.node.port = free_port();
         let app = App::new(config.clone(), path.clone());
-        assert_eq!(app.machine_label(), "LunaLux (localhost)");
+        let host = lunalux_config::host_name();
+        assert_eq!(
+            app.machine_label(),
+            host.clone().unwrap_or_else(|| "localhost".into())
+        );
 
         let started = bring_up_network(&app, &config, None, "test", |_| {});
         assert_eq!(started.waiting_for.as_deref(), Some("en99-not-here"));
@@ -1406,8 +1409,9 @@ mod tests {
             node["href"],
             format!("http://{address}:{}/", config.node.port)
         );
-        assert_eq!(node["label"], format!("LunaLux ({address})"));
-        assert_eq!(app.machine_label(), format!("LunaLux ({address})"));
+        let name = host.unwrap_or_else(|| address.to_string());
+        assert_eq!(node["label"], name);
+        assert_eq!(app.machine_label(), name);
         assert_eq!(app.stale_address_note(), None, "nothing out there is stale");
 
         std::fs::remove_file(&path).ok();

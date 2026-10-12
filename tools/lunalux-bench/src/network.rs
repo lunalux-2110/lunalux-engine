@@ -386,6 +386,9 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
     json!({
         "machine": crate::node::tab_name(&config),
         "label": app.machine_label(),
+        // N-28: the address a list shows beside the machine's name — the
+        // NMOS link's, as its node publishes it.
+        "address": crate::node::host(&config),
         "version": crate::VERSION,
         // MV-14: a machine with no desktop, whose walls are its outputs.
         "headless": crate::launcher::headless(),
@@ -551,6 +554,9 @@ impl Machine {
         json!({
             "key": self.key,
             "label": self.label,
+            // N-28: the address the Machines row shows beside its name —
+            // its door's, which is its NMOS link.
+            "address": host_and_port(&self.href).map(|(host, _)| host),
             "href": self.href,
             "nmos_name": self.nmos_name,
             "found_by": self.found_by,
@@ -1006,7 +1012,7 @@ pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
                 .filter_map(move |source| {
                     Some((
                         source.destination.clone()?,
-                        format!("{} on {}", source.name, node.label),
+                        crate::connections::called(&node.label, &source.name),
                     ))
                 })
         })
@@ -1242,7 +1248,7 @@ mod tests {
         // name still says it is LunaLux.
         let mut older = node(
             "old-mac",
-            "LunaLux (10.0.0.155)",
+            "the-brain",
             false,
             vec![idle.clone(), source("Pattern 3", Some("239.21.10.3:5004"))],
         );
@@ -1308,19 +1314,9 @@ mod tests {
                 ),
                 ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
                 // Two idle rows on one default group are not a clash.
-                (
-                    "239.21.10.2:5004".into(),
-                    "LunaLux (10.0.0.155)".into(),
-                    true,
-                    false
-                ),
                 ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
-                (
-                    "239.21.10.3:5004".into(),
-                    "LunaLux (10.0.0.155)".into(),
-                    true,
-                    false
-                ),
+                ("239.21.10.2:5004".into(), "the-brain".into(), true, false),
+                ("239.21.10.3:5004".into(), "the-brain".into(), true, false),
                 ("239.21.99.1:5004".into(), "lab-brat".into(), true, false),
             ]
         );
@@ -1329,15 +1325,15 @@ mod tests {
             vec![
                 (
                     "239.21.10.3:5004".to_string(),
-                    "Pattern 3 on LunaLux (10.0.0.155)".to_string()
+                    "the-brain · Pattern 3".to_string()
                 ),
                 (
                     "239.21.99.1:5004".to_string(),
-                    "Wall out on lab-brat".to_string()
+                    "lab-brat · Wall out".to_string()
                 ),
                 (
                     "239.21.10.1:5004".to_string(),
-                    "SDI 1 on BMD Converter".to_string()
+                    "BMD Converter · SDI 1".to_string()
                 ),
             ],
             "this machine's own, and an idle row, are not another sender's group in use"

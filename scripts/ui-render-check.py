@@ -115,6 +115,14 @@ And the Settings window's way around (R-51):
   scrolled to its bottom, and its Back stays clickable even over the
   "not answering" cover.
 
+And names (N-28):
+
+- a machine's row is its host name with its address beside it, never
+  "LunaLux (…)" — an older engine is named by its own word for itself;
+- under a machine's heading its things are named without the machine
+  again; the patching-from chip and a Patch's hover name both ends host
+  first.
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -185,6 +193,38 @@ def fixture(pattern_name=SHORT_NAME):
              ]}]},
         ],
     }
+
+
+def fixture_host_first():
+    """N-28: every LunaLux label leads with its machine — prawnstar's
+    pattern is `prawnstar · Pattern 1`, lab-brat's window `lab-brat · Viewer ·
+    Program` — and a converter's input is `SDI 1` on `BMD_Unit_A`, routed
+    from prawnstar's pattern."""
+    base = fixture()
+    base["nodes"] = [
+        {"key": "self", "label": "prawnstar", "endpoint": "10.0.0.100:7811",
+         "is_self": True, "reachable": True, "can_be_routed": True, "note": None,
+         "devices": [{"name": "prawnstar", "sources": [
+             {"id": "pattern", "name": "prawnstar · Pattern 1", "essence": "video",
+              "format": "1920x1080 @ 60", "destination": "239.21.10.1:5004",
+              "also_called": None, "note": None, "kind": "pattern"}],
+             "destinations": []}]},
+        {"key": "lab", "label": "lab-brat", "endpoint": "10.0.0.99:7811",
+         "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
+         "devices": [{"name": "lab-brat", "sources": [], "destinations": [
+             {"id": "w1", "name": "lab-brat · Viewer · Program", "essence": "video",
+              "receiving": False, "source": None, "source_node": None,
+              "source_id": None, "listening_to": None, "also_called": None,
+              "note": None}]}]},
+        {"key": "unit-a", "label": "BMD_Unit_A", "endpoint": "10.0.0.2:8090",
+         "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
+         "devices": [{"name": "SDI 1", "sources": [], "destinations": [
+             {"id": "sdi1", "name": "SDI 1", "essence": "video", "receiving": True,
+              "source": "prawnstar · Pattern 1", "source_node": "self",
+              "source_id": "pattern", "listening_to": "239.21.10.1:5004",
+              "also_called": None, "note": None}]}]},
+    ]
+    return base
 
 
 def fixture_compressed():
@@ -408,14 +448,14 @@ def machines_doc():
     four CPUs, lab-brat's on every CPU (the fixture's, not the Macs').
     LX-17: prawnstar's receive ring at the X540's 512, short of what the
     installer sets."""
-    engine = lambda label, cpu, **more: {
-        "machine": label, "label": label, "version": "v0.4.0-12-gabc",
+    engine = lambda name, cpu, **more: {
+        "machine": name, "label": name, "version": "v0.4.0-12-gabc",
         "ptp": {"enabled": True, "running": True, "state": "locked", "domain": 127},
         "senders": [], "receivers": [], "apps": [], "media_interface_mtu": 9000,
-        "utilization": {**utilization(cpu=cpu), "host": label}, **more}
+        "utilization": {**utilization(cpu=cpu), "host": name}, **more}
     return {
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
-        "self": engine("prawnstar", 0.2, receive_cpus={
+        "self": engine("prawnstar", 0.2, address="10.0.0.100", receive_cpus={
             "interrupts": "0-1,8-9", "readers": "2-7,10-15", "cpus": 16, "from": "auto",
             "warning": None, "ring": 512, "ring_max": 8192,
             "ring_warning": "The network card's receive ring is 512."}, senders=[
@@ -430,9 +470,13 @@ def machines_doc():
                 {"app": "lunalux-multiview", "instance": "9", "nodes": 4,
                  "version": "v0.4.0-12-gabc", "library": "v0.4.0-12-gabc"}]),
         "machines": [
-            {"key": "n-lab", "label": "lab-brat", "href": "http://10.0.0.99:7810/",
+            # N-28: an engine from before host-first names still calls its
+            # node "LunaLux (…)"; its own word for itself is the host name.
+            {"key": "n-lab", "label": "LunaLux (10.0.0.99)", "href": "http://10.0.0.99:7810/",
+             "address": "10.0.0.99",
              "is_self": False, "found_by": ["dns-sd"], "problem": None,
              "engine": engine("lab-brat", 0.95, media_interface_mtu=1500,
+                 label="LunaLux (10.0.0.99)",
                  receive_cpus={"interrupts": "0-7", "readers": "0-7", "cpus": 8,
                                "from": "not_pinned",
                                "warning": "Network receive work runs on every CPU here."},
@@ -751,6 +795,9 @@ DRIVER = r"""
       sources,
       sourceRows,
       deviceLines,
+      // N-28: what the "patching from" chip calls the chosen source.
+      chip: document.getElementById('patch-from-chip').classList.contains('hidden') ? null
+        : document.getElementById('patch-from-chip').textContent.replace(/\s+/g, ' ').trim(),
       // R-40: the too-few-BPF-devices line, wherever it landed.
       warnings: [...document.querySelectorAll('#connections-section .bpf-warning')].map((p) => ({
         text: p.firstChild ? p.firstChild.textContent : '', color: getComputedStyle(p).color,
@@ -758,7 +805,7 @@ DRIVER = r"""
         setup: [...p.querySelectorAll('button.capture-setup')].map((b) => ({
           label: b.textContent, disabled: b.disabled})),
         self: !!p.closest('#connections-destinations') &&
-          p.closest('details').querySelector('summary').textContent.includes('this Mac')})),
+          p.closest('details').querySelector('summary').textContent.includes('this machine')})),
       column: document.getElementById('connections-destinations').getBoundingClientRect().height,
       patchbay: document.querySelector('#connections-section .patchbay').getBoundingClientRect().height,
       result: result.classList.contains('hidden') ? null
@@ -1754,6 +1801,9 @@ SCENARIOS = [
     # The page reads `kind`: a wall and an OBS output on an engine whose
     # device is not "LunaLux"; a third-party device that is.
     {"name": "source-kinds", "fixture": fixture_kinds(), "steps": []},
+    # N-28: a machine is said once, in its heading; away from it a thing
+    # is named host first.
+    {"name": "host-first", "fixture": fixture_host_first(), "steps": [{"choose": "Pattern 1"}]},
     # The row's checkbox: off by default, posted when ticked, greyed with the
     # reason on a machine at 1500, and a change on a sending row is Apply.
     {"name": "sender-large-packets", "panel": "sender", "demo": demo(),
@@ -1993,6 +2043,12 @@ def check(results, tokens):
         lab, brain, me = r["rows"].get("n-lab"), r["rows"].get("n-brain"), r["rows"].get("n-prawn")
         if me and (me["open"] or "this machine" not in me["cells"][0]):
             fail(s, f"this machine's row is {me}")
+        # N-28: "it needs a host name and an IP … lunalux is an application
+        # not a machine".
+        for row, host, ip in ((me, "prawnstar", "10.0.0.100"), (lab, "lab-brat", "10.0.0.99")):
+            if row and (host not in row["cells"][0] or ip not in row["cells"][0]
+                        or "LunaLux" in row["cells"][0]):
+                fail(s, f"a machine's row is not its host name and address: {row['cells'][0]!r}")
         if lab:
             if lab["open"] != "/machines/n-lab/":
                 fail(s, f"lab-brat opens {lab['open']}")
@@ -2965,6 +3021,25 @@ def check(results, tokens):
             fail(s, f"Tile 1's hover is {row.get('stateTitle')!r}")
 
     # N-20: the switch follows `kind`, not a device's name.
+    # N-28: "all these things show up in nmos as Lunalux first … the more
+    # specific name … end up getting truncated."
+    s = "host-first"
+    if s in ran:
+        r = results[s]
+        if "prawnstar · Pattern 1" in r["sourceRows"] or "Pattern 1" not in r["sourceRows"]:
+            fail(s, f"under prawnstar its pattern is not just Pattern 1: {list(r['sourceRows'])}")
+        if "Viewer · Program" not in r["rows"]:
+            fail(s, f"under lab-brat its window is not Viewer · Program: {list(r['rows'])}")
+        if not (r.get("chip") or "").startswith("Patching from: prawnstar · Pattern 1"):
+            fail(s, f"the chip does not name the source host first: {r.get('chip')!r}")
+        patch = offers(s, "Viewer · Program", "Patch")
+        if patch and not patch["title"].startswith(
+                "Patch prawnstar · Pattern 1 to lab-brat · Viewer · Program"):
+            fail(s, f"the Patch hover is not host first: {patch['title']!r}")
+        sdi = results[s]["rows"].get("SDI 1")
+        if sdi and "prawnstar · Pattern 1" not in sdi["text"] and "chosen source" not in sdi["text"]:
+            fail(s, f"SDI 1 does not say what it carries host first: {sdi['text']!r}")
+
     s = "source-kinds"
     if s in ran:
         expect_switch(s, "multiview.PGM raw", on=False, clickable=False,

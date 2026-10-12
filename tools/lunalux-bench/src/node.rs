@@ -51,8 +51,8 @@ const WORKERS: usize = 2;
 pub struct NmosLink {
     /// The interface's kernel name, for a sentence an operator can act on.
     pub name: String,
-    /// The address the node binds, publishes as its `href`, and is known
-    /// by in the generated `LunaLux (<address>)` label.
+    /// The address the node binds and publishes as its `href` — what
+    /// every list shows beside the machine's name.
     pub address: Ipv4Addr,
     /// What the mDNS daemon is told to advertise and browse on.
     pub index: InterfaceIndex,
@@ -146,7 +146,7 @@ pub fn host(config: &Config) -> String {
 }
 
 /// What this machine goes by on the network: `node.label` if the operator
-/// set one, and the generated `LunaLux (<address>)` otherwise (M6-02).
+/// set one, and its host name otherwise (M6-02, N-28).
 ///
 /// The one place that composes it, so that the node's own name and the
 /// machine half of every sender label (ADR 0024)
@@ -157,31 +157,15 @@ pub fn machine_label(config: &Config) -> String {
 
 /// What the page's tab calls this machine (LX-07): `node.label` if the
 /// operator set one, and otherwise the computer's own name — `the-brain`,
-/// `prawnstar` — rather than [`machine_label`]'s generated
-/// `LunaLux (<address>)`, because an operator with three machines' pages
-/// open tells the tabs apart by the name they gave the computer.
+/// `prawnstar`. Since N-28 that is [`machine_label`] itself; the two part
+/// only on a machine that will not say its host name, whose node is called
+/// by its address.
 pub(crate) fn tab_name(config: &Config) -> String {
     let chosen = config.node.label.trim();
     if !chosen.is_empty() {
         return chosen.to_string();
     }
-    short_hostname().unwrap_or_else(|| machine_label(config))
-}
-
-/// `gethostname(3)` up to its first dot: macOS answers
-/// `prawnstar.localdomain` or `prawnstar.local`, and the tab wants
-/// `prawnstar`. `libc` is already this crate's dependency (R-24).
-fn short_hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: `buf` is a valid, correctly sized buffer for the duration of
-    // the call; `gethostname` writes at most `buf.len()` bytes into it.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-        return None;
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..len]);
-    let short = name.split('.').next().unwrap_or_default().trim();
-    (!short.is_empty()).then(|| short.to_string())
+    lunalux_config::host_name().unwrap_or_else(|| machine_label(config))
 }
 
 /// Builds this machine's node from its settings.
@@ -248,6 +232,7 @@ fn node_config(config: &Config, port: u16) -> NodeConfig {
     // The address a controller will reach this node on, and the one that
     // ends up in every `manifest_href`.
     let host = host(config);
+    let machine = config.node_label(&host);
 
     // Only the configured media interface is advertised, and only if the
     // kernel gave it a hardware address — IS-04 identifies an interface by
@@ -264,13 +249,12 @@ fn node_config(config: &Config, port: u16) -> NodeConfig {
         .collect();
 
     NodeConfig {
-        // Two Macs on one bench must not both be called "LunaLux",
-        // which is the entire problem M6 exists to solve. `node.label`
-        // is where an operator says which machine this is; empty — the
-        // default — generates "LunaLux (<address>)", the address being
-        // the only thing this process knows that tells them apart
-        // (M6-02 proposed the setting, M6-03 implements it).
-        label: config.node_label(&host),
+        // Two machines on one bench must not both be called "LunaLux",
+        // which is the entire problem M6 exists to solve — and since every
+        // machine runs LunaLux, the word names none of them (N-28).
+        // `node.label` is where an operator says which machine this is;
+        // empty — the default — is the machine's host name.
+        label: machine.clone(),
         description: "LunaLux 2110 — senders and receivers on this machine".to_string(),
         // N-12: where this engine's Settings answer other machines —
         // the network door, on the NMOS link's address. How every
@@ -281,7 +265,10 @@ fn node_config(config: &Config, port: u16) -> NodeConfig {
         host,
         port,
         interfaces,
-        device_label: "LunaLux".to_string(),
+        // The machine's one device carries the machine's name too: a
+        // controller that lists devices must not show a column of
+        // "LunaLux" (N-28).
+        device_label: machine,
         device_description: "LunaLux senders and receivers on this machine".to_string(),
     }
 }
@@ -481,15 +468,15 @@ mod tests {
     }
 
     /// LX-07: the tab is the operator's name for the machine when they
-    /// chose one, and the computer's own short name otherwise — never the
-    /// generated `LunaLux (<address>)`, and never with a `.local` tail.
+    /// chose one, and the computer's own short name otherwise — never
+    /// "LunaLux", and never with a `.local` tail.
     #[test]
     fn the_tab_names_the_machine() {
         let mut config = Config::default();
         config.node.label = " Studio A wall ".to_string();
         assert_eq!(tab_name(&config), "Studio A wall");
 
-        let short = short_hostname().expect("this machine has a name");
+        let short = lunalux_config::host_name().expect("this machine has a name");
         assert!(!short.is_empty() && !short.contains('.'), "{short:?}");
         assert_eq!(tab_name(&Config::default()), short);
     }
@@ -567,7 +554,12 @@ mod tests {
         let self_resource: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(self_resource["api"]["endpoints"][0]["host"], "localhost");
         assert_eq!(self_resource["href"], "http://localhost:7811/");
-        assert_eq!(self_resource["label"], "LunaLux (localhost)");
+        // N-28: the machine's host name, even with no network to be on.
+        let name = lunalux_config::host_name().unwrap_or_else(|| "localhost".into());
+        assert_eq!(self_resource["label"], name);
+        let device = node.read("/x-nmos/node/v1.3/devices").body;
+        let devices: serde_json::Value = serde_json::from_str(&device).unwrap();
+        assert_eq!(devices[0]["label"], name, "and its device is the machine");
         // No interface configured means no interface advertised — not a
         // NIC picked for the operator.
         assert_eq!(self_resource["interfaces"], serde_json::json!([]));

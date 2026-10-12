@@ -283,7 +283,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // somebody pressed a button next to a row.
         "/api/ps/stop" => stop_process(&body),
         // R-46: the capture warning's one action — the setup, through
-        // macOS's own password dialog on this Mac's screen (the page is
+        // macOS's own password dialog on this machine's screen (the page is
         // served on loopback only, so the dialog is always the operator's).
         // POST only: a link or an image elsewhere must not raise a dialog.
         "/api/capture/setup" => match request.method() {
@@ -664,7 +664,7 @@ fn set_logging(app: &Arc<App>, body: &str) -> Result<Value, String> {
 ///
 /// The second of L-01's two cheap affordances for getting a file off this
 /// machine, and no new mechanism: the page is served on loopback only, so
-/// this is reachable from this Mac and nowhere else. R-30 has just
+/// this is reachable from this machine and nowhere else. R-30 has just
 /// finished narrowing what this machine offers the network, and a file
 /// full of interface names and addresses is exactly what must not be
 /// added back to it.
@@ -2061,7 +2061,7 @@ mod tests {
                         essence: "video".into(),
                         receiving: true,
                         listening_to: Some("239.20.20.1:6000".into()),
-                        source: Some("Pattern 1 on This Mac".into()),
+                        source: Some("Pattern 1 on This machine".into()),
                         source_node: Some("this-mac".into()),
                         source_id: Some("sender-7".into()),
                         note: None,
@@ -2083,7 +2083,7 @@ mod tests {
         assert_eq!(destination["source_node"], "this-mac");
         assert_eq!(destination["source_id"], "sender-7");
         // The sentence is still there — it is what the row reads out.
-        assert_eq!(destination["source"], "Pattern 1 on This Mac");
+        assert_eq!(destination["source"], "Pattern 1 on This machine");
     }
 
     /// R-25: the page is handed the remembered-node rows, with the

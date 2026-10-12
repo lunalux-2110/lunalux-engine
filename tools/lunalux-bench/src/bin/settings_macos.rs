@@ -852,7 +852,7 @@ mod macos {
             mtm,
             "View",
             &[
-                item(mtm, "This Mac's Settings", sel!(goHome:), "H", me),
+                item(mtm, "This machine's Settings", sel!(goHome:), "H", me),
                 item(mtm, "Back", sel!(pageBack:), "[", me),
                 item(mtm, "Forward", sel!(pageForward:), "]", me),
                 item(mtm, "Reload", sel!(reloadPage:), "r", me),

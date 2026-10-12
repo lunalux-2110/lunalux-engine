@@ -22,7 +22,7 @@
 //! # Names
 //!
 //! `--label` is what a person calls it (`Channel ID`). A controller elsewhere
-//! reads `<machine>.<label>`, the sending side's spelling from ADR 0024 §3
+//! reads `<machine> · <label>`, the sending side's spelling from ADR 0024 §3
 //! — the same as a Bench pattern row — so it is qualified with this
 //! machine's node label once the node has said what that is. The key the
 //! node remembers its UUID by is the label, made safe for the identity
@@ -101,9 +101,11 @@ pub fn key_for(label: &str) -> String {
     key.chars().take(128).collect()
 }
 
-/// What a controller elsewhere calls it: `<machine>.<label>` (ADR 0024 §3).
+/// What a controller elsewhere calls it: `<machine> · <label>` (ADR 0024 §3,
+/// spelt the way every LunaLux label is since N-28 — the node service keeps
+/// a machine already in front once).
 pub fn label_for(machine: &str, label: &str) -> String {
-    format!("{machine}.{label}")
+    format!("{machine} · {label}")
 }
 
 /// This pattern's registration on the machine's node, for as long as it
@@ -209,7 +211,7 @@ mod tests {
     fn a_label_says_whose_it_is() {
         assert_eq!(
             label_for("Rack 3 Mac", "Channel ID"),
-            "Rack 3 Mac.Channel ID"
+            "Rack 3 Mac · Channel ID"
         );
     }
 }

@@ -26,6 +26,9 @@ use lunalux_nmos_node::{Identity, Node, NodeConfig};
 use lunalux_node_service::Service;
 use lunalux_view::layout::Layout;
 
+/// The machine the test node is, whose name leads every label (N-28).
+const MACHINE: &str = "prawnstar";
+
 // The tool's own module, compiled into this test binary: a binary crate has
 // no library target, and copying the module would be testing a copy.
 #[path = "../src/tiles.rs"]
@@ -43,7 +46,13 @@ struct Hosted {
 
 impl Hosted {
     fn start() -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
         let service = Arc::new(Service::new(Arc::clone(&node)));
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();

@@ -33,13 +33,28 @@ struct Machine {
     service: Arc<Service>,
 }
 
+/// What the test node is called — the machine every app's label leads
+/// with (N-28).
+const MACHINE: &str = "the-brain";
+
+/// What a controller calls an app's `label` on this machine.
+fn named(label: &str) -> String {
+    format!("{MACHINE} · {label}")
+}
+
 impl Machine {
     fn start() -> Machine {
         Machine::with_service(Service::new)
     }
 
     fn with_service(make: impl FnOnce(Arc<Node>) -> Service) -> Machine {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
         let service = Arc::new(make(node));
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").expect("a free port"));
         let port = listener.local_addr().unwrap().port();
@@ -90,14 +105,14 @@ impl Machine {
     fn id_of(&self, label: &str) -> Option<String> {
         self.advertised()
             .into_iter()
-            .find(|(advertised, _)| advertised == label)
+            .find(|(advertised, _)| *advertised == named(label))
             .map(|(_, id)| id)
     }
 
     fn sender_id_of(&self, label: &str) -> Option<String> {
         self.advertised_senders()
             .into_iter()
-            .find(|(name, _)| name == label)
+            .find(|(name, _)| *name == named(label))
             .map(|(_, id)| id)
     }
 }
@@ -347,7 +362,7 @@ fn a_source_says_what_it_can_decode_through_the_c_abi() {
         .as_array()
         .expect("a list")
         .iter()
-        .find(|r| r["label"] == "Camera 5")
+        .find(|r| r["label"] == named("Camera 5"))
         .expect("advertised");
     assert_eq!(
         camera["caps"]["media_types"],
@@ -574,7 +589,7 @@ fn with_a_service_the_sentence_names_the_node() {
     };
     assert_eq!(attached, 1, "{note}");
     assert!(note.contains("registered"), "{note}");
-    assert!(note.contains("LunaLux"), "the node's own label: {note}");
+    assert!(note.contains(MACHINE), "the node's own label: {note}");
 }
 
 /// The sender half of the same lifecycle, which is what the OBS *output*

@@ -164,7 +164,7 @@ fn growing_two_rows_into_four_keeps_the_two_that_were_already_there() {
     assert!(
         before
             .iter()
-            .any(|(label, _)| label.ends_with(".Pattern 1")),
+            .any(|(label, _)| label.ends_with(" · Pattern 1")),
         "a sender's advertised name says whose machine and which row: {before:?}"
     );
     // ADR 0024 §3: the machine is in front, and it is this machine's node
@@ -173,7 +173,7 @@ fn growing_two_rows_into_four_keeps_the_two_that_were_already_there() {
     assert!(
         before
             .iter()
-            .all(|(label, _)| label.starts_with(&format!("{machine_label}."))),
+            .all(|(label, _)| label.starts_with(&format!("{machine_label} · "))),
         "{before:?} is not qualified by {machine_label}"
     );
 
@@ -188,7 +188,7 @@ fn growing_two_rows_into_four_keeps_the_two_that_were_already_there() {
         assert!(
             after
                 .iter()
-                .any(|(label, _)| label.ends_with(&format!(".{name}"))),
+                .any(|(label, _)| label.ends_with(&format!(" · {name}"))),
             "a controller cannot see the row that was just added: {after:?}"
         );
     }
@@ -247,7 +247,7 @@ fn a_renamed_row_is_a_new_source_and_the_old_one_is_gone() {
     );
     let slate = after
         .iter()
-        .find(|(label, _)| label.ends_with(".Slate"))
+        .find(|(label, _)| label.ends_with(" · Slate"))
         .expect("the new name is advertised");
     assert_ne!(
         slate.1, old_id,
@@ -286,7 +286,7 @@ fn a_machine_upgrading_from_g02_keeps_the_identities_controllers_have() {
     for (name, expected) in [("Pattern 1", SENDER_ONE), ("Pattern 2", SENDER_TWO)] {
         let (_, id) = advertised
             .iter()
-            .find(|(label, _)| label.ends_with(&format!(".{name}")))
+            .find(|(label, _)| label.ends_with(&format!(" · {name}")))
             .unwrap_or_else(|| panic!("{name} is not advertised: {advertised:?}"));
         assert_eq!(
             id, expected,

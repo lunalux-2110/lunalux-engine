@@ -748,6 +748,173 @@ mod tests {
         assert!(memory.receiver("k").is_none(), "and let go after it");
     }
 
+    /// N-28, ADR 0022: the machine's names change, its ids do not. A node
+    /// that was `LunaLux (10.0.0.100)`, with a window and a pattern whose
+    /// labels started with it, restarts as `the-brain` with labels that
+    /// lead with the host. Every id is the one a controller saved, and
+    /// every route it made is carried out again — the start path.
+    #[test]
+    fn a_relabelled_machine_keeps_every_id_and_every_route_across_a_restart() {
+        let dir = scratch("relabel-start");
+        let old_window = ReceiverRegistration {
+            label: "viewer.Program".into(),
+            ..receiver()
+        };
+        let old_pattern = SenderRegistration {
+            label: "LunaLux (10.0.0.100).Pattern 1".into(),
+            ..standing_sender()
+        };
+        let (node_id, receiver_before, sender_before) = {
+            let node = node_called(&dir, "LunaLux (10.0.0.100)");
+            node.register_receiver(&old_window).unwrap();
+            node.register_sender(&old_pattern).unwrap();
+            route(&node, true);
+            let sender = sender_id(&node);
+            enable_sender(&node, &sender);
+            node.sender_transmitting("obs-studio:output", false);
+            (
+                self_document(&node)["id"].clone(),
+                receiver_id(&node),
+                sender,
+            )
+        };
+
+        let node = node_called(&dir, "the-brain");
+        node.register_receiver(&ReceiverRegistration {
+            label: "the-brain · Viewer · Program".into(),
+            ..receiver()
+        })
+        .unwrap();
+        node.register_sender(&SenderRegistration {
+            label: "the-brain · Pattern 1".into(),
+            ..standing_sender()
+        })
+        .unwrap();
+        // Asked before anything reads the node over its API, which would
+        // carry the restored activations out itself.
+        let routes = node.due_activations();
+        let starts = node.due_sender_activations();
+
+        assert_eq!(self_document(&node)["id"], node_id, "the same node");
+        assert_eq!(self_document(&node)["label"], "the-brain");
+        assert_eq!(receiver_id(&node), receiver_before, "the same window");
+        assert_eq!(sender_id(&node), sender_before, "the same pattern");
+        assert_eq!(routes.len(), 1, "the window is routed again");
+        assert_eq!(routes[0].sdp.as_deref(), Some(SDP));
+        assert_eq!(starts.len(), 1, "the pattern is started again");
+        assert!(starts[0].transmitting);
+        assert_eq!(
+            node.receiver_states()[0].label,
+            "the-brain · Viewer · Program"
+        );
+        assert_eq!(node.sender_states()[0].label, "the-brain · Pattern 1");
+    }
+
+    /// N-28, the patch path: a resource relabelled while it is routed —
+    /// an app re-registering its key with the host-first label — is a
+    /// version bump and nothing else. The route a controller made is still
+    /// the active one, nothing is re-activated, and the sender is still on.
+    #[test]
+    fn a_routed_resource_relabelled_in_place_keeps_its_route() {
+        let dir = scratch("relabel-patch");
+        let node = node_called(&dir, "the-brain");
+        node.register_receiver(&ReceiverRegistration {
+            label: "viewer.Program".into(),
+            ..receiver()
+        })
+        .unwrap();
+        node.register_sender(&standing_sender()).unwrap();
+        route(&node, true);
+        let sender = sender_id(&node);
+        enable_sender(&node, &sender);
+        let routed = active(&node);
+        let receiver_before = receiver_document(&node);
+        assert!(node.due_activations().is_empty());
+
+        node.register_receiver(&ReceiverRegistration {
+            label: "the-brain · Viewer · Program".into(),
+            ..receiver()
+        })
+        .unwrap();
+        node.register_sender(&SenderRegistration {
+            label: "the-brain · OBS output".into(),
+            ..standing_sender()
+        })
+        .unwrap();
+
+        let receiver_after = receiver_document(&node);
+        assert_eq!(receiver_after["id"], receiver_before["id"]);
+        assert_eq!(receiver_after["label"], "the-brain · Viewer · Program");
+        assert_ne!(
+            receiver_after["version"], receiver_before["version"],
+            "a new label is a new version"
+        );
+        let after = active(&node);
+        for field in ["sender_id", "master_enable", "transport_file"] {
+            assert_eq!(after[field], routed[field], "{field} survives the relabel");
+        }
+        assert!(node.receiver_states()[0].receiving);
+        assert!(node.due_activations().is_empty(), "nothing is re-activated");
+        assert_eq!(sender_id(&node), sender);
+        assert!(
+            node.sender_states()[0].transmitting,
+            "the sender is still on"
+        );
+        assert!(node.due_sender_activations().is_empty());
+    }
+
+    /// One start of a host whose node is called `label`, over the state
+    /// files in `dir`, with nothing registered yet.
+    fn node_called(dir: &Path, label: &str) -> Node {
+        Node::new(
+            NodeConfig {
+                label: label.into(),
+                host: "10.0.0.100".into(),
+                port: 7811,
+                interfaces: vec![NodeInterface::from_mac("en7", [1, 2, 3, 4, 5, 6])],
+                ..NodeConfig::default()
+            },
+            Identity::open(dir.join(STATE_FILE_NAME)),
+        )
+    }
+
+    fn self_document(node: &Node) -> Value {
+        let answer = node.read("/x-nmos/node/v1.3/self");
+        serde_json::from_str(&answer.body).unwrap()
+    }
+
+    fn receiver_document(node: &Node) -> Value {
+        let answer = node.read("/x-nmos/node/v1.3/receivers");
+        let listed: Value = serde_json::from_str(&answer.body).unwrap();
+        listed[0].clone()
+    }
+
+    fn sender_id(node: &Node) -> String {
+        let answer = node.respond("GET", "/x-nmos/connection/v1.1/single/senders", None);
+        let listed: Value = serde_json::from_str(&answer.response.body).unwrap();
+        listed[0]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    fn enable_sender(node: &Node, id: &str) {
+        let answer = node.respond(
+            "PATCH",
+            &format!("/x-nmos/connection/v1.1/single/senders/{id}/staged"),
+            Some(
+                &json!({ "master_enable": true, "activation": { "mode": "activate_immediate" } })
+                    .to_string(),
+            ),
+        );
+        assert_eq!(answer.response.status, 200, "{}", answer.response.body);
+        // What the host does with a controller's start: says it is on.
+        for change in node.due_sender_activations() {
+            node.sender_transmitting(&change.key, change.transmitting);
+        }
+    }
+
     #[test]
     fn a_controller_started_sender_is_started_again_after_a_restart() {
         let dir = scratch("sender");

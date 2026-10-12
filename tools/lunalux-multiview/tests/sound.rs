@@ -34,6 +34,9 @@ use lunalux_ports::{free_port, free_ports};
 use lunalux_stream::{AudioConfig, AudioReceiverConfig, AudioSource, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 
+/// The machine the test node is, whose name leads every label (N-28).
+const MACHINE: &str = "prawnstar";
+
 /// A tile's picture receiver's description starts with this; its sound's
 /// ends `/Audio`.
 const TILE: &str = "A tile of the LunaLux multiviewer";
@@ -65,7 +68,13 @@ struct Hosted {
 
 impl Hosted {
     fn start() -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
         let service = Arc::new(Service::new(Arc::clone(&node)));
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();
@@ -357,7 +366,7 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
     let tile1 = hosted
         .sounds()
         .into_iter()
-        .find(|r| r["label"] == "multiview.Tile 1/Audio")
+        .find(|r| r["label"] == format!("{MACHINE} · Multiview 1 · Tile 1/Audio"))
         .expect("tile 1's sound receiver");
 
     // 2. A controller routes the sound to tile 1's.
@@ -426,7 +435,9 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
     assert_eq!(session(&out), session(&picture), "{out}\n{picture}");
     let senders = hosted.list("senders");
     assert!(
-        senders.iter().any(|s| s["label"] == "multiview.PGM sound"),
+        senders
+            .iter()
+            .any(|s| s["label"] == format!("{MACHINE} · Multiview 1 · PGM sound")),
         "{senders:?}"
     );
 
@@ -455,7 +466,7 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
         !hosted
             .list("senders")
             .iter()
-            .any(|s| s["label"] == "multiview.PGM sound"),
+            .any(|s| s["label"] == format!("{MACHINE} · Multiview 1 · PGM sound")),
         "the sound output is still on the node"
     );
     drop(sender);

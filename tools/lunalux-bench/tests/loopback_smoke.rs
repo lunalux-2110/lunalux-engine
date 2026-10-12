@@ -331,8 +331,8 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
     .expect("the loopback check never finished");
 
     assert_eq!(run["phase"], "done", "run ended: {}", run["message"]);
-    assert_eq!(run["channels"], serde_json::json!(["This Mac"]));
-    // R-20: a run that proves this Mac can send also hands the operator
+    assert_eq!(run["channels"], serde_json::json!(["This machine"]));
+    // R-20: a run that proves this machine can send also hands the operator
     // the SDP a receiver needs, on the page, not only in the run folder.
     let sdp = run["sdp"].as_str().expect("the run carries its own SDP");
     assert!(sdp.starts_with("v=0"), "{sdp}");
@@ -365,14 +365,14 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
     let folder = std::path::Path::new(folder);
     assert!(folder.join("run.jsonl").is_file(), "no tick log");
     assert!(
-        folder.join("stream-This-Mac.sdp").is_file(),
+        folder.join("stream-This-machine.sdp").is_file(),
         "no stream description"
     );
     let manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(folder.join("manifest.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["test"]["id"], "loopback");
-    assert_eq!(manifest["channels"][0], "This Mac");
+    assert_eq!(manifest["channels"][0], "This machine");
 
     // And it shows up in history exactly like any other test.
     let history = get(&page, "/api/history?limit=5").unwrap();

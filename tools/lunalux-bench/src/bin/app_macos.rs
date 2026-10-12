@@ -294,7 +294,7 @@ mod macos {
                     mtm,
                     "LunaLux Bench is using a different port this time",
                     &format!(
-                        "Port {preferred} is already in use by something else on this Mac — \
+                        "Port {preferred} is already in use by something else on this machine — \
                          LunaLux Bench will run on {alternative} instead."
                     ),
                     &["OK"],

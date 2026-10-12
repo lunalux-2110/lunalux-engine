@@ -14,7 +14,7 @@
 //! case this exists for, and a controller that can only drive the one box
 //! named in a settings file is a device panel wearing a controller's name.
 //! **The manual receiver panel stays exactly as it was** — pasted SDPs,
-//! typed channel names, Watch on this Mac. This sits beside it
+//! typed channel names, Watch on this machine. This sits beside it
 //! (`goals/app-family.md`: manual paths are permanent first-class
 //! features).
 //!
@@ -1124,8 +1124,9 @@ impl Connections {
         }
         let Ok((source_node, source)) = self.node(&route.from_node) else {
             return format!(
-                "{} on {} is left sending: {} is no longer on the network to be told otherwise.",
-                route.sender_name, route.from_node, route.from_node
+                "{} is left sending: {} is no longer on the network to be told otherwise.",
+                called(&route.from_node, &route.sender_name),
+                route.from_node
             );
         };
         let still = self.still_routed_from(route, &source);
@@ -1487,6 +1488,7 @@ fn patch_offering(
         })?;
 
     let sender_name = listing_name(&sender.label, &sender.description).0;
+    let from = called(source_node, &sender_name);
 
     // OBS-10: a stream the receiver says it cannot decode is refused before
     // anything is switched on — a converter handed a PyroWave flow shows
@@ -1533,12 +1535,9 @@ fn patch_offering(
     };
     if let Some(state) = current {
         if !state.transmitting {
-            source_client.set_transmitting(&sender, true).map_err(|e| {
-                format!(
-                    "{sender_name} on {source_node} could not be started: {}",
-                    Explained(&e)
-                )
-            })?;
+            source_client
+                .set_transmitting(&sender, true)
+                .map_err(|e| format!("{from} could not be started: {}", Explained(&e)))?;
             // The device needs a moment before its own answer — and its
             // transport file — is true.
             std::thread::sleep(SETTLE);
@@ -1552,7 +1551,7 @@ fn patch_offering(
     let undo = |message: String| {
         if started_sender {
             let _ = source_client.set_transmitting(&sender, false);
-            return format!("{message} {sender_name} on {source_node} was left as it was found.");
+            return format!("{message} {from} was left as it was found.");
         }
         message
     };
@@ -1568,7 +1567,7 @@ fn patch_offering(
         // can act on a cable, not on "is not describing a video stream".
         Err(e @ NmosError::NoTransportFile { .. }) => {
             return Err(undo(format!(
-                "{sender_name} on {source_node} has no video on its input, so there is nothing \
+                "{from} has no video on its input, so there is nothing \
                  to route from it. {}",
                 e.what_to_do()
             )))
@@ -1623,7 +1622,7 @@ fn patch_offering(
                 .as_deref()
                 .unwrap_or("its media interface cannot receive multicast right now");
             return Err(undo(format!(
-                "{sender_name} on {source_node} sends to a multicast group this machine cannot \
+                "{from} sends to a multicast group this machine cannot \
                  receive: {reason}. Fix the media interface in Settings, then patch again."
             )));
         }
@@ -1637,9 +1636,9 @@ fn patch_offering(
     }
 
     let receiver_name = listing_name(&receiver.label, &receiver.description).0;
-    let what = format!("{sender_name} on {source_node} to {receiver_name} on {target_node}");
+    let what = format!("{from} to {}", called(target_node, &receiver_name));
     let started = if started_sender {
-        format!("Started {sender_name} on {source_node}. ")
+        format!("Started {from}. ")
     } else {
         String::new()
     };
@@ -1754,6 +1753,7 @@ fn follow_audio_of(
     // must leave exactly as it was.
     let audio_in = companion(receivers, receiver, Essence::Audio)?;
     let audio_name = listing_name(&audio_in.label, &audio_in.description).0;
+    let audio_to = called(target_node, &audio_name);
 
     let audio_out = match sound_of(senders, sender, sdp, |other| {
         source_client.transport_file(other).ok()
@@ -1769,14 +1769,12 @@ fn follow_audio_of(
                 match target_client.disconnect_receiver_at(audio_in, when) {
                     Ok(()) => {
                         message.push_str(&format!(
-                            " {source_node} sends no sound on that output, so {audio_name} on \
-                             {target_node} is unpatched at the same moment."
+                            " {source_node} sends no sound on that output, so {audio_to} is unpatched at the same moment."
                         ));
                         *dropped = Some(audio_in.id.clone());
                     }
                     Err(e) => message.push_str(&format!(
-                        " {source_node} sends no sound on that output, but {audio_name} on \
-                         {target_node} could not be scheduled to unpatch: {}",
+                        " {source_node} sends no sound on that output, but {audio_to} could not be scheduled to unpatch: {}",
                         Explained(&e)
                     )),
                 }
@@ -1785,28 +1783,27 @@ fn follow_audio_of(
             match unpatch_on((target_node, target_client), &audio_in.id) {
                 Ok(_) => {
                     message.push_str(&format!(
-                        " {source_node} no longer sends sound on that output, so {audio_name} on \
-                         {target_node} was unpatched rather than left listening to a silent \
+                        " {source_node} no longer sends sound on that output, so {audio_to} was unpatched rather than left listening to a silent \
                          group."
                     ));
                     *dropped = Some(audio_in.id.clone());
                 }
                 Err(e) => message.push_str(&format!(
-                    " {source_node} no longer sends sound on that output, but {audio_name} on \
-                     {target_node} could not be unpatched: {e}"
+                    " {source_node} no longer sends sound on that output, but {audio_to} could not be unpatched: {e}"
                 )),
             }
             return None;
         }
         None => {
             message.push_str(&format!(
-                " {audio_name} on {target_node} was left alone: {source_node} has no audio on \
+                " {audio_to} was left alone: {source_node} has no audio on \
                  that output to send it."
             ));
             return None;
         }
     };
     let audio_name_out = listing_name(&audio_out.label, &audio_out.description).0;
+    let audio_from = called(source_node, &audio_name_out);
 
     // The same one-gesture rule the picture gets (M6-07): a sender that
     // has to be on for this route is switched on, and remembered as ours
@@ -1817,8 +1814,8 @@ fn follow_audio_of(
             if !state.transmitting {
                 if let Err(e) = source_client.set_transmitting(audio_out, true) {
                     message.push_str(&format!(
-                        " {audio_name_out} on {source_node} could not be started, so \
-                         {audio_name} on {target_node} has no sound: {}",
+                        " {audio_from} could not be started, so \
+                         {audio_to} has no sound: {}",
                         Explained(&e)
                     ));
                     return None;
@@ -1831,9 +1828,7 @@ fn follow_audio_of(
     let undo = |message: &mut String| {
         if started_sender {
             let _ = source_client.set_transmitting(audio_out, false);
-            message.push_str(&format!(
-                " {audio_name_out} on {source_node} was left as it was found."
-            ));
+            message.push_str(&format!(" {audio_from} was left as it was found."));
         }
     };
 
@@ -1846,8 +1841,7 @@ fn follow_audio_of(
             Ok(text) => text,
             Err(e) => {
                 message.push_str(&format!(
-                    " {audio_name} on {target_node} has no sound: {audio_name_out} on \
-                     {source_node} would not describe its stream — {}",
+                    " {audio_to} has no sound: {audio_from} would not describe its stream — {}",
                     Explained(&e)
                 ));
                 undo(message);
@@ -1865,7 +1859,7 @@ fn follow_audio_of(
         target_client.patch_receiver_at(audio_in, StreamSource::Sdp(&audio_sdp), true, when)
     {
         message.push_str(&format!(
-            " The picture is through, but {audio_name} on {target_node} refused the sound: {}",
+            " The picture is through, but {audio_to} refused the sound: {}",
             Explained(&e)
         ));
         undo(message);
@@ -1873,7 +1867,7 @@ fn follow_audio_of(
     }
     if scheduled {
         message.push_str(&format!(
-            " Its audio follows to {audio_name} on {target_node} at the same moment."
+            " Its audio follows to {audio_to} at the same moment."
         ));
         return Some(AudioLeg {
             receiver_id: audio_in.id.clone(),
@@ -1888,20 +1882,20 @@ fn follow_audio_of(
     message.push_str(&match target_client.receiver_active(audio_in) {
         Ok(state) if state.enabled => match state.listening_to {
             Some(group) => format!(
-                " Its audio followed to {audio_name} on {target_node}, \
+                " Its audio followed to {audio_to}, \
                                     receiving {group}."
             ),
             None => format!(
-                " Its audio followed to {audio_name} on {target_node}, but {target_node} has \
+                " Its audio followed to {audio_to}, but {target_node} has \
                  not settled on a stream for it yet — look at the box itself."
             ),
         },
         Ok(_) => format!(
-            " Its audio was sent to {audio_name} on {target_node}, but {target_node} says that \
+            " Its audio was sent to {audio_to}, but {target_node} says that \
              input is not receiving — look at the box itself."
         ),
         Err(e) => format!(
-            " Its audio was sent to {audio_name} on {target_node}, but that could not be \
+            " Its audio was sent to {audio_to}, but that could not be \
              confirmed: {}",
             Explained(&e)
         ),
@@ -2188,8 +2182,8 @@ fn session_of(sdp: &str) -> Option<lunalux_sdp::model::Origin> {
 /// still running" is exactly what an operator needs to know (M6-07).
 fn left_as_found(route: &Route, node: &str) -> String {
     format!(
-        "{} on {node} is left sending — it was already sending before this route was made.",
-        route.sender_name
+        "{} is left sending — it was already sending before this route was made.",
+        called(node, &route.sender_name)
     )
 }
 
@@ -2203,8 +2197,8 @@ fn settle_sender_with(source: Talking<'_>, route: &Route, still: &[String]) -> S
     let (node, _) = source;
     if !still.is_empty() {
         return format!(
-            "{} on {node} is left sending: {} still routed from it.",
-            route.sender_name,
+            "{} is left sending: {} still routed from it.",
+            called(node, &route.sender_name),
             and_list(still)
         );
     }
@@ -2215,6 +2209,7 @@ fn settle_sender_with(source: Talking<'_>, route: &Route, still: &[String]) -> S
 /// same honesty every other action here gets.
 fn stop_sender(source: Talking<'_>, sender_id: &str, sender_name: &str) -> String {
     let (node, client) = source;
+    let from = called(node, sender_name);
     let sender = match client
         .senders()
         .map_err(|e| explain(node, &e))
@@ -2226,24 +2221,24 @@ fn stop_sender(source: Talking<'_>, sender_id: &str, sender_name: &str) -> Strin
         }) {
         Ok(sender) => sender,
         Err(problem) => {
-            return format!("{sender_name} on {node} is left sending: {problem}.");
+            return format!("{from} is left sending: {problem}.");
         }
     };
     if let Err(e) = client.set_transmitting(&sender, false) {
-        return format!("{sender_name} on {node} is left sending: {}", Explained(&e));
+        return format!("{from} is left sending: {}", Explained(&e));
     }
     std::thread::sleep(SETTLE);
     match client.active(&sender) {
         Ok(state) if !state.transmitting => format!(
-            "{sender_name} on {node} was switched off again — this controller had started it, \
+            "{from} was switched off again — this controller had started it, \
              and nothing else is routed from it."
         ),
         Ok(_) => format!(
-            "{sender_name} on {node} was told to stop, but it says it is still sending — look \
+            "{from} was told to stop, but it says it is still sending — look \
              at the box itself."
         ),
         Err(e) => format!(
-            "{sender_name} on {node} was switched off, but that could not be confirmed: {}",
+            "{from} was switched off, but that could not be confirmed: {}",
             Explained(&e)
         ),
     }
@@ -2277,10 +2272,7 @@ fn switch_sender(
         .into_iter()
         .find(|sender| sender.id == sender_id)
         .ok_or_else(|| format!("{node} no longer has that output — the list has moved on."))?;
-    let who = format!(
-        "{} on {node}",
-        listing_name(&sender.label, &sender.description).0
-    );
+    let who = called(node, &listing_name(&sender.label, &sender.description).0);
     if !on && !receiving.is_empty() {
         return Err(format!(
             "{who} is left on: {} receiving it.",
@@ -2461,7 +2453,7 @@ fn other_routes_to(routing: &Routing, destination: &str, except: (&str, &str)) -
                     continue;
                 }
                 if listener.receiving && listener.listening_to.as_deref() == Some(destination) {
-                    names.push(format!("{} on {}", listener.name, node.label));
+                    names.push(called(&node.label, &listener.name));
                 }
             }
         }
@@ -2478,7 +2470,7 @@ fn name_of_receiver(routing: &Routing, receiver_id: &str) -> Option<String> {
                 .destinations
                 .iter()
                 .find(|listener| listener.id == receiver_id)
-                .map(|listener| format!("{} on {}", listener.name, node.label))
+                .map(|listener| called(&node.label, &listener.name))
         })
     })
 }
@@ -2511,9 +2503,9 @@ fn unpatch_on(target: Talking<'_>, receiver_id: &str) -> Result<String, String> 
         .disconnect_receiver(&receiver)
         .map_err(|e| explain(node, &e))?;
     std::thread::sleep(SETTLE);
-    let what = format!(
-        "{} on {node}",
-        listing_name(&receiver.label, &receiver.description).0
+    let what = called(
+        node,
+        &listing_name(&receiver.label, &receiver.description).0,
     );
     Ok(match client.receiver_active(&receiver) {
         Ok(state) if !state.enabled => format!("Unpatched {what}."),
@@ -2561,6 +2553,21 @@ fn listing_name(label: &str, description: &str) -> (String, Option<String>) {
         (false, false) if description.starts_with(label) => (description.to_string(), None),
         (false, false) => (label.to_string(), Some(description.to_string())),
     }
+}
+
+/// What a sender or receiver is called away from its own node's heading:
+/// the node first, then its own name — `BMD_Unit_A · SDI 1`,
+/// `the-brain · Pattern 1` (N-28, MV-18's tile spelling). Host first,
+/// because two machines' `SDI 1` or `Program` are told apart by the part
+/// a narrow column would otherwise cut. A LunaLux label already leads
+/// with its machine (`the-brain · Pattern 1` on `the-brain`) and keeps it
+/// once.
+pub(crate) fn called(node: &str, name: &str) -> String {
+    let separator = lunalux_config::STREAM_NAME_SEPARATOR;
+    if name == node || name.starts_with(&format!("{node}{separator}")) {
+        return name.to_string();
+    }
+    format!("{node}{separator}{name}")
 }
 
 /// One sentence and its small print, joined the way the panel shows a
@@ -3189,10 +3196,14 @@ fn cannot_decode(
     if receiver.accepts(media_type) {
         return Ok(());
     }
+    let from = called(source_node, sender_name);
     Err(format!(
-        "{} on {target_node} takes {} only.\n{sender_name} on {source_node} is {media_type}, \
+        "{} takes {} only.\n{from} is {media_type}, \
          which it cannot decode.\nRoute it to a receiver that lists {media_type}.",
-        listing_name(&receiver.label, &receiver.description).0,
+        called(
+            target_node,
+            &listing_name(&receiver.label, &receiver.description).0
+        ),
         receiver.media_types.join(", "),
     ))
 }
@@ -3212,10 +3223,14 @@ fn too_large(
     if receiver.takes_datagram(max_udp) {
         return Ok(());
     }
+    let from = called(source_node, sender_name);
     Err(format!(
-        "{} on {target_node} {}.\n{sender_name} on {source_node} sends large packets.\n\
+        "{} {}.\n{from} sends large packets.\n\
          Route it to a LunaLux receiver on a jumbo network, or turn large packets off.",
-        listing_name(&receiver.label, &receiver.description).0,
+        called(
+            target_node,
+            &listing_name(&receiver.label, &receiver.description).0
+        ),
         takes_sentence(receiver.max_udp),
     ))
 }
@@ -3283,14 +3298,7 @@ pub fn sender_name(routing: &Routing, id: &str) -> Option<String> {
             .iter()
             .flat_map(|device| &device.sources)
             .find(|source| source.id == id)
-            .map(|source| {
-                format!(
-                    "{}{}{}",
-                    node.label,
-                    lunalux_config::STREAM_NAME_SEPARATOR,
-                    source.name
-                )
-            })
+            .map(|source| called(&node.label, &source.name))
     })
 }
 
@@ -3320,7 +3328,7 @@ pub fn attribute_sources(routing: &mut Routing) {
                 if let Some(destination) = &source.destination {
                     senders.push(Sending {
                         to: destination.clone(),
-                        name: format!("{} on {}", source.name, node.label),
+                        name: called(&node.label, &source.name),
                         node: node.key.clone(),
                         id: source.id.clone(),
                     });
@@ -3389,7 +3397,7 @@ fn attribute_remembered(routing: &mut Routing, routes: &[Route]) {
                     .iter()
                     .find(|(key, _)| key == &route.from_node)
                     .map_or(route.from_node.as_str(), |(_, label)| label.as_str());
-                destination.source = Some(format!("{} on {label}", route.sender_name));
+                destination.source = Some(called(label, &route.sender_name));
                 destination.source_node = Some(route.from_node.clone());
                 destination.source_id = Some(route.sender_id.clone());
             }
@@ -3417,7 +3425,7 @@ pub(crate) fn credit_listeners(routing: &mut Routing) {
                 listening.push((
                     from.clone(),
                     id.clone(),
-                    format!("{} on {}", destination.name, node.label),
+                    called(&node.label, &destination.name),
                 ));
             }
         }
@@ -3611,7 +3619,7 @@ pub(crate) fn judge_broken(routing: &mut Routing) {
                     id: source.id.clone(),
                     media_type: source.media_type.clone(),
                     max_udp: source.max_udp,
-                    name: format!("{} on {}", source.name, node.label),
+                    name: called(&node.label, &source.name),
                 })
             })
         })
@@ -4274,11 +4282,11 @@ mod tests {
         )
         .expect_err("a converter cannot take large packets");
         assert!(
-            why.contains("SDI 1 on BMD Unit A takes standard-size packets only."),
+            why.contains("BMD Unit A · SDI 1 takes standard-size packets only."),
             "{why}"
         );
         assert!(
-            why.contains("Bars on the-brain sends large packets."),
+            why.contains("the-brain · Bars sends large packets."),
             "{why}"
         );
         assert!(!converter.routed("r1").0, "nothing was patched");
@@ -4371,7 +4379,7 @@ mod tests {
         assert!(
             patched
                 .message
-                .starts_with("Patched Demo on Pattern Mac to SDI 1 on Converter."),
+                .starts_with("Patched Pattern Mac · Demo to Converter · SDI 1."),
             "{}",
             patched.message
         );
@@ -4388,7 +4396,7 @@ mod tests {
 
         // And back off again, confirmed from the device rather than assumed.
         let message = unpatch_on(("Converter", &b.client("Converter")), "r1").unwrap();
-        assert_eq!(message, "Unpatched SDI 1 on Converter.");
+        assert_eq!(message, "Unpatched Converter · SDI 1.");
         assert!(!b.routed("r1").0);
     }
 
@@ -4444,7 +4452,7 @@ mod tests {
         assert!(
             patched
                 .message
-                .contains("audio followed to SDI 1/Audio on Converter"),
+                .contains("audio followed to Converter · SDI 1/Audio"),
             "{}",
             patched.message
         );
@@ -4516,7 +4524,7 @@ mod tests {
         assert!(
             patched
                 .message
-                .contains("Scheduled Sync test on Pattern Mac to SDI 1"),
+                .contains("Scheduled Pattern Mac · Sync test to Converter · SDI 1"),
             "{}",
             patched.message
         );
@@ -5063,7 +5071,7 @@ mod tests {
             essence: "video".into(),
             receiving: true,
             listening_to: None,
-            source: Some("Demo on Pattern Mac".into()),
+            source: Some("Pattern Mac · Demo".into()),
             source_node: Some("a".into()),
             source_id: Some("s1".into()),
             note: None,
@@ -5178,7 +5186,7 @@ mod tests {
         let tile = &routing.nodes[1].devices[0].destinations[0];
         let why = tile.broken.as_deref().expect("the route is broken");
         assert!(
-            why.contains("Demo on Pattern Mac is video/pyrowave"),
+            why.contains("Pattern Mac · Demo is video/pyrowave"),
             "{why}"
         );
         assert!(why.contains("video/raw only"), "{why}");
@@ -5272,11 +5280,11 @@ mod tests {
         )
         .expect_err("a converter cannot decode PyroWave");
         assert!(
-            why.contains("SDI 1 on BMD_Unit_A takes video/raw only"),
+            why.contains("BMD_Unit_A · SDI 1 takes video/raw only"),
             "{why}"
         );
         assert!(
-            why.contains("OBS Program on prawnstar is video/pyrowave"),
+            why.contains("prawnstar · OBS Program is video/pyrowave"),
             "{why}"
         );
         assert!(cannot_decode(&converter, "video/raw", "x", "a", "b").is_ok());
@@ -5739,7 +5747,7 @@ mod tests {
         assert!(
             patched
                 .message
-                .contains("Its audio followed to SDI 1/Audio on BMD_Unit_A"),
+                .contains("Its audio followed to BMD_Unit_A · SDI 1/Audio"),
             "{}",
             patched.message
         );
@@ -5807,7 +5815,7 @@ mod tests {
         assert!(!b.routed("r1a").0, "the audio input is unpatched: {said}");
         assert!(
             said.contains(
-                "no longer sends sound on that output, so SDI 1/Audio on Converter was unpatched"
+                "no longer sends sound on that output, so Converter · SDI 1/Audio was unpatched"
             ),
             "{said}"
         );
@@ -6213,7 +6221,10 @@ mod tests {
             .expect("the sound follows");
         assert_eq!(fed.as_deref(), Some("r1a"), "{said}");
         assert_eq!(b.routed("r1a"), (true, Some("239.20.20.1:5006".into())));
-        assert!(said.contains("Its audio followed to SDI 1/Audio"), "{said}");
+        assert!(
+            said.contains("Its audio followed to Converter · SDI 1/Audio"),
+            "{said}"
+        );
         assert_eq!(
             b.activations("r1").len(),
             pictures_patched,
@@ -6415,7 +6426,7 @@ mod tests {
             "this controller is the reason that sender is on"
         );
         assert!(
-            patched.message.starts_with("Started SDI 1 on Converter."),
+            patched.message.starts_with("Started Converter · SDI 1."),
             "the sentence says so: {}",
             patched.message
         );
@@ -6461,7 +6472,7 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            error.starts_with("SDI 1 on Converter has no video on its input"),
+            error.starts_with("Converter · SDI 1 has no video on its input"),
             "an operator can act on a cable, not on \"is not describing a video stream\": {error}"
         );
         assert!(error.contains("left as it was found"), "{error}");
@@ -6539,11 +6550,11 @@ mod tests {
         let said = settle_sender_with(
             ("Converter", &a.client("Converter")),
             &route,
-            &["Viewer 2 on Studio Mac".to_string()],
+            &["Studio Mac · Viewer 2".to_string()],
         );
         assert_eq!(
             said,
-            "SDI 1 on Converter is left sending: Viewer 2 on Studio Mac is still routed from it."
+            "Converter · SDI 1 is left sending: Studio Mac · Viewer 2 is still routed from it."
         );
         assert!(a.sending("s1"), "and it really was left alone");
     }
@@ -6568,7 +6579,7 @@ mod tests {
         );
         assert_eq!(
             said,
-            "SDI 1 on Converter is left sending — it was already sending before this route was \
+            "Converter · SDI 1 is left sending — it was already sending before this route was \
              made."
         );
     }
@@ -6642,11 +6653,11 @@ mod tests {
 
         assert_eq!(
             other_routes_to(&routing, "239.10.10.1:5004", ("bench", "r1")),
-            ["Viewer 2 on Studio Mac"]
+            ["Studio Mac · Viewer 2"]
         );
         assert_eq!(
             name_of_receiver(&routing, "r7").as_deref(),
-            Some("Viewer 4 on Studio Mac")
+            Some("Studio Mac · Viewer 4")
         );
         assert_eq!(and_list(&["one".into()]), "one is");
         assert_eq!(
@@ -6933,7 +6944,7 @@ mod tests {
         };
         attribute_sources(&mut routing);
         let destination = &routing.nodes[1].devices[0].destinations[0];
-        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+        assert_eq!(destination.source.as_deref(), Some("Pattern Mac · Demo"));
         // UI-03: and *who* that is, so the page can compare identities
         // rather than rebuilding the sentence above and comparing strings.
         assert_eq!(destination.source_node.as_deref(), Some("a"));
@@ -6975,7 +6986,7 @@ mod tests {
         assert_eq!(destination.source_id.as_deref(), Some("s1"));
         // Written the way a person reads it, with the node's *label* —
         // a `Route` holds the key, which is not what the panel shows.
-        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+        assert_eq!(destination.source.as_deref(), Some("Pattern Mac · Demo"));
     }
 
     /// The other half of the same rule: the record is this controller's
@@ -7003,7 +7014,7 @@ mod tests {
         );
         let destination = &routing.nodes[1].devices[0].destinations[0];
         assert_eq!(destination.source_id.as_deref(), Some("s1"));
-        assert_eq!(destination.source.as_deref(), Some("Demo on Pattern Mac"));
+        assert_eq!(destination.source.as_deref(), Some("Pattern Mac · Demo"));
     }
 
     /// A receiver that is switched off is nobody's route, however recently
@@ -7063,7 +7074,7 @@ mod tests {
             essence: "video".into(),
             receiving: true,
             listening_to: None,
-            source: Some("Demo on Pattern Mac".into()),
+            source: Some("Pattern Mac · Demo".into()),
             source_node: Some("a".into()),
             source_id: Some("s1".into()),
             note: None,
@@ -7184,7 +7195,7 @@ mod tests {
             .as_deref()
             .expect("the converter's route is broken");
         assert!(
-            why.starts_with("Demo on Pattern Mac sends large packets."),
+            why.starts_with("Pattern Mac · Demo sends large packets."),
             "{why}"
         );
         assert!(why.contains("takes standard-size packets only"), "{why}");
@@ -7735,7 +7746,7 @@ mod tests {
         let client = a.client("BMD Unit A");
 
         let said = switch_sender(("BMD Unit A", &client), "s2", true, &[]).unwrap();
-        assert_eq!(said, "SDI 2 on BMD Unit A is on.");
+        assert_eq!(said, "BMD Unit A · SDI 2 is on.");
         assert!(a.sending("s2") && !a.sending("s1"));
         // The fake asserts the PATCH carried only `master_enable` and its
         // activation; the address it kept is what it now describes.
@@ -7748,7 +7759,7 @@ mod tests {
         );
 
         let again = switch_sender(("BMD Unit A", &client), "s2", true, &[]).unwrap();
-        assert_eq!(again, "SDI 2 on BMD Unit A is on.");
+        assert_eq!(again, "BMD Unit A · SDI 2 is on.");
         assert_eq!(a.sender_patches(), ["s2"]);
     }
 
@@ -7766,17 +7777,17 @@ mod tests {
             ("BMD Unit A", &client),
             "s1",
             false,
-            &["SDI 1 on BMD Unit B".to_string()],
+            &["BMD Unit B · SDI 1".to_string()],
         )
         .unwrap_err();
         assert_eq!(
             error,
-            "SDI 1 on BMD Unit A is left on: SDI 1 on BMD Unit B is receiving it."
+            "BMD Unit A · SDI 1 is left on: BMD Unit B · SDI 1 is receiving it."
         );
         assert!(a.sending("s1") && a.sender_patches().is_empty());
 
         let said = switch_sender(("BMD Unit A", &client), "s1", false, &[]).unwrap();
-        assert_eq!(said, "SDI 1 on BMD Unit A is off.");
+        assert_eq!(said, "BMD Unit A · SDI 1 is off.");
         assert!(!a.sending("s1"));
     }
 
@@ -7826,11 +7837,11 @@ mod tests {
                 .unwrap_or_default()
         };
         wait_until(|| !received_by().is_empty(), Duration::from_secs(5));
-        assert_eq!(received_by(), ["Viewer 1 on Bench Mac"]);
+        assert_eq!(received_by(), ["Bench Mac · Viewer 1"]);
 
         let error = connections.switch("a", "s1", false).unwrap_err();
         assert!(
-            error.contains("Viewer 1 on Bench Mac is receiving it"),
+            error.contains("Bench Mac · Viewer 1 is receiving it"),
             "{error}"
         );
         assert!(a.sending("s1"));
@@ -7943,7 +7954,7 @@ mod tests {
             r#"{"node":"a","sender":"s2","on":false}"#,
         );
         assert_eq!(status, 200, "{answer}");
-        assert_eq!(answer["message"], "SDI 2 on BMD Unit A is off.");
+        assert_eq!(answer["message"], "BMD Unit A · SDI 2 is off.");
         assert!(!a.sending("s2") && a.sending("s1"));
     }
 
@@ -8196,7 +8207,7 @@ mod tests {
         let said = switch_sender(("BMD Unit A", &client), "s12", true, &[]).unwrap();
         assert_eq!(
             said,
-            "SDI 1/Audio on BMD Unit A is on. Nothing is coming in on its input."
+            "BMD Unit A · SDI 1/Audio is on. Nothing is coming in on its input."
         );
         assert!(node.sender_patches().is_empty());
     }

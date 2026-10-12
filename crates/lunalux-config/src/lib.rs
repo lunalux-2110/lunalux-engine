@@ -412,7 +412,7 @@ pub struct NodeSettings {
     /// The port the Node API is served on.
     pub port: u16,
     /// What a controller's list calls this machine. Empty means the
-    /// generated `LunaLux (<address>)` — see [`Config::node_label`].
+    /// machine's host name — see [`Config::node_label`].
     pub label: String,
     /// The **NMOS link**: the interface this machine's node advertises on
     /// and serves IS-04/IS-05 from (ADR 0020).
@@ -905,14 +905,6 @@ impl Config {
             .or_else(|| self.interface(None))
     }
 
-    /// The name a controller shows for this machine's node.
-    ///
-    /// The operator's label when they have typed one, and otherwise
-    /// `LunaLux (<address>)` — deliberately address-suffixed, because two
-    /// Macs on one bench must never both read "LunaLux", which is the
-    /// whole problem discovery exists to solve. An honest generated name
-    /// beats a hostname read through a widened API; an operator who wants
-    /// "Rack 3 sender" types it (`interfaces/configuration.md`).
     /// Which interface the PTP follower listens on: the named PTP link,
     /// or the media network when none is named.
     ///
@@ -928,12 +920,22 @@ impl Config {
             .or_else(|| self.interface(None))
     }
 
+    /// The name a controller shows for this machine's node.
+    ///
+    /// The operator's label when they have typed one, and otherwise the
+    /// machine's own host name — `the-brain` (N-28). Every machine on a
+    /// LunaLux network runs LunaLux, so the product's name identifies
+    /// nothing, and in a controller's narrow column it pushed out the part
+    /// that does (the owner, bench day 3: "lunalux is an application not a
+    /// machine"). Lists show the address beside the name, never inside it.
+    /// Only a machine that will not say its host name is called by
+    /// `address`, which still tells two machines apart.
     pub fn node_label(&self, address: &str) -> String {
         let chosen = self.node.label.trim();
         if !chosen.is_empty() {
             return chosen.to_string();
         }
-        format!("LunaLux ({address})")
+        host_name().unwrap_or_else(|| address.to_string())
     }
 
     /// What this machine is called in the name a stream carries (ADR 0033
@@ -944,11 +946,10 @@ impl Config {
     /// own host name without its domain. Only when the system will not say
     /// even that is it the generic `LunaLux`.
     ///
-    /// **Not the node label's default**, which stays `LunaLux (<address>)`
-    /// as `configuration.md` ratified: that is an identity a controller's
-    /// list shows, and this is words burnt into a picture, where an
-    /// operator reading a wall across a gallery wants the name they call
-    /// the machine by.
+    /// The same name [`Config::node_label`] gives the node (N-28), so the
+    /// words a wall burns into a picture and the name a controller lists
+    /// are one name. They part only on a machine with no host name, where
+    /// the node falls back to its address.
     pub fn host_label(&self) -> String {
         let chosen = self.node.label.trim();
         if !chosen.is_empty() {

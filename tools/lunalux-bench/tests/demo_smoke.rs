@@ -1341,7 +1341,7 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
         .map(|sender| sender["label"].as_str().unwrap())
         .collect();
     for name in rows {
-        let expected = format!("{machine}.{name}");
+        let expected = format!("{machine} · {name}");
         assert!(
             labels.contains(&expected.as_str()),
             "{expected} is not advertised: {labels:?}"

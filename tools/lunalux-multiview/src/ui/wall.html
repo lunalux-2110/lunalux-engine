@@ -482,7 +482,10 @@ function renderOutput(key) {
   }
   const ifaces = wall.choices.interfaces.map((i) => [i, i]);
   options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
+  // N-28: empty is the wall's name and what this output is; the machine's
+  // name goes in front of either on the network.
   get("label").value = o.label;
+  get("label").placeholder = `${w.name} · ${key === "resend" ? "PGM" : "PGM raw"}`;
   get("labels").checked = o.labels;
   // N-20 (ADR 0035 decision 6), on both outputs since TR-10: greyed,
   // with the reason, on an interface below a jumbo MTU. A setting
@@ -524,6 +527,7 @@ function renderSound() {
   const ifaces = wall.choices.interfaces.map((i) => [i, i]);
   options(get("interface"), ifaces, o.interface || "", [["", "Same as the tiles"]]);
   get("label").value = o.label;
+  get("label").placeholder = `${wall.wall.name} · PGM sound`;
 }
 
 function soundPatch() {

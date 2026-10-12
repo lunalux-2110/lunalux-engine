@@ -898,7 +898,11 @@ mod tests {
         // height. So the face of the button is now just the verb — and the
         // full sentence naming both ends survives where it costs no space,
         // in the title an operator sees on hover.
-        assert!(PAGE.contains("`Patch ${PATCH_FROM.name} to ${destination.name}`"));
+        // N-28: both ends host first.
+        assert!(PAGE.contains(
+            "`Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to \
+             ${hostFirst(node.label, destination.name)}`"
+        ));
     }
 
     #[test]

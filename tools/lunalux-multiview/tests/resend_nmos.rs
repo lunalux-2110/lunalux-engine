@@ -50,6 +50,9 @@ mod nmos_sender;
 mod resend;
 use lunalux_ports::free_port;
 
+/// The machine the test node is, whose name leads every label (N-28).
+const MACHINE: &str = "prawnstar";
+
 /// Small: this test is about control, and an identity codec emits the
 /// whole planar frame. 160x90 is 86 400 bytes a frame, which a loopback
 /// socket carries without the pool sizing becoming the subject.
@@ -89,7 +92,7 @@ fn options(port: u16, dest: u16, enabled: bool) -> resend::ReSendOptions {
         codec_dir: Some(codec_dir()),
         codec: "null".to_string(),
         key: "wall".to_string(),
-        label: "multiview.PGM".to_string(),
+        label: "Multiview 1 · PGM".to_string(),
         labels: true,
         no_nmos: false,
         node_service_port: port,
@@ -106,7 +109,13 @@ struct Hosted {
 
 impl Hosted {
     fn start() -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
         let service = Arc::new(Service::new(Arc::clone(&node)));
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();
@@ -138,7 +147,7 @@ impl Hosted {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .find(|sender| sender["label"] == label)
+            .find(|sender| sender["label"] == format!("{MACHINE} · {label}"))
     }
 
     /// A controller enables or disables the wall.
@@ -248,10 +257,10 @@ fn a_controller_starts_and_stops_the_wall_over_is05() {
     // 1. It advertises itself before it has sent a packet, with nothing
     //    typed anywhere — the O-03 pattern, on a wall.
     until("the wall to appear in the node's IS-04", || {
-        hosted.advertised_sender("multiview.PGM").is_some()
+        hosted.advertised_sender("Multiview 1 · PGM").is_some()
     });
     let advertised = hosted
-        .advertised_sender("multiview.PGM")
+        .advertised_sender("Multiview 1 · PGM")
         .expect("just waited for it");
     let sender_id = advertised["id"].as_str().expect("an id").to_string();
 
@@ -313,7 +322,7 @@ fn a_controller_starts_and_stops_the_wall_over_is05() {
     drop(sink);
     drop(resend);
     until("the wall to come off the node", || {
-        hosted.advertised_sender("multiview.PGM").is_none()
+        hosted.advertised_sender("Multiview 1 · PGM").is_none()
     });
 }
 
@@ -444,7 +453,7 @@ fn kill_9_clears_the_wall_from_the_node_within_the_lease_window() {
 
     // It advertises itself before it has sent a packet — nothing typed.
     until("the wall to appear in the node's IS-04", || {
-        hosted.advertised_sender("multiview.PGM").is_some()
+        hosted.advertised_sender("Multiview 1 · PGM").is_some()
     });
     eprintln!("the wall is on the node; killing it with SIGKILL");
 
@@ -461,7 +470,7 @@ fn kill_9_clears_the_wall_from_the_node_within_the_lease_window() {
     // be a second assertion would make the test flaky on a busy machine
     // without saying anything the number does not.
     let deadline = killed + Duration::from_secs(90);
-    while hosted.advertised_sender("multiview.PGM").is_some() {
+    while hosted.advertised_sender("Multiview 1 · PGM").is_some() {
         assert!(
             Instant::now() < deadline,
             "90 seconds after kill -9 the node is still advertising the wall — a controller \

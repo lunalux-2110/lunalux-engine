@@ -56,6 +56,11 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(20);
 /// another of the host's threads.
 pub const DEFAULT_MAX_WAITERS: usize = 4;
 
+/// What joins this machine's name to an app's words in a label:
+/// `the-brain · Program`. `lunalux_config::STREAM_NAME_SEPARATOR`'s
+/// spelling, which this crate does not depend on.
+const HOST_SEPARATOR: &str = " · ";
+
 /// One answer, for a host to write back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceResponse {
@@ -614,7 +619,8 @@ impl Service {
             let arriving = new_here || !service.receiver_on_node(&node_key);
             let registration = ReceiverRegistration {
                 key: node_key.clone(),
-                label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
+                label: service
+                    .host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
                 description: wire::optional_text(body, "description").unwrap_or_default(),
                 interface_bindings: bindings.clone(),
                 // OBS-10: what the app says it can decode. Absent is the
@@ -661,7 +667,8 @@ impl Service {
             let arriving = new_here || !service.sender_on_node(&node_key);
             let registration = SenderRegistration {
                 key: node_key.clone(),
-                label: wire::optional_text(body, "label").unwrap_or_else(|| key.clone()),
+                label: service
+                    .host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
                 description: wire::optional_text(body, "description").unwrap_or_default(),
                 sdp,
                 interface_bindings: bindings.clone(),
@@ -1110,6 +1117,25 @@ impl Service {
         (Vec::new(), Some(note))
     }
 
+    /// What a controller calls an app's resource: this machine's name
+    /// first, then the app's own words — `the-brain · Viewer · Program`
+    /// (N-28).
+    ///
+    /// Here rather than in every app, so a wall, a Viewer window and an
+    /// OBS source cannot each spell it differently, and an app never has
+    /// to know what its machine is called. A controller lists every node's
+    /// resources in one narrow column, and the part that tells two
+    /// machines' `Program` apart has to be the part it does not cut off.
+    /// A label that already starts with this machine's name keeps it once.
+    fn host_first(&self, label: String) -> String {
+        let machine = self.node_label();
+        let label = label.trim();
+        if label.starts_with(&format!("{machine}{HOST_SEPARATOR}")) {
+            return label.to_string();
+        }
+        format!("{machine}{HOST_SEPARATOR}{label}")
+    }
+
     fn node_label(&self) -> String {
         // `read`, not `respond`: an attach has nowhere to send a scheduled
         // activation that came due, and must leave it for the host (N-09).
@@ -1313,7 +1339,10 @@ mod tests {
 
     fn service() -> Service {
         Service::new(Arc::new(Node::new(
-            NodeConfig::default(),
+            NodeConfig {
+                label: "the-brain".into(),
+                ..NodeConfig::default()
+            },
             Identity::in_memory(),
         )))
     }
@@ -1439,7 +1468,33 @@ mod tests {
         assert!(answer.body["uuid"].as_str().is_some());
         assert_eq!(
             receivers(&service),
-            [("lunalux-obs:3f2a".to_string(), "Camera 4".to_string())]
+            [(
+                "lunalux-obs:3f2a".to_string(),
+                "the-brain · Camera 4".to_string()
+            )]
+        );
+    }
+
+    /// N-28: the machine's name leads every app's label, put there once by
+    /// the service — and kept once when an app already said it.
+    #[test]
+    fn the_machine_leads_every_label_once() {
+        let service = service();
+        let token = attach(&service, "1");
+        register(&service, &token, "a", "Viewer · Program");
+        register(&service, &token, "b", "the-brain · Multiview 1 · Tile 3");
+        assert_eq!(
+            receivers(&service),
+            [
+                (
+                    "lunalux-obs:a".to_string(),
+                    "the-brain · Viewer · Program".to_string()
+                ),
+                (
+                    "lunalux-obs:b".to_string(),
+                    "the-brain · Multiview 1 · Tile 3".to_string()
+                ),
+            ]
         );
     }
 
@@ -1457,7 +1512,7 @@ mod tests {
             receivers(&service),
             [(
                 "lunalux-obs:3f2a".to_string(),
-                "Camera 4 — wide".to_string()
+                "the-brain · Camera 4 — wide".to_string()
             )]
         );
     }

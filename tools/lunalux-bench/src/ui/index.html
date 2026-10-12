@@ -541,6 +541,7 @@
   #machines-table td.list { font-size: 12px; line-height: 1.5; }
   #machines-table .problem { color: var(--warn); white-space: pre-line; }
   #machines-table .tag { font-size: 11px; color: var(--dim); }
+  #machines-table .addr { color: var(--dim); font-variant-numeric: tabular-nums; }
   #machines-table .broken { color: var(--bad); font-weight: 600; }
   /* N-18: an attached app built with another library than this engine's. */
   #machines-table .tag.stale { color: var(--bad); font-weight: 600; }
@@ -819,7 +820,7 @@
       <div class="field" style="margin-top:12px;">
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
-        <span class="hint">Paste the SDP text itself. Sending from this Mac? The
+        <span class="hint">Paste the SDP text itself. Sending from this machine? The
           <a href="#sender">Test Pattern Sender</a> panel and the <a href="#tests">Loopback check</a>
           each show the SDP of the stream they send.</span>
       </div>
@@ -834,7 +835,7 @@
       <div class="row" style="margin-top:14px;">
         <input id="receiver-channel" type="text" placeholder="SDI 1" style="width:7em;">
         <button class="primary" id="receiver-patch">Patch</button>
-        <button id="receiver-watch-here">Watch on this Mac</button>
+        <button id="receiver-watch-here">Watch on this machine</button>
         <button id="receiver-disconnect">Disconnect</button>
       </div>
 
@@ -856,7 +857,7 @@
   <section>
     <h2>Test Pattern Sender</h2>
     <p class="advice">
-      Sends test patterns from this Mac.<br>
+      Sends test patterns from this machine.<br>
       Each sender below is its own stream, on its own multicast group, with its own
       Start and Stop.<br>
       Name a receiver and this machine patches the box onto it too — the whole loop,
@@ -904,7 +905,7 @@
           </div>
         </div>
         <div class="field hidden" data-f="demo-image-field">
-          <label>Image file on this Mac</label>
+          <label>Image file on this machine</label>
           <input data-f="demo-image-path" type="text" placeholder="/path/to/image.png">
         </div>
         <div class="field hidden" data-f="demo-sync-period-field">
@@ -997,7 +998,7 @@
 Only LunaLux receivers on a jumbo network can take them.</p>
       <div class="row">
         <label><input data-f="demo-moving" type="checkbox"> moving band (reassembly stress content)</label>
-        <label><input data-f="demo-watch" type="checkbox"> also open a viewer window on this Mac</label>
+        <label><input data-f="demo-watch" type="checkbox"> also open a viewer window on this machine</label>
       </div>
       <div class="row">
         <button class="primary" data-f="demo-start">Start</button>
@@ -1996,6 +1997,21 @@ function holdSelection(choice, which, missing) {
   return [null, 0];
 }
 
+// N-28: a name under its own machine's heading: the machine is said once,
+// in the heading, not again in every row — `the-brain · Pattern 1` under
+// `the-brain` reads `Pattern 1`.
+function underNode(nodeLabel, name) {
+  const lead = `${nodeLabel} · `;
+  return name && name.startsWith(lead) ? name.slice(lead.length) : name;
+}
+
+// N-28: a name away from its machine's heading: the machine first, once —
+// `BMD_Unit_A · SDI 1`. The engine's own words for a thing say it this way.
+function hostFirst(nodeLabel, name) {
+  if (!nodeLabel || name === nodeLabel || name.startsWith(`${nodeLabel} · `)) return name;
+  return `${nodeLabel} · ${name}`;
+}
+
 function drawPorts(container, which) {
   container.innerHTML = '';
   const nodes = CONNECTIONS.nodes || [];
@@ -2032,7 +2048,7 @@ function drawNode(node, which) {
   const who = document.createElement('summary');
   who.className = 'who';
   who.innerHTML = `<b>${escapeHtml(node.label)}</b>` +
-    `<span>${escapeHtml(node.endpoint)}${node.is_self ? ' · this Mac' : ''}</span>`;
+    `<span>${escapeHtml(node.endpoint)}${node.is_self ? ' · this machine' : ''}</span>`;
   group.appendChild(who);
 
   // A node that cannot be reached, or that says nothing can be routed to
@@ -2252,10 +2268,10 @@ function drawSource(node, device, source) {
   // for the name alone, so it never wraps or gets cut short).
   const sub = [receivedBy(source), source.essence, facts].filter(Boolean).join(' · ');
   button.innerHTML =
-    `<span class="line"><b>${escapeHtml(source.name)}</b></span>` +
+    `<span class="line"><b>${escapeHtml(underNode(node.label, source.name))}</b></span>` +
     `<span class="sub">${escapeHtml(sub)}</span>`;
   const listeners = source.received_by || [];
-  button.title = [source.name, source.also_called, sub,
+  button.title = [hostFirst(node.label, source.name), source.also_called, sub,
                   listeners.length > 1 ? 'Received by:\n' + listeners.join('\n') : null]
     .filter(Boolean).join('\n');
   button.disabled = !sendable;
@@ -2318,7 +2334,7 @@ function cannotDecode(destination, chosen) {
   const wanted = chosen.mediaType.toLowerCase();
   if (takes.some((type) => type.toLowerCase() === wanted)) return '';
   return `${destination.name} takes ${takes.join(', ')} only.\n` +
-    `${chosen.name} is ${chosen.mediaType}, which it cannot decode.`;
+    `${hostFirst(chosen.nodeLabel, chosen.name)} is ${chosen.mediaType}, which it cannot decode.`;
 }
 
 // N-20 (ADR 0035 decision 5): why this destination cannot take the chosen
@@ -2331,7 +2347,7 @@ function tooLarge(destination, chosen) {
   if (chosen.maxUdp <= takes) return '';
   const what = takes > STANDARD_UDP_SIZE_LIMIT
     ? `takes packets up to ${takes} bytes` : 'takes standard-size packets only';
-  return `${destination.name} ${what}.\n${chosen.name} sends large packets.`;
+  return `${destination.name} ${what}.\n${hostFirst(chosen.nodeLabel, chosen.name)} sends large packets.`;
 }
 
 function drawDestination(node, destination) {
@@ -2383,7 +2399,7 @@ function drawDestination(node, destination) {
                   destination.receiving ? destination.listening_to : null,
                   destination.note].filter(Boolean).join(' · ');
   info.innerHTML =
-    `<div class="line"><b>${escapeHtml(destination.name)}</b>` +
+    `<div class="line"><b>${escapeHtml(underNode(node.label, destination.name))}</b>` +
     `<span class="state ${(noSignal || broken || twoSenders) ? 'no-signal' : destination.receiving ? 'routed' : ''}"` +
     (broken ? ` title="${escapeHtml(destination.broken)}"` :
     reason ? ` title="${escapeHtml(reason)}"` :
@@ -2392,7 +2408,7 @@ function drawDestination(node, destination) {
       : destination.signal_by === 'sender' ? ' title="From the source\'s word that it is sending."' : '') +
     `>${escapeHtml(routed)}</span></div>` +
     `<div class="sub">${escapeHtml(detail)}</div>`;
-  info.title = [destination.name, destination.also_called, routed, broken || null, detail]
+  info.title = [hostFirst(node.label, destination.name), destination.also_called, routed, broken || null, detail]
     .filter(Boolean).join('\n');
   row.appendChild(info);
 
@@ -2433,8 +2449,8 @@ function drawDestination(node, destination) {
         : cannotDecode(destination, PATCH_FROM) || tooLarge(destination, PATCH_FROM);
     take.disabled = !!refusal;
     take.title = refusal || (busy
-      ? `Patch ${PATCH_FROM.name} to ${destination.name} instead`
-      : `Patch ${PATCH_FROM.name} to ${destination.name}`) + patchAtWords();
+      ? `Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to ${hostFirst(node.label, destination.name)} instead`
+      : `Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to ${hostFirst(node.label, destination.name)}`) + patchAtWords();
     take.onclick = async () => {
       if (!PATCH_FROM || !node.can_be_routed) return;
       take.disabled = true;
@@ -2511,7 +2527,8 @@ function carrying(destination, choice) {
   // compare UI-02 made, kept so this page degrades to the old behaviour
   // rather than to none of it.
   return !!destination.source
-    && destination.source === `${choice.name} on ${choice.nodeLabel}`;
+    && (destination.source === hostFirst(choice.nodeLabel, choice.name)
+      || destination.source === `${choice.name} on ${choice.nodeLabel}`);
 }
 
 // Read the routing back after an action, a few times, briefly.
@@ -2546,15 +2563,13 @@ function updatePatchFromChip() {
   // source never moves the lists.
   $('patch-from-none').classList.toggle('hidden', !!PATCH_FROM);
   if (!PATCH_FROM) return;
-  $('patch-from-chip-name').textContent = PATCH_FROM.name;
   // UI-02: which box it is on, said here because it is no longer said
   // anywhere else. Two nodes can both have a "Pattern Sender", and now
   // that no row repeats the choice this banner is the only thing that
-  // distinguishes them — in the same "<name> on <node>" wording a
-  // destination row uses for what it is receiving, so the two match up by
-  // eye.
-  $('patch-from-chip-where').textContent =
-    PATCH_FROM.nodeLabel ? `on ${PATCH_FROM.nodeLabel}` : '';
+  // distinguishes them — host first (N-28), the wording a destination row
+  // uses for what it is receiving, so the two match up by eye.
+  $('patch-from-chip-name').textContent = hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name);
+  $('patch-from-chip-where').textContent = '';
 }
 
 // Like a patch result on the manual panel, this stays until the next
@@ -2730,7 +2745,7 @@ function renderWatchSection() {
     const p = document.createElement('p');
     p.className = 'advice';
     p.innerHTML = 'No channels yet. Paste an SDP in the receiver panel and press ' +
-      '"Watch on this Mac", or set a device control address in <a href="#settings">Settings</a>.';
+      '"Watch on this machine", or set a device control address in <a href="#settings">Settings</a>.';
     container.appendChild(p);
     return;
   }
@@ -2858,7 +2873,7 @@ function renderCatalog(catalog) {
     if (test.watch === 'always') {
       const note = document.createElement('span');
       note.className = 'advice';
-      note.textContent = 'opens a viewer window on this Mac';
+      note.textContent = 'opens a viewer window on this machine';
       row.appendChild(note);
     } else if (test.watch === 'optional') {
       const label = document.createElement('label');
@@ -3738,7 +3753,7 @@ function renderDemoSender(card, sender, clockSetting) {
   $f(card, 'demo-facts').textContent = [
     state.pattern, state.destination ? `to ${state.destination}` : null,
     state.channel ? `patched onto ${state.channel}` : null,
-    state.watch ? 'watching on this Mac too' : null,
+    state.watch ? 'watching on this machine too' : null,
   ].filter(Boolean).join(' · ');
 
   const box = $f(card, 'demo-sdp-box');
@@ -4097,23 +4112,23 @@ function ptpCell(ptp) {
   return `<span class="${hot ? 'util-hot' : ''}">${escapeHtml(words.word)}</span>${domain}`;
 }
 
-function sendersCell(senders) {
+function sendersCell(senders, label) {
   const out = (senders || []).filter(s => s.destination);
   if (!out.length) return '<span class="util-unknown">—</span>';
   return out.map(s => `<span class="dot ${s.sending ? 'live' : ''}" style="display:inline-block"></span> ` +
-    `${escapeHtml(s.name)} → ${escapeHtml(s.destination)}`).join('<br>');
+    `${escapeHtml(underNode(label, s.name))} → ${escapeHtml(s.destination)}`).join('<br>');
 }
 
-function receiversCell(receivers) {
+function receiversCell(receivers, label) {
   const on = (receivers || []).filter(r => r.receiving);
   if (!on.length) return '<span class="util-unknown">—</span>';
   return on.map(r => {
     if (r.broken) {
-      return `${escapeHtml(r.name)} <span class="broken" title="${escapeHtml(r.broken)}">broken</span>`;
+      return `${escapeHtml(underNode(label, r.name))} <span class="broken" title="${escapeHtml(r.broken)}">broken</span>`;
     }
     const from = r.source || r.listening_to || 'something';
     const dead = r.signal === false ? ' <span class="util-hot">no signal</span>' : '';
-    return `${escapeHtml(r.name)} ← ${escapeHtml(from)}${dead}`;
+    return `${escapeHtml(underNode(label, r.name))} ← ${escapeHtml(from)}${dead}`;
   }).join('<br>');
 }
 
@@ -4174,7 +4189,14 @@ function renderMachines(data) {
     const base = m.is_self ? '' : `/machines/${encodeURIComponent(m.key)}/`;
     const e = m.engine;
     // Open only what is answering: a refusal is said in the row instead.
-    const name = `<b>${escapeHtml(m.label)}</b>` +
+    // N-28: the machine's host name, and its address beside it — never
+    // "LunaLux (address)": every machine runs LunaLux. `machine` is the
+    // engine's own word for itself; an engine that has not answered yet
+    // goes by its node's label.
+    const called = (e && e.machine) || m.label;
+    const address = m.address || (e && e.address);
+    const name = `<b>${escapeHtml(called)}</b>` +
+      (address && address !== called ? ` <span class="addr">${escapeHtml(address)}</span>` : '') +
       // MV-14: a machine with no desktop, whose walls are its outputs.
       (e && e.headless ? ' <span class="tag">headless</span>' : '') +
       (m.is_self ? ' <span class="tag">this machine</span>'
@@ -4187,8 +4209,8 @@ function renderMachines(data) {
         `<td class="mtu">${mtuCell(e.media_interface_mtu)}</td>` +
         `<td>${ptpCell(e.ptp)}</td>` +
         `<td class="list">${loadCell(e.utilization)}${receiveCpusLine(e.receive_cpus)}</td>` +
-        `<td class="list">${sendersCell(e.senders)}</td>` +
-        `<td class="list">${receiversCell(e.receivers)}</td>` +
+        `<td class="list">${sendersCell(e.senders, e.label)}</td>` +
+        `<td class="list">${receiversCell(e.receivers, e.label)}</td>` +
         `<td class="list">${appsCell(e.apps, base, e.attached, e.version)}</td>`;
     }
     rows.appendChild(tr);
@@ -4555,7 +4577,7 @@ async function stopProcess(p, button) {
 }
 
 // R-46: the capture warning's one action. The setup runs through macOS's
-// own password dialog on this Mac — the operator never sees a terminal
+// own password dialog on this machine — the operator never sees a terminal
 // command. The request waits for the operator to answer that dialog, so
 // the flag outlives the redraws in between: a warning redrawn meanwhile
 // shows the wait, not a second button. Afterwards both places the warning
@@ -4568,7 +4590,7 @@ function captureSetupButton(bpf) {
   button.className = 'capture-setup';
   button.textContent = captureSetupWaiting ? 'Waiting for your password\u2026' : 'Set up capture\u2026';
   button.disabled = captureSetupWaiting;
-  button.title = 'macOS asks for your password, then LunaLux sets up capture on this Mac.';
+  button.title = 'macOS asks for your password, then LunaLux sets up capture on this machine.';
   button.onclick = async () => {
     captureSetupWaiting = true;
     for (const b of document.querySelectorAll('button.capture-setup')) {

@@ -1,6 +1,6 @@
 //! A pattern started from a terminal is a source a controller can route
 //! from (UI-04): it registers itself on the machine's node under
-//! `<machine>.<label>`, advertises the transport file it really writes,
+//! `<machine> · <label>`, advertises the transport file it really writes,
 //! and comes off the node when it stops. `--no-nmos` registers nothing.
 //!
 //! # The host
@@ -44,11 +44,11 @@ fn a_cli_pattern_is_a_named_source_on_the_node_until_it_stops() {
         .expect("spawn lunalux-pattern");
 
     until("the pattern and its sound to appear on the node", || {
-        host.sender("Rack 3 Mac.Channel ID").is_some()
-            && host.sender("Rack 3 Mac.Channel ID/Audio").is_some()
+        host.sender("Rack 3 Mac · Channel ID").is_some()
+            && host.sender("Rack 3 Mac · Channel ID/Audio").is_some()
     });
-    let picture = host.sender("Rack 3 Mac.Channel ID").unwrap();
-    let sound = host.sender("Rack 3 Mac.Channel ID/Audio").unwrap();
+    let picture = host.sender("Rack 3 Mac · Channel ID").unwrap();
+    let sound = host.sender("Rack 3 Mac · Channel ID/Audio").unwrap();
     let written = std::fs::read_to_string(&sdp_path).expect("the pattern wrote its SDP");
     let (picture_file, sound_file) = (host.transport_file(&picture), host.transport_file(&sound));
     // Both essences, in the SDI-embed shape, in the file it wrote — and
@@ -83,14 +83,14 @@ fn a_cli_pattern_is_a_named_source_on_the_node_until_it_stops() {
         .ok();
     assert!(status.success(), "{stderr}");
     assert!(
-        stderr.contains("routable from Connections as Rack 3 Mac.Channel ID"),
+        stderr.contains("routable from Connections as Rack 3 Mac · Channel ID"),
         "the terminal should say what a controller will call it: {stderr}"
     );
     // Stopped is gone: a node advertising a stream nobody is sending is
     // the bench-day lie R-35 ended.
     until("the stopped pattern to leave the node", || {
-        host.sender("Rack 3 Mac.Channel ID").is_none()
-            && host.sender("Rack 3 Mac.Channel ID/Audio").is_none()
+        host.sender("Rack 3 Mac · Channel ID").is_none()
+            && host.sender("Rack 3 Mac · Channel ID/Audio").is_none()
     });
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -119,11 +119,11 @@ fn a_patterns_sound_is_an_audio_sender_of_its_own_in_the_pictures_session() {
         .spawn()
         .expect("spawn lunalux-pattern");
     until("both senders to appear on the node", || {
-        host.sender("Rack 3 Mac.Tone test").is_some()
-            && host.sender("Rack 3 Mac.Tone test/Audio").is_some()
+        host.sender("Rack 3 Mac · Tone test").is_some()
+            && host.sender("Rack 3 Mac · Tone test/Audio").is_some()
     });
-    let picture = host.sender("Rack 3 Mac.Tone test").unwrap();
-    let sound = host.sender("Rack 3 Mac.Tone test/Audio").unwrap();
+    let picture = host.sender("Rack 3 Mac · Tone test").unwrap();
+    let sound = host.sender("Rack 3 Mac · Tone test/Audio").unwrap();
     assert_eq!(host.flow_format(&picture), "urn:x-nmos:format:video");
     assert_eq!(
         host.flow_format(&sound),
@@ -245,7 +245,7 @@ fn a_killed_pattern_leaves_the_node_at_once() {
         .spawn()
         .expect("spawn lunalux-pattern");
     until("the pattern to appear on the node", || {
-        host.sender("Rack 3 Mac.Stopped by kill").is_some()
+        host.sender("Rack 3 Mac · Stopped by kill").is_some()
     });
 
     let killed = Instant::now();
@@ -257,7 +257,7 @@ fn a_killed_pattern_leaves_the_node_at_once() {
     let exit = child.wait().expect("the pattern exits");
     assert!(exit.success(), "a first SIGTERM is a clean stop: {exit:?}");
     until("the killed pattern to leave the node", || {
-        host.sender("Rack 3 Mac.Stopped by kill").is_none()
+        host.sender("Rack 3 Mac · Stopped by kill").is_none()
     });
     assert!(
         killed.elapsed() < Duration::from_secs(5),

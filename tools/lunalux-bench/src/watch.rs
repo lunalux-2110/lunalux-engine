@@ -520,7 +520,7 @@ fn run(
             return fail(
                 handle,
                 &message,
-                "check that a GPU is available on this Mac and try Watch again.",
+                "check that a GPU is available on this machine and try Watch again.",
             )
         }
     };
@@ -537,7 +537,7 @@ fn run(
     handle.update(|s| {
         s.phase = WatchPhase::Live;
         s.message = format!(
-            "A window is open on this Mac showing {} — look up.",
+            "A window is open on this machine showing {} — look up.",
             describe(channels)
         );
     });
@@ -573,7 +573,7 @@ fn run(
                     )
                 };
                 s.advice = (!clean).then(|| {
-                    "Check that a GPU is available on this Mac — nothing else on the bench was \
+                    "Check that a GPU is available on this machine — nothing else on the bench was \
                      affected — and try Watch again."
                         .to_string()
                 });
@@ -609,7 +609,7 @@ fn write_manifest(folder: &crate::results::RunFolder, channels: &[String]) {
         "test": { "id": "watch", "name": format!("Watch — {named}"), "question": "What does this look like, live?" },
         "channels": channels,
         "started": crate::clock::iso8601(),
-        "verdict": { "outcome": "watched", "headline": "Watched live from this Mac." },
+        "verdict": { "outcome": "watched", "headline": "Watched live from this machine." },
     });
     let _ = folder.write_manifest(&manifest);
 }

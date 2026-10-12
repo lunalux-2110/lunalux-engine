@@ -121,7 +121,13 @@ impl Hosted {
         identity: Identity,
         make: impl FnOnce(Arc<Node>) -> Service,
     ) -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), identity));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.to_string(),
+                ..NodeConfig::default()
+            },
+            identity,
+        ));
         let service = Arc::new(make(Arc::clone(&node)));
         let port = listener.local_addr().unwrap().port();
 
@@ -196,7 +202,7 @@ impl Hosted {
     fn advertised_receiver(&self, label: &str) -> Option<Value> {
         self.advertised()
             .into_iter()
-            .find(|receiver| receiver["label"] == label)
+            .find(|receiver| receiver["label"] == named(label))
     }
 
     /// This machine's senders, as a controller reading IS-04 sees them.
@@ -208,7 +214,7 @@ impl Hosted {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .find(|sender| sender["label"] == label)
+            .find(|sender| sender["label"] == named(label))
     }
 
     /// A controller enables or disables one of this machine's senders.
@@ -312,6 +318,15 @@ fn until(what: &str, mut ready: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("waited five seconds for {what}");
+}
+
+/// What the host's node is called — the machine every app's label leads
+/// with (N-28).
+const MACHINE: &str = "the-brain";
+
+/// What a controller sees an app's `label` as: the machine first.
+fn named(label: &str) -> String {
+    format!("{MACHINE} · {label}")
 }
 
 fn obs(port: u16) -> Client {
@@ -1005,8 +1020,8 @@ fn two_apps_share_the_node_without_colliding() {
         .iter()
         .map(|receiver| receiver["label"].as_str().unwrap_or_default().to_string())
         .collect();
-    assert!(labels.contains(&"OBS Main".to_string()), "{labels:?}");
-    assert!(labels.contains(&"Other Main".to_string()), "{labels:?}");
+    assert!(labels.contains(&named("OBS Main")), "{labels:?}");
+    assert!(labels.contains(&named("Other Main")), "{labels:?}");
 
     // One quitting takes its own with it and leaves the other's alone.
     drop(other);
@@ -1015,7 +1030,7 @@ fn two_apps_share_the_node_without_colliding() {
     });
     assert_eq!(
         hosted.advertised()[0]["label"],
-        "OBS Main",
+        named("OBS Main"),
         "an app's departure is not another app's problem"
     );
 }
@@ -1433,7 +1448,7 @@ fn a_routed_source_is_still_routed_after_bench_restarts() {
         .node()
         .receiver_states()
         .into_iter()
-        .find(|state| state.label == "Camera 4")
+        .find(|state| state.label == named("Camera 4"))
         .expect("the source is on the restarted node");
     assert!(routed.receiving);
     assert_eq!(routed.sdp.as_deref(), Some(SDP), "the same stream");
@@ -1527,7 +1542,7 @@ fn a_routed_source_is_still_routed_after_obs_quits_and_opens_again() {
         .node()
         .receiver_states()
         .into_iter()
-        .find(|state| state.label == "Camera 4")
+        .find(|state| state.label == named("Camera 4"))
         .expect("the source is back on the node");
     assert!(routed.receiving);
     assert_eq!(routed.sdp.as_deref(), Some(SDP), "the same stream");
@@ -1597,7 +1612,7 @@ fn a_routed_source_is_still_routed_after_its_lease_lapses() {
         .node()
         .receiver_states()
         .iter()
-        .any(|state| state.label == "Camera 4" && state.receiving));
+        .any(|state| state.label == named("Camera 4") && state.receiving));
 }
 
 /// The other half of the ruling: only an explicit **removal** forgets. The

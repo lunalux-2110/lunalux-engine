@@ -250,6 +250,14 @@ impl ReSend30 {
             .as_ref()
             .and_then(crate::nmos_sender::SenderPresence::identity)
     }
+
+    /// What a controller calls it from now on (N-28) — the stream itself
+    /// goes on as it was.
+    pub fn relabel(&self, label: &str) {
+        if let Some(node) = &self.node {
+            node.relabel(label);
+        }
+    }
 }
 
 impl Drop for ReSend30 {

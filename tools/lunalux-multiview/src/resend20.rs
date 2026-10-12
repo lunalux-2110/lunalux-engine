@@ -317,6 +317,14 @@ impl ReSend20 {
             .and_then(crate::nmos_sender::SenderPresence::identity)
     }
 
+    /// What a controller calls it from now on (N-28) — the stream itself
+    /// goes on as it was.
+    pub fn relabel(&self, label: &str) {
+        if let Some(node) = &self.node {
+            node.relabel(label);
+        }
+    }
+
     /// Counters as of now — what actually left on the wire.
     pub fn stats(&self) -> SenderStatsSnapshot {
         self.sender.stats()
