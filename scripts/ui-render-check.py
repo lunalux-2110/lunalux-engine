@@ -284,6 +284,23 @@ def fixture_raster_mismatch():
     return state
 
 
+TWO_SENDERS_REASON = "Two senders on 239.20.20.3:5004: 10.0.0.12 and 10.0.0.99."
+
+
+def fixture_two_senders():
+    """N-31: SDI 3 hears two senders on its group. Frames still arrive, so it
+    has a signal, and the row still says so, in red, naming both."""
+    state = fixture()
+    state["nodes"][1]["devices"][0]["sources"][0]["sending"] = True
+    for row in state["nodes"][2]["devices"][0]["destinations"]:
+        if row["id"] == "sdi3":
+            row["signal"] = True
+            row["signal_by"] = "receiver"
+            row["signal_reason"] = TWO_SENDERS_REASON
+            row["two_senders"] = True
+    return state
+
+
 def fixture_broken():
     """N-12 (MV-07): Mac B's Programme is PyroWave now, and SDI 3 — which
     takes video/raw only — keeps the route it had. The row reads broken."""
@@ -1687,6 +1704,8 @@ SCENARIOS = [
     # MV-16: a receiver whose stream is smaller than its description says
     # no signal, in red, with why on the row and on hover.
     {"name": "raster-mismatch", "fixture": fixture_raster_mismatch(), "steps": []},
+    # N-31: two senders on one group are said, frames or not.
+    {"name": "two-senders", "fixture": fixture_two_senders(), "steps": []},
     # N-12: Patch at hh:mm:ss sends the moment; the button still says Patch.
     {"name": "patch-at", "fixture": fixture(),
      "steps": [{"patchAt": "23:59:59"}, {"choose": SHORT_NAME},
@@ -1923,6 +1942,17 @@ def check(results, tokens):
         if row.get("stateColour") != tokens["bad"]:
             fail(s, f"SDI 3's state is {row.get('stateColour')}, not --bad {tokens['bad']}")
         red(s, "SDI 3", offers(s, "SDI 3", "Unpatch"))
+
+    s = "two-senders"
+    if s in ran:
+        row = results[s]["rows"].get("SDI 3") or {}
+        text = row.get("text", "")
+        if "two senders · patched to" not in text:
+            fail(s, f"SDI 3 does not read two senders: {text!r}")
+        if TWO_SENDERS_REASON not in text:
+            fail(s, f"SDI 3 does not name both: {text!r}")
+        if row.get("stateColour") != tokens["bad"]:
+            fail(s, f"SDI 3's state is {row.get('stateColour')}, not --bad {tokens['bad']}")
 
     # N-12: Patch at hh:mm:ss — the moment goes with the patch, the button
     # still says Patch and its tooltip says when; a plain patch sends none.

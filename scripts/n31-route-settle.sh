@@ -133,19 +133,22 @@ for node in view.get("nodes", []):
 if len(senders) < tiles or len(receivers) < tiles:
     sys.exit(1)
 for n in range(1, tiles + 1):
-    print(*senders[n], *receivers[n])
+    print(*senders[n], *receivers[n], sep="\t")
 PY
     sleep 1
 done
 [ -s "$OUT/routes.txt" ] || { echo "the scratch Connections never showed the sources and tiles"; exit 1; }
 
 n=0
-while read -r from sender to receiver; do
+while IFS=$'\t' read -r from sender to receiver; do
     n=$((n + 1))
     python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3])' \
         | sed "s/$/ route $n (+$(( $(date +%s) - START )) s)/" >> "$OUT/marks.txt"
-    ssh the-brain "curl -s -X POST 127.0.0.1:7930/api/connections/patch -H 'Content-Type: application/json' \
-        -d '{\"from_node\":\"$from\",\"sender\":\"$sender\",\"to_node\":\"$to\",\"receiver\":\"$receiver\",\"follow_audio\":false}'" \
+    body=$(python3 -c 'import json, sys; print(json.dumps(dict(zip(
+        ["from_node", "sender", "to_node", "receiver"], sys.argv[1:]), follow_audio=False)))' \
+        "$from" "$sender" "$to" "$receiver")
+    ssh -n the-brain "curl -s -X POST 127.0.0.1:7930/api/connections/patch -H 'Content-Type: application/json' \
+        -d '$body'" \
         > "$OUT/patch-$n.json"
     sleep 1
 done < "$OUT/routes.txt"
