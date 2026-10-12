@@ -2307,17 +2307,15 @@ impl App {
                     }
                 }
                 demo::stop_sound(&context, handle);
-                format!(
-                    "{}'s sound is off; its picture was not touched. {} input{} listening to it \
-                     unpatched.",
-                    this.name,
-                    listening.len(),
-                    if listening.len() == 1 {
-                        " was"
-                    } else {
-                        "s were"
-                    }
-                )
+                let mut sentence =
+                    format!("{}'s sound is off; its picture was not touched.", this.name);
+                match listening.len() {
+                    0 => {}
+                    1 => sentence.push_str(" The input listening to it was unpatched."),
+                    n => sentence
+                        .push_str(&format!(" The {n} inputs listening to it were unpatched.")),
+                }
+                sentence
             }
             Some(_) => {
                 let sdp = demo::start_sound(&context, handle, &request)
@@ -2371,20 +2369,26 @@ impl App {
                         }
                     }
                 }
-                format!(
-                    "{}'s sound is on; its picture was not touched. It followed to {} input{} in {}.",
+                let mut sentence = format!(
+                    "{}'s sound is on in {}; its picture was not touched.",
                     this.name,
-                    fed.len(),
-                    if fed.len() == 1 { "" } else { "s" },
                     millis(began.elapsed())
-                )
+                );
+                match fed.len() {
+                    0 => {}
+                    1 => sentence
+                        .push_str(" It followed to the input that carries its picture's sound."),
+                    n => sentence.push_str(&format!(
+                        " It followed to the {n} inputs that carry its picture's sound."
+                    )),
+                }
+                sentence
             }
         };
         if self.started.get(&this.name).is_some() {
             self.started.remember(&this.name, &request);
         }
         self.row_settings.remember(&this.name, &request);
-        handle.note(sentence.clone());
         Ok(sentence)
     }
 
