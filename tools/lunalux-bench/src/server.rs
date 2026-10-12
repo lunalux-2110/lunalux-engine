@@ -1398,6 +1398,7 @@ fn connections_json(routing: &Routing) -> Value {
                     // MV-16: why, when the receiver knows — its stream is
                     // smaller than its description.
                     "signal_reason": destination.signal_reason,
+                    "two_senders": destination.two_senders,
                     // N-12 (MV-07): patched to something it can no longer
                     // decode. The page reads this instead of receiving.
                     "broken": destination.broken,
@@ -1703,6 +1704,11 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
                     .and_then(|n| u32::try_from(n).ok())
             };
             Some((side("width")?, side("height")?))
+        }),
+        // N-31: two senders heard on its group, `["first", "other"]`.
+        two_senders: object.get("two_senders").and_then(|pair| {
+            let address = |n: usize| pair.get(n)?.as_str()?.parse().ok();
+            Some((address(0)?, address(1)?))
         }),
     })
 }
@@ -2063,6 +2069,7 @@ mod tests {
                         signal: None,
                         signal_by: None,
                         signal_reason: None,
+                        two_senders: false,
                         broken: None,
                         max_udp: None,
                     }],

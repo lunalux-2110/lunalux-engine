@@ -117,6 +117,7 @@ impl LlReceiver {
                     packets_lost: stats.packets_lost,
                     frames_damaged: stats.frames_damaged,
                     raster_mismatch: stats.raster_mismatch,
+                    two_senders: stats.two_senders,
                 }
             }
             Incoming::Coded { receiver, .. } => {
@@ -130,6 +131,7 @@ impl LlReceiver {
                     // A decoder is configured with its raster (the codec
                     // ABI); this is the uncompressed path's word only.
                     raster_mismatch: None,
+                    two_senders: stats.two_senders,
                 }
             }
         }

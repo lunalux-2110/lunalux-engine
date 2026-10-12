@@ -49,7 +49,14 @@ use crate::json::Line;
 use crate::name::Name;
 
 /// One line of the file.
+///
+/// Not boxed, for the reason [`crate::writer`]'s queue message is not: a
+/// box would be an allocation on the producer's thread every tick, the
+/// one cost L-01 says logging may not add (`no_alloc_logging` holds it).
+/// A receiver tick is the large variant, and grew past clippy's line with
+/// N-31's two-senders fields.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Record {
     /// A receiver session's counters at one tick.
     ReceiverTick {
@@ -400,6 +407,18 @@ fn write_session_stats(line: &mut Line, s: &SessionStatsSnapshot) {
         }
         None => {
             line.null("raster_mismatch");
+        }
+    }
+    // N-31: two senders heard on the stream's group, by address.
+    match s.two_senders {
+        Some((first, other)) => {
+            line.begin_object("two_senders")
+                .str("first", &first.to_string())
+                .str("other", &other.to_string())
+                .end_object();
+        }
+        None => {
+            line.null("two_senders");
         }
     }
     match s.last_loss {

@@ -648,6 +648,7 @@ impl LlAudioReceiver {
             packets_lost: session.packets_lost_net(),
             frames_damaged: gaps_filled,
             raster_mismatch: None,
+            two_senders: None,
         }
     }
 }

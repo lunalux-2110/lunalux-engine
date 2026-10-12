@@ -55,6 +55,7 @@ use lunalux_nmos::{
     Activation, Destination, Essence, Explained, NmosClient, NmosError, StreamSource, TcpTransport,
 };
 
+use crate::demo::same_stream;
 use crate::discovery::NodeDirectory;
 
 /// How often the routing view is rebuilt.
@@ -261,6 +262,10 @@ pub struct DestinationView {
     /// is arriving" (MV-16: its stream is sending a smaller picture than
     /// its description). Operator words, from the receiver's report.
     pub signal_reason: Option<String>,
+    /// Whether its receiver hears two senders on its group (N-31): their
+    /// packets interleave into one stream, so the row says so in red, with
+    /// [`Self::signal_reason`] naming both, frames arriving or not.
+    pub two_senders: bool,
     /// Why this route is **broken**, when it is (N-12, MV-07): patched to
     /// a sender whose media type this receiver no longer lists — a wall
     /// restarted without its codec, the route kept for it (N-08). The
@@ -407,7 +412,7 @@ struct Route {
     audio_receiver: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Shared {
     routing: Mutex<Routing>,
     stop: AtomicBool,
@@ -420,6 +425,27 @@ struct Shared {
     /// [`POLL`] while one has within [`WATCHED_FOR`], at [`IDLE_POLL`]
     /// otherwise.
     page_read: Mutex<Option<std::time::Instant>>,
+    /// The transport file each receiver this controller patched was last
+    /// handed, by `(node, receiver)` (N-31): what a sender whose
+    /// description changes is compared with, so a receiver that already
+    /// holds the new one is not patched a second time.
+    handed: Mutex<HashMap<(String, String), String>>,
+    /// Which node keys are LunaLux engines (N-31), as the App knows them:
+    /// an engine's own follower hands its senders' new descriptions on,
+    /// so the patch path's recheck is for every other box only.
+    engines: Mutex<Option<EngineTest>>,
+}
+
+/// Whether a node key is a LunaLux engine's.
+type EngineTest = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("routes", &self.routes)
+            .field("handed", &self.handed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Shared {
@@ -479,6 +505,17 @@ impl Connections {
                 .unwrap_or_else(PoisonError::into_inner),
             id,
         )
+    }
+
+    /// Tells the controller which nodes are LunaLux engines (N-31): a
+    /// sender on one of them is followed by that engine, so a patch that
+    /// switched it on does not read its description again here.
+    pub fn engines_are(&self, test: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self
+            .shared
+            .engines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(test));
     }
 
     /// Rebuilds on the next tick rather than at the next [`POLL`].
@@ -615,6 +652,7 @@ impl Connections {
         if let Some(dropped) = &patched.dropped_audio {
             self.forget(to_node, dropped);
         }
+        self.hand(to_node, receiver_id, &patched.sdp);
         if offered.is_some() {
             patched.started_sender |= was_ours(receiver_id);
             if let Some(audio) = &mut patched.audio {
@@ -625,6 +663,7 @@ impl Connections {
         // that may have been started for it — *and* is named on the video
         // route, so one unpatch takes both halves of one gesture down.
         if let Some(audio) = &patched.audio {
+            self.hand(to_node, &audio.receiver_id, &audio.sdp);
             self.remember(Route {
                 to_node: to_node.to_string(),
                 receiver_id: audio.receiver_id.clone(),
@@ -646,6 +685,41 @@ impl Connections {
             destination: patched.destination,
             audio_receiver: patched.audio.map(|audio| audio.receiver_id),
         });
+        let source_is_self = self
+            .routing()
+            .nodes
+            .iter()
+            .find(|node| node.key == from_node)
+            .is_some_and(|node| node.is_self);
+        let source_is_engine = self
+            .shared
+            .engines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|test| test(from_node));
+        if patched.started_sender && offered.is_none() && !source_is_self && !source_is_engine {
+            let shared = Arc::clone(&self.shared);
+            let directory = Arc::clone(&self.directory);
+            let (from, sender, to, receiver) = (
+                from_node.to_string(),
+                sender_id.to_string(),
+                to_node.to_string(),
+                receiver_id.to_string(),
+            );
+            let media = target_is_self.then(|| local_media.clone());
+            let _ = std::thread::Builder::new()
+                .name("bench-recheck".into())
+                .spawn(move || {
+                    recheck_started(
+                        &shared,
+                        &directory,
+                        (&from, &sender),
+                        (&to, &receiver),
+                        media.as_ref(),
+                    );
+                });
+        }
         self.refresh_now();
         Ok(patched.message)
     }
@@ -715,6 +789,7 @@ impl Connections {
             &[],
             &Activation::Immediate,
         )?;
+        self.hand(to_node, receiver_id, &patched.sdp);
         if let Some(mut route) = self.route_to(to_node, receiver_id) {
             route.from_node = from_node.to_string();
             route.sender_id = sender_id.to_string();
@@ -791,6 +866,7 @@ impl Connections {
         }
         let fed = audio.map(|audio| {
             let id = audio.receiver_id.clone();
+            self.hand(to_node, &id, &audio.sdp);
             self.remember(Route {
                 to_node: to_node.to_string(),
                 receiver_id: audio.receiver_id,
@@ -1021,6 +1097,8 @@ impl Connections {
     ) -> Result<String, String> {
         let route = self.route_to(node_key, receiver_id);
         let mut message = unpatch_on(target, receiver_id)?;
+        self.handed()
+            .remove(&(node_key.to_string(), receiver_id.to_string()));
         if let Some(route) = route {
             self.forget(node_key, receiver_id);
             message.push(' ');
@@ -1113,6 +1191,30 @@ impl Connections {
             .retain(|held| held.to_node != node_key || held.receiver_id != receiver_id);
     }
 
+    /// Records that `receiver_id` on `to_node` was handed `sdp` (N-31).
+    fn hand(&self, to_node: &str, receiver_id: &str, sdp: &str) {
+        self.handed().insert(
+            (to_node.to_string(), receiver_id.to_string()),
+            sdp.to_string(),
+        );
+    }
+
+    /// Whether `receiver_id` on `to_node` was last handed, by this
+    /// controller, a file describing the same stream as `sdp` (N-31) — the
+    /// `o=` line aside, which no receiver fits itself to.
+    pub fn holds(&self, to_node: &str, receiver_id: &str, sdp: &str) -> bool {
+        self.handed()
+            .get(&(to_node.to_string(), receiver_id.to_string()))
+            .is_some_and(|held| same_stream(held, sdp))
+    }
+
+    fn handed(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), String>> {
+        self.shared
+            .handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn routes(&self) -> std::sync::MutexGuard<'_, Vec<Route>> {
         self.shared
             .routes
@@ -1135,25 +1237,120 @@ impl Connections {
     /// rendering and the button being pressed is the ordinary case here,
     /// so it gets a sentence rather than a lookup failure.
     fn node(&self, key: &str) -> Result<(String, NmosClient<TcpTransport>), String> {
-        let label = self
-            .routing()
-            .nodes
-            .iter()
-            .find(|node| node.key == key)
-            .map(|node| node.label.clone())
-            .unwrap_or_else(|| key.to_string());
-        let node = self.directory.node(key).ok_or_else(|| {
-            format!(
-                "{label} is no longer on the network. Check that it is powered on, then try \
-                 again."
-            )
-        })?;
-        let client = node
-            .client()
-            .map_err(|e| format!("{} {}", e, e.what_to_do()))?
-            .called(&label);
-        Ok((label, client))
+        node_of(&self.shared, &self.directory, key)
     }
+}
+
+/// [`Connections::node`], for a thread that holds the controller's parts
+/// rather than the controller.
+fn node_of(
+    shared: &Shared,
+    directory: &NodeDirectory,
+    key: &str,
+) -> Result<(String, NmosClient<TcpTransport>), String> {
+    let label = shared
+        .routing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .nodes
+        .iter()
+        .find(|node| node.key == key)
+        .map(|node| node.label.clone())
+        .unwrap_or_else(|| key.to_string());
+    let node = directory.node(key).ok_or_else(|| {
+        format!(
+            "{label} is no longer on the network. Check that it is powered on, then try \
+             again."
+        )
+    })?;
+    let client = node
+        .client()
+        .map_err(|e| format!("{} {}", e, e.what_to_do()))?
+        .called(&label);
+    Ok((label, client))
+}
+
+/// How long after a patch that switched its sender on that sender's
+/// transport file is read again (N-31).
+const RECHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// The patch path's half of a route following its sender (N-31): a sender
+/// this controller switched on to make a route may describe its stream
+/// differently once it is on — a converter's file read [`SETTLE`] after the
+/// switch is the one it kept while off. [`RECHECK_AFTER`] later the file is
+/// read again, and the receiver is handed it if it describes another
+/// stream. A sender on this machine's own node is the follower's
+/// ([`crate::follow`]); this is for every other box.
+fn recheck_started(
+    shared: &Arc<Shared>,
+    directory: &NodeDirectory,
+    (from_node, sender_id): (&str, &str),
+    (to_node, receiver_id): (&str, &str),
+    target_media: Option<&LocalMedia>,
+) {
+    std::thread::sleep(RECHECK_AFTER);
+    let key = (to_node.to_string(), receiver_id.to_string());
+    let held = || {
+        shared
+            .handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    };
+    // Unpatched meanwhile: nothing to follow.
+    let Some(given) = held() else {
+        return;
+    };
+    let Ok((source_node, source)) = node_of(shared, directory, from_node) else {
+        return;
+    };
+    let Some(sender) = source
+        .senders()
+        .ok()
+        .and_then(|senders| senders.into_iter().find(|sender| sender.id == sender_id))
+    else {
+        return;
+    };
+    let Ok(now) = source.transport_file(&sender) else {
+        return;
+    };
+    if same_stream(&given, &now) {
+        return;
+    }
+    let Ok((target_node, target)) = node_of(shared, directory, to_node) else {
+        return;
+    };
+    let name = listing_name(&sender.label, &sender.description).0;
+    match patch_offering(
+        (&source_node, &source),
+        sender_id,
+        (&target_node, &target),
+        receiver_id,
+        target_media,
+        Some(&now),
+        false,
+        &[],
+        &Activation::Immediate,
+    ) {
+        Ok(patched) => {
+            shared
+                .handed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, patched.sdp);
+            lunalux_log::say!(
+                "connections: {name} on {source_node} described its stream differently once it \
+                 was on, so the receiver was handed the new description. {}",
+                patched.message
+            );
+        }
+        Err(problem) => lunalux_log::say!(
+            "connections: {name} on {source_node} described its stream differently once it was \
+             on, and the receiver could not be handed the new description: {problem}"
+        ),
+    }
+    shared.wanted.store(true, Ordering::Release);
 }
 
 impl Drop for Connections {
@@ -1184,6 +1381,8 @@ struct Patched {
     /// The audio receiver that had been following this source and was
     /// unpatched because the source no longer carries sound (N-16).
     dropped_audio: Option<String>,
+    /// The transport file the receiver was handed (N-31).
+    sdp: String,
 }
 
 /// The second half of one patch: the sound, on the destination's own audio
@@ -1203,6 +1402,8 @@ struct AudioLeg {
     sender_name: String,
     started_sender: bool,
     destination: Option<String>,
+    /// The transport file the audio receiver was handed (N-31).
+    sdp: String,
 }
 
 /// Points `receiver_id` on one node at what `sender_id` on another is
@@ -1503,6 +1704,7 @@ fn patch_offering(
         destination,
         audio,
         dropped_audio,
+        sdp,
     })
 }
 
@@ -1679,6 +1881,7 @@ fn follow_audio_of(
             sender_name: audio_name_out,
             started_sender,
             destination,
+            sdp: audio_sdp,
         });
     }
     std::thread::sleep(SETTLE);
@@ -1709,6 +1912,7 @@ fn follow_audio_of(
         sender_name: audio_name_out,
         started_sender,
         destination,
+        sdp: audio_sdp,
     })
 }
 
@@ -1902,6 +2106,68 @@ fn in_same_session<'a>(
         (Some(only), None) => Some(only),
         _ => None,
     }
+}
+
+/// One receiver a route from a sender reaches, for re-patching it (N-31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    pub to_node: String,
+    pub receiver_id: String,
+    /// What to call it in a sentence: `<receiver> on <node>`.
+    pub name: String,
+}
+
+/// Every receiver on the network that is switched on and listening to
+/// `sender_id` on this machine's own node (N-31): the ones the view credits
+/// to it, and any listening to `was_sending_to` — where it sent before its
+/// description changed. The second reading is what keeps a route found when
+/// the change moved the sender's group and the view has already re-read it.
+pub fn listeners_of(
+    routing: &Routing,
+    sender_id: &str,
+    was_sending_to: Option<&str>,
+) -> Vec<Listener> {
+    let Some(this) = routing.nodes.iter().find(|node| node.is_self) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for node in &routing.nodes {
+        for destination in node.devices.iter().flat_map(|device| &device.destinations) {
+            let credited = destination.source_node.as_deref() == Some(this.key.as_str())
+                && destination.source_id.as_deref() == Some(sender_id);
+            let same_group =
+                was_sending_to.is_some_and(|was| destination.listening_to.as_deref() == Some(was));
+            if destination.receiving && (credited || same_group) {
+                found.push(Listener {
+                    to_node: node.key.clone(),
+                    receiver_id: destination.id.clone(),
+                    name: format!("{} on {}", destination.name, node.label),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Where a transport file sends, as a destination's `listening_to` spells
+/// it — `239.21.10.1:5004` — or `None` when it does not parse.
+pub fn sends_to(sdp: &str) -> Option<String> {
+    let parsed = lunalux_sdp::parse(sdp).ok()?.description;
+    // The first essence: a picture's file leads with its picture, and a
+    // sound's file is only its sound.
+    let media = parsed.media.first()?;
+    let address = media
+        .connection
+        .as_ref()
+        .or(parsed.connection.as_ref())
+        .map(|connection| connection.address.clone())?;
+    Some(
+        lunalux_nmos::Destination {
+            ip: address,
+            port: media.port,
+        }
+        .to_string(),
+    )
 }
 
 /// A transport file's session identity: its `o=` line without the version,
@@ -2872,6 +3138,7 @@ fn read_node(
                     signal: None,
                     signal_by: None,
                     signal_reason: None,
+                    two_senders: false,
                     broken: None,
                     max_udp: receiver.max_udp,
                 }
@@ -3193,6 +3460,16 @@ pub(crate) fn judge_from_receivers(
                 destination.signal = Some(signal);
                 destination.signal_by = Some(SignalBy::Receiver);
                 destination.signal_reason = report.and_then(|r| r.reason());
+            }
+            // N-31: true whether or not frames arrive, so said either way.
+            if let (true, Some((first, other))) =
+                (destination.receiving, report.and_then(|r| r.two_senders))
+            {
+                destination.two_senders = true;
+                destination.signal_reason = Some(match &destination.listening_to {
+                    Some(group) => format!("Two senders on {group}: {first} and {other}."),
+                    None => lunalux_node_service::two_senders_reason((first, other)),
+                });
             }
         }
     }
@@ -4794,6 +5071,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -4826,6 +5104,7 @@ mod tests {
         let never = ReceiverReport {
             listening: Some(Duration::from_secs(3)),
             nothing_arrived: true,
+            two_senders: None,
             ..ReceiverReport::NOT_LISTENING
         };
         let reports = HashMap::from([
@@ -4943,6 +5222,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -5540,6 +5820,316 @@ mod tests {
         );
     }
 
+    /// N-31: a sender on this machine whose description changes has every
+    /// receiver listening to it handed the new file, once — a receiver
+    /// already holding a file for the same stream is left alone, since a
+    /// re-patch is a re-join. A receiver the view no longer credits to it
+    /// is still found by the group it was listening to.
+    #[test]
+    fn a_route_follows_its_senders_new_description_once() {
+        let a = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Program".into(),
+                    true,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Viewer Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Window 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), true),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        wait_until(
+            || {
+                connections
+                    .routing()
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.devices.iter().flat_map(|d| &d.destinations))
+                    .any(|d| d.id == "r1" && d.source_id.as_deref() == Some("s1"))
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(b.activations("r1").len(), 1);
+
+        let smaller = session_sdp_for("2", "239.20.20.1", 5004)
+            .replace("width=1920; height=1080", "width=1280; height=720");
+        let change = crate::follow::Changed {
+            sender_id: "s1".into(),
+            was_sending_to: Some("239.20.20.1:5004".into()),
+            sdp: smaller.clone(),
+        };
+        let said = crate::follow::follow(&connections, &connections.routing(), &change, &media);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("Window 1 on Viewer Mac was handed the new one"),
+            "{said:?}"
+        );
+        assert_eq!(b.activations("r1").len(), 2, "handed the new file");
+        assert!(connections.holds("b", "r1", &smaller));
+
+        // The same stream again, in a new session: nothing to do.
+        let again = crate::follow::Changed {
+            sdp: smaller.replace("o=- 2 ", "o=- 3 "),
+            ..change.clone()
+        };
+        crate::follow::follow(&connections, &connections.routing(), &again, &media);
+        assert_eq!(
+            b.activations("r1").len(),
+            2,
+            "never handed the same stream twice"
+        );
+
+        // Credited to nobody now, but listening where the sender was.
+        let mut routing = connections.routing();
+        for destination in routing
+            .nodes
+            .iter_mut()
+            .flat_map(|n| n.devices.iter_mut().flat_map(|d| d.destinations.iter_mut()))
+        {
+            destination.source_node = None;
+            destination.source_id = None;
+        }
+        let found = listeners_of(&routing, "s1", Some("239.20.20.1:5004"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].receiver_id, "r1");
+        assert!(listeners_of(&routing, "s1", Some("239.20.99.1:5004")).is_empty());
+    }
+
+    /// N-31: a wall tile and a Viewer window routed from one sender follow
+    /// it through each of the bench day's three changes — large packets,
+    /// a codec, a raster — each handed every new description once. A
+    /// converter on the same route is never handed large packets: it is
+    /// refused with the reason, and keeps what it had.
+    #[test]
+    fn a_tile_and_a_window_follow_large_packets_a_codec_and_a_raster() {
+        let a = FakeNode::start(
+            "the-brain",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Program".into(),
+                    true,
+                    "239.20.31.20".into(),
+                    20002,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "prawnstar",
+            FakeState {
+                receivers: vec![
+                    ("tile".into(), "Tile 1".into()),
+                    ("window".into(), "Window 1".into()),
+                    ("sdi".into(), "SDI 1".into()),
+                ],
+                caps: vec![("tile".into(), 8960), ("window".into(), 8960)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), true),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        for receiver in ["tile", "window", "sdi"] {
+            connections
+                .patch("a", "s1", "b", receiver, &media, false)
+                .expect("the patch must go through");
+        }
+        wait_until(
+            || {
+                connections
+                    .routing()
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.devices.iter().flat_map(|d| &d.destinations))
+                    .filter(|d| d.source_id.as_deref() == Some("s1"))
+                    .count()
+                    == 3
+            },
+            Duration::from_secs(5),
+        );
+        let first = session_sdp_for("1", "239.20.31.20", 20002);
+        let large = first.replace("TP=2110TPN;", "TP=2110TPN; MAXUDP=8020;");
+        let coded = large.replace("raw/90000", "pyrowave/90000");
+        let smaller = coded.replace("width=1920; height=1080", "width=1280; height=720");
+        let mut was = first;
+        for (n, now) in [large, coded, smaller].into_iter().enumerate() {
+            let change = crate::follow::Changed {
+                sender_id: "s1".into(),
+                was_sending_to: sends_to(&was),
+                sdp: now.clone(),
+            };
+            let said = crate::follow::follow(&connections, &connections.routing(), &change, &media);
+            assert_eq!(b.activations("tile").len(), n + 2, "{said:?}");
+            assert_eq!(b.activations("window").len(), n + 2, "{said:?}");
+            assert_eq!(
+                b.activations("sdi").len(),
+                1,
+                "the converter keeps its route"
+            );
+            assert!(
+                said.iter().any(
+                    |line| line.contains("SDI 1 on prawnstar could not be handed")
+                        && line.contains("standard-size packets only")
+                ),
+                "{said:?}"
+            );
+            was = now;
+        }
+    }
+
+    /// N-31, the patch path: a sender this controller switched on to make
+    /// a route, which then describes its stream differently (a converter
+    /// whose file was the one it kept while off), has the receiver handed
+    /// the new description a second later — with nobody touching anything.
+    #[test]
+    fn a_sender_switched_on_by_a_patch_that_then_changes_is_followed() {
+        let a = FakeNode::start(
+            "Converter",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "SDI 1".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Tile 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        assert!(a.sending("s1"), "the patch switched it on");
+        assert_eq!(b.routed("r1").1.as_deref(), Some("239.20.20.1:5004"));
+        for sender in &mut a.state.lock().unwrap().senders {
+            sender.3 = "239.20.20.9".into();
+        }
+        wait_until(
+            || b.routed("r1").1.as_deref() == Some("239.20.20.9:5004"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(b.activations("r1").len(), 2, "handed once more, no more");
+        std::thread::sleep(RECHECK_AFTER + Duration::from_millis(300));
+        assert_eq!(b.activations("r1").len(), 2);
+    }
+
+    /// N-31: a sender on another LunaLux engine is that engine's to follow;
+    /// the patch path's recheck leaves it alone, so the receiver is never
+    /// handed the same new file twice.
+    #[test]
+    fn an_engines_sender_switched_on_by_a_patch_is_left_to_its_engine() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Pattern 1".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Tile 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        connections.engines_are(|key| key == "a");
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        for sender in &mut a.state.lock().unwrap().senders {
+            sender.3 = "239.20.20.9".into();
+        }
+        std::thread::sleep(RECHECK_AFTER + Duration::from_millis(500));
+        assert_eq!(
+            b.activations("r1").len(),
+            1,
+            "its engine's follower is the one"
+        );
+    }
+
     /// P-10: a pattern row's sound is a sender of its own, in its
     /// picture's session. Tone off unpatches the converter's audio input
     /// and leaves the picture routed; Tone on carries the sound back to
@@ -6003,6 +6593,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: None,
         };
@@ -6332,6 +6923,7 @@ mod tests {
                             signal: None,
                             signal_by: None,
                             signal_reason: None,
+                            two_senders: false,
                             broken: None,
                             max_udp: None,
                         }],
@@ -6479,6 +7071,7 @@ mod tests {
             signal: None,
             signal_by: None,
             signal_reason: None,
+            two_senders: false,
             broken: None,
             max_udp: Some(8960),
         };
@@ -6518,6 +7111,53 @@ mod tests {
                 .signal_reason
                 .as_deref(),
             Some(NOTHING_ARRIVING_JUMBO)
+        );
+    }
+
+    /// N-31: a receiver hearing two senders on its group says so on its
+    /// row, naming the group and both, while its frames still arrive.
+    #[test]
+    fn two_senders_on_a_group_is_said_on_the_row_while_frames_arrive() {
+        use lunalux_node_service::ReceiverReport;
+        let mut routing = routing_with_an_unattributed_receiver();
+        let tile = DestinationView {
+            id: "t1".into(),
+            name: "Tile 1".into(),
+            also_called: None,
+            essence: "video".into(),
+            receiving: true,
+            listening_to: Some("239.20.31.1:5004".into()),
+            source: None,
+            source_node: None,
+            source_id: None,
+            note: None,
+            media_types: Vec::new(),
+            signal: None,
+            signal_by: None,
+            signal_reason: None,
+            two_senders: false,
+            broken: None,
+            max_udp: None,
+        };
+        routing.nodes[0].devices[0].destinations = vec![tile];
+        let glitching = ReceiverReport {
+            listening: Some(Duration::from_secs(20)),
+            last_frame_age: Some(Duration::from_millis(10)),
+            two_senders: Some((
+                std::net::Ipv4Addr::new(10, 0, 0, 100),
+                std::net::Ipv4Addr::new(10, 0, 0, 99),
+            )),
+            ..ReceiverReport::NOT_LISTENING
+        };
+        let reports = HashMap::from([("t1".to_string(), glitching)]);
+        judge_from_receivers(&mut routing, &reports);
+        judge_signal(&mut routing);
+        let t1 = &routing.nodes[0].devices[0].destinations[0];
+        assert_eq!(t1.signal, Some(true), "frames arrive");
+        assert!(t1.two_senders);
+        assert_eq!(
+            t1.signal_reason.as_deref(),
+            Some("Two senders on 239.20.31.1:5004: 10.0.0.100 and 10.0.0.99.")
         );
     }
 
@@ -6713,6 +7353,7 @@ mod tests {
                             signal: None,
                             signal_by: None,
                             signal_reason: None,
+                            two_senders: false,
                             broken: None,
                             max_udp: None,
                         }],

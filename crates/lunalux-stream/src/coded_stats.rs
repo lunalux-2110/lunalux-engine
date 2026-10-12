@@ -596,6 +596,7 @@ impl CodedSessionStats {
             coded_bytes: get(&self.coded_bytes),
             sequence_resyncs: get(&self.sequence_resyncs),
             rx: self.rx.load(),
+            two_senders: self.rx.two_senders(),
             decode: self.decode.snapshot(),
             decode_wait: self.decode_wait.snapshot(),
             pack: self.pack.snapshot(),
@@ -737,6 +738,9 @@ pub struct CodedSessionStatsSnapshot {
     /// exactly like one losing them on the wire — and those two have
     /// completely different fixes.
     pub rx: RxStatsSnapshot,
+    /// Two senders on this stream's group, `(first, other)` (N-31) — the
+    /// same judgment as [`crate::SessionStatsSnapshot::two_senders`].
+    pub two_senders: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     /// **Decode milliseconds**: mean and worst.
     pub decode: DurationSnapshot,
     /// How long a closed frame waited for the decode thread (LX-10): from
@@ -960,6 +964,7 @@ mod tests {
             drops_bad_checksum: 4,
             drops_bpf_kernel: 13,
             rejoins: 2,
+            ..Default::default()
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);

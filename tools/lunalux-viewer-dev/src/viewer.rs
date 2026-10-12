@@ -1033,6 +1033,7 @@ impl Control {
                     packets_lost: session.packets_lost,
                     frames_damaged: 0,
                     raster_mismatch: None,
+                    two_senders: None,
                 });
             client.receiver_counters(&audio_key(&id), audio);
         }

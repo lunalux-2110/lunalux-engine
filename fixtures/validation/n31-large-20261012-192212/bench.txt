@@ -1,0 +1,26 @@
+lunalux-bench: logging this run to /home/engineer/lunalux/scratch/n31/results/logs/bench/bench-2026-10-12T23-23-42Z.jsonl
+lunalux-bench: other machines' Settings open this one at http://10.0.0.155:7930/ with the site token
+LunaLux Bench
+lunalux-bench: headless — starting this machine's walls from walls  settings  config.toml
+
+  device    not set yet — name one in Settings
+  interface ens6
+  results   /home/engineer/lunalux/scratch/n31/results
+  headless  walls start with the machine, from walls
+  ptp       off — streams will declare localmac
+  nmos node 10.0.0.155:7931 — advertised as "the-brain N31 scratch"
+
+  open http://127.0.0.1:7930
+
+No device control address is set — sending, receiving, and loopback all still work.
+lunalux-bench: started wall 1 (Multiview 1), headless
+lunalux-bench: wall 1: lunalux-multiview: Multiview 1 (saved in walls/1.json)
+lunalux-bench: wall 1: multiview: logging this run to /home/engineer/lunalux/scratch/n31/results/logs/multiview/multiview-2026-10-12T23-23-42Z.jsonl
+lunalux-bench: wall 1: receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-bench: wall 1: lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-bench: wall 1: lunalux-multiview: settings at http://127.0.0.1:7820/
+lunalux-bench: wall 1: lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
+lunalux-bench: wall 1: lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as the-brain N31 scratch.
+lunalux-bench: wall 1: viewer-dev: rendering headless on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-bench: lunalux-multiview:wall20: Its description changed, so multiview.Tile 1 on LunaLux (10.0.0.100) was handed the new one (407 ms). Patched multiview.PGM raw on the-brain N31 scratch to multiview.Tile 1 on LunaLux (10.0.0.100). It is receiving 239.20.31.20:20002.
+lunalux-bench: lunalux-multiview:wall20: Its description changed, so multiview.Tile 1 on LunaLux (10.0.0.100) was handed the new one (405 ms). Patched multiview.PGM raw on the-brain N31 scratch to multiview.Tile 1 on LunaLux (10.0.0.100). It is receiving 239.20.31.20:20002.

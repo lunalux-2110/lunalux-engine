@@ -3433,7 +3433,12 @@ fn draw_tiles(
         // Its frames are withheld, so its picture went black on the
         // display's clock like any stream whose frames stopped.
         let mismatch = stream.and_then(|(_, shown)| shown.session.raster_mismatch);
+        // N-31: two senders on one group, live or not.
+        let two = stream.and_then(|(_, shown)| shown.session.two_senders);
         let card = match (stream, state) {
+            (Some((stream, _)), _) if two.is_some() => {
+                two.map(|pair| two_senders_lines(stream.label(), pair, stream.description()))
+            }
             // Nothing is routed here: NO SIGNAL, drawn by the painter the
             // wire's is (MV-09), so the window and an SDI monitor show the
             // same thing. The tile's name is its UMD's, bottom-left. The
@@ -3846,6 +3851,16 @@ fn draw_no_signal(
     for (stream, shown) in sources.streams().iter().zip(display) {
         // MV-23: the verdict the picture was drawn by.
         let state = shown.signal;
+        // N-31: said over a live picture too — it is glitching, and this
+        // is why.
+        if let Some(pair) = shown.session.two_senders {
+            cards.push(two_senders_lines(
+                stream.label(),
+                pair,
+                stream.description(),
+            ));
+            continue;
+        }
         if state == SignalState::Live {
             continue;
         }
@@ -4108,6 +4123,22 @@ fn raster_mismatch_lines(
         None => lines.push(format!("listening on {description}")),
     }
     lines
+}
+
+/// What a tile or a window says when two senders are heard on its stream's
+/// group (N-31): the two addresses, and what to do. Over the picture, which
+/// is two streams' packets interleaved — glitching, and now saying why.
+fn two_senders_lines(
+    label: &str,
+    (first, other): (std::net::Ipv4Addr, std::net::Ipv4Addr),
+    description: &str,
+) -> Vec<String> {
+    vec![
+        "TWO SENDERS".to_string(),
+        format!("{label}: two senders on {description}."),
+        format!("{first} and {other} both send there."),
+        "Stop one, or give it a group of its own.".to_string(),
+    ]
 }
 
 /// One stream's lines of the overlay.

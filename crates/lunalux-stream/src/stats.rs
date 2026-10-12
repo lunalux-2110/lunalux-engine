@@ -284,6 +284,7 @@ impl SessionStats {
             frame_stride: self.frame_stride.load(Ordering::Relaxed),
             sequence_resyncs: self.sequence_resyncs.load(Ordering::Relaxed),
             rx: self.rx.load(),
+            two_senders: self.rx.two_senders(),
             rate: self.rate.load(),
             latency: self.latency.snapshot(),
         }
@@ -380,6 +381,11 @@ pub struct SessionStatsSnapshot {
     /// in a row. `None` while the stream fills its raster, and again as
     /// soon as a whole frame does.
     pub raster_mismatch: Option<(u32, u32)>,
+    /// Two senders on this stream's group and port, `(first, other)`, when
+    /// both have been heard within the last second (N-31) — their packets
+    /// interleave into one stream, which is why it glitches. Seen only
+    /// where the receive path reads the IP header (the BPF tap).
+    pub two_senders: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     /// Frames passed over on purpose because the session keeps one frame
     /// in [`frame_stride`](Self::frame_stride) (MV-20, a wall's half rate).
     /// Not loss and not part of [`frames_dropped`](Self::frames_dropped):
@@ -455,10 +461,62 @@ pub(crate) struct RxMirror {
     drops_bad_checksum: AtomicU64,
     drops_bpf_kernel: AtomicU64,
     rejoins: AtomicU64,
+    source_a: AtomicU32,
+    from_a: AtomicU64,
+    source_b: AtomicU32,
+    from_b: AtomicU64,
+    /// When `from_a` and `from_b` last moved, in milliseconds on
+    /// [`mirror_clock`] (N-31): two senders is both within
+    /// [`TWO_SENDERS_WITHIN`].
+    a_moved_ms: AtomicU64,
+    b_moved_ms: AtomicU64,
+}
+
+/// How recently both senders on one group must have been heard for the
+/// stream to be said to have two (N-31). A second's worth: long enough
+/// that a mirror refreshed once per drain always sees both, short enough
+/// that a sender switched off stops being named at once.
+pub const TWO_SENDERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Milliseconds since this process first asked, plus one so that zero
+/// stays "never".
+fn mirror_clock() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX) + 1
 }
 
 impl RxMirror {
+    /// Two senders on this stream's group, `(first, other)`, when packets
+    /// from both have arrived within [`TWO_SENDERS_WITHIN`] (N-31).
+    pub(crate) fn two_senders(&self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+        let now = mirror_clock();
+        let within = u64::try_from(TWO_SENDERS_WITHIN.as_millis()).unwrap_or(u64::MAX);
+        let recent = |at: &AtomicU64| {
+            let at = at.load(Ordering::Relaxed);
+            at != 0 && now.saturating_sub(at) <= within
+        };
+        if !(recent(&self.a_moved_ms) && recent(&self.b_moved_ms)) {
+            return None;
+        }
+        let address = |raw: &AtomicU32| match raw.load(Ordering::Relaxed) {
+            0 => None,
+            raw => Some(std::net::Ipv4Addr::from(raw)),
+        };
+        Some((address(&self.source_a)?, address(&self.source_b)?))
+    }
+
     pub(crate) fn store(&self, s: RxStatsSnapshot) {
+        let now = mirror_clock();
+        if self.from_a.swap(s.from_a, Ordering::Relaxed) != s.from_a {
+            self.a_moved_ms.store(now, Ordering::Relaxed);
+        }
+        if self.from_b.swap(s.from_b, Ordering::Relaxed) != s.from_b {
+            self.b_moved_ms.store(now, Ordering::Relaxed);
+        }
+        let raw = |address: Option<std::net::Ipv4Addr>| address.map_or(0, u32::from);
+        self.source_a.store(raw(s.source_a), Ordering::Relaxed);
+        self.source_b.store(raw(s.source_b), Ordering::Relaxed);
         self.packets.store(s.packets, Ordering::Relaxed);
         self.bytes.store(s.bytes, Ordering::Relaxed);
         self.drops_pool_exhausted
@@ -491,6 +549,16 @@ impl RxMirror {
             drops_bad_checksum: self.drops_bad_checksum.load(Ordering::Relaxed),
             drops_bpf_kernel: self.drops_bpf_kernel.load(Ordering::Relaxed),
             rejoins: self.rejoins.load(Ordering::Relaxed),
+            source_a: match self.source_a.load(Ordering::Relaxed) {
+                0 => None,
+                raw => Some(std::net::Ipv4Addr::from(raw)),
+            },
+            from_a: self.from_a.load(Ordering::Relaxed),
+            source_b: match self.source_b.load(Ordering::Relaxed) {
+                0 => None,
+                raw => Some(std::net::Ipv4Addr::from(raw)),
+            },
+            from_b: self.from_b.load(Ordering::Relaxed),
         }
     }
 }
@@ -636,6 +704,7 @@ mod tests {
             drops_bad_checksum: 4,
             drops_bpf_kernel: 13,
             rejoins: 2,
+            ..Default::default()
         });
         let snap = stats.snapshot();
         assert_eq!(snap.rx.packets, 10);
@@ -664,5 +733,29 @@ mod tests {
         stats.parse_errors_rtp(6);
         stats.parse_errors_srd(7);
         assert_eq!(stats.snapshot().packets_discarded(), 28);
+    }
+
+    /// N-31: two senders is both addresses' counts moving within a second;
+    /// one sender, or a stranger long gone, is not.
+    #[test]
+    fn two_senders_is_both_moving_within_a_second() {
+        let mirror = RxMirror::default();
+        let (a, b) = (
+            std::net::Ipv4Addr::new(10, 0, 0, 100),
+            std::net::Ipv4Addr::new(10, 0, 0, 99),
+        );
+        let seen = |from_a, from_b| RxStatsSnapshot {
+            source_a: Some(a),
+            from_a,
+            source_b: (from_b > 0).then_some(b),
+            from_b,
+            ..Default::default()
+        };
+        mirror.store(seen(10, 0));
+        mirror.store(seen(20, 0));
+        assert_eq!(mirror.two_senders(), None, "one sender");
+        mirror.store(seen(30, 5));
+        assert_eq!(mirror.two_senders(), Some((a, b)));
+        assert_eq!(mirror.load().from_b, 5);
     }
 }
