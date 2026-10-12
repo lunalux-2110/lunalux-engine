@@ -19,6 +19,10 @@
 //!   one more client of the page, not a replacement for it.
 //! - Links to *other* pages (another engine's, a wall's) open here or in
 //!   the browser, by the operator's choice (View menu).
+//! - **It behaves like a Mac window** (R-51, bench days 3 and 3.5): View ▸
+//!   Reload (⌘R) works wherever the focus is, the page's file inputs open
+//!   a file or folder picker, and the title is the page's own, which says
+//!   whose page it is ("LunaLux Settings — the-brain").
 //!
 //! macOS only: on every other OS this binary is a one-line stub (the Linux
 //! window is `scripts/assets/linux/lunalux-settings-window`).
@@ -43,6 +47,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
@@ -55,16 +60,18 @@ mod macos {
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
         NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSMenu,
-        NSMenuItem, NSWindow, NSWindowStyleMask, NSWorkspace,
+        NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindow, NSWindowStyleMask,
+        NSWorkspace,
     };
     use objc2_foundation::{
-        NSBundle, NSHTTPURLResponse, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-        NSSize, NSString, NSTimer, NSURLRequest, NSUserDefaults, NSURL,
+        NSArray, NSBundle, NSHTTPURLResponse, NSKeyValueObservingOptions, NSNotification, NSObject,
+        NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize,
+        NSString, NSTimer, NSURLRequest, NSUserDefaults, NSURL,
     };
     use objc2_web_kit::{
         WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-        WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKUIDelegate,
-        WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+        WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
+        WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
     };
 
     use super::engine;
@@ -82,7 +89,13 @@ mod macos {
     /// The user default behind View ▸ Open Other Pages in the Browser.
     const LINKS_IN_BROWSER: &str = "OpenOtherPagesInBrowser";
     /// A link the "not answering" page offers to start the engine again.
+    /// The engine's own page offers it too, when it loses its engine.
     const START_LINK: &str = "lunalux-settings:start";
+    /// Added to the web view's user agent, so the page knows it is in this
+    /// window (and may offer Start LunaLux, which only a window can do).
+    const USER_AGENT_APP: &str = "LunaLuxSettings";
+    /// The window's title while there is no page title to show.
+    const TITLE: &str = "LunaLux Settings";
 
     /// Where the worker thread's start-up has got to, read by a timer on
     /// the main thread (AppKit is main-thread only; the waiting is not).
@@ -245,6 +258,49 @@ mod macos {
                 self.load_page();
             }
 
+            /// View ▸ Reload (R-51: "cant reload. this is no longer a web
+            /// browser"). Aimed at this delegate rather than the responder
+            /// chain, so it works whether or not the page has the focus.
+            /// With a notice of ours showing, it is "try the engine again".
+            #[unsafe(method(reloadPage:))]
+            fn reload_page(&self, _sender: Option<&AnyObject>) {
+                if !self.ivars().showing_page.get() {
+                    self.start();
+                    return;
+                }
+                if let Some(web) = self.ivars().web.borrow().as_ref() {
+                    unsafe { web.reload() };
+                }
+            }
+
+            #[unsafe(method(pageBack:))]
+            fn page_back(&self, _sender: Option<&AnyObject>) {
+                if let Some(web) = self.ivars().web.borrow().as_ref() {
+                    unsafe { web.goBack() };
+                }
+            }
+
+            #[unsafe(method(pageForward:))]
+            fn page_forward(&self, _sender: Option<&AnyObject>) {
+                if let Some(web) = self.ivars().web.borrow().as_ref() {
+                    unsafe { web.goForward() };
+                }
+            }
+
+            /// The web view's title changed (KVO, registered in
+            /// `open_window`): the page sets it once it knows whose page it
+            /// is, after the load has finished.
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value(
+                &self,
+                _key_path: Option<&NSString>,
+                _object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                self.follow_page_title();
+            }
+
             #[unsafe(method(toggleLinksInBrowser:))]
             fn toggle_links_in_browser(&self, sender: Option<&NSMenuItem>) {
                 let defaults = NSUserDefaults::standardUserDefaults();
@@ -377,20 +433,8 @@ mod macos {
             }
 
             #[unsafe(method(webView:didFinishNavigation:))]
-            fn did_finish(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
-                // The window says which machine's Settings it is, and
-                // which page when it is another engine's or a wall's.
-                if self.ivars().showing_page.get() {
-                    let url = unsafe { web.URL() }
-                        .and_then(|u| u.absoluteString())
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    if !self.is_this_engine(&url) {
-                        if let Some(title) = unsafe { web.title() } {
-                            self.set_title(&title.to_string());
-                        }
-                    }
-                }
+            fn did_finish(&self, _web: &WKWebView, _navigation: Option<&WKNavigation>) {
+                self.follow_page_title();
             }
 
             /// The engine went away under the window (quit from the menu
@@ -445,6 +489,40 @@ mod macos {
                 alert.setMessageText(message);
                 alert.runModal();
                 completion.call(());
+            }
+
+            /// The page's file inputs (Timing's Open files… and Open a
+            /// folder…). Without this a WKWebView acts as if Cancel were
+            /// pressed, so the buttons did nothing (R-51). WebKit lists a
+            /// chosen folder's files itself, for `webkitdirectory`.
+            #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+            fn open_panel(
+                &self,
+                _web: &WKWebView,
+                parameters: &WKOpenPanelParameters,
+                _frame: &WKFrameInfo,
+                completion: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+            ) {
+                let panel = NSOpenPanel::openPanel(self.mtm());
+                let folders = unsafe { parameters.allowsDirectories() };
+                panel.setCanChooseDirectories(folders);
+                panel.setCanChooseFiles(!folders);
+                panel.setAllowsMultipleSelection(unsafe { parameters.allowsMultipleSelection() });
+                // The handler outlives this call: the panel is a sheet.
+                let completion = completion.copy();
+                let chosen = panel.clone();
+                let answer = RcBlock::new(move |response: NSModalResponse| {
+                    if response == NSModalResponseOK {
+                        let urls = chosen.URLs();
+                        completion.call((Retained::as_ptr(&urls).cast_mut(),));
+                    } else {
+                        completion.call((std::ptr::null_mut(),));
+                    }
+                });
+                match self.ivars().window.borrow().as_ref() {
+                    Some(window) => panel.beginSheetModalForWindow_completionHandler(window, &answer),
+                    None => answer.call((panel.runModal(),)),
+                }
             }
 
             /// `window.open` and `target="_blank"`: one window, so the page
@@ -520,17 +598,33 @@ mod macos {
             window.center();
             // Where the operator last put it, across launches.
             window.setFrameAutosaveName(&NSString::from_str("LunaLux Settings"));
-            window.setTitle(&NSString::from_str("LunaLux Settings"));
+            window.setTitle(&NSString::from_str(TITLE));
 
             let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+            unsafe {
+                configuration
+                    .setApplicationNameForUserAgent(Some(&NSString::from_str(USER_AGENT_APP)))
+            };
             let web = unsafe {
                 WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration)
             };
             unsafe {
                 web.setNavigationDelegate(Some(ProtocolObject::from_ref(self)));
                 web.setUIDelegate(Some(ProtocolObject::from_ref(self)));
+                // The page names its machine in its title once its status
+                // answers, which is after the load finished: watch it. The
+                // web view lives as long as this delegate, so the
+                // observation never outlives either.
+                web.addObserver_forKeyPath_options_context(
+                    self,
+                    &NSString::from_str("title"),
+                    NSKeyValueObservingOptions::New,
+                    std::ptr::null_mut(),
+                );
             }
             window.setContentView(Some(&web));
+            // Keys (arrows, Page Down, Space) scroll the page from the start.
+            window.setInitialFirstResponder(Some(&web));
             window.makeKeyAndOrderFront(None);
             *self.ivars().window.borrow_mut() = Some(window);
             *self.ivars().web.borrow_mut() = Some(web);
@@ -540,6 +634,25 @@ mod macos {
             if let Some(window) = self.ivars().window.borrow().as_ref() {
                 window.setTitle(&NSString::from_str(title));
             }
+        }
+
+        /// The window's title is the page's: "LunaLux Settings — the-brain"
+        /// on another machine's page, and on a wall's or Viewer's page the
+        /// title the engine's bar gives it (R-51). A notice of ours keeps
+        /// the title it was given.
+        fn follow_page_title(&self) {
+            if !self.ivars().showing_page.get() {
+                return;
+            }
+            let title = self
+                .ivars()
+                .web
+                .borrow()
+                .as_ref()
+                .and_then(|web| unsafe { web.title() })
+                .map(|t| t.to_string())
+                .unwrap_or_default();
+            self.set_title(&window_title(&title));
         }
 
         fn show_notice(&self, html: &str) {
@@ -586,8 +699,8 @@ mod macos {
                     Startup::Waiting => return,
                     Startup::Up(machine) => {
                         let title = match machine {
-                            Some(machine) => format!("LunaLux Settings — {machine}"),
-                            None => "LunaLux Settings".to_string(),
+                            Some(machine) => format!("{TITLE} — {machine}"),
+                            None => TITLE.to_string(),
                         };
                         this.set_title(&title);
                         this.load_page();
@@ -608,6 +721,20 @@ mod macos {
             // SAFETY: `self` is a live, valid object; retaining it keeps it
             // alive for as long as the timer's block holds it.
             unsafe { Retained::retain(self as *const Self as *mut Self) }.expect("non-null self")
+        }
+    }
+
+    /// What the window says for a page titled `page`: the page's own title
+    /// when it has one, "LunaLux Settings" when it does not. An engine
+    /// from before R-51 still titles its page "LunaLux Bench — <machine>".
+    fn window_title(page: &str) -> String {
+        let page = page.trim();
+        if page.is_empty() {
+            return TITLE.to_string();
+        }
+        match page.strip_prefix("LunaLux Bench") {
+            Some(rest) => format!("{TITLE}{rest}"),
+            None => page.to_string(),
         }
     }
 
@@ -726,9 +853,9 @@ mod macos {
             "View",
             &[
                 item(mtm, "This Mac's Settings", sel!(goHome:), "H", me),
-                item(mtm, "Back", sel!(goBack:), "[", None),
-                item(mtm, "Forward", sel!(goForward:), "]", None),
-                item(mtm, "Reload", sel!(reload:), "r", None),
+                item(mtm, "Back", sel!(pageBack:), "[", me),
+                item(mtm, "Forward", sel!(pageForward:), "]", me),
+                item(mtm, "Reload", sel!(reloadPage:), "r", me),
                 separator(),
                 item(mtm, "Open in the Browser", sel!(openInBrowser:), "", me),
                 links,

@@ -689,8 +689,46 @@ mod tests {
     #[test]
     fn a_dead_server_gets_an_overlay_no_reader_could_mistake_for_a_live_page() {
         assert!(PAGE.contains("id=\"dead-overlay\""));
-        assert!(PAGE.contains("LunaLux Bench is not running"));
+        assert!(PAGE.contains("LunaLux is not running"));
         assert!(PAGE.contains("function heartbeat()"));
+    }
+
+    /// R-51, bench day 3.5: Quit LunaLux, reopen, and the window said
+    /// "bench is not running". The cover names LunaLux, never Bench, and
+    /// LunaLux Settings' window (and only it) offers to start it.
+    #[test]
+    fn the_not_running_cover_says_lunalux_and_offers_start_in_the_window() {
+        let start = PAGE.find("id=\"dead-overlay\"").expect("the cover");
+        let end = start + PAGE[start..].find("</div>\n</div>").expect("its end");
+        let cover = &PAGE[start..end];
+        assert!(!cover.to_lowercase().contains("bench"), "{cover}");
+        assert!(cover.contains("lunalux-settings:start"), "{cover}");
+        assert!(cover.contains(">Start LunaLux</button>"), "{cover}");
+        assert!(PAGE.contains("IN_SETTINGS_WINDOW = /LunaLuxSettings/"));
+    }
+
+    /// R-51: another machine's page says whose it is in a bar that never
+    /// scrolls away ("the yellow bar gets scrolled off the top of the
+    /// screen and is useless"), with a Back button, above even the
+    /// not-answering cover; and its title is "LunaLux Settings — <machine>".
+    #[test]
+    fn another_machines_page_keeps_its_name_and_back_on_screen() {
+        let rule = PAGE
+            .split("\n  .remote-banner {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the bar's rule");
+        assert!(rule.contains("position: sticky; top: 0"), "{rule}");
+        assert!(rule.contains("z-index: 10000"), "{rule}");
+        // Above the cover's own z-index.
+        assert!(PAGE.contains(".dead-overlay { position: fixed; inset: 0; z-index: 9999;"));
+        // First in the page, so nothing above it scrolls it away.
+        let bar = PAGE.find("<div class=\"remote-banner").expect("the bar");
+        let header = PAGE.find("<header>").expect("the header");
+        assert!(bar < header);
+        assert!(PAGE.contains("<button type=\"button\" id=\"remote-back\""));
+        assert!(PAGE.contains("location.href = '/#machines'"));
+        assert!(PAGE.contains("document.title = 'LunaLux Settings — ' + data.machine"));
     }
 
     /// Every `placeholder="…"` value in the page, so a rule about

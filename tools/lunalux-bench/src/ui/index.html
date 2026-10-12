@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LunaLux Bench</title>
+<title>LunaLux Settings</title>
 <style>
   /* Everything inline: this page must render on a bench with no route to
      the internet. Dark by default, because bench rooms usually are. */
@@ -545,13 +545,26 @@
   /* N-18: an attached app built with another library than this engine's. */
   #machines-table .tag.stale { color: var(--bad); font-weight: 600; }
   #machines-table td.list .tag { white-space: nowrap; }
-  #machines-table a.open { margin-left: 8px; font-size: 12px; }
+  /* R-51: Open, and a wall's or Viewer's name, are buttons ("it should be a
+     button"); a name never wraps ("split across 2 lines no less"). */
+  #machines-table button.open { margin-left: 8px; padding: 2px 12px; font-size: 12px; }
+  #machines-table button.app { padding: 2px 10px; font-size: 12px; white-space: nowrap;
+                               margin: 1px 0; }
   #groups-table tr.shared td { color: var(--bad); }
   #groups-table td.group { font-family: ui-monospace, monospace; white-space: nowrap; }
   #site-token { font-family: ui-monospace, monospace; width: 22em; }
-  .remote-banner { background: var(--warn); color: var(--action-ink); padding: 8px 16px;
-                   font-weight: 600; }
-  .remote-banner a { color: inherit; margin-left: 12px; }
+  /* R-51: whose page this is stays on screen. The owner started the-brain's
+     pattern believing it was prawnstar's: "the yellow bar gets scrolled off
+     the top of the screen and is useless." Sticky at the top, above the
+     not-answering cover too, so Back is always there. */
+  .remote-banner { position: sticky; top: 0; z-index: 10000; height: var(--remote-bar);
+                   display: flex; align-items: center; gap: 12px; padding: 0 16px;
+                   background: var(--warn); color: var(--action-ink); font-weight: 600; }
+  .remote-banner button { color: inherit; background: transparent; border-color: currentColor;
+                          padding: 4px 14px; font-size: 13px; font-weight: 600; }
+  .remote-banner .where { font-weight: 400; }
+  body.remote .sidenav { top: var(--remote-bar); }
+  :root { --remote-bar: 40px; }
 
   /* Utility classes last, deliberately. `.hidden` and a class like `.chip`
      or `.mode` have the same specificity, so whichever is declared later
@@ -582,6 +595,14 @@
   .timing-table td:first-child, .timing-table th:first-child { text-align: left; }
   .hidden { display: none; }
 </style>
+
+<!-- N-12: this page is another machine's, served through this one's engine
+     at /machines/<key>/. R-51: fixed at the top, with Back to the Machines
+     list of the engine this window belongs to (`/` is always that one). -->
+<div class="remote-banner hidden" id="remote-banner">
+  <button type="button" id="remote-back" title="Back to the Machines list">Back</button>
+  <span><span id="remote-banner-text"></span> <span class="where" id="remote-banner-where"></span></span>
+</div>
 
 <header>
   <h1>LunaLux Bench</h1>
@@ -616,16 +637,15 @@
      up — no reload needed either way. -->
 <div class="dead-overlay hidden" id="dead-overlay" role="alert">
   <div class="dead-box">
-    <h1>LunaLux Bench is not running</h1>
-    <p>This page cannot reach its server — start the app to bring it back.</p>
+    <!-- R-51: LunaLux, never the old app name. Another machine's page names that machine. -->
+    <h1 id="dead-title">LunaLux is not running</h1>
+    <!-- Only LunaLux Settings' window can start it (the link is the
+         window's own); a browser tab is told where to. -->
+    <p class="hidden" id="dead-start"><button type="button" class="go"
+       onclick="location.href = 'lunalux-settings:start'">Start LunaLux</button></p>
+    <p class="hidden" id="dead-elsewhere">Open LunaLux Settings to start it.</p>
     <p class="dead-detail" id="dead-detail"></p>
   </div>
-</div>
-
-<!-- N-12: this page is another machine's, served through this one's engine
-     at /machines/<key>/. Said on every tab, with the way home. -->
-<div class="remote-banner hidden" id="remote-banner">
-  <span id="remote-banner-text"></span><a href="/">Back to this machine</a>
 </div>
 
 <!-- Stays global, above the nav: this is "the headline/status line" the
@@ -1702,10 +1722,16 @@ async function heartbeat() {
   } catch (e) {
     heartbeatMisses += 1;
     if (heartbeatMisses >= HEARTBEAT_MISSES_BEFORE_DEAD) {
+      // R-51: another machine's page is that machine not answering, and
+      // nothing here can start it; this machine's page offers Start in
+      // LunaLux Settings' window.
+      $('dead-title').textContent = PROXIED
+        ? `${SHOWN_MACHINE || 'That machine'} is not answering`
+        : 'LunaLux is not running';
+      $('dead-start').classList.toggle('hidden', PROXIED || !IN_SETTINGS_WINDOW);
+      $('dead-elsewhere').classList.toggle('hidden', PROXIED || IN_SETTINGS_WINDOW);
       $('dead-detail').textContent =
-        `Last reachable ${new Date().toLocaleTimeString()} — checking every ` +
-        `${HEARTBEAT_INTERVAL_MS / 1000} seconds; this page will come back on its own ` +
-        'once the app is running again.';
+        `Last reached ${new Date().toLocaleTimeString()}. This page comes back by itself.`;
       $('dead-overlay').classList.remove('hidden');
     }
   }
@@ -3135,12 +3161,19 @@ function escapeHtml(text) {
 async function refreshStatus() {
   const data = await getJSON('api/status');
   // LX-07: the tab says which machine this is — three machines' pages
-  // open side by side are otherwise three tabs called "LunaLux Bench".
-  if (data && data.machine) document.title = 'LunaLux Bench — ' + data.machine;
+  // open side by side are otherwise three tabs called the same. R-51: and
+  // LunaLux Settings' window title is this, "LunaLux Settings — the-brain".
+  if (data && data.machine) {
+    SHOWN_MACHINE = data.machine;
+    document.title = 'LunaLux Settings — ' + data.machine;
+  }
   // N-12: another machine's page, through this one's engine.
   if (data && data.machine && PROXIED) {
-    $('remote-banner-text').textContent = `You are changing ${data.machine}.`;
+    $('remote-banner-text').textContent = data.machine;
+    const address = data.interface && data.interface.address;
+    $('remote-banner-where').textContent = address ? `· ${address}` : '';
     $('remote-banner').classList.remove('hidden');
+    document.body.classList.add('remote');
   }
   if (changed('status', data, ['checked_at'])) renderStatus(data);
 }
@@ -3941,7 +3974,21 @@ $('patch-at').addEventListener('input', () => {
 // in use. Opening one is a link to `/machines/<key>/` — this engine serves
 // that machine's page, and the page's relative URLs drive its API.
 const PROXIED = /^\/machines\/[^/]+\//.test(location.pathname);
+// R-51: LunaLux Settings' window says so in its user agent; only it can
+// start the engine (`lunalux-settings:start`).
+const IN_SETTINGS_WINDOW = /LunaLuxSettings/.test(navigator.userAgent);
+// The machine this page is, once its status has said.
+let SHOWN_MACHINE = null;
 let SITE_TOKEN_SHOWN = null;
+
+// R-51: Back, on another machine's page, is this window's own Machines
+// list. Absolute, so it is right however the page was reached.
+$('remote-back').addEventListener('click', () => { location.href = '/#machines'; });
+// Open and a wall's or Viewer's name are buttons that go where they say.
+$('machines-rows').addEventListener('click', (e) => {
+  const target = e.target.closest('button[data-href]');
+  if (target) location.href = target.dataset.href;
+});
 
 async function refreshMachines() {
   let data;
@@ -4051,14 +4098,15 @@ function mtuCell(mtu) {
 
 const APP_OF_KIND = {wall: 'lunalux-multiview', viewer: 'lunalux-viewer'};
 
-// Walls and Viewer are links to their own pages; OBS keeps its own UI and
+// Walls and Viewer open their own pages (buttons, R-51); OBS keeps its own UI and
 // is named with how many nodes it holds (ADR 0033).
 function appsCell(apps, base, attached, engineVersion) {
   attached = attached || [];
   const links = (apps || []).map(a => {
     const tags = attached.filter(x => x.app === APP_OF_KIND[a.kind])
       .map(x => buildTag(x, engineVersion, false)).filter(Boolean);
-    return `<a href="${escapeHtml(base + a.page)}">${escapeHtml(a.name)}</a>` +
+    return `<button type="button" class="app" data-href="${escapeHtml(base + a.page)}">` +
+      `${escapeHtml(a.name)}</button>` +
       [...new Set(tags)].map(t => ' ' + t).join('');
   });
   for (const a of attached.filter(a => a.app === 'lunalux-obs')) {
@@ -4084,7 +4132,7 @@ function renderMachines(data) {
       // MV-14: a machine with no desktop, whose walls are its outputs.
       (e && e.headless ? ' <span class="tag">headless</span>' : '') +
       (m.is_self ? ' <span class="tag">this machine</span>'
-                 : (e && !m.problem) ? `<a class="open" href="${base}">Open</a>` : '');
+                 : (e && !m.problem) ? `<button type="button" class="open" data-href="${base}">Open</button>` : '');
     if (!e || (m.problem && !m.is_self)) {
       tr.innerHTML = `<td>${name}</td><td colspan="7" class="problem">${escapeHtml(m.problem || 'Asking…')}</td>`;
     } else {
