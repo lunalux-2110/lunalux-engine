@@ -5888,6 +5888,101 @@ mod tests {
         assert!(listeners_of(&routing, "s1", Some("239.20.99.1:5004")).is_empty());
     }
 
+    /// N-31: a wall tile and a Viewer window routed from one sender follow
+    /// it through each of the bench day's three changes — large packets,
+    /// a codec, a raster — each handed every new description once. A
+    /// converter on the same route is never handed large packets: it is
+    /// refused with the reason, and keeps what it had.
+    #[test]
+    fn a_tile_and_a_window_follow_large_packets_a_codec_and_a_raster() {
+        let a = FakeNode::start(
+            "the-brain",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Program".into(),
+                    true,
+                    "239.20.31.20".into(),
+                    20002,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "prawnstar",
+            FakeState {
+                receivers: vec![
+                    ("tile".into(), "Tile 1".into()),
+                    ("window".into(), "Window 1".into()),
+                    ("sdi".into(), "SDI 1".into()),
+                ],
+                caps: vec![("tile".into(), 8960), ("window".into(), 8960)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), true),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        for receiver in ["tile", "window", "sdi"] {
+            connections
+                .patch("a", "s1", "b", receiver, &media, false)
+                .expect("the patch must go through");
+        }
+        wait_until(
+            || {
+                connections
+                    .routing()
+                    .nodes
+                    .iter()
+                    .flat_map(|n| n.devices.iter().flat_map(|d| &d.destinations))
+                    .filter(|d| d.source_id.as_deref() == Some("s1"))
+                    .count()
+                    == 3
+            },
+            Duration::from_secs(5),
+        );
+        let first = session_sdp_for("1", "239.20.31.20", 20002);
+        let large = first.replace("TP=2110TPN;", "TP=2110TPN; MAXUDP=8020;");
+        let coded = large.replace("raw/90000", "pyrowave/90000");
+        let smaller = coded.replace("width=1920; height=1080", "width=1280; height=720");
+        let mut was = first;
+        for (n, now) in [large, coded, smaller].into_iter().enumerate() {
+            let change = crate::follow::Changed {
+                sender_id: "s1".into(),
+                was_sending_to: sends_to(&was),
+                sdp: now.clone(),
+            };
+            let said = crate::follow::follow(&connections, &connections.routing(), &change, &media);
+            assert_eq!(b.activations("tile").len(), n + 2, "{said:?}");
+            assert_eq!(b.activations("window").len(), n + 2, "{said:?}");
+            assert_eq!(
+                b.activations("sdi").len(),
+                1,
+                "the converter keeps its route"
+            );
+            assert!(
+                said.iter().any(
+                    |line| line.contains("SDI 1 on prawnstar could not be handed")
+                        && line.contains("standard-size packets only")
+                ),
+                "{said:?}"
+            );
+            was = now;
+        }
+    }
+
     /// N-31, the patch path: a sender this controller switched on to make
     /// a route, which then describes its stream differently (a converter
     /// whose file was the one it kept while off), has the receiver handed
