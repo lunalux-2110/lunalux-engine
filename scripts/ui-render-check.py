@@ -289,10 +289,14 @@ def fixture_broken():
     return state
 
 
-def fixture_senders(states, refusing=()):
+def fixture_senders(states, refusing=(), no_input=()):
     """N-21: the bench converter's own senders, as `/api/connections` lists
     them. `states` is (name, essence, sending, received_by) per sender; a
-    name in `refusing` answers Turn on with the device's refusal."""
+    name in `refusing` answers Turn on with the device's refusal. N-27: a
+    name in `no_input` is on with nothing coming in on its input — IS-05
+    on, IS-04 not transmitting — which `/api/connections` says as
+    `signal_in: false`; it still describes its stream, as Unit B's audio
+    does."""
     state = fixture()
     sources = []
     for n, (name, essence, sending, received_by) in enumerate(states):
@@ -302,6 +306,7 @@ def fixture_senders(states, refusing=()):
             "destination": f"239.21.10.{n + 1}:5004", "also_called": None, "note": None,
             "media_type": "audio/L24" if essence == "audio" else "video/raw",
             "sending": sending, "received_by": received_by, "kind": "third-party",
+            "signal_in": (name not in no_input) if sending else None,
             "refuses": name in refusing})
     device = state["nodes"][2]["devices"][0]
     device.update({"id": "bmd-a", "name": "BMD Unit A", "sources": sources})
@@ -363,6 +368,10 @@ ALL_OFF_LINE = "All of BMD Unit A's senders are off. A power cycle does that."
 # nothing.
 ONE_OFF = [("SDI 1", "video", True, ["SDI 3 on Mac B"]), ("SDI 2", "video", False, []),
            ("SDI 3", "video", True, [])]
+# N-27: Unit A at the bench, 2026-10-10 — every sender on, nothing on its
+# audio input; and Unit B, every sender on and sending.
+ALL_ON = [("SDI 1", "video", True, []), ("SDI 1/Audio", "audio", True, []),
+          ("SDI 2", "video", True, [])]
 
 
 def machines_doc():
@@ -1622,6 +1631,11 @@ SCENARIOS = [
      "steps": [{"pressSource": "SDI 2"}]},
     {"name": "switch-refused", "fixture": fixture_senders(POWER_CYCLED, refusing=("SDI 2",)),
      "steps": [{"pressDevice": True}]},
+    # N-27: a sender on with no signal in is amber, not off, and a device
+    # with every sender on has a heading that shows on and says so.
+    {"name": "on-no-signal-in", "fixture": fixture_senders(ALL_ON, no_input=("SDI 1/Audio",)),
+     "steps": []},
+    {"name": "all-on", "fixture": fixture_senders(ALL_ON), "steps": []},
     # N-20 (ADR 0035): large packets. A large-packet source is not offered
     # to a converter, with the reason; a tile that advertised 8960 takes it.
     {"name": "large-chosen", "fixture": fixture_large(), "steps": [{"choose": SHORT_NAME}]},
@@ -2615,10 +2629,31 @@ def check(results, tokens):
         r = results[s]["result"]
         if not r or not r["ok"] or r["text"] != "Turned on 3 senders on BMD Unit A.":
             fail(s, f"the result is {r}")
-        expect_device_switch(s, on=True, mixed=False, clickable=False,
-                              title_has="Every sender on BMD Unit A is on.")
+        expect_device_switch(s, on=True, mixed=False, clickable=False, title_has="All on.")
         for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
             expect_switch(s, name, on=True, clickable=True, colour="good")
+
+    # N-27: on with no signal in is amber and says so; it is on, so the
+    # heading shows all on — green, like a row — and counts it.
+    s = "on-no-signal-in"
+    if s in ran:
+        expect_switch(s, "SDI 1/Audio", on=False, no_input=True, clickable=True, colour="warn",
+                      title_has="On, no signal in. Turn off SDI 1/Audio.")
+        for name in ("SDI 1", "SDI 2"):
+            expect_switch(s, name, on=True, clickable=True, colour="good")
+        expect_device_switch(s, on=True, mixed=False, clickable=False,
+                              title_has="All on.\n1 with no signal in.")
+        sw = device_switch(s)
+        if sw and sw["background"] != tokens["good"]:
+            fail(s, f"the all-on heading is {sw['background']}, not --good {tokens['good']}")
+    s = "all-on"
+    if s in ran:
+        expect_device_switch(s, on=True, mixed=False, clickable=False, title_has="All on.")
+        sw = device_switch(s)
+        if sw and sw["title"] != "All on.":
+            fail(s, f"the all-on heading's hover is {sw['title']!r}, not 'All on.'")
+        if sw and sw["background"] != tokens["good"]:
+            fail(s, f"the all-on heading is {sw['background']}, not --good {tokens['good']}")
 
     s = "one-sender-off"
     if s in ran:

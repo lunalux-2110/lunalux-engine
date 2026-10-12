@@ -2116,6 +2116,12 @@ function lunaluxHome(kind) {
   return LUNALUX_HOME[kind] || LUNALUX_HOME.pattern;
 }
 
+// N-21, N-27: on, with nothing coming in on its input — it describes no
+// stream, or the device says (IS-04) it sends nothing while IS-05 says on.
+function hasNoInput(source) {
+  return source.sending === true && (!source.format || source.signal_in === false);
+}
+
 // N-23: the device heading's switch, for every sender on it together —
 // green when all are on, empty when all are off, half when mixed.
 // Clicking an empty one is N-21's Turn all on; a LunaLux device, or one
@@ -2134,7 +2140,11 @@ function drawDeviceSwitch(node, device) {
   label.textContent = device.name;
   line.append(sw, label);
 
-  const sentence = summary === 'on' ? `Every sender on ${device.name} is on.`
+  // N-27: every sender on is a switch that shows on, never one that
+  // silently does nothing — and says how many have nothing coming in.
+  const noInput = known.filter(hasNoInput).length;
+  const sentence = summary === 'on'
+    ? 'All on.' + (noInput ? `\n${noInput} with no signal in.` : '')
     : summary === 'off' ? `All of ${device.name}'s senders are off. A power cycle does that.`
     : `${onCount} of ${known.length} senders on ${device.name} are on.`;
 
@@ -2189,8 +2199,9 @@ function drawSource(node, device, source) {
 
   // N-23: the switch, at the left of the row. No text on it: what it
   // means is on its hover, below.
+  const noInput = hasNoInput(source);
   const sw = document.createElement('button');
-  sw.className = 'switch' + (on ? (sendable ? ' on' : ' no-input') : '');
+  sw.className = 'switch' + (on ? (noInput ? ' no-input' : ' on') : '');
   row.appendChild(sw);
 
   const button = document.createElement('button');
@@ -2231,7 +2242,7 @@ function drawSource(node, device, source) {
     renderConnections(CONNECTIONS);
   };
 
-  const word = on ? (sendable ? 'Sending' : 'On, no signal in') : off ? 'Off' : null;
+  const word = on ? (noInput ? 'On, no signal in' : 'Sending') : off ? 'Off' : null;
   if (word === null) {
     // A device with no connection API cannot say, which is not idle.
     sw.disabled = true;
