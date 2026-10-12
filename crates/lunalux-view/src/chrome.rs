@@ -14,14 +14,22 @@
 //!   seconds of the program opening and whenever the mouse is in the upper
 //!   left 150 pixels"* (MV-17, replacing MV-10's hot corner, which fought
 //!   macOS's own menu bar for the same pixels) — [`menu_button_shown`].
-//!   Clicking it opens and closes the menu; choosing anything in the menu
-//!   closes it.
+//!   Clicking it opens and closes the menu. **The menu stays open while
+//!   its switches are used** (V-07: *"clicking the checkbox … causes the
+//!   menu to hide and I have to reopen it … very clunky"*); Esc, a click
+//!   outside it, the button, or a command that takes the operator
+//!   somewhere else (settings, a new window, quit) closes it.
 //! - *"⌘, did nothing … should have a shortcut to take us to settings"* —
 //!   ⌘, (Ctrl+, off macOS) is the Mac's Settings key, so it opens the
 //!   tool's settings ([`MenuKind::Settings`]); on a Mac the menu bar
-//!   carries it too ([`bar_lines`]).
+//!   carries it too ([`bar_menus`]).
 //! - *"Fullscreening the multiviewer should hide the mouse when it's not
 //!   moving"* — [`CURSOR_HIDES_AFTER`].
+//! - *"F11 is an unacceptable choice … (CMD F is typical?)"* (V-07) —
+//!   fullscreen is ⌘F on a Mac (macOS's own ⌃⌘F and the green button
+//!   still work) and Super+F elsewhere, in every LunaLux window
+//!   ([`fullscreen_key`]); F11 stays off macOS only, where it is the
+//!   desktop's own.
 //! - *"I couldn't figure out how to get the mv out of full screen. I hit
 //!   escape, I think it quit."* — on a wall, Escape leaves fullscreen and
 //!   never quits; ⌘Q (Ctrl+Q) quits, and asks first while tiles are
@@ -64,6 +72,14 @@ pub const CURSOR_HIDES_AFTER: Duration = Duration::from_secs(2);
 /// opening", so an operator who has just launched the wall sees where its
 /// menu lives.
 pub const MENU_BUTTON_AT_START: Duration = Duration::from_secs(30);
+
+/// How long a pointer resting on the MENU button keeps it, once it has
+/// stopped moving (V-07). Long enough to read the button and decide; not
+/// for ever, because a pointer parked there — or one the window last saw
+/// there before it lost track of it — kept the button on the picture
+/// until something moved (the owner, bench day 3: *"on first open the
+/// menu button stays indefinitely"*).
+pub(crate) const MENU_BUTTON_REST: Duration = Duration::from_secs(10);
 
 /// How near the window's top-left corner, in points each way, brings the
 /// MENU button back: the owner's "upper left 150 pixels x and y or so".
@@ -123,7 +139,23 @@ pub struct ChromeState {
     monitored: Mutex<Option<String>>,
     /// MV-11: each tile's sound, by key, for its meter.
     sounds: Mutex<BTreeMap<String, Arc<crate::audio::AudioMonitor>>>,
+    /// V-07: where the window is and how big, as it last reported.
+    place: Mutex<Option<WindowPlace>>,
     generation: AtomicU64,
+}
+
+/// Where a window is on the desktop and how big (V-07), in logical points:
+/// what a tool saves so the window opens there again
+/// ([`RunOptions::position`](crate::app::RunOptions::position) and
+/// [`RunOptions::size`](crate::app::RunOptions::size)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlace {
+    /// The window's top-left corner. `None` where the window system will
+    /// not say — Wayland tells no client where its window is, and lets
+    /// none put it anywhere.
+    pub position: Option<(i32, i32)>,
+    /// Inside the frame.
+    pub size: (u32, u32),
 }
 
 /// What [`WallMenu::choose`] hears when a click or a number key chooses a
@@ -148,6 +180,7 @@ impl ChromeState {
             monitoring: AtomicBool::new(false),
             monitored: Mutex::new(None),
             sounds: Mutex::new(BTreeMap::new()),
+            place: Mutex::new(None),
             generation: AtomicU64::new(0),
         }
     }
@@ -285,6 +318,21 @@ impl ChromeState {
         Self::set(&self.difference_psnr, on, &self.generation);
     }
 
+    /// Where the window is and how big, as the window last reported — only
+    /// while it is not fullscreen, which is the monitor's size, not the
+    /// window's (V-07). Not counted in [`Self::generation`]: a drag reports
+    /// many places a second, and a tool that saves them waits for the
+    /// window to settle rather than writing each one.
+    pub fn place(&self) -> Option<WindowPlace> {
+        self.place.lock().ok().and_then(|place| *place)
+    }
+
+    pub(crate) fn set_place(&self, place: WindowPlace) {
+        if let Ok(mut slot) = self.place.lock() {
+            *slot = Some(place);
+        }
+    }
+
     /// The window's report of what it now is.
     pub(crate) fn set_fullscreen(&self, on: bool) {
         Self::set(&self.fullscreen, on, &self.generation);
@@ -333,6 +381,14 @@ pub enum MenuKind {
     NewWindow,
     /// Shown, greyed, and not clickable: the detail line says why.
     Unavailable,
+    /// One of the tool's windows (V-07: *"I wish I had a way to manage the
+    /// viewer windows from the menubar menu"*). Listed in the Mac menu
+    /// bar's *Window* menu and under *Windows* in the window's own menu;
+    /// choosing it hands its id to [`WallMenu::choose`], and the tool
+    /// opens it if it is closed or brings it forward if it is open.
+    /// `this` marks the window whose menu it is — the one in front, when
+    /// the menu bar asks.
+    Window { open: bool, this: bool },
 }
 
 /// The tool's half of the wall's menu.
@@ -373,6 +429,10 @@ pub(crate) enum WindowItem {
     /// Show or hide the window's menu — the MENU button, F1, and the Mac
     /// menu bar's *Show Menu*.
     Menu,
+    /// Close this window of a desk (V-07: ⌘W, *Close Window*), which asks
+    /// first when it is the last one and pictures are up — the desk's
+    /// rule for its close button (V-06).
+    Close,
     /// MV-12: a difference tile's gain: ×1, ×4 or ×16.
     DifferenceGain(u32),
     /// MV-12: a difference tile's PSNR readout, on or off.
@@ -460,11 +520,13 @@ impl WallUi {
 
 /// Whether the MENU button shows (MV-17): for the first
 /// [`MENU_BUTTON_AT_START`] after opening; while the menu is open, so the
-/// same button closes it; while the pointer rests on it; and while the
-/// pointer is **moving** within [`MENU_BUTTON_ZONE`] of the top-left
-/// corner. "Moving" is the pointer's own rule ([`CURSOR_HIDES_AFTER`]):
-/// a pointer parked in the corner is not asking for a menu, and a button
-/// that stayed up under it would sit on the program picture all day.
+/// same button closes it; while the pointer is **moving** within
+/// [`MENU_BUTTON_ZONE`] of the top-left corner; and while it rests on the
+/// button, for up to [`MENU_BUTTON_REST`]. "Moving" is the pointer's own
+/// rule ([`CURSOR_HIDES_AFTER`]): a pointer parked in the corner is not
+/// asking for a menu, and a button that stayed up under it would sit on
+/// the program picture all day — which is what MV-17's unbounded "resting
+/// on it" did (V-07).
 pub(crate) fn menu_button_shown(
     since_open: Duration,
     menu_open: bool,
@@ -472,7 +534,10 @@ pub(crate) fn menu_button_shown(
     still_for: Duration,
     over_button: bool,
 ) -> bool {
-    if since_open < MENU_BUTTON_AT_START || menu_open || over_button {
+    if since_open < MENU_BUTTON_AT_START || menu_open {
+        return true;
+    }
+    if over_button && still_for < MENU_BUTTON_REST {
         return true;
     }
     let near = pointer.is_some_and(|(x, y)| x <= MENU_BUTTON_ZONE && y <= MENU_BUTTON_ZONE);
@@ -487,6 +552,39 @@ pub(crate) fn click_closes_menu(
     button: Option<egui::Rect>,
 ) -> bool {
     !menu.is_some_and(|rect| rect.contains(at)) && !button.is_some_and(|rect| rect.contains(at))
+}
+
+/// Whether choosing `choice` puts the window's menu away (V-07). The menu
+/// stays open while its switches and the tool's lines are used — the
+/// owner turned labels off and back on and had to reopen it each time —
+/// and closes for what takes the operator somewhere else: the tool's
+/// settings, a new window's name field, another window, closing or
+/// quitting. The MENU button, Esc and a click outside close it too, but
+/// they are not choices.
+pub(crate) fn choice_closes_menu(choice: &MenuChoice, tool: &[MenuItem]) -> bool {
+    match choice {
+        MenuChoice::Window(item) => matches!(
+            item,
+            WindowItem::Close | WindowItem::Quit | WindowItem::QuitNow
+        ),
+        MenuChoice::Tool(id) => tool.iter().any(|item| {
+            &item.id == id
+                && matches!(
+                    item.kind,
+                    MenuKind::Settings | MenuKind::NewWindow | MenuKind::Window { .. }
+                )
+        }),
+    }
+}
+
+/// Whether a key with these modifiers is the fullscreen key with `f`
+/// (V-07, the memory rule `platform-standard-shortcuts`): ⌘F on a Mac —
+/// and ⌃⌘F, macOS's own, which the menu bar's ⌘F line leaves to the
+/// window — and Super+F elsewhere. `command` is ⌘ on a Mac and the Super
+/// (logo) key elsewhere; Ctrl+F alone is not fullscreen anywhere, it is
+/// every app's Find.
+pub(crate) fn fullscreen_key(command: bool, alt: bool) -> bool {
+    command && !alt
 }
 
 /// Whether the pointer should hide now: fullscreen, nothing on screen that
@@ -538,15 +636,16 @@ pub(crate) fn draw_menu_button(ctx: &egui::Context, open: bool) -> (bool, egui::
 /// clicked, if anything, and where the panel was drawn.
 ///
 /// `difference` is whether the wall has a difference tile (MV-12), whose
-/// gain and PSNR lines are shown only then.
+/// gain and PSNR lines are shown only then. `desk` is whether the window
+/// is one of several (V-06), which gets *Close Window* above Quit.
 pub(crate) fn draw_menu(
     ctx: &egui::Context,
     title: &str,
     state: &ChromeState,
     tool: &[MenuItem],
-    hint: &str,
     below: Option<egui::Rect>,
     difference: bool,
+    desk: bool,
 ) -> (Option<MenuChoice>, egui::Rect) {
     let top = below.map_or(MENU_BUTTON_AT[1], |button| {
         button.bottom() + MENU_BELOW_BUTTON
@@ -594,10 +693,13 @@ pub(crate) fn draw_menu(
                         chosen = Some(MenuChoice::Window(WindowItem::DifferenceGain(gain)));
                     }
                 }
-                if !tool.is_empty() {
+                let (windows, lines): (Vec<&MenuItem>, Vec<&MenuItem>) = tool
+                    .iter()
+                    .partition(|item| matches!(item.kind, MenuKind::Window { .. }));
+                if !lines.is_empty() {
                     ui.separator();
                 }
-                for item in tool {
+                for item in lines {
                     let clicked = match item.kind {
                         MenuKind::Toggle(on) => {
                             let mut value = on;
@@ -610,6 +712,8 @@ pub(crate) fn draw_menu(
                             ui.add_enabled(false, egui::Button::new(item.label.as_str()));
                             false
                         }
+                        // Drawn below, under their own heading.
+                        MenuKind::Window { .. } => false,
                     };
                     if let Some(detail) = &item.detail {
                         ui.label(egui::RichText::new(detail).small().weak());
@@ -618,11 +722,40 @@ pub(crate) fn draw_menu(
                         chosen = Some(MenuChoice::Tool(item.id.clone()));
                     }
                 }
+                // V-07: every window the tool has, open or closed — the
+                // menu bar's *Window* menu, for a platform with no menu
+                // bar. A click opens a closed one or brings an open one
+                // forward.
+                if !windows.is_empty() {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Windows").small().weak());
+                    for item in windows {
+                        let MenuKind::Window { open, this } = item.kind else {
+                            continue;
+                        };
+                        let text = if open {
+                            item.label.clone()
+                        } else {
+                            format!("{} — closed", item.label)
+                        };
+                        let text = if open {
+                            egui::RichText::new(text)
+                        } else {
+                            egui::RichText::new(text).weak()
+                        };
+                        if ui.selectable_label(this, text).clicked() && !this {
+                            chosen = Some(MenuChoice::Tool(item.id.clone()));
+                        }
+                    }
+                }
                 ui.separator();
+                if desk && ui.button("Close Window").clicked() {
+                    chosen = Some(MenuChoice::Window(WindowItem::Close));
+                }
                 if ui.button("Quit").clicked() {
                     chosen = Some(MenuChoice::Window(WindowItem::Quit));
                 }
-                ui.label(egui::RichText::new(hint).small().weak());
+                ui.label(egui::RichText::new(menu_hint()).small().weak());
             });
         });
     (chosen, shown.response.rect)
@@ -631,9 +764,9 @@ pub(crate) fn draw_menu(
 /// The menu's last line: its keys, said the way this platform says them.
 pub(crate) fn menu_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "F1 shows and hides this · ⌘, Settings\nEsc leaves fullscreen · ⌘Q quits"
+        "F1 shows and hides this · ⌘, Settings\n⌘F fullscreen · Esc leaves it · ⌘Q quits"
     } else {
-        "F1 shows and hides this · Ctrl+, Settings\nEsc leaves fullscreen · Ctrl+Q quits"
+        "F1 shows and hides this · Ctrl+, Settings\nSuper+F fullscreen · Esc leaves it · Ctrl+Q quits"
     }
 }
 
@@ -661,8 +794,6 @@ pub(crate) enum BarKey {
     None,
     /// ⌘ and this character.
     Command(char),
-    /// ⌃⌘ and this character.
-    ControlCommand(char),
     /// F1, on its own.
     F1,
 }
@@ -688,20 +819,35 @@ pub(crate) enum BarLine {
     },
 }
 
-/// The wall's app menu in the Mac menu bar: *Settings…* ⌘, first (a Mac
-/// app's settings are always there), then the window's menu and
-/// fullscreen, the tool's outputs and commands, and Quit ⌘Q last.
-/// `app` is the name the menu bar shows ("LunaLux Multiview").
+/// The Mac menu bar's two menus (MV-17, V-07): the app menu under the
+/// application's name, and — for a tool with windows to manage — a
+/// *Window* menu. Empty `window` is no *Window* menu at all.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct BarMenus {
+    pub app: Vec<BarLine>,
+    pub window: Vec<BarLine>,
+}
+
+/// The wall's menus in the Mac menu bar. The app menu: *Settings…* ⌘,
+/// first (a Mac app's settings are always there), then the window's menu
+/// and fullscreen (⌘F, V-07), the tool's outputs and commands, and Quit
+/// ⌘Q last. The *Window* menu (V-07), on a desk or for a tool that lists
+/// windows: *New Window…* ⌘N, *Close Window* ⌘W, then every window — the
+/// open ones (ticked: the one in front) and, under *Closed*, the rest.
+/// `app` is the name the menu bar shows ("LunaLux Multiview"); `desk` is
+/// whether the window is one of several (V-06).
 ///
 /// Built only on macOS, where `menubar.rs` shows it; compiled and tested
 /// everywhere so what the menu bar says is checked on Linux too.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn bar_lines(
+pub(crate) fn bar_menus(
     app: &str,
     state: &ChromeState,
     menu_open: bool,
     tool: &[MenuItem],
-) -> Vec<BarLine> {
+    desk: bool,
+) -> BarMenus {
     let item = |title: &str, key, checked, enabled, tip: Option<&String>, choice| BarLine::Item {
         title: title.to_string(),
         key,
@@ -723,21 +869,6 @@ pub(crate) fn bar_lines(
         ));
         lines.push(BarLine::Separator);
     }
-    // V-06: a new window, on the key every Mac app has it on.
-    let new_window = new_window_id(tool);
-    if let Some(line) = tool
-        .iter()
-        .find(|line| Some(line.id.as_str()) == new_window)
-    {
-        lines.push(item(
-            &line.label,
-            BarKey::Command('n'),
-            false,
-            true,
-            line.detail.as_ref(),
-            MenuChoice::Tool(line.id.clone()),
-        ));
-    }
     lines.push(item(
         if menu_open { "Hide Menu" } else { "Show Menu" },
         BarKey::F1,
@@ -746,17 +877,24 @@ pub(crate) fn bar_lines(
         None,
         MenuChoice::Window(WindowItem::Menu),
     ));
+    // V-07: ⌘F, the key the owner reached for. macOS's own ⌃⌘F still
+    // reaches the window, which takes it too.
     lines.push(item(
         "Fullscreen",
-        BarKey::ControlCommand('f'),
+        BarKey::Command('f'),
         state.fullscreen(),
         true,
         None,
         MenuChoice::Window(WindowItem::Fullscreen),
     ));
+    let new_window = new_window_id(tool);
     let rest: Vec<&MenuItem> = tool
         .iter()
-        .filter(|line| Some(line.id.as_str()) != settings && Some(line.id.as_str()) != new_window)
+        .filter(|line| {
+            Some(line.id.as_str()) != settings
+                && Some(line.id.as_str()) != new_window
+                && !matches!(line.kind, MenuKind::Window { .. })
+        })
         .collect();
     if !rest.is_empty() {
         lines.push(BarLine::Separator);
@@ -765,7 +903,7 @@ pub(crate) fn bar_lines(
         let (checked, enabled) = match line.kind {
             MenuKind::Toggle(on) => (on, true),
             MenuKind::Action | MenuKind::Settings | MenuKind::NewWindow => (false, true),
-            MenuKind::Unavailable => (false, false),
+            MenuKind::Unavailable | MenuKind::Window { .. } => (false, false),
         };
         lines.push(item(
             &line.label,
@@ -785,7 +923,77 @@ pub(crate) fn bar_lines(
         None,
         MenuChoice::Window(WindowItem::Quit),
     ));
-    lines
+
+    // The *Window* menu.
+    let mut window = Vec::new();
+    // V-06: a new window, on the key every Mac app has it on.
+    if let Some(line) = tool
+        .iter()
+        .find(|line| Some(line.id.as_str()) == new_window)
+    {
+        window.push(item(
+            &line.label,
+            BarKey::Command('n'),
+            false,
+            true,
+            line.detail.as_ref(),
+            MenuChoice::Tool(line.id.clone()),
+        ));
+    }
+    if desk {
+        window.push(item(
+            "Close Window",
+            BarKey::Command('w'),
+            false,
+            true,
+            None,
+            MenuChoice::Window(WindowItem::Close),
+        ));
+    }
+    let listed = |open: bool| {
+        tool.iter()
+            .filter(move |line| matches!(line.kind, MenuKind::Window { open: o, .. } if o == open))
+    };
+    let mut open = listed(true).peekable();
+    if open.peek().is_some() && !window.is_empty() {
+        window.push(BarLine::Separator);
+    }
+    for line in open {
+        let this = matches!(line.kind, MenuKind::Window { this: true, .. });
+        window.push(item(
+            &line.label,
+            BarKey::None,
+            this,
+            true,
+            line.detail.as_ref(),
+            MenuChoice::Tool(line.id.clone()),
+        ));
+    }
+    let mut closed = listed(false).peekable();
+    if closed.peek().is_some() {
+        if !window.is_empty() {
+            window.push(BarLine::Separator);
+        }
+        window.push(item(
+            "Closed",
+            BarKey::None,
+            false,
+            false,
+            None,
+            MenuChoice::Window(WindowItem::Menu),
+        ));
+    }
+    for line in closed {
+        window.push(item(
+            &line.label,
+            BarKey::None,
+            false,
+            true,
+            line.detail.as_ref(),
+            MenuChoice::Tool(line.id.clone()),
+        ));
+    }
+    BarMenus { app: lines, window }
 }
 
 /// What quitting a wall with pictures on it asks. Pure, so the words are
@@ -873,6 +1081,10 @@ pub(crate) struct Sample {
     pub work_ns: u64,
     /// How many frames `work_ns` is spread over.
     pub work_frames: u64,
+    /// Frames a compressed stream dropped because its decoder was still
+    /// busy with earlier ones (`frames_dropped_decoder_behind`, LX-10);
+    /// always 0 for a raw stream, which has no decoder.
+    pub behind: u64,
 }
 
 /// What a tile's counters did over [`STATS_WINDOW`].
@@ -883,6 +1095,8 @@ pub(crate) struct MeterWindow {
     /// Mean milliseconds of work per frame over the window, `None` when no
     /// frame was worked on in it.
     pub work_ms: Option<f64>,
+    /// Frames dropped with the decoder behind, over the window (V-07).
+    pub behind: u64,
     /// How much time the window really covers: less than
     /// [`STATS_WINDOW`] for a tile that has only just started.
     pub span: Duration,
@@ -931,6 +1145,7 @@ impl TileMeters {
         Some(MeterWindow {
             lost: last.lost.saturating_sub(first.lost),
             damaged: last.damaged.saturating_sub(first.damaged),
+            behind: last.behind.saturating_sub(first.behind),
             work_ms: (frames > 0)
                 .then(|| last.work_ns.saturating_sub(first.work_ns) as f64 / frames as f64 / 1e6),
             span: last.at.saturating_duration_since(first.at),
@@ -950,9 +1165,13 @@ pub(crate) fn sample(
     upload: crate::viewstats::UploadCost,
     at: Instant,
 ) -> Sample {
-    let (work_ns, work_frames) = match stream.coded_stats() {
-        Some(coded) => (coded.decode.total_ns, coded.decode.count),
-        None => (upload.upload_ns + upload.dispatch_ns, upload.frames),
+    let (work_ns, work_frames, behind) = match stream.coded_stats() {
+        Some(coded) => (
+            coded.decode.total_ns,
+            coded.decode.count,
+            coded.frames_dropped_decoder_behind,
+        ),
+        None => (upload.upload_ns + upload.dispatch_ns, upload.frames, 0),
     };
     Sample {
         at,
@@ -960,6 +1179,7 @@ pub(crate) fn sample(
         damaged: session.frames_damaged,
         work_ns,
         work_frames,
+        behind,
     }
 }
 
@@ -1137,10 +1357,18 @@ pub(crate) fn debug_lines(
                 "{} lost · {} damaged in {span} s",
                 window.lost, window.damaged
             ));
-            lines.push(match window.work_ms {
+            let mut cost = match window.work_ms {
                 Some(ms) => format!("{work} {ms:.2} ms"),
                 None => format!("{work} — no frames"),
-            });
+            };
+            // V-07: the bench list's words, said where they are counted —
+            // frames a compressed tile dropped because its decoder had not
+            // finished the ones before. A raw tile has no decoder to fall
+            // behind.
+            if coded {
+                cost.push_str(&format!(" · decoder behind {}", window.behind));
+            }
+            lines.push(cost);
         }
         None => lines.push("measuring…".to_string()),
     }
@@ -1281,6 +1509,7 @@ mod tests {
             damaged,
             work_ns,
             work_frames: frames,
+            behind: 0,
         }
     }
 
@@ -1327,6 +1556,25 @@ mod tests {
         assert!((ms - 1.0).abs() < 1e-9, "{ms}");
     }
 
+    /// V-07: "decoder behind" is counted over the same ten seconds as the
+    /// losses, so a decoder's start-up drops age out of it.
+    #[test]
+    fn decoder_behind_is_the_last_ten_seconds_too() {
+        let start = Instant::now();
+        let mut meters = TileMeters::default();
+        let behind = |at, n| Sample {
+            behind: n,
+            ..sample(at, 0, 0, 0, 0)
+        };
+        meters.record("cam", behind(at(start, 0), 0));
+        meters.record("cam", behind(at(start, 1000), 9));
+        assert_eq!(meters.window("cam").map(|w| w.behind), Some(9));
+        for second in 2..=14u64 {
+            meters.record("cam", behind(at(start, second * 1000), 9));
+        }
+        assert_eq!(meters.window("cam").map(|w| w.behind), Some(0));
+    }
+
     #[test]
     fn a_loss_inside_the_window_is_counted() {
         let start = Instant::now();
@@ -1368,6 +1616,7 @@ mod tests {
                 lost: 3,
                 damaged: 1,
                 work_ms: Some(1.4219),
+                behind: 2,
                 span: Duration::from_secs(10),
             }),
             true,
@@ -1377,9 +1626,23 @@ mod tests {
             vec![
                 "239.21.10.1:5004 from 10.0.0.12".to_string(),
                 "3 lost · 1 damaged in 10 s".to_string(),
-                "decode 1.42 ms".to_string(),
+                "decode 1.42 ms · decoder behind 2".to_string(),
             ]
         );
+        // V-07: a raw tile has no decoder, so no such words.
+        let raw = debug_lines(
+            None,
+            None,
+            Some(MeterWindow {
+                lost: 0,
+                damaged: 0,
+                work_ms: Some(0.5),
+                behind: 0,
+                span: Duration::from_secs(10),
+            }),
+            false,
+        );
+        assert_eq!(raw[1], "upload 0.50 ms");
         let raw = debug_lines(Some("239.21.10.2:5004"), None, None, false);
         assert_eq!(raw, vec!["239.21.10.2:5004", "measuring…"]);
     }
@@ -1513,12 +1776,88 @@ mod tests {
         );
         assert!(
             menu_button_shown(later, false, Some((20.0, 20.0)), parked, true),
-            "but one resting on the button keeps it"
+            "but one resting on the button keeps it for a while"
         );
         assert!(
             menu_button_shown(later, true, None, parked, false),
             "an open menu keeps the button that closes it"
         );
+    }
+
+    /// V-07, bench day 3: *"on first open the menu button stays
+    /// indefinitely"*. Whatever the pointer did — nothing at all, or came
+    /// to rest on the button — the button goes once the first thirty
+    /// seconds and a pointer's rest are over.
+    #[test]
+    fn the_menu_button_goes_on_its_own_with_or_without_the_pointer() {
+        let after_start = MENU_BUTTON_AT_START + Duration::from_millis(1);
+        let never_moved = after_start;
+        assert!(!menu_button_shown(
+            after_start,
+            false,
+            None,
+            never_moved,
+            false
+        ));
+        let on_it = Some((20.0, 20.0));
+        assert!(
+            !menu_button_shown(after_start, false, on_it, MENU_BUTTON_REST, true),
+            "a pointer parked on the button no longer keeps it for ever"
+        );
+        assert!(
+            !menu_button_shown(Duration::from_secs(3600), false, on_it, never_moved, true),
+            "nor one the window last saw there an hour ago"
+        );
+    }
+
+    /// V-07: *"clicking the checkbox to enable or disable labels causes the
+    /// menu to hide"*. Switches keep the menu open; what takes the operator
+    /// elsewhere closes it.
+    #[test]
+    fn the_menu_stays_open_while_its_switches_are_used() {
+        let mut tool = tool_lines();
+        tool.push(MenuItem {
+            id: "new".to_string(),
+            label: "New Window…".to_string(),
+            detail: None,
+            kind: MenuKind::NewWindow,
+        });
+        tool.push(MenuItem {
+            id: "window:2".to_string(),
+            label: "Wide".to_string(),
+            detail: None,
+            kind: MenuKind::Window {
+                open: true,
+                this: false,
+            },
+        });
+        let stays = |choice: MenuChoice| !choice_closes_menu(&choice, &tool);
+        assert!(stays(MenuChoice::Window(WindowItem::Labels)));
+        assert!(stays(MenuChoice::Window(WindowItem::Stats)));
+        assert!(stays(MenuChoice::Window(WindowItem::Fullscreen)));
+        assert!(stays(MenuChoice::Window(WindowItem::DifferenceGain(16))));
+        assert!(stays(MenuChoice::Tool("resend".to_string())), "an output");
+        assert!(
+            stays(MenuChoice::Tool("monitor:3".to_string())),
+            "a tile's sound"
+        );
+        assert!(!stays(MenuChoice::Tool("page".to_string())), "settings");
+        assert!(!stays(MenuChoice::Tool("new".to_string())), "a name field");
+        assert!(
+            !stays(MenuChoice::Tool("window:2".to_string())),
+            "another window"
+        );
+        assert!(!stays(MenuChoice::Window(WindowItem::Quit)));
+        assert!(!stays(MenuChoice::Window(WindowItem::Close)));
+    }
+
+    /// V-07 and the memory rule `platform-standard-shortcuts`: ⌘F (and
+    /// ⌃⌘F) on a Mac, Super+F elsewhere; never with Option/Alt.
+    #[test]
+    fn fullscreen_is_the_command_key_and_f() {
+        assert!(fullscreen_key(true, false));
+        assert!(!fullscreen_key(false, false), "plain f is not fullscreen");
+        assert!(!fullscreen_key(true, true), "⌥⌘F / Super+Alt+F is not");
     }
 
     #[test]
@@ -1578,9 +1917,10 @@ mod tests {
     #[test]
     fn the_menu_bar_has_settings_on_command_comma_first_and_quit_on_command_q_last() {
         let state = ChromeState::new(true, false, true);
-        let lines = bar_lines("LunaLux Multiview", &state, false, &tool_lines());
+        let menus = bar_menus("LunaLux Multiview", &state, false, &tool_lines(), false);
+        let lines = &menus.app;
         assert_eq!(
-            titles(&lines),
+            titles(lines),
             vec![
                 "Settings…",
                 "-",
@@ -1593,6 +1933,7 @@ mod tests {
                 "Quit LunaLux Multiview",
             ]
         );
+        assert!(menus.window.is_empty(), "a wall has no Window menu");
         let BarLine::Item {
             key, choice, tip, ..
         } = &lines[0]
@@ -1612,7 +1953,7 @@ mod tests {
     #[test]
     fn the_menu_bar_says_what_each_switch_is_now() {
         let state = ChromeState::new(true, false, true);
-        let lines = bar_lines("LunaLux Multiview", &state, true, &tool_lines());
+        let lines = bar_menus("LunaLux Multiview", &state, true, &tool_lines(), false).app;
         let find = |name: &str| {
             lines
                 .iter()
@@ -1635,7 +1976,8 @@ mod tests {
         );
         assert_eq!(
             find("Fullscreen"),
-            (true, true, BarKey::ControlCommand('f'))
+            (true, true, BarKey::Command('f')),
+            "V-07: ⌘F, the Mac's own"
         );
         assert_eq!(find("Compressed output"), (true, true, BarKey::None));
         assert_eq!(find("Uncompressed output"), (false, false, BarKey::None));
@@ -1644,20 +1986,28 @@ mod tests {
     #[test]
     fn a_tool_with_no_settings_gets_no_settings_line() {
         let state = ChromeState::new(true, false, false);
-        let lines = bar_lines("Wall", &state, false, &[]);
+        let menus = bar_menus("Wall", &state, false, &[], false);
         assert_eq!(
-            titles(&lines),
+            titles(&menus.app),
             vec!["Show Menu", "Fullscreen", "-", "Quit Wall"]
         );
         assert_eq!(settings_id(&[]), None);
         assert_eq!(settings_id(&tool_lines()), Some("page"));
     }
 
-    /// V-06: a tool that makes windows gets *New Window…* on ⌘N, right
-    /// under Settings, and not again among its other lines.
+    /// V-07: *"I wish I had a way to manage the viewer windows from the
+    /// menubar menu"*. A desk's *Window* menu: New Window… ⌘N, Close
+    /// Window ⌘W, the open windows (the one in front ticked), and the
+    /// closed ones under their own heading — each a click away.
     #[test]
-    fn a_new_window_line_is_on_command_n() {
+    fn a_desk_has_a_window_menu_listing_every_window() {
         let state = ChromeState::new(true, false, false);
+        let window = |id: &str, label: &str, open: bool, this: bool| MenuItem {
+            id: format!("window:{id}"),
+            label: label.to_string(),
+            detail: None,
+            kind: MenuKind::Window { open, this },
+        };
         let mut tool = tool_lines();
         tool.push(MenuItem {
             id: "new".to_string(),
@@ -1665,19 +2015,63 @@ mod tests {
             detail: None,
             kind: MenuKind::NewWindow,
         });
-        let lines = bar_lines("LunaLux Viewer", &state, false, &tool);
-        let (title, key) = match &lines[2] {
-            BarLine::Item { title, key, .. } => (title.as_str(), *key),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!((title, key), ("New Window…", BarKey::Command('n')));
+        tool.push(window("1", "Program", true, true));
+        tool.push(window("2", "Raichu", false, false));
+        tool.push(window("3", "Wide", true, false));
+        let menus = bar_menus("LunaLux Viewer", &state, false, &tool, true);
         assert_eq!(
-            titles(&lines)
-                .iter()
-                .filter(|t| t.as_str() == "New Window…")
-                .count(),
-            1
+            titles(&menus.window),
+            vec![
+                "New Window…",
+                "Close Window",
+                "-",
+                "Program",
+                "Wide",
+                "-",
+                "Closed",
+                "Raichu",
+            ]
         );
+        let line = |title: &str| {
+            menus
+                .window
+                .iter()
+                .find_map(|line| match line {
+                    BarLine::Item {
+                        title: t,
+                        key,
+                        checked,
+                        enabled,
+                        choice,
+                        ..
+                    } if t == title => Some((*key, *checked, *enabled, choice.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {title}"))
+        };
+        assert_eq!(line("New Window…").0, BarKey::Command('n'));
+        assert_eq!(
+            line("Close Window"),
+            (
+                BarKey::Command('w'),
+                false,
+                true,
+                MenuChoice::Window(WindowItem::Close)
+            )
+        );
+        assert!(line("Program").1, "the window in front is ticked");
+        assert!(!line("Wide").1);
+        assert!(!line("Closed").2, "a heading, not a command");
+        assert_eq!(
+            line("Raichu").3,
+            MenuChoice::Tool("window:2".to_string()),
+            "a closed window is a click away from open"
+        );
+        // Not again in the app menu.
+        let app = titles(&menus.app);
+        for gone in ["New Window…", "Program", "Raichu", "Wide"] {
+            assert!(!app.iter().any(|t| t == gone), "{gone} in {app:?}");
+        }
         assert_eq!(new_window_id(&tool), Some("new"));
     }
 }

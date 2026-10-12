@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use lunalux_view::chrome::WindowPlace;
 use lunalux_view::labels::UmdLines;
 use serde_json::{json, Map, Value};
 
@@ -245,6 +246,12 @@ pub struct WallSettings {
     /// standard sound output carry: 0 is 1–2, as Viewer's `pair` is.
     pub pair: u32,
     pub resend30: SoundOutput,
+    /// V-07: where the wall's window was and how big, so it opens there
+    /// again — `"window": {"x", "y", "width", "height"}`, `x` and `y`
+    /// absent where the window system would not say (Wayland). `None`
+    /// until the window has been somewhere: the layout's size, where the
+    /// system puts new windows.
+    pub window: Option<WindowPlace>,
 }
 
 impl WallSettings {
@@ -314,6 +321,7 @@ impl WallSettings {
                 interface: None,
                 label: format!("{prefix}.PGM sound"),
             },
+            window: None,
         }
     }
 
@@ -367,6 +375,7 @@ impl WallSettings {
                 "interface": self.resend30.interface,
                 "label": self.resend30.label,
             },
+            "window": self.window.map(window_json),
         })
     }
 
@@ -420,6 +429,7 @@ impl WallSettings {
                 "sound" => next.sound = optional_text(value, "sound")?,
                 "pair" => next.pair = pair(value)?,
                 "resend30" => apply_sound_output(&mut next.resend30, value, unknown)?,
+                "window" => next.window = window(value)?,
                 other => {
                     if unknown == Unknown::Refuse {
                         return Err(format!(
@@ -469,7 +479,7 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 17] = [
+const FIELDS: [&str; 18] = [
     "name",
     "layout",
     "tile_names",
@@ -486,6 +496,7 @@ const FIELDS: [&str; 17] = [
     "sound",
     "pair",
     "resend30",
+    "window",
     "schema",
 ];
 
@@ -602,6 +613,51 @@ fn pair(value: &Value) -> Result<u32, String> {
         Some(pair @ 0..=31) => Ok(pair as u32),
         _ => Err("`pair` is 0 for channels 1–2, 1 for 3–4, and so on".to_string()),
     }
+}
+
+/// A window's place as the file has it: `x` and `y` only when known.
+fn window_json(place: WindowPlace) -> Value {
+    let mut map = Map::new();
+    if let Some((x, y)) = place.position {
+        map.insert("x".into(), json!(x));
+        map.insert("y".into(), json!(y));
+    }
+    map.insert("width".into(), json!(place.size.0));
+    map.insert("height".into(), json!(place.size.1));
+    Value::Object(map)
+}
+
+/// `window`: where the wall's window goes, or `null` for wherever the
+/// system puts it. A size is whole points from 64 to 16384 each way; a
+/// position is both of `x` and `y` or neither.
+fn window(value: &Value) -> Result<Option<WindowPlace>, String> {
+    const SHAPE: &str = "`window` is {\"x\", \"y\", \"width\", \"height\"} in points, or null";
+    if value.is_null() {
+        return Ok(None);
+    }
+    let fields = value.as_object().ok_or(SHAPE)?;
+    let side = |key: &str| -> Result<u32, String> {
+        match fields.get(key).and_then(Value::as_u64) {
+            Some(n @ 64..=16384) => Ok(n as u32),
+            _ => Err(format!(
+                "`window.{key}` is a whole number of points, 64 to 16384"
+            )),
+        }
+    };
+    let at = |key: &str| {
+        fields
+            .get(key)
+            .map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+    };
+    let position = match (at("x"), at("y")) {
+        (None, None) => None,
+        (Some(Some(x)), Some(Some(y))) => Some((x, y)),
+        _ => return Err("`window.x` and `window.y` are whole numbers, both or neither".into()),
+    };
+    Ok(Some(WindowPlace {
+        position,
+        size: (side("width")?, side("height")?),
+    }))
 }
 
 /// The UMD's line switches: either or both, the other kept.
@@ -1008,6 +1064,59 @@ mod tests {
             .apply(&json!({ "rate": "quarter" }), Unknown::Refuse)
             .expect_err("two rates");
         assert!(refused.contains("\"full\" or \"half\""), "{refused}");
+    }
+
+    /// V-07: a wall keeps where its window was and how big — with no
+    /// position where the window system will not say (Wayland) — and a
+    /// file from before V-07 opens where the system puts it.
+    #[test]
+    fn the_windows_place_is_saved_and_read_back() {
+        let store = scratch("v07-window");
+        let mut wall = WallSettings::new(Some("1"));
+        assert_eq!(wall.window, None);
+        assert_eq!(wall.to_json()["window"], Value::Null);
+        let changed = wall
+            .apply(
+                &json!({ "window": { "x": -1200, "y": 40, "width": 1280, "height": 720 } }),
+                Unknown::Refuse,
+            )
+            .expect("a place");
+        assert_eq!(changed, vec!["window".to_string()]);
+        assert_eq!(
+            wall.window,
+            Some(WindowPlace {
+                position: Some((-1200, 40)),
+                size: (1280, 720),
+            }),
+            "a monitor left of the main one is a negative x"
+        );
+        store.save(&wall).expect("saves");
+        assert_eq!(store.load("1").expect("reads"), Some(wall.clone()));
+
+        wall.apply(
+            &json!({ "window": { "width": 960, "height": 540 } }),
+            Unknown::Refuse,
+        )
+        .expect("a size alone, as Wayland gives it");
+        assert_eq!(wall.window.map(|w| w.position), Some(None));
+        assert_eq!(
+            wall.to_json()["window"],
+            json!({ "width": 960, "height": 540 })
+        );
+
+        for wrong in [
+            json!({ "width": 10, "height": 540 }),
+            json!({ "x": 5, "width": 960, "height": 540 }),
+            json!("big"),
+        ] {
+            assert!(
+                wall.apply(&json!({ "window": wrong }), Unknown::Refuse)
+                    .is_err(),
+                "{wrong}"
+            );
+        }
+        let old = WallSettings::from_json("1", &json!({ "schema": 2 })).expect("reads");
+        assert_eq!(old.window, None);
     }
 
     /// A file from before MV-20 wrote the only default there was, 60, as

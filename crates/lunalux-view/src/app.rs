@@ -1688,6 +1688,7 @@ impl Viewer {
             wall_rasters,
             wall_words: wall_words_ctx,
             quit_lines,
+            desk,
             ..
         } = self;
         let (Some(render), Some(sources)) = (render.as_ref(), sources.as_deref()) else {
@@ -1865,13 +1866,13 @@ impl Viewer {
                     header,
                     &wall.chrome.state,
                     &items,
-                    crate::chrome::menu_hint(),
                     wall.button_rect,
                     composition
                         .layout()
                         .tiles()
                         .iter()
                         .any(|tile| tile.difference().is_some()),
+                    *desk,
                 );
                 wall.menu_rect = Some(rect);
                 // A click anywhere else on the wall puts the menu away.
@@ -2354,12 +2355,23 @@ impl Viewer {
                             wall.pending.push(crate::chrome::MenuChoice::Tool(choice));
                         }
                     }
-                    Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+                    // V-07: fullscreen is ⌘F on a Mac — ⌃⌘F, macOS's own,
+                    // too, and the green button — and Super+F elsewhere.
+                    // On a Mac the menu bar's *Fullscreen* answers ⌘F
+                    // before the window sees it; this is ⌃⌘F, and every
+                    // other platform.
                     Key::Character("f" | "F")
-                        if cfg!(target_os = "macos")
-                            && self.modifiers.super_key()
-                            && self.modifiers.control_key() =>
+                        if crate::chrome::fullscreen_key(
+                            self.modifiers.super_key(),
+                            self.modifiers.alt_key(),
+                        ) =>
                     {
+                        self.toggle_fullscreen()
+                    }
+                    // F11 is the Linux desktop's own fullscreen key, so it
+                    // stays there. Never on a Mac: it is Exposé or volume
+                    // up (bench day 3).
+                    Key::Named(NamedKey::F11) if !cfg!(target_os = "macos") => {
                         self.toggle_fullscreen()
                     }
                     // Escape closes the menu if it is open, and otherwise
@@ -2393,16 +2405,26 @@ impl Viewer {
         };
         for choice in pending {
             use crate::chrome::{MenuChoice, WindowItem};
-            // Choosing anything puts the menu away (MV-17: "clicking
-            // something on the menu again dismisses the menu"); the MENU
-            // button and F1 are the one thing that opens it.
-            if choice != MenuChoice::Window(WindowItem::Menu) {
-                if let Some(wall) = self.wall.as_mut() {
+            // V-07: the menu stays open while its switches are used, and
+            // closes for what takes the operator somewhere else. (MV-17
+            // closed it on every choice; the owner, bench day 3: "very
+            // clunky".)
+            if let Some(wall) = self.wall.as_mut() {
+                if wall.menu
+                    && crate::chrome::choice_closes_menu(&choice, &wall.chrome.menu.items())
+                {
                     wall.menu = false;
                 }
             }
             match choice {
                 MenuChoice::Window(WindowItem::Menu) => self.toggle_menu(),
+                // ⌘W and *Close Window*: the desk's close, which asks when
+                // it is the last window (V-06). A lone wall has no such
+                // line; its close is its quit.
+                MenuChoice::Window(WindowItem::Close) if self.desk => {
+                    self.asks.push(Ask::Close);
+                }
+                MenuChoice::Window(WindowItem::Close) => self.request_quit(),
                 MenuChoice::Window(WindowItem::Labels) => {
                     if let Some(wall) = self.wall.as_ref() {
                         let state = &wall.chrome.state;
@@ -2810,6 +2832,32 @@ impl Viewer {
         }
     }
 
+    /// Where the window is and how big, to its wall's chrome, when it is
+    /// a wall and not fullscreen (V-07).
+    fn report_place(&self) {
+        let (Some(ui), Some(wall)) = (self.window.as_ref(), self.wall.as_ref()) else {
+            return;
+        };
+        if ui.window.fullscreen().is_some() {
+            return;
+        }
+        let scale = ui.window.scale_factor();
+        let size = ui.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let size = size.to_logical::<u32>(scale);
+        // Wayland answers "not supported": the place is then the size alone.
+        let position = ui.window.outer_position().ok().map(|at| {
+            let at = at.to_logical::<i32>(scale);
+            (at.x, at.y)
+        });
+        wall.chrome.state.set_place(crate::chrome::WindowPlace {
+            position,
+            size: (size.width, size.height),
+        });
+    }
+
     /// Whether this window is open and staying open — not on its way out.
     fn staying(&self) -> bool {
         !self.finished && self.stop_by.is_none() && self.final_report.is_none()
@@ -3110,8 +3158,14 @@ impl Host {
         };
         self.menu_bar_due = now + MENU_BAR_EVERY;
         let items = wall.chrome.menu.items();
-        let lines = crate::chrome::bar_lines(bar.app_name(), &wall.chrome.state, wall.menu, &items);
-        bar.show(lines);
+        let menus = crate::chrome::bar_menus(
+            bar.app_name(),
+            &wall.chrome.state,
+            wall.menu,
+            &items,
+            viewer.desk,
+        );
+        bar.show(menus);
     }
 
     /// Something chosen in the menu bar: the window in front's to act on,
@@ -3250,6 +3304,14 @@ impl ApplicationHandler<HostEvent> for Host {
                             height: size.height,
                         });
                     }
+                }
+            }
+            // V-07: a lone wall's window says where it is through its
+            // chrome, for the tool to save (the-brain's wall reopened at
+            // the system's size and place every time — nothing kept it).
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                if let Some(viewer) = self.windows.get(&key) {
+                    viewer.report_place();
                 }
             }
             _ => {}

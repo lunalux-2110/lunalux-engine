@@ -382,7 +382,13 @@ struct MenuState {
     pair: u32,
     open_on_route: bool,
     has_page: bool,
+    /// V-07: every window Viewer has — its id, its name, and whether it is
+    /// open — for the menu bar's *Window* menu and the menu's *Windows*.
+    windows: Vec<(String, String, bool)>,
 }
+
+/// What a window line's id starts with: `window:` and the window's id.
+const WINDOW_LINE: &str = "window:";
 
 /// One window's menu: Viewer's lines, between the window's own switches
 /// and Quit.
@@ -435,7 +441,19 @@ impl WallMenu for Menu {
             Some("Stays on the network while closed".to_string()),
             MenuKind::Toggle(state.open_on_route),
         ));
-        items.push(item("close", "Close Window", None, MenuKind::Action));
+        // V-07: every window, open or closed. Closing this one is the
+        // menu's own *Close Window* (⌘W), which every desk window has.
+        for (id, name, open) in &state.windows {
+            items.push(item(
+                &format!("{WINDOW_LINE}{id}"),
+                name,
+                None,
+                MenuKind::Window {
+                    open: *open,
+                    this: *id == self.window,
+                },
+            ));
+        }
         items
     }
 
@@ -755,6 +773,7 @@ impl Control {
             self.register(id);
         }
         self.show(id, false);
+        self.refresh_menus();
         Ok(())
     }
 
@@ -1106,6 +1125,15 @@ impl Control {
 
     /// Every window's menu lines, as they now stand.
     fn refresh_menus(&mut self) {
+        let windows: Vec<(String, String, bool)> = self
+            .settings
+            .windows
+            .iter()
+            .map(|window| {
+                let open = window.open && self.live.contains_key(&window.id);
+                (window.id.clone(), window.name.clone(), open)
+            })
+            .collect();
         for (id, live) in &self.live {
             let Some(window) = self.settings.window(id) else {
                 continue;
@@ -1122,6 +1150,7 @@ impl Control {
                     pair: window.pair,
                     open_on_route: window.open_on_route,
                     has_page: self.page_port.is_some(),
+                    windows: windows.clone(),
                 };
             }
         }
@@ -1168,8 +1197,23 @@ impl Control {
                 self.refresh_menus();
                 self.save();
             }
-            "close" => self.close(id),
-            _ => {}
+            // V-07: a window chosen in the menu bar's *Window* menu (or the
+            // menu's *Windows*): open it if it is closed, bring it forward
+            // if it is open.
+            other => {
+                let Some(target) = other.strip_prefix(WINDOW_LINE) else {
+                    return;
+                };
+                if !self.live.contains_key(target) {
+                    let Some(window) = self.settings.window_mut(target) else {
+                        return;
+                    };
+                    window.open = true;
+                    self.save();
+                }
+                self.open(target);
+                self.refresh_menus();
+            }
         }
     }
 
@@ -1215,6 +1259,7 @@ impl Control {
                     self.unregister(&id, false);
                 }
                 self.save();
+                self.refresh_menus();
             }
             DeskEvent::Moved { window, x, y } => {
                 if let Some(id) = self.id_of(window) {
@@ -1545,6 +1590,51 @@ mod tests {
         };
         let pair = menu.items().into_iter().find(|i| i.id == "pair").unwrap();
         assert_eq!(pair.label, "Channels 3–4");
+        // V-07: every window, this one marked, the closed ones too.
+        state.lock().unwrap().windows = vec![
+            ("1".into(), "Program".into(), true),
+            ("2".into(), "Wide".into(), true),
+            ("3".into(), "Raichu".into(), false),
+        ];
+        let windows: Vec<(String, String, MenuKind)> = menu
+            .items()
+            .into_iter()
+            .filter(|i| matches!(i.kind, MenuKind::Window { .. }))
+            .map(|i| (i.id, i.label, i.kind))
+            .collect();
+        assert_eq!(
+            windows,
+            vec![
+                (
+                    "window:1".into(),
+                    "Program".into(),
+                    MenuKind::Window {
+                        open: true,
+                        this: false
+                    }
+                ),
+                (
+                    "window:2".into(),
+                    "Wide".into(),
+                    MenuKind::Window {
+                        open: true,
+                        this: true
+                    }
+                ),
+                (
+                    "window:3".into(),
+                    "Raichu".into(),
+                    MenuKind::Window {
+                        open: false,
+                        this: false
+                    }
+                ),
+            ]
+        );
+        assert!(
+            !menu.items().iter().any(|i| i.id == "close"),
+            "closing is the menu's own Close Window (⌘W)"
+        );
         menu.named("new", "Preview".into());
         match heard.try_recv() {
             Ok(Command::NewWindow { from, name }) => {

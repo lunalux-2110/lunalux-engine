@@ -67,6 +67,10 @@ const TICK: Duration = Duration::from_millis(250);
 /// thread before it is set aside instead of torn down.
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 
+/// A window dragged or resized is saved this long after it settles, not on
+/// every step of the drag (V-07; Viewer's number).
+const PLACE_SETTLES: Duration = Duration::from_secs(1);
+
 /// Whether this build can send the wall anywhere: the compositor the
 /// outputs draw through is built on macOS (ADR 0025) and, since LX-11,
 /// Linux.
@@ -271,6 +275,7 @@ impl Control {
             board: setup.board,
             chrome: Arc::clone(&setup.chrome),
             seen: setup.chrome.generation(),
+            place: None,
             context: setup.context,
             ears: setup.ears,
             resend: None,
@@ -427,6 +432,9 @@ struct Controller {
     chrome: Arc<ChromeState>,
     /// The chrome generation last saved.
     seen: u64,
+    /// V-07: the window's place as last seen, and since when — saved once
+    /// it has stayed put for [`PLACE_SETTLES`].
+    place: Option<(lunalux_view::chrome::WindowPlace, Instant)>,
     context: Context,
     /// MV-11: what is heard, shared with the tiles' patch thread.
     ears: tiles::Ears,
@@ -505,6 +513,7 @@ impl Controller {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.follow_the_window();
+            self.keep_the_place(Instant::now());
             self.retired.retain(|old| !old.released());
             // MV-11: the heard tile's sound opens on the patch thread, and
             // how many pairs it has is only known then.
@@ -545,6 +554,41 @@ impl Controller {
         self.follow_labels();
         self.save(&Value::Object(patch));
         self.refresh_menu();
+    }
+
+    /// V-07: where the window is and how big, saved once it settles, so
+    /// the wall opens there next time. (the-brain's wall reopened at the
+    /// layout's size, wherever GNOME put it: nothing had ever saved it.)
+    fn keep_the_place(&mut self, now: Instant) {
+        let Some(place) = self.chrome.place() else {
+            return;
+        };
+        match self.place {
+            Some((seen, _)) if seen != place => self.place = Some((place, now)),
+            None => self.place = Some((place, now)),
+            Some((_, since)) if now.saturating_duration_since(since) < PLACE_SETTLES => {}
+            Some(_) => {
+                // Wayland never says where a window is: keep a position
+                // saved under another window system rather than forget it.
+                let position = place
+                    .position
+                    .or(self.settings.window.and_then(|w| w.position));
+                let place = lunalux_view::chrome::WindowPlace { position, ..place };
+                if self.settings.window == Some(place) {
+                    return;
+                }
+                self.settings.window = Some(place);
+                let mut window = json!({
+                    "width": place.size.0,
+                    "height": place.size.1,
+                });
+                if let Some((x, y)) = place.position {
+                    window["x"] = json!(x);
+                    window["y"] = json!(y);
+                }
+                self.save(&json!({ "window": window }));
+            }
+        }
     }
 
     /// Put each output's burnt-in words where the wall's switch and the

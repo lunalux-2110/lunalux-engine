@@ -830,6 +830,9 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         chrome.set_difference_gain(gain);
     }
     let fullscreen = wall_settings.fullscreen;
+    // V-07: where the operator left the window, and how big. Not for a
+    // headless wall, whose size is its snapshot's picture (MV-14).
+    let place = wall_settings.window.filter(|_| !cli.headless);
     let page_port = wall_settings.page_port;
     let reopen = reopen_args(&cli, wall_settings.id.as_deref());
     let (control, walls) = control::Control::start(control::Setup {
@@ -945,6 +948,8 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
                 state: chrome,
                 menu,
             }),
+            position: place.and_then(|place| place.position),
+            size: place.map(|place| place.size),
             ..Default::default()
         },
     );
