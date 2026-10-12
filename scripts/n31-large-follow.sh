@@ -29,13 +29,16 @@ OUT="$PWD/fixtures/validation/n31-large-$STAMP"
 SCRATCH="lunalux/scratch/n31"
 mkdir -p "$OUT"
 PIDS=""
+IFACE=$(sed -n '/^\[network\]/,/^\[/s/^interface = "\(.*\)"/\1/p' \
+    "$HOME/Library/Application Support/LunaLux/config.toml")
+HERE=$(ipconfig getifaddr "$IFACE")
 WALL_API="127.0.0.1:7840/api/v1/wall"
 
 source scripts/lib-gate-lock.sh
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
     # A headless Bench makes a wall of its own (MV-14): it goes too.
-    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; true" 2>/dev/null
+    ssh the-brain "pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; true" 2>/dev/null
     wait 2>/dev/null
     gate_lock_release
 }
@@ -91,7 +94,7 @@ PIDS="$PIDS $!"
 # Route the wall's output to the window through the scratch Bench.
 for _ in $(seq 1 30); do
     ssh -n the-brain "curl -s 127.0.0.1:7930/api/connections" > "$OUT/connections-before.json"
-    python3 - "$OUT/connections-before.json" > "$OUT/route.txt" <<'PY' && break
+    python3 - "$OUT/connections-before.json" "$HERE" > "$OUT/route.txt" <<'PY' && break
 import json, sys
 view = json.load(open(sys.argv[1]))
 sender = receiver = None
@@ -102,8 +105,9 @@ for node in view.get("nodes", []):
                 sender = (node["key"], s["id"])
         for r in device.get("destinations", []):
             full = r.get("name", "") + " " + (r.get("also_called") or "")
-            if "N31rx" in full and ("Tile 1" in full or "Tile A" in full) \
-                    and r.get("essence") == "video":
+            # This machine's node; the receiving wall is the only one on it.
+            if f"({sys.argv[2]})" in node["key"] and r.get("essence") == "video" \
+                    and r.get("name", "").endswith("Tile 1"):
                 receiver = (node["key"], r["id"])
 if not (sender and receiver):
     sys.exit(1)

@@ -1,0 +1,22 @@
+lunalux-multiview: N31 (opened from the command line; nothing is saved)
+receive path: UDP sockets — the UDP socket path is this platform's receive path (ADR 0012, amended); BPF is Darwin-only and not built here
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as the-brain N31 scratch.
+viewer-dev: rendering on NVIDIA RTX A6000 (DiscreteGpu, vulkan backend, driver NVIDIA)
+lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to 239.20.31.20:20002 (1920x1080 60 fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere), free-running: PTP is off in LunaLux's Settings
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: -20 re-send — NMOS: registered with this machine's node. · It is advertised as the-brain N31 scratch.
+lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to 239.20.31.20:20002 (1920x1080 60 fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere), free-running: PTP is off in LunaLux's Settings
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: -20 re-send — NMOS: registered with this machine's node. · It is advertised as the-brain N31 scratch.
+lunalux-multiview: re-sending the wall as uncompressed ST 2110-20 to 239.20.31.20:20002 (1920x1080 60 fps, 4:2:2 10-bit — any -20 receiver can watch it, no codec anywhere), free-running: PTP is off in LunaLux's Settings
+lunalux-multiview: composing the wall at 1920x1080, 4:4:4 10-bit planar, straight into the sender's surfaces
+lunalux-multiview: -20 re-send — NMOS: registered with this machine's node. · It is advertised as the-brain N31 scratch.
+viewer-dev: GPU ms/frame: clear 0.00 · compose 0.00 · words paint 0.00 · words burn 0.04 · pack 1.93 · window 0.03 = 2.01, 12 % of the GPU at 59.6 passes/s (2933 of 2935 passes timed)
+lunalux-multiview: -20 re-send — compose cpu 0.246 ms mean / 3.199 worst, ready 16.498 / 32.956 (a pass is the floor) over 1146 frames; 0 skipped for want of a frame, 0 failed, 3 passes left for the output's rate
+lunalux-multiview: -20 re-send — readback 1.005 ms mean / 1.389 worst, 4:4:4→4:2:2 0.000, pack 0.000 — 1.005 ms per frame total (1.389 worst) over 1146 frames; 0 dropped for want of a send buffer, 0 unreadable
+lunalux-multiview: -20 re-send — 1146 frames sent, 4950720 packets, 1146 frames submitted by the window, 0 dropped by the queue, 8 slots the producer missed
+lunalux-multiview: -20 re-send — 0 of 4950740 packets late (worst 0.000 ms, mean 0.000 ms late)
+lunalux-multiview: -20 re-send — hand-over: 1146 frames, lead to slot 15.482 ms mean / 0.362 min, 5 within a burst of their slot, 8 after their slot; first packet queued late on 0, last on 0 (worst 0.000 ms); 0.0 ms waiting on the queue; queued 2.803 ms mean with 0.01 frames behind each when taken
+lunalux-multiview: -20 re-send — pacer: 0 of 19524 boundaries missed, emit 0.250 ms mean / 0.516 worst a burst, 53.9 packets a send call, 0.97 µs a packet in the send call

@@ -40,7 +40,7 @@ source scripts/lib-gate-lock.sh
 cleanup() {
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
     # A headless Bench makes a wall of its own (MV-14): it goes too.
-    ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; pkill -f 'ptpwatch --host-clock' ; true" \
+    ssh the-brain "pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux' ; rm -rf ~/$SCRATCH/walls ; pkill -f '[p]tpwatch --host-clock' ; true" \
         2>/dev/null
     wait 2>/dev/null
     gate_lock_release
@@ -156,7 +156,7 @@ done < "$OUT/routes.txt"
 echo "routed; watching until the wall closes"
 
 wait "$WALL"
-ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux'; sleep 1; \
+ssh the-brain "pkill -f '[l]unalux/scratch/n31/src/target/release/lunalux'; sleep 1; \
     cp ~/$SCRATCH/results/logs/bench/*.jsonl ~/$SCRATCH/bench.jsonl 2>/dev/null; true"
 scp -q "the-brain:$SCRATCH/wall.jsonl" "the-brain:$SCRATCH/wall.txt" "the-brain:$SCRATCH/ptp.txt" \
     "the-brain:$SCRATCH/bench.txt" "the-brain:$SCRATCH/bench.jsonl" "$OUT/" 2>/dev/null
