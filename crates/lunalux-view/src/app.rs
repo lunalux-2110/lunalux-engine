@@ -1416,10 +1416,12 @@ impl Viewer {
         // Where the operator left it (V-06), if that is still somewhere a
         // monitor shows: a window remembered on a screen that has since
         // been unplugged opens where the system puts new windows instead.
-        if let Some((x, y)) = self.position {
-            if on_a_monitor(event_loop, x, y) {
-                attributes = attributes.with_position(winit::dpi::LogicalPosition::new(x, y));
-            }
+        let place_at = self
+            .position
+            .filter(|&(x, y)| on_a_monitor(event_loop, x, y))
+            .map(|(x, y)| winit::dpi::LogicalPosition::new(x, y));
+        if let Some(at) = place_at {
+            attributes = attributes.with_position(at);
         }
         if self.fullscreen {
             // `None` is the borderless form: winit fills the window's
@@ -1460,6 +1462,16 @@ impl Viewer {
                 .create_window(attributes)
                 .map_err(|e| format!("creating the window: {e}"))?,
         );
+        // V-07: a remembered place is the window's frame — what `Moved`
+        // and `outer_position` report, and what is saved — but on a Mac
+        // `with_position` places the *content*, below the title bar, so
+        // every relaunch opened a title bar's height (32 pt) higher than
+        // it was left. Placing the frame once the window exists puts it
+        // back exactly; on X11 the two already agree, and Wayland places
+        // windows itself.
+        if let Some(at) = place_at {
+            window.set_outer_position(at);
+        }
 
         // The GPU start-up happens under the process's one GPU start-up
         // lock (LX-12): a codec plugin starting a decoder on another
