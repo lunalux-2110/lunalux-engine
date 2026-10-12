@@ -229,7 +229,11 @@ pub struct App {
     /// Every sender row's advertised label is built from this, so it is
     /// settled once here rather than recomputed per row against settings
     /// that may have been saved since (ADR 0024).
-    machine_label: String,
+    ///
+    /// Set once more, at most, by [`App::address_node`] (LX-18): a node
+    /// built while its link had no address is named after the address it
+    /// gets, before anybody off this machine has heard its first name.
+    machine_label: Mutex<String>,
     /// The address this machine's node was built with — what a controller
     /// reads back in `href`, `manifest_href` and the generated
     /// `LunaLux (<address>)` label.
@@ -251,7 +255,19 @@ pub struct App {
     /// all — so this string doubles as "did the node come up at startup",
     /// which is what R-33's `App::nmos_would_start_now` compares against
     /// the same settings read live.
-    node_address: String,
+    ///
+    /// LX-18's one exception: a node still on `localhost` because its link
+    /// had no address yet takes the link's first address when it comes
+    /// ([`App::address_node`]), before it is served.
+    node_address: Mutex<String>,
+    /// The interface this engine is waiting on before its node, PTP and
+    /// network listeners can start (LX-18): named in the settings, and not
+    /// on this machine or without an IPv4 address yet. `None` once they
+    /// have started, and on an engine that never had to wait.
+    waiting_for: Mutex<Option<String>>,
+    /// What [`crate::startup::bring_up_network`] brought up, held for the
+    /// life of the process: dropping its advertisements withdraws them.
+    network: Mutex<Option<crate::startup::Nmos>>,
     /// The address this machine is serving its *own* registry on, when it
     /// is (ADR 0023), so the page can say so.
     ///
@@ -403,8 +419,10 @@ impl App {
         let app = Arc::new(Self {
             node,
             node_service,
-            machine_label,
-            node_address,
+            machine_label: Mutex::new(machine_label),
+            node_address: Mutex::new(node_address),
+            waiting_for: Mutex::new(None),
+            network: Mutex::new(None),
             hosted_registry: Mutex::new(None),
             discovery: Mutex::new(None),
             registrar: Mutex::new(None),
@@ -575,7 +593,19 @@ impl App {
     /// What this machine's clock is doing, for the page and the status
     /// panel (ADR 0030 §8).
     pub fn ptp_status(&self) -> lunalux_node_service::PtpStatus {
-        self.node_service.ptp().status()
+        let mut status = self.node_service.ptp().status();
+        // LX-18: not started because its interface has no address yet is
+        // waiting, not failing — it starts by itself when the address
+        // comes (`crate::startup`).
+        if status.enabled && !status.running {
+            let config = self.config();
+            if let Some(name) = crate::startup::ptp_link(&config) {
+                if !crate::startup::look(&name).addressed() {
+                    status.note = Some(waiting_note(&name, "PTP starts"));
+                }
+            }
+        }
+        status
     }
 
     /// Adopts the directory this machine looks at the network through, and
@@ -743,7 +773,7 @@ impl App {
         // built with, that frozen reason is stale, so this machine's own
         // status carries the fresh one instead of repeating what was wrong
         // with a setting that has since been fixed.
-        if self.nmos_would_start_now() {
+        if self.nmos_would_start_now() || self.waiting_for().is_some() {
             directory.message = self.nmos_restart_note();
         }
         directory
@@ -788,7 +818,7 @@ impl App {
         // Attached here rather than inside the controller because only
         // the App knows both halves: the address this machine's node was
         // built with, and the one its interface has now.
-        routing.self_note = self.stale_address_note();
+        routing.self_note = self.waiting_note().or_else(|| self.stale_address_note());
         routing.network_note = self.network_split_note();
         // R-33: once `self_note` already says the node would start on a
         // restart, `routing.message` — the reason discovery gave for not
@@ -797,7 +827,7 @@ impl App {
         // fact in different words or name whatever the *old* setting got
         // wrong. `self_note` is the fresh half of this machine's own
         // story; here it is also the only half shown.
-        if self.nmos_would_start_now() {
+        if self.nmos_would_start_now() || self.waiting_for().is_some() {
             routing.message = None;
         }
         // N-11: this machine's own sources, read again now rather than as
@@ -925,7 +955,7 @@ impl App {
     pub fn stale_address_note(&self) -> Option<String> {
         let config = self.config();
         stale_address_note(
-            &self.node_address,
+            &self.node_address(),
             &crate::node::host(&config),
             // The NMOS link, since that is the interface whose address the
             // node was built with (ADR 0020). On a single-NIC machine it
@@ -941,7 +971,7 @@ impl App {
     /// [`App::discovered`] and [`App::routing`] use it to stop repeating a
     /// startup-time reason that a later save has made stale.
     fn nmos_would_start_now(&self) -> bool {
-        nmos_would_start_now(&self.node_address, &crate::node::host(&self.config()))
+        nmos_would_start_now(&self.node_address(), &crate::node::host(&self.config()))
     }
 
     /// R-33's one sentence for Settings and `/api/status`: `None` when the
@@ -949,12 +979,62 @@ impl App {
     /// settings as saved have not fixed — that path already has its own
     /// answer, from `Config::problems` or `nmos_link` itself.
     pub fn nmos_restart_note(&self) -> Option<String> {
+        // LX-18: an engine waiting for its card starts the node by itself;
+        // telling the operator to restart it would be wrong.
+        if let Some(note) = self.waiting_note() {
+            return Some(note);
+        }
         if !self.nmos_would_start_now() {
             return None;
         }
         Some(restart_to_start_note(
             &self.config().node_interface().unwrap_or_default(),
         ))
+    }
+
+    /// The address this machine's node was built with, or was given when
+    /// its link first had one (LX-18).
+    pub(crate) fn node_address(&self) -> String {
+        self.node_address.lock().unwrap().clone()
+    }
+
+    /// The interface this engine is waiting on before its node, PTP and
+    /// network listeners start (LX-18), when it is waiting.
+    pub fn waiting_for(&self) -> Option<String> {
+        self.waiting_for.lock().unwrap().clone()
+    }
+
+    /// Says which interface the start is waiting on, or that it is not
+    /// waiting any more. [`crate::startup::bring_up_network`]'s to set.
+    pub(crate) fn set_waiting_for(&self, interface: Option<String>) {
+        *self.waiting_for.lock().unwrap() = interface;
+    }
+
+    /// The waiting state as Settings and Connections say it.
+    fn waiting_note(&self) -> Option<String> {
+        self.waiting_for()
+            .map(|name| waiting_note(&name, NETWORK_WAITS))
+    }
+
+    /// Gives this machine's node the address its NMOS link has now, if the
+    /// node was built before the link had one (LX-18) — and only then: a
+    /// node that has been served keeps its address (R-24's rule,
+    /// [`App::stale_address_note`]).
+    pub(crate) fn address_node(&self, config: &Config) {
+        let now = crate::node::host(config);
+        let mut was = self.node_address.lock().unwrap();
+        if *was != "localhost" || now == "localhost" {
+            return;
+        }
+        crate::node::address(&self.node, config);
+        *self.machine_label.lock().unwrap() = config.node_label(&now);
+        *was = now;
+    }
+
+    /// Keeps what the network start brought up for the life of the
+    /// process.
+    pub(crate) fn hold_network(&self, nmos: crate::startup::Nmos) {
+        *self.network.lock().unwrap() = Some(nmos);
     }
 
     /// Points a receiver on one node at a sender on another — the whole
@@ -1061,7 +1141,7 @@ impl App {
         // The group this machine sends on may have moved, and the sender's
         // declared transport file has to move with it or a controller
         // routes from an address nothing will ever arrive at.
-        crate::pattern_sender::declare(&self.node(), config, &self.machine_label);
+        crate::pattern_sender::declare(&self.node(), config, &self.machine_label());
     }
 
     /// Hands one change to one of this node's receivers to whoever owns it.
@@ -1208,8 +1288,8 @@ impl App {
     }
 
     /// This machine's node label — the `<host>` every name carries.
-    pub fn machine_label(&self) -> &str {
-        &self.machine_label
+    pub fn machine_label(&self) -> String {
+        self.machine_label.lock().unwrap().clone()
     }
 
     /// A standalone Watch window reporting what one of its channels is
@@ -2447,7 +2527,7 @@ impl App {
     /// list is an operator setting, and the page has to follow a Save
     /// without a restart.
     pub fn sender_rows(&self) -> Vec<crate::pattern_sender::Row> {
-        crate::pattern_sender::declared(&self.config(), &self.machine_label)
+        crate::pattern_sender::declared(&self.config(), &self.machine_label())
     }
 
     /// The row in position `index`, or `None` when this machine does not
@@ -2724,6 +2804,24 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
 fn nmos_would_start_now(was: &str, now: &str) -> bool {
     was == "localhost" && now != "localhost"
 }
+
+/// LX-18's sentence for an engine waiting for its card. What waits starts
+/// by itself when `interface` has an address, so there is nothing to
+/// restart. `what` is what waits, and its verb: "PTP starts".
+fn waiting_note(interface: &str, what: &str) -> String {
+    match crate::startup::look(interface).exists {
+        true => {
+            format!("Waiting for {interface}: it has no IPv4 address yet. {what} when it has one.")
+        }
+        false => format!(
+            "Waiting for {interface}: it is not on this machine yet. {what} when it is here \
+             with an address."
+        ),
+    }
+}
+
+/// What waits for the NMOS link, as [`waiting_note`] says it.
+const NETWORK_WAITS: &str = "The node, PTP and the network listeners start";
 
 /// R-33's one sentence, quoted from the brief: three call sites
 /// (Connections' `self_note`, Settings, and `/api/status`'s `nodes`

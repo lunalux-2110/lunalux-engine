@@ -334,7 +334,7 @@ pub fn spawn(app: Arc<App>) {
             loop {
                 let config = app.config();
                 let context = Context {
-                    host: app.machine_label().to_string(),
+                    host: app.machine_label(),
                     media_interface: config.interface(None),
                     node_interface: config.node_interface(),
                     bpf_devices_usable: lunalux_net::bpf_devices_usable(),

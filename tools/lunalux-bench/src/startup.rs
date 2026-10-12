@@ -13,8 +13,9 @@
 //! point is a second product. So there is one function, both callers use
 //! it, and a test asserts the `.app` calls it.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use lunalux_config::Config;
 use lunalux_nmos::registration::{Registrar, RegistrarConfig, RegistryAddress};
@@ -45,6 +46,406 @@ pub struct Nmos {
     /// Sentences for a log or a console, in the order they happened.
     /// Never fatal: a bench with no NMOS is still a measurement tool.
     pub notes: Vec<String>,
+}
+
+/// What [`bring_up_network`] did and said, for a console's banner.
+#[derive(Debug, Default)]
+pub struct Started {
+    /// Sentences for a log or a console, in the order they happened.
+    pub notes: Vec<String>,
+    /// The interface the node, PTP and the network listeners are waiting
+    /// for, when they are (LX-18). They start by themselves.
+    pub waiting_for: Option<String>,
+    /// Where the Node API is served, once it is.
+    pub node_address: Option<SocketAddr>,
+    /// The name the node is advertised under, once it is.
+    pub advertised_as: Option<String>,
+    /// Where this machine's own registry is served, when it hosts one.
+    pub registry_address: Option<SocketAddr>,
+}
+
+/// Where an interface named in the settings stands, for starting on it
+/// (LX-18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Look {
+    /// It is on this machine.
+    pub(crate) exists: bool,
+    /// Its first IPv4 address, when it has one.
+    pub(crate) address: Option<Ipv4Addr>,
+    /// Up, with a link.
+    pub(crate) carrier: bool,
+}
+
+impl Look {
+    /// It has an address to bind, join and advertise on.
+    pub(crate) fn addressed(&self) -> bool {
+        self.address.is_some()
+    }
+
+    /// Addressed, with a link: what a dropped link comes back to.
+    fn up(&self) -> bool {
+        self.addressed() && self.carrier
+    }
+}
+
+/// Looks at the interface called `name` now.
+pub(crate) fn look(name: &str) -> Look {
+    match lunalux_net::find_interface(name).ok().flatten() {
+        Some(interface) => Look {
+            exists: true,
+            address: interface.primary_ipv4(),
+            carrier: interface.flags.is_up && interface.flags.is_running,
+        },
+        None => Look::default(),
+    }
+}
+
+/// The interface PTP follows on when it is on: its own link, else the
+/// media network — the same answer the supervisor gives itself.
+pub(crate) fn ptp_link(config: &Config) -> Option<String> {
+    if !config.ptp.enabled {
+        return None;
+    }
+    config
+        .ptp
+        .interface
+        .clone()
+        .or_else(|| config.interface(None))
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// How often the card is looked at while something waits for it: well
+/// inside LX-18's two seconds.
+const WAITING_TICK: Duration = Duration::from_millis(250);
+
+/// How often it is looked at once everything is up, for a link that drops.
+const WATCH_TICK: Duration = Duration::from_secs(1);
+
+/// How long PTP has, after its link comes back, to hear its grandmaster
+/// again before it is started afresh. ST 2059-2 announces four times a
+/// second.
+const PTP_GRACE: Duration = Duration::from_secs(5);
+
+/// What the card watcher reads an interface with — [`look`], or a test's
+/// stand-in.
+type Looker = Arc<dyn Fn(&str) -> Look + Send + Sync>;
+
+/// What runs once this machine's node is up.
+type ThenUp = Box<dyn FnOnce(&Arc<App>) + Send>;
+
+/// Brings this machine's clock and NMOS presence up — now, or as soon as
+/// the interface they need has an address (LX-18) — and keeps them up when
+/// that interface's link drops and comes back.
+///
+/// the-brain came back from a power cut deaf: its engine started three
+/// seconds before `ens6` had an address, said so once, and never looked
+/// again. So a configured interface that is not here yet, or has no IPv4
+/// address yet, is **waited for**: said once, then [`bring_up_ptp`] and
+/// [`bring_up_nmos`] run the moment it has one, with no restart. Settings
+/// says "Waiting for ens6" meanwhile. A node that was built on `localhost`
+/// for want of an address takes that first address before it is served
+/// ([`App::address_node`]); one already served keeps R-24's rule.
+///
+/// Every tick reads the settings as saved, so a link the operator chooses
+/// while the engine waits is the one it starts on.
+///
+/// After that the same thread watches for a link that drops and returns
+/// (a ring change, a cable out for a second). The node's sockets are bound
+/// to the address and outlive it; PTP is started again if it does not hear
+/// its grandmaster within [`PTP_GRACE`] of the link's return, or if it
+/// never started.
+///
+/// `then` runs once the node is up, on this thread or the watcher's: a
+/// headless engine starts its walls there. `who` prefixes the watcher's
+/// lines in the journal.
+pub fn bring_up_network(
+    app: &Arc<App>,
+    config: &Config,
+    registry_port: Option<u16>,
+    who: &'static str,
+    then: impl FnOnce(&Arc<App>) + Send + 'static,
+) -> Started {
+    bring_up_network_with(
+        app,
+        config,
+        registry_port,
+        who,
+        Box::new(then),
+        Arc::new(look),
+    )
+}
+
+fn bring_up_network_with(
+    app: &Arc<App>,
+    config: &Config,
+    registry_port: Option<u16>,
+    who: &'static str,
+    then: ThenUp,
+    looker: Looker,
+) -> Started {
+    let mut started = Started::default();
+
+    // The clock before NMOS (ADR 0030 §2). Applied either way, so the
+    // supervisor holds the settings; a clock whose interface has no
+    // address is waiting rather than failing, and says that instead.
+    let ptp_waits = ptp_link(config).filter(|name| !looker(name).addressed());
+    let ptp_notes = bring_up_ptp(app, config);
+    match &ptp_waits {
+        Some(name) => started.notes.push(format!(
+            "ptp waiting for {name}: it has no IPv4 address yet — the clock starts when it has one"
+        )),
+        None => started.notes.extend(ptp_notes),
+    }
+
+    let nmos_waits = config
+        .node_interface()
+        .filter(|name| !looker(name).addressed());
+    let then = match &nmos_waits {
+        None => {
+            let nmos = bring_up_nmos(app, config, registry_port);
+            started.take(&nmos);
+            app.hold_network(nmos);
+            then(app);
+            None
+        }
+        Some(name) => {
+            app.set_waiting_for(Some(name.clone()));
+            let note = app
+                .nmos_restart_note()
+                .unwrap_or_else(|| format!("Waiting for {name}."));
+            // The page lists this machine's own walls while it waits, and
+            // says why it is not looking at the network.
+            app.spawn_machines();
+            app.spawn_discovery(NodeDirectory::not_looking(note.clone()));
+            started.notes.push(note);
+            started.waiting_for = Some(name.clone());
+            Some(then)
+        }
+    };
+
+    let watcher = Watcher {
+        app: Arc::downgrade(app),
+        registry_port,
+        who,
+        then,
+        looker,
+        ptp: PtpWatch::started(ptp_waits.is_none()),
+        link: None,
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("lunalux-card".into())
+        .spawn(move || watcher.run())
+    {
+        started
+            .notes
+            .push(format!("nothing is watching the media interface ({e})"));
+    }
+    started
+}
+
+impl Started {
+    fn take(&mut self, nmos: &Nmos) {
+        self.notes.extend(nmos.notes.iter().cloned());
+        self.node_address = nmos.address;
+        self.advertised_as = nmos
+            .advertisement
+            .as_ref()
+            .map(|advertisement| advertisement.advertised_name().to_string());
+        self.registry_address = nmos.registry_address;
+    }
+}
+
+/// The thread [`bring_up_network`] leaves behind: it starts what waited,
+/// and keeps PTP up across a link that drops and returns.
+struct Watcher {
+    app: Weak<App>,
+    registry_port: Option<u16>,
+    who: &'static str,
+    /// What runs once the node is up — `Some` while the node waits.
+    then: Option<ThenUp>,
+    looker: Looker,
+    ptp: PtpWatch,
+    /// The NMOS link as last seen, for saying when it drops and returns.
+    link: Option<Look>,
+}
+
+impl Watcher {
+    fn run(mut self) {
+        loop {
+            std::thread::sleep(if self.then.is_some() || self.ptp.up == Some(false) {
+                WAITING_TICK
+            } else {
+                WATCH_TICK
+            });
+            // A test's `App` going away ends the watch; an engine's never
+            // does.
+            let Some(app) = self.app.upgrade() else {
+                return;
+            };
+            let config = app.config();
+            self.tend_ptp(&app, &config);
+            self.tend_nmos(&app, &config);
+        }
+    }
+
+    fn tend_ptp(&mut self, app: &Arc<App>, config: &Config) {
+        let Some(name) = ptp_link(config) else {
+            self.ptp = PtpWatch::started(true);
+            return;
+        };
+        let status = app.node_service().ptp().status();
+        let up = (self.looker)(&name).up();
+        let who = self.who;
+        match self
+            .ptp
+            .step(up, status.running, status.hears_master, Instant::now())
+        {
+            PtpAction::Nothing => {}
+            PtpAction::Start => {
+                let status = app.apply_ptp_settings(config);
+                match (status.running, status.note) {
+                    (true, _) => lunalux_log::say!(
+                        "{who}: {name} has its address — ptp following domain {} on {name}",
+                        status.domain
+                    ),
+                    (false, Some(note)) => lunalux_log::say!("{who}: ptp not running — {note}"),
+                    (false, None) => lunalux_log::say!("{who}: ptp not running."),
+                }
+            }
+            PtpAction::Restart => {
+                lunalux_log::say!(
+                    "{who}: ptp heard no grandmaster in the {} s since {name} came back — \
+                     starting it again",
+                    PTP_GRACE.as_secs()
+                );
+                app.stop_ptp();
+                let status = app.apply_ptp_settings(config);
+                if let (false, Some(note)) = (status.running, status.note) {
+                    lunalux_log::say!("{who}: ptp not running — {note}");
+                }
+            }
+        }
+    }
+
+    fn tend_nmos(&mut self, app: &Arc<App>, config: &Config) {
+        let name = config.node_interface();
+        let now = name.as_deref().map(|name| (self.looker)(name));
+        let who = self.who;
+
+        if let Some(then) = self.then.take() {
+            // Waiting: start the moment the link has an address — or at
+            // once if the operator has since cleared it, so the node says
+            // why it is not running instead of waiting for nothing.
+            if let (Some(name), Some(look)) = (&name, now) {
+                if !look.addressed() {
+                    app.set_waiting_for(Some(name.clone()));
+                    self.then = Some(then);
+                    return;
+                }
+            }
+            app.address_node(config);
+            let nmos = bring_up_nmos(app, config, self.registry_port);
+            if let (Some(name), Some(address)) = (&name, now.and_then(|look| look.address)) {
+                lunalux_log::say!("{who}: {name} has its address ({address}) — starting the node");
+            }
+            for note in &nmos.notes {
+                lunalux_log::say!("{who}: {note}");
+            }
+            app.hold_network(nmos);
+            app.set_waiting_for(None);
+            then(app);
+            self.link = now;
+            return;
+        }
+
+        // Up: say when the link drops and comes back, for the journal.
+        let (Some(name), Some(look)) = (name, now) else {
+            self.link = None;
+            return;
+        };
+        if let Some(was) = self.link {
+            match (was.up(), look.up()) {
+                (true, false) => lunalux_log::say!("{who}: {name} is down"),
+                (false, true) => match app.stale_address_note() {
+                    // R-24's rule: a node does not move to a new address.
+                    Some(note) => lunalux_log::say!("{who}: {name} is back. {note}"),
+                    None => lunalux_log::say!(
+                        "{who}: {name} is back at {}",
+                        look.address.map_or("?".to_string(), |a| a.to_string())
+                    ),
+                },
+                _ => {}
+            }
+        }
+        self.link = Some(look);
+    }
+}
+
+/// What the card watcher does about PTP on one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtpAction {
+    Nothing,
+    /// Not running, and its link is up: start it.
+    Start,
+    /// Running, but deaf since its link came back: start it afresh.
+    Restart,
+}
+
+/// PTP's link as the watcher last saw it.
+#[derive(Debug, Clone, Copy)]
+struct PtpWatch {
+    /// The link was up at the last look; `None` before the first.
+    up: Option<bool>,
+    /// A start has been tried since the link was last up, so a clock that
+    /// fails for some other reason is not tried on every tick.
+    tried: bool,
+    /// When the link came back, while PTP has not yet heard its
+    /// grandmaster since.
+    back_at: Option<Instant>,
+}
+
+impl PtpWatch {
+    /// After the start-up's own attempt: `tried` says whether it had an
+    /// address to try on.
+    fn started(tried: bool) -> PtpWatch {
+        PtpWatch {
+            up: None,
+            tried,
+            back_at: None,
+        }
+    }
+
+    fn step(&mut self, up: bool, running: bool, hears_master: bool, now: Instant) -> PtpAction {
+        let was = self.up.replace(up);
+        if !up {
+            self.tried = false;
+            self.back_at = None;
+            return PtpAction::Nothing;
+        }
+        if !running {
+            self.back_at = None;
+            if self.tried {
+                return PtpAction::Nothing;
+            }
+            self.tried = true;
+            return PtpAction::Start;
+        }
+        self.tried = true;
+        if was == Some(false) {
+            self.back_at = Some(now);
+        }
+        match self.back_at {
+            Some(_) if hears_master => {
+                self.back_at = None;
+                PtpAction::Nothing
+            }
+            Some(at) if now.duration_since(at) >= PTP_GRACE => {
+                self.back_at = None;
+                PtpAction::Restart
+            }
+            _ => PtpAction::Nothing,
+        }
+    }
 }
 
 /// Opens this launch's run log if the settings say to (L-01), and returns
@@ -851,6 +1252,205 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// This machine's loopback interface, which has an address everywhere
+    /// the suite runs.
+    fn loopback() -> lunalux_net::Interface {
+        lunalux_net::list_interfaces()
+            .expect("the interfaces")
+            .into_iter()
+            .find(|i| i.flags.is_loopback && i.primary_ipv4().is_some())
+            .expect("a loopback interface with an address")
+    }
+
+    /// Whether something answers the Node API at `127.0.0.1:port`, and
+    /// what it says its `self` is.
+    fn node_self(port: u16) -> Option<serde_json::Value> {
+        crate::network::request(
+            "127.0.0.1",
+            port,
+            "GET",
+            "/x-nmos/node/v1.3/self",
+            None,
+            None,
+            &[],
+            std::time::Duration::from_millis(300),
+        )
+        .ok()
+        .filter(|reply| reply.status == 200)
+        .and_then(|reply| reply.json())
+    }
+
+    /// Polls `answer` for up to `within`, and says how long it took.
+    fn within<T>(
+        within: std::time::Duration,
+        mut answer: impl FnMut() -> Option<T>,
+    ) -> Option<(T, std::time::Duration)> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < within {
+            if let Some(found) = answer() {
+                return Some((found, start.elapsed()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// LX-18's test without hardware: the engine starts while its NMOS
+    /// link has no address — a stand-in says so for loopback's name — then
+    /// the link gets one. Nothing listens while it waits, Settings says
+    /// what it is waiting for, and the node and the registry listen within
+    /// two seconds of the address, with no restart.
+    #[test]
+    fn an_engine_waits_for_its_card_and_starts_when_it_has_an_address() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let lo = loopback();
+        let path = scratch("waits-for-its-card");
+        let mut config = Config::default();
+        config.node.interface = Some(lo.name.clone());
+        config.bench.results = path.parent().unwrap().join("results");
+        config.node.port = free_port();
+        config.registry.serve = true;
+        config.registry.serve_port = free_port();
+        let app = App::new(config.clone(), path.clone());
+
+        let addressed = Arc::new(AtomicBool::new(false));
+        let looker: Looker = {
+            let addressed = Arc::clone(&addressed);
+            Arc::new(move |name| match addressed.load(Ordering::SeqCst) {
+                true => look(name),
+                false => Look {
+                    exists: true,
+                    address: None,
+                    carrier: true,
+                },
+            })
+        };
+        let up = Arc::new(AtomicBool::new(false));
+        let then: ThenUp = {
+            let up = Arc::clone(&up);
+            Box::new(move |_| up.store(true, Ordering::SeqCst))
+        };
+        let started = bring_up_network_with(&app, &config, None, "test", then, looker);
+
+        assert_eq!(started.waiting_for.as_deref(), Some(lo.name.as_str()));
+        assert_eq!(started.node_address, None);
+        let said = started.notes.join(" ");
+        assert!(said.contains(&format!("Waiting for {}", lo.name)), "{said}");
+        let note = app
+            .nmos_restart_note()
+            .expect("Settings says it is waiting");
+        assert!(
+            note.contains("Waiting for") && !note.contains("Quit"),
+            "{note}"
+        );
+        assert_eq!(app.routing().self_note.as_deref(), Some(note.as_str()));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(node_self(config.node.port).is_none(), "nothing listens yet");
+        assert!(!up.load(Ordering::SeqCst));
+
+        addressed.store(true, Ordering::SeqCst);
+        let (node, took) = within(std::time::Duration::from_secs(2), || {
+            node_self(config.node.port)
+        })
+        .expect("the node answers within 2 s of the address");
+        eprintln!("the node answered {took:?} after the address");
+        assert_eq!(
+            node["href"],
+            format!("http://127.0.0.1:{}/", config.node.port)
+        );
+        let (registry, _) = within(std::time::Duration::from_secs(2), || app.hosted_registry())
+            .expect("the registry is up too");
+        assert!(std::net::TcpStream::connect(registry).is_ok());
+        assert!(within(std::time::Duration::from_secs(1), || app
+            .waiting_for()
+            .is_none()
+            .then_some(()))
+        .is_some());
+        assert_eq!(app.nmos_restart_note(), None);
+        assert!(up.load(Ordering::SeqCst), "what waits for the node ran");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A node built while its link was not here — on `localhost`, with the
+    /// label that goes with it — takes the address the link has when it
+    /// comes, before it is served: its `href`, its label and the machine's
+    /// name all follow. Here the link arrives by the operator choosing one
+    /// that is here, which the engine reads as it waits.
+    #[test]
+    fn a_node_built_before_its_link_had_an_address_takes_the_address_it_gets() {
+        let lo = loopback();
+        let path = scratch("takes-its-address");
+        let mut config = Config::default();
+        config.node.interface = Some("en99-not-here".into());
+        config.bench.results = path.parent().unwrap().join("results");
+        config.node.port = free_port();
+        let app = App::new(config.clone(), path.clone());
+        assert_eq!(app.machine_label(), "LunaLux (localhost)");
+
+        let started = bring_up_network(&app, &config, None, "test", |_| {});
+        assert_eq!(started.waiting_for.as_deref(), Some("en99-not-here"));
+        let note = app.nmos_restart_note().unwrap();
+        assert!(note.contains("not on this machine yet"), "{note}");
+
+        let mut fixed = config.clone();
+        fixed.node.interface = Some(lo.name.clone());
+        app.save_settings(fixed).expect("loopback saves");
+
+        let address = lo.primary_ipv4().unwrap();
+        let (node, _) = within(std::time::Duration::from_secs(2), || {
+            node_self(config.node.port)
+        })
+        .expect("the node answers within 2 s");
+        assert_eq!(
+            node["href"],
+            format!("http://{address}:{}/", config.node.port)
+        );
+        assert_eq!(node["label"], format!("LunaLux ({address})"));
+        assert_eq!(app.machine_label(), format!("LunaLux ({address})"));
+        assert_eq!(app.stale_address_note(), None, "nothing out there is stale");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The PTP rule across a link that drops and returns: started when its
+    /// link first has an address, not again on every tick if that fails,
+    /// and started afresh only when it stays deaf for the grace after the
+    /// link comes back.
+    #[test]
+    fn ptp_is_started_when_its_link_comes_and_again_if_it_comes_back_deaf() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+
+        // Waiting at start-up: nothing until the address, then one start.
+        let mut watch = PtpWatch::started(false);
+        assert_eq!(watch.step(false, false, false, at(0)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, false, false, at(1)), PtpAction::Start);
+        assert_eq!(watch.step(true, false, false, at(2)), PtpAction::Nothing);
+
+        // Running, the link drops for a ring change and comes back, and
+        // the follower hears its grandmaster again: left alone.
+        let mut watch = PtpWatch::started(true);
+        assert_eq!(watch.step(true, true, true, at(0)), PtpAction::Nothing);
+        assert_eq!(watch.step(false, true, false, at(1)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, false, at(7)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, true, at(8)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, false, at(20)), PtpAction::Nothing);
+
+        // …and deaf for the grace after it came back: started afresh, once.
+        assert_eq!(watch.step(false, true, false, at(21)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, false, at(27)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, false, at(31)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, true, false, at(32)), PtpAction::Restart);
+        assert_eq!(watch.step(true, true, false, at(40)), PtpAction::Nothing);
+
+        // A failed start is tried again only after the link comes back.
+        let mut watch = PtpWatch::started(true);
+        assert_eq!(watch.step(true, false, false, at(0)), PtpAction::Nothing);
+        assert_eq!(watch.step(false, false, false, at(1)), PtpAction::Nothing);
+        assert_eq!(watch.step(true, false, false, at(2)), PtpAction::Start);
+    }
+
     /// Both entry points must bring NMOS up, and the reason this is a test
     /// rather than a convention is that the convention failed: the `.app`
     /// shipped in v0.1.6 and v0.2.0 serving the page and nothing else,
@@ -864,11 +1464,17 @@ mod tests {
             ("the .app", include_str!("bin/app_macos.rs")),
         ] {
             assert!(
-                source.contains("bring_up_nmos"),
+                source.contains("bring_up_network"),
                 "{what} does not bring NMOS up, so everything M6 built is \
                  absent from it"
             );
         }
+        // …through the one function that also waits for the card (LX-18),
+        // and it brings both up.
+        let this = include_str!("startup.rs");
+        let body = &this[this.find("fn bring_up_network_with(").unwrap()..];
+        let body = &body[..body.find("\nimpl Started").unwrap()];
+        assert!(body.contains("bring_up_ptp(") && body.contains("bring_up_nmos("));
         // And both must reach the registry switch through it rather than
         // around it. The `.app` passes `None` because a double click has no
         // command line — that is the *flag*, not the setting, and the
@@ -894,7 +1500,7 @@ mod tests {
             ("the .app", include_str!("bin/app_macos.rs")),
         ] {
             assert!(
-                source.contains("bring_up_ptp"),
+                source.contains("bring_up_network"),
                 "{what} ignores the PTP switch, so an operator who turned the \
                  machine's clock on gets a free-running one"
             );

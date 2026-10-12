@@ -159,8 +159,7 @@ mod macos {
                 // did not make it until R-23: the operator's app served the
                 // page and nothing else, so the NMOS tab said "not
                 // looking", nothing could route here, and nothing on the
-                // network could see this machine. Held for the process's
-                // life — dropping the advertisement withdraws it.
+                // network could see this machine.
                 // No flag here, and none possible: there is no command line
                 // behind a double click. Hosting a registry is still a
                 // deliberate act — it is `[registry] serve` in the settings
@@ -171,18 +170,19 @@ mod macos {
                 // other call in this block: the switch an operator set on
                 // the page means the same thing whichever way this
                 // machine was started (ADR 0030 §2).
-                for note in lunalux_bench::startup::bring_up_ptp(&app, &config) {
+                // LX-18: now, or when an adapter plugged in late has an
+                // address. What comes up is held by the `App` for the
+                // process's life.
+                let network = lunalux_bench::startup::bring_up_network(
+                    &app,
+                    &config,
+                    None,
+                    "lunalux-bench-app",
+                    |_| {},
+                );
+                for note in &network.notes {
                     lunalux_log::say!("lunalux-bench-app: {note}");
                 }
-                let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, None);
-                for note in &nmos.notes {
-                    lunalux_log::say!("lunalux-bench-app: {note}");
-                }
-                // Deliberately leaked rather than bound: this match arm
-                // returns a port and then the process runs the menu bar
-                // forever, so a binding would drop here and withdraw the
-                // advertisement seconds after making it.
-                std::mem::forget(nmos.advertisement);
                 served = Some(std::sync::Arc::clone(&app));
                 std::thread::Builder::new()
                     .name("bench-app-server".into())

@@ -162,20 +162,27 @@ fn main() -> ExitCode {
     for note in lunalux_bench::startup::clear_leftovers() {
         lunalux_log::say!("lunalux-bench: {note}");
     }
-    // The clock before NMOS, because a sender a controller can switch on
-    // the moment the node appears should already have one (ADR 0030 §2:
-    // the service locks and holds, so a sender starts instantly).
-    for note in lunalux_bench::startup::bring_up_ptp(&app, &config) {
+    // The clock, then NMOS — now, or when the media interface has an
+    // address (LX-18). MV-14: a headless engine's walls start once the
+    // node is up, so their tiles and outputs register with a node service
+    // that is already serving.
+    let headless = cli.headless;
+    let network = lunalux_bench::startup::bring_up_network(
+        &app,
+        &config,
+        cli.registry_port,
+        "lunalux-bench",
+        move |app| {
+            if headless {
+                if let Err(e) = app.keep_walls_up() {
+                    lunalux_log::say!("lunalux-bench: could not start the walls: {e}");
+                }
+            }
+        },
+    );
+    for note in &network.notes {
         lunalux_log::say!("lunalux-bench: {note}");
     }
-    let nmos = lunalux_bench::startup::bring_up_nmos(&app, &config, cli.registry_port);
-    for note in &nmos.notes {
-        lunalux_log::say!("lunalux-bench: {note}");
-    }
-    let advertisement = nmos.advertisement.clone();
-    // Held for the life of the process: dropping either withdraws the
-    // service from DNS-SD.
-    let registry_advertisement = nmos.registry_advertisement.clone();
 
     println!("LunaLux Bench");
     if loaded.created {
@@ -220,17 +227,17 @@ fn main() -> ExitCode {
     // The address, not just the port: which network this machine's node is
     // on is now a decision somebody made (ADR 0020), so it is worth
     // printing where anyone starting the tool will read it.
-    match nmos.address {
-        Some(node_addr) => match &advertisement {
-            Some(advertisement) => println!(
-                "  nmos node {node_addr} — advertised as \"{}\"",
-                advertisement.advertised_name()
-            ),
+    match (network.node_address, &network.waiting_for) {
+        (Some(node_addr), _) => match &network.advertised_as {
+            Some(name) => println!("  nmos node {node_addr} — advertised as \"{name}\""),
             None => println!("  nmos node {node_addr} (this machine, as an IS-04 node)"),
         },
-        None => println!("  nmos node not serving — see the message above"),
+        (None, Some(name)) => {
+            println!("  nmos node waiting for {name} — starts when it has an IPv4 address")
+        }
+        (None, None) => println!("  nmos node not serving — see the message above"),
     }
-    if let Some(registry_addr) = nmos.registry_address {
+    if let Some(registry_addr) = network.registry_address {
         println!("  registry  {registry_addr} — this machine is hosting one (see it at http://{registry_addr}/)");
     }
     println!();
@@ -238,17 +245,7 @@ fn main() -> ExitCode {
     println!();
     println!("{}", app.status().headline);
 
-    // MV-14: after NMOS, so a wall's tiles and outputs register with a
-    // node service that is already up.
-    if cli.headless {
-        if let Err(e) = app.keep_walls_up() {
-            lunalux_log::say!("lunalux-bench: could not start the walls: {e}");
-        }
-    }
-
-    let outcome = serve(app, addr);
-    drop(registry_advertisement);
-    match outcome {
+    match serve(app, addr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("lunalux-bench: {message}");
