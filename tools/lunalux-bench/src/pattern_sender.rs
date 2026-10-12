@@ -153,6 +153,25 @@ pub struct Row {
     pub stream: String,
 }
 
+impl Row {
+    /// What this row's sound is filed under on the node, while it has one
+    /// (P-10). Its own prefix, not [`KEY_PREFIX`]: a row's sound is not a
+    /// row, and nothing may ever start one as if it were
+    /// ([`name_of_key`]).
+    pub fn sound_key(&self) -> String {
+        format!("{SOUND_KEY_PREFIX}{}", self.name)
+    }
+
+    /// What a controller calls this row's sound: `Rack 3 Mac.Bars/Audio`,
+    /// the way a converter's is `SDI 1/Audio`.
+    pub fn sound_label(&self) -> String {
+        format!("{}/Audio", self.label)
+    }
+}
+
+/// The prefix a row's sound sender's key carries (P-10).
+const SOUND_KEY_PREFIX: &str = "pattern-sound:";
+
 /// The rows this machine offers, in the order the operator listed them.
 ///
 /// `machine` is the node's label, passed in rather than read from `config`

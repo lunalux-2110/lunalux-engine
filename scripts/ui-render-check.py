@@ -1277,24 +1277,33 @@ def demo_on_base(advertised=None):
 
 
 def demo(default_shape="embed", live=False, request=None, not_sending=None,
-         priority_warning=None, large_packets_unavailable=None):
+         priority_warning=None, large_packets_unavailable=None, receivers=None,
+         stopped=False, settings=None):
     """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
     (embed) or not (standard); `live` puts a stream on the row, started
     with `request` (the page's shape) and, with `not_sending`, running but
-    putting nothing on the wire (N-15)."""
+    putting nothing on the wire (N-15). `receivers` is who the node says is
+    receiving it; `stopped` a row that was stopped, and `settings` what the
+    row is set to (P-10)."""
     state = None
+    if stopped:
+        state = {"phase": "stopped", "finished": True, "message": "", "advice": None,
+                 "pattern": "scrolling grid, 1280x720@60", "channel": "",
+                 "destination": "239.21.10.1:5004", "sdp": None, "clock": None,
+                 "watch": False, "stats": None, "log": [], "started_at": 1,
+                 "request": settings, "not_sending": None, "priority_warning": None}
     if live:
-        state = {"phase": "live", "finished": False, "message": "Sending.",
+        state = {"phase": "live", "finished": False, "message": "",
                  "advice": None, "pattern": "100% colour bars, 1920x1080@60",
                  "channel": "", "destination": "239.21.10.1:5004", "sdp": "v=0\n",
                  "clock": "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127",
                  "watch": False, "stats": None, "log": [], "started_at": 1,
                  "request": request, "not_sending": not_sending,
-                 "priority_warning": priority_warning}
+                 "priority_warning": priority_warning, "receivers": receivers or []}
     return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar.Pattern 1",
                          "group_index": 0, "destination": "239.21.10.1:5004",
-                         "state": state}],
+                         "state": state, "settings": settings}],
             "groups": [{"index": 0, "address": "239.21.10.1:5004"}],
             "default_shape": default_shape, "clock_setting": "PTP",
             "large_packets_unavailable": large_packets_unavailable}
@@ -1497,6 +1506,17 @@ SCENARIOS = [
     {"name": "sender-sync-and-back", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "pattern": "sync-test"}, {"card": 0, "pattern": "grid"}]},
     {"name": "sender-live", "panel": "sender", "demo": demo(live=True), "steps": []},
+    # P-10: the row's line comes from the node, and a stopped row is one
+    # word and keeps what it is set to.
+    {"name": "sender-status-from-the-node", "panel": "sender",
+     "demo": demo(live=True, receivers=["SDI 1 on BMD_Unit_A"]), "steps": []},
+    {"name": "sender-stopped-keeps-its-settings", "panel": "sender",
+     "demo": demo(stopped=True, settings={
+         "pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height": 720,
+         "rate": 60, "moving": False, "group_index": 0, "destination": None,
+         "channel": "", "watch": False, "large_packets": False, "tone": True,
+         "channel_id": False, "shape": "embed", "antiphase": False}),
+     "steps": []},
     {"name": "sender-restarted-apply-keeps-request", "panel": "sender",
      "demo": demo(live=True, request=GRID_720P),
      "steps": [{"card": 0, "type": {"field": "demo-rate", "value": "50"}},
@@ -2076,6 +2096,24 @@ def check(results, tokens):
             fail(s, f"a sending row offers {c['start']!r}, not Apply")
         if "PTP · grandmaster" not in c["where"]:
             fail(s, f"a sending row does not say its clock: {c['where']!r}")
+    s = "sender-live"
+    if s in ran and results[s]["cards"][0]["message"]["text"] != "Sending":
+        fail(s, f"a row nobody receives says {results[s]['cards'][0]['message']['text']!r}")
+    s = "sender-status-from-the-node"
+    if s in ran:
+        text = results[s]["cards"][0]["message"]["text"]
+        if text != "Sending to SDI 1 on BMD_Unit_A":
+            fail(s, f"a row patched over NMOS says {text!r}")
+    s = "sender-stopped-keeps-its-settings"
+    if s in ran:
+        c = results[s]["cards"][0]
+        if c["message"]["text"] != "Stopped":
+            fail(s, f"a stopped row says {c['message']['text']!r}, not one word")
+        if c["pattern"] != "grid" or not c["tone"]["checked"] or c["shape"] != "embed":
+            fail(s, f"a stopped row shows {c['pattern']!r} (tone {c['tone']}, "
+                    f"{c['shape']!r}), not the grid with SDI-embed tone it is set to")
+        if c["start"] != "Start":
+            fail(s, f"a stopped row offers {c['start']!r}")
     s = "sender-live-nothing-to-apply"
     if s in ran:
         c = results[s]["cards"][0]

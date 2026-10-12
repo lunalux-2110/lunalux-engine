@@ -153,6 +153,10 @@ pub struct App {
     /// The rows that were sending, and with what, kept across a restart
     /// (N-11, [`crate::started`]).
     started: StartedRows,
+    /// What each row is set to, kept through its Stop and across a restart
+    /// (P-10), so its card and a controller's start show the row's own
+    /// picture rather than the defaults.
+    row_settings: StartedRows,
     /// Whether this launch has started those rows again yet. Once per
     /// process: after that the file only follows the operator.
     resumed: AtomicBool,
@@ -400,6 +404,7 @@ impl App {
         // the same string `/api/status` reports.
         node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
+        let row_settings = StartedRows::settings_beside(&config_path);
         let app = Arc::new(Self {
             node,
             node_service,
@@ -420,6 +425,7 @@ impl App {
             watch_meters: Mutex::new(HashMap::new()),
             demos: Mutex::new(HashMap::new()),
             started,
+            row_settings,
             resumed: AtomicBool::new(false),
             launcher,
             demo_arrival_budget,
@@ -1122,7 +1128,17 @@ impl App {
         // The row starts where it told the controller it would: the
         // destination in its own transport file, which after an operator
         // typed a group (UI-05) is that group rather than the range's.
-        let mut request = crate::pattern_sender::request(row.index);
+        // P-10: what the row is set to, when it has been set; the
+        // controller's default picture only for a row nobody has. Never a
+        // box patch or a window: the controller decides where it goes.
+        let mut request = self
+            .row_settings(&row.name)
+            .map(|mut set| {
+                set.channel = String::new();
+                set.watch = false;
+                set
+            })
+            .unwrap_or_else(|| crate::pattern_sender::request(row.index));
         request.destination = change
             .destination
             .as_ref()
@@ -1905,8 +1921,10 @@ impl App {
             previous.reap();
         }
         let context = self.demo_context(row);
-        // Whichever door started it, a restart puts it back (N-11).
+        // Whichever door started it, a restart puts it back (N-11), and the
+        // row stays set to it after a Stop (P-10).
         self.started.remember(&context.row.name, &request);
+        self.row_settings.remember(&context.row.name, &request);
         *current = Some(demo::spawn(context, request));
         Ok(())
     }
@@ -1984,6 +2002,16 @@ impl App {
             return Err(format!("This machine has no sender {}.", row + 1));
         };
         let live = self.demo_sending_named(&this.name);
+        // P-10: a change of the row's own sound alone leaves its picture
+        // exactly as it is — no restart, no black.
+        if let Some(handle) = self.demo_handle_named(&this.name) {
+            let running = handle.snapshot();
+            if running.phase == demo::DemoPhase::Live
+                && running.request.only_sound_differs(&request)
+            {
+                return self.apply_sound(&this, &handle, request, by);
+            }
+        }
         // Asked before the stop, while the routing view still shows who is
         // listening. A route is found by what the receiver is listening
         // to, and the group does not change with the picture. An idle row
@@ -2011,7 +2039,9 @@ impl App {
         // Described before the stop: `--sdp-only` sends nothing, and the
         // old stream keeps the picture up while it runs.
         let predicted = match demo::predict_sdp(&self.demo_context(this.clone()), &request) {
-            Ok(sdp) => sdp,
+            // The picture's half: the sound is a sender of its own, and is
+            // followed once it is on the wire (P-10).
+            Ok(sdp) => demo::picture_part(&sdp),
             Err(problem) => return self.apply_patching_after(&this, request, routes, &problem, by),
         };
         let began = Instant::now();
@@ -2110,7 +2140,7 @@ impl App {
                     let connections = &connections;
                     let local_media = &local_media;
                     scope.spawn(move || {
-                        connections.repatch(
+                        connections.repatch_picture(
                             &route.from_node,
                             &route.sender_id,
                             &route.to_node,
@@ -2159,6 +2189,7 @@ impl App {
             std::thread::sleep(Duration::from_millis(20));
         };
         let (handle, real) = written;
+        let real = demo::picture_part(&real);
         handle.note(format!(
             "The new stream was on the wire {} after {}.",
             millis(began.elapsed()),
@@ -2174,7 +2205,220 @@ impl App {
                  between?), so they are patched again with the real one.",
             );
             self.restore_routes(name, routes);
+            return;
         }
+        // The picture's receivers were patched picture-only, so the sound
+        // follows now that it is on the wire — or, if the row has none any
+        // more, the inputs that followed it are unpatched (N-16).
+        if handle.snapshot().request.tone.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while handle.snapshot().sound_sdp.is_none()
+                && !handle.is_finished()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for line in self.follow_sound_of(routes) {
+            handle.note(line);
+        }
+    }
+
+    /// Every picture route in `routes` carries its row's sound again, as it
+    /// stands on the node now (P-10). One sentence each, for the row's log.
+    fn follow_sound_of(&self, routes: &[RouteBack]) -> Vec<String> {
+        let connections = match self.connections() {
+            Ok(connections) => connections,
+            Err(problem) => return vec![problem],
+        };
+        routes
+            .iter()
+            .filter_map(|route| {
+                match connections.follow_sound(
+                    &route.from_node,
+                    &route.sender_id,
+                    &route.to_node,
+                    &route.receiver_id,
+                ) {
+                    Ok((_, message)) if message.is_empty() => None,
+                    Ok((_, message)) => Some(message),
+                    Err(problem) => Some(format!(
+                        "The sound could not follow to {}: {problem}",
+                        route.receiver_name
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    /// Apply when only the row's own sound changed (P-10): Tone off, Tone
+    /// on, or its shape. The picture's process, sender and routes are not
+    /// touched.
+    ///
+    /// - **Off:** every input listening to the sound is unpatched (N-16's
+    ///   rule, rather than left on a silent group), then the sound stops and
+    ///   its sender leaves the node.
+    /// - **On:** the sound starts beside the picture, its sender comes back
+    ///   on the node, and every input that carries the picture's sound
+    ///   follows it again — the converter plays it with no re-patch by hand.
+    /// - **Changed:** the same, the sound restarted in its new shape; an
+    ///   input routed to the sound on its own is handed the new file.
+    fn apply_sound(
+        self: &Arc<Self>,
+        this: &crate::pattern_sender::Row,
+        handle: &Arc<demo::DemoHandle>,
+        request: DemoRequest,
+        by: &str,
+    ) -> Result<String, String> {
+        lunalux_log::say!(
+            "lunalux-bench: {}'s sound is changing, asked for by {by}.",
+            this.label
+        );
+        let context = self.demo_context(this.clone());
+        let began = Instant::now();
+        let connections = self.connections().ok();
+        let self_key = self
+            .routing()
+            .nodes
+            .iter()
+            .find(|node| node.is_self)
+            .map(|node| node.key.clone());
+        let sound_id = self
+            .node()
+            .sender_keys()
+            .into_iter()
+            .find(|(key, _)| *key == this.sound_key())
+            .map(|(_, id)| id.to_string());
+        let listening = match (&connections, &self_key, &sound_id) {
+            (Some(connections), Some(node), Some(id)) => connections.listening_to(node, id),
+            _ => Vec::new(),
+        };
+        let sentence = match request.separate_sound() {
+            None => {
+                let why = format!("{} sends no sound now.", this.name);
+                for (to_node, receiver_id) in &listening {
+                    if let Some(connections) = &connections {
+                        handle.note(match connections.drop_sound(to_node, receiver_id, &why) {
+                            Ok(message) => message,
+                            Err(problem) => format!(
+                                "Could not unpatch an input listening to its sound: {problem}"
+                            ),
+                        });
+                    }
+                }
+                demo::stop_sound(&context, handle);
+                format!(
+                    "{}'s sound is off; its picture was not touched. {} input{} listening to it \
+                     unpatched.",
+                    this.name,
+                    listening.len(),
+                    if listening.len() == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    }
+                )
+            }
+            Some(_) => {
+                let sdp = demo::start_sound(&context, handle, &request)
+                    .map_err(|problem| format!("{}'s sound did not start: {problem}", this.name))?;
+                let routes = routes_to_restore(&self.routing(), &this.label);
+                let mut fed = Vec::new();
+                if let Some(connections) = &connections {
+                    for route in &routes {
+                        match connections.follow_sound(
+                            &route.from_node,
+                            &route.sender_id,
+                            &route.to_node,
+                            &route.receiver_id,
+                        ) {
+                            Ok((audio, message)) => {
+                                if let Some(audio) = audio {
+                                    fed.push((route.to_node.clone(), audio));
+                                }
+                                if !message.is_empty() {
+                                    handle.note(message);
+                                }
+                            }
+                            Err(problem) => handle.note(format!(
+                                "The sound could not follow to {}: {problem}",
+                                route.receiver_name
+                            )),
+                        }
+                    }
+                    // Routed to the sound on its own: the new file, since
+                    // the shape may have changed under it.
+                    let local_media = self.local_media();
+                    for (to_node, receiver_id) in
+                        listening.iter().filter(|pair| !fed.contains(pair))
+                    {
+                        if let (Some(node), Some(id)) = (&self_key, &sound_id) {
+                            handle.note(
+                                match connections.repatch(
+                                    node,
+                                    id,
+                                    to_node,
+                                    receiver_id,
+                                    &sdp,
+                                    &local_media,
+                                ) {
+                                    Ok(message) => message,
+                                    Err(problem) => {
+                                        format!("Could not hand an input the new sound: {problem}")
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+                format!(
+                    "{}'s sound is on; its picture was not touched. It followed to {} input{} in {}.",
+                    this.name,
+                    fed.len(),
+                    if fed.len() == 1 { "" } else { "s" },
+                    millis(began.elapsed())
+                )
+            }
+        };
+        if self.started.get(&this.name).is_some() {
+            self.started.remember(&this.name, &request);
+        }
+        self.row_settings.remember(&this.name, &request);
+        handle.note(sentence.clone());
+        Ok(sentence)
+    }
+
+    /// What row `name` is set to (P-10): the request it was last started
+    /// or applied with, kept through its Stop and across a restart. `None`
+    /// for a row nobody has set.
+    pub fn row_settings(&self, name: &str) -> Option<DemoRequest> {
+        let index = self.sender_rows().iter().position(|row| row.name == name)?;
+        DemoRequest::from_page(&self.row_settings.get(name)?, index).ok()
+    }
+
+    /// Who is receiving row `row` now, by name, as the routing view says
+    /// (P-10): the row's status comes from the node, so a receiver patched
+    /// over NMOS is named rather than "no box was patched".
+    pub fn row_receivers(&self, row: &crate::pattern_sender::Row) -> Vec<String> {
+        let routing = self.routing();
+        let mut names: Vec<String> = routes_to_restore(&routing, &row.label)
+            .into_iter()
+            .map(|route| route.receiver_name)
+            .collect();
+        for route in routes_to_restore(&routing, &row.sound_label()) {
+            // Its sound beside its picture on one device reads as one.
+            let device_has_picture = names.iter().any(|name| {
+                name.rsplit_once(" on ").map(|(_, node)| node)
+                    == route
+                        .receiver_name
+                        .rsplit_once(" on ")
+                        .map(|(_, node)| node)
+            });
+            if !device_has_picture && !names.contains(&route.receiver_name) {
+                names.push(route.receiver_name);
+            }
+        }
+        names
     }
 
     /// The session in row `name`'s slot, if there is one.

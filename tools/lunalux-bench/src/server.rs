@@ -1668,7 +1668,19 @@ fn demo_json(app: &Arc<App>) -> Value {
                     .map(|(_, destination)| *destination)
                     .unwrap_or_else(|| crate::pattern_sender::destination(&config, row.index))
                     .to_string(),
-                "state": state.as_ref().map(demo_state_json),
+                "state": state.as_ref().map(|state| {
+                    let mut json = demo_state_json(state);
+                    // P-10: who is receiving it is the node's to say, not
+                    // the row's own memory of a box it patched.
+                    if !state.phase.is_finished() {
+                        json["receivers"] = json!(app.row_receivers(row));
+                    }
+                    json
+                }),
+                // What the row is set to, kept through its Stop and across
+                // a restart (P-10): the card of a row that is not sending
+                // shows this rather than the page's defaults.
+                "settings": app.row_settings(&row.name).map(|request| request.to_page()),
             })
         })
         .collect();

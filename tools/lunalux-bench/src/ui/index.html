@@ -3638,6 +3638,26 @@ function renderDemoSender(card, sender, clockSetting) {
     // What it is sending, as this card spells it: the baseline a change
     // is measured against (UI-07).
     card._running = demoRequestKey(card);
+  } else if (!live && sender.settings && card._filledFrom === undefined) {
+    // P-10: a row that is not sending shows what it is set to — kept
+    // through its Stop and a restart — once, when the page first sees it,
+    // so it never overwrites what the operator is typing.
+    card._filledFrom = null;
+    fillDemoCard(card, sender.settings);
+  }
+  // A sound-only Apply changes the running request without a new session
+  // (P-10), so the baseline follows the request itself.
+  if (live && state.request) {
+    const key = JSON.stringify(state.request);
+    if (card._runningRequest !== key) {
+      if (card._runningRequest !== undefined && card._filledFrom === state.started_at) {
+        fillDemoCard(card, state.request);
+        card._running = demoRequestKey(card);
+      }
+      card._runningRequest = key;
+    }
+  } else {
+    card._runningRequest = undefined;
   }
   card._live = live;
   if (!live) card._running = null;
@@ -3662,9 +3682,7 @@ function renderDemoSender(card, sender, clockSetting) {
   // A generator that is running but putting nothing on the wire is not
   // sending, whatever its phase says (N-15).
   const message = $f(card, 'demo-message');
-  message.textContent = live && state.not_sending
-    ? 'Not sending — ' + state.not_sending
-    : (DEMO_PHASE_WORDS[state.phase] || state.phase) + ' — ' + state.message;
+  message.textContent = demoStatus(state, live);
   message.classList.toggle('not-sending', !!(live && state.not_sending));
   show($f(card, 'demo-advice'), state.advice);
   // LX-14: a pacer refused real-time priority sends late on a busy box.
@@ -3698,6 +3716,19 @@ function renderDemoSender(card, sender, clockSetting) {
   }
 
   renderLog($f(card, 'demo-log'), state.log);
+}
+
+// A row's one line (P-10). Sending names who is receiving it, as the node
+// says — a receiver patched over NMOS is named, never "no box was patched".
+// A phase with nothing more to say is one word: Stopped.
+function demoStatus(state, live) {
+  if (live && state.not_sending) return 'Not sending — ' + state.not_sending;
+  const word = DEMO_PHASE_WORDS[state.phase] || state.phase;
+  if (state.phase === 'live') {
+    const receivers = state.receivers || [];
+    if (receivers.length) return word + ' to ' + receivers.join(', ');
+  }
+  return state.message ? word + ' — ' + state.message : word;
 }
 
 async function refreshDemo() {

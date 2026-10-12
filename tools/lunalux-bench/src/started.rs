@@ -45,17 +45,38 @@ use crate::demo::DemoRequest;
 /// The file, beside the settings file and the node's identity file.
 pub const FILE_NAME: &str = "pattern-rows.started.json";
 
-/// Which rows to start again, and with what.
+/// The file each row's own settings are kept in, beside it (P-10).
+pub const SETTINGS_FILE_NAME: &str = "pattern-rows.settings.json";
+
+/// Which rows to start again, and with what — or, kept with
+/// [`StartedRows::settings_beside`], what each row is set to.
 pub struct StartedRows {
     path: PathBuf,
     /// Row name → the request it was started with, in the page's shape.
     rows: Mutex<BTreeMap<String, Value>>,
+    /// Whether the box patch and the Watch window are kept too. Not for a
+    /// restart (see the module docs), but they are part of what a row is
+    /// set to.
+    whole: bool,
 }
 
 impl StartedRows {
     /// The list kept beside `config_path`, read now.
     pub fn beside(config_path: &Path) -> Self {
-        let path = config_path.with_file_name(FILE_NAME);
+        Self::read(config_path.with_file_name(FILE_NAME), false)
+    }
+
+    /// What every row is set to, kept beside `config_path` (P-10): the
+    /// request each was last started or applied with, **whole**, and kept
+    /// through its Stop. The bench day's finding: a stopped row brought
+    /// back by a logout showed colour bars, not the grid it was set to,
+    /// because the only memory of a row was this list's, and a Stop
+    /// forgets on purpose.
+    pub fn settings_beside(config_path: &Path) -> Self {
+        Self::read(config_path.with_file_name(SETTINGS_FILE_NAME), true)
+    }
+
+    fn read(path: PathBuf, whole: bool) -> Self {
         let rows = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<BTreeMap<String, Value>>(&text) {
                 Ok(rows) => rows,
@@ -73,14 +94,17 @@ impl StartedRows {
         Self {
             path,
             rows: Mutex::new(rows),
+            whole,
         }
     }
 
     /// Row `name` was started with `request`.
     pub fn remember(&self, name: &str, request: &DemoRequest) {
         let mut kept = request.clone();
-        kept.channel = String::new();
-        kept.watch = false;
+        if !self.whole {
+            kept.channel = String::new();
+            kept.watch = false;
+        }
         let mut rows = self.rows.lock().unwrap();
         rows.insert(name.to_string(), kept.to_page());
         self.write(&rows);
@@ -92,6 +116,11 @@ impl StartedRows {
         if rows.remove(name).is_some() {
             self.write(&rows);
         }
+    }
+
+    /// What row `name` was last remembered with, in the page's shape.
+    pub fn get(&self, name: &str) -> Option<Value> {
+        self.rows.lock().unwrap().get(name).cloned()
     }
 
     /// Every row to start again, with the request it was started with in
@@ -194,6 +223,26 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, ["Grid"]);
+    }
+
+    /// A row's settings outlive its Stop and the launch, whole (P-10).
+    #[test]
+    fn a_rows_settings_are_kept_whole_through_its_stop_and_the_next_launch() {
+        let config = scratch("settings");
+        let grid = DemoRequest {
+            pattern: PatternRequest::Grid {
+                pitch: Some(32),
+                scroll: Some(-1),
+            },
+            ..request()
+        };
+        StartedRows::settings_beside(&config).remember("Grid", &grid);
+        let kept = StartedRows::settings_beside(&config)
+            .get("Grid")
+            .expect("kept for the next launch");
+        assert_eq!(DemoRequest::from_page(&kept, 0).unwrap(), grid);
+        // Not the restart list: nothing starts from it.
+        assert!(StartedRows::beside(&config).rows().is_empty());
     }
 
     /// An unreadable file starts nothing and stops nothing.
