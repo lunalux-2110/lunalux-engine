@@ -202,7 +202,7 @@ pub fn poll<T: HttpTransport>(
         status.advice = Some(format!(
             "This machine sends on {send_destination} and listens on {}:{}. A control address \
              is only for driving a converter's channels for you — click \"{test_name}\" in the \
-             Tests tab to send and receive a stream on this Mac alone.",
+             Tests tab to send and receive a stream on this machine alone.",
             receive_source.ip(),
             receive_source.port()
         ));

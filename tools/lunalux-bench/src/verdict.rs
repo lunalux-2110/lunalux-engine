@@ -140,7 +140,7 @@ pub fn decide(format: &str, measurement: &Measurement, counters: &CounterDelta) 
             format!(
                 "{loss:.1}% of packets went missing inside this machine's networking, above \
                  anything LunaLux runs: nothing we drained overflowed. This is the packet-rate \
-                 ceiling on this Mac (research/04) — the format is beyond what this machine \
+                 ceiling on this machine (research/04) — the format is beyond what this machine \
                  can take in, and no setting we have found changes it."
             ),
         )

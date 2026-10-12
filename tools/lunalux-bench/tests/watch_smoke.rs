@@ -878,7 +878,7 @@ fn loopback_interface_name() -> String {
 #[test]
 fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
     // TR-04 (2026-08-30): the receiving Mac of a two-machine test has no
-    // converter. Pasting the sender's SDP and pressing "Watch on this Mac"
+    // converter. Pasting the sender's SDP and pressing "Watch on this machine"
     // must open a viewer without one NMOS request being made — the failure
     // this pins was "cannot reach the video device at :8090" on a machine
     // whose device address was, correctly, empty.

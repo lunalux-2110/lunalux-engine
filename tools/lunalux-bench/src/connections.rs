@@ -14,7 +14,7 @@
 //! case this exists for, and a controller that can only drive the one box
 //! named in a settings file is a device panel wearing a controller's name.
 //! **The manual receiver panel stays exactly as it was** — pasted SDPs,
-//! typed channel names, Watch on this Mac. This sits beside it
+//! typed channel names, Watch on this machine. This sits beside it
 //! (`goals/app-family.md`: manual paths are permanent first-class
 //! features).
 //!

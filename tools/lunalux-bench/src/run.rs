@@ -150,7 +150,7 @@ pub struct RunState {
     pub folders: Vec<String>,
     /// The stream description of a signal this run generated itself —
     /// today only the loopback check's own `lunalux-pattern` sender (R-20:
-    /// shown copyable on the page, so a run that proves this Mac can send
+    /// shown copyable on the page, so a run that proves this machine can send
     /// also hands the operator the file a receiver needs). Device-backed
     /// runs measure someone else's stream and leave this `None`.
     pub sdp: Option<String>,
@@ -633,7 +633,7 @@ fn await_arrival(
 /// The name a loopback run's own generated stream is shown under — there is
 /// no device channel to name, so this stands in the same slot
 /// [`Prepared::channel`] fills for every other shape.
-const LOOPBACK_CHANNEL: &str = "This Mac";
+const LOOPBACK_CHANNEL: &str = "This machine";
 
 /// The run context with this machine's loopback interface in place of the
 /// configured one — sender, arrival check, measurement and viewer all
@@ -677,7 +677,7 @@ fn prepare_loopback(
     handle.update(|state| {
         state.phase = Phase::Preparing;
         state.channels = vec![LOOPBACK_CHANNEL.to_string()];
-        state.message = "Starting a test signal on this Mac…".to_string();
+        state.message = "Starting a test signal on this machine…".to_string();
     });
 
     let destination = context.send_destination;
@@ -704,7 +704,7 @@ fn prepare_loopback(
                 ),
             )
         })?;
-    handle.log("Started a test signal on this Mac — no device needed.".to_string());
+    handle.log("Started a test signal on this machine — no device needed.".to_string());
 
     if let Err(halt) = await_test_signal(context, handle, destination, process.as_mut()) {
         process.kill();
@@ -752,13 +752,13 @@ fn prepare_loopback(
     };
     handle.update(|state| {
         state.format = Some(format.label());
-        // Shown copyable on the page (R-20): the run that proves this Mac
+        // Shown copyable on the page (R-20): the run that proves this machine
         // can send is also where an operator gets the SDP a third-party
         // receiver needs.
         state.sdp = Some(format.sdp.clone());
     });
     handle.log(format!(
-        "Sending and receiving {} on this Mac.",
+        "Sending and receiving {} on this machine.",
         format.label()
     ));
 

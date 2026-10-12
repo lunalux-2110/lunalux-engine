@@ -1,7 +1,7 @@
 //! Capture setup from the page (R-46): a button and macOS's own password
 //! dialog, never a terminal.
 //!
-//! The warning Settings shows when this Mac has too few BPF capture devices
+//! The warning Settings shows when this machine has too few BPF capture devices
 //! (R-40) or a small capture-buffer ceiling (R-44) used to end in a `sudo`
 //! line to paste into a terminal. Its button runs the same script instead,
 //! through `do shell script … with administrator privileges`: macOS draws
@@ -27,7 +27,7 @@ const SCRIPT: &str = include_str!("../../../scripts/setup-macos-bpf-capture.sh")
 
 /// What macOS's dialog says above the password field.
 #[cfg(target_os = "macos")]
-const PROMPT: &str = "LunaLux wants to set up capture on this Mac, \
+const PROMPT: &str = "LunaLux wants to set up capture on this machine, \
                       so receivers take video without losing packets.";
 
 /// The AppleScript: every value arrives in `argv`, so nothing in the script
@@ -118,7 +118,7 @@ fn after_setup(usable: u32, provisioned: u32) -> String {
     } else {
         format!(
             "The setup ran, but only {usable} capture devices are usable. \
-             Restart this Mac, and set up capture again if the warning stays."
+             Restart this machine, and set up capture again if the warning stays."
         )
     }
 }

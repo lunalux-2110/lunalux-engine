@@ -386,6 +386,9 @@ pub fn engine_json(app: &App, apps: &[LocalApp]) -> Value {
     json!({
         "machine": crate::node::tab_name(&config),
         "label": app.machine_label(),
+        // N-28: the address a list shows beside the machine's name — the
+        // NMOS link's, as its node publishes it.
+        "address": crate::node::host(&config),
         "version": crate::VERSION,
         // MV-14: a machine with no desktop, whose walls are its outputs.
         "headless": crate::launcher::headless(),
@@ -551,6 +554,9 @@ impl Machine {
         json!({
             "key": self.key,
             "label": self.label,
+            // N-28: the address the Machines row shows beside its name —
+            // its door's, which is its NMOS link.
+            "address": host_and_port(&self.href).map(|(host, _)| host),
             "href": self.href,
             "nmos_name": self.nmos_name,
             "found_by": self.found_by,

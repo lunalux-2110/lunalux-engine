@@ -13,7 +13,7 @@
 //!
 //! # What the number means, and does not
 //!
-//! This is a *presence* check. A plain UDP socket on this Mac tops out
+//! This is a *presence* check. A plain UDP socket on this machine tops out
 //! around half the wire at 1080p60 (research/04's dispatch ceiling), so the
 //! rate here is a floor, not a measurement: use it to tell "nothing" from
 //! "something", and use a real measurement run for anything finer.

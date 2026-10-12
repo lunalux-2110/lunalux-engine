@@ -6,7 +6,7 @@
 //! (Called "Demo mode" until M6-07. The owner renamed it: *"Demo" was a
 //! working name that stuck; the panel sends test patterns.*)
 //!
-//! Two complaints drove this (owner, 2026-08-24): sending from this Mac
+//! Two complaints drove this (owner, 2026-08-24): sending from this machine
 //! to the Blackmagic never worked from the web page alone, and a pattern
 //! started with `--duration` (the flag every example command in this
 //! project's own docs shows) stopped on its own during a demo. Both come
@@ -303,7 +303,7 @@ pub struct DemoRequest {
     /// Connections panel routes it without this machine typing a channel
     /// name anywhere.
     pub channel: String,
-    /// Also open a viewer window on this Mac, on the same stream — the
+    /// Also open a viewer window on this machine, on the same stream — the
     /// full loop the brief calls "the demo worth showing someone".
     pub watch: bool,
     /// "Large packets (LunaLux receivers only)" (ADR 0035 decision 2): an
@@ -1230,7 +1230,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
     let resolved = if request.channel.trim().is_empty() {
         // Nothing was named to patch. A controller started this and has
         // already decided where the stream goes (M6-07), or the operator
-        // left the field blank because this Mac is the source and
+        // left the field blank because this machine is the source and
         // somewhere else is the destination.
         handle.log("Sending. Route it from Connections, or use the SDP above.".to_string());
         None
