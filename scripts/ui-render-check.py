@@ -897,12 +897,16 @@ DRIVER = r"""
       } catch (e) {
         results[scenario.name] = {error: String(e && e.stack || e)};
       } finally {
-        tall.remove();
-        $('dead-overlay').classList.add('hidden');
-        $('remote-banner').classList.add('hidden');
-        document.body.classList.remove('remote');
-        window.scrollTo(0, 0);
-        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+        // Alone (a screenshot), the window is left as measured.
+        if (!ONLY) {
+          tall.remove();
+          $('dead-overlay').classList.add('hidden');
+          $('remote-banner').classList.add('hidden');
+          document.body.classList.remove('remote');
+          window.scrollTo(0, 0);
+          history.replaceState(null, '', was || '#');
+          showSection();
+        }
       }
       continue;
     }
