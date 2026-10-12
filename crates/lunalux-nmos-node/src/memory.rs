@@ -772,7 +772,11 @@ mod tests {
             let sender = sender_id(&node);
             enable_sender(&node, &sender);
             node.sender_transmitting("obs-studio:output", false);
-            (self_document(&node)["id"].clone(), receiver_id(&node), sender)
+            (
+                self_document(&node)["id"].clone(),
+                receiver_id(&node),
+                sender,
+            )
         };
 
         let node = node_called(&dir, "the-brain");
@@ -799,7 +803,10 @@ mod tests {
         assert_eq!(routes[0].sdp.as_deref(), Some(SDP));
         assert_eq!(starts.len(), 1, "the pattern is started again");
         assert!(starts[0].transmitting);
-        assert_eq!(node.receiver_states()[0].label, "the-brain · Viewer · Program");
+        assert_eq!(
+            node.receiver_states()[0].label,
+            "the-brain · Viewer · Program"
+        );
         assert_eq!(node.sender_states()[0].label, "the-brain · Pattern 1");
     }
 
@@ -849,7 +856,10 @@ mod tests {
         assert!(node.receiver_states()[0].receiving);
         assert!(node.due_activations().is_empty(), "nothing is re-activated");
         assert_eq!(sender_id(&node), sender);
-        assert!(node.sender_states()[0].transmitting, "the sender is still on");
+        assert!(
+            node.sender_states()[0].transmitting,
+            "the sender is still on"
+        );
         assert!(node.due_sender_activations().is_empty());
     }
 

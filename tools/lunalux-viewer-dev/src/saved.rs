@@ -639,8 +639,14 @@ mod tests {
         });
         let settings = ViewerSettings::from_json(&written).expect("reads");
         let names: Vec<&str> = settings.windows.iter().map(|w| w.name.as_str()).collect();
-        assert_eq!(names, ["Viewer 1", "Raichu", "Viewer 3", "Viewer 2", "Slot 4"]);
-        assert_eq!(settings.windows[0].id, "1", "the same window, so the same route");
+        assert_eq!(
+            names,
+            ["Viewer 1", "Raichu", "Viewer 3", "Viewer 2", "Slot 4"]
+        );
+        assert_eq!(
+            settings.windows[0].id, "1",
+            "the same window, so the same route"
+        );
         assert_eq!(placeholder_slot("SLOT 12"), Some(12));
         assert_eq!(placeholder_slot("Slot3"), Some(3));
         assert_eq!(placeholder_slot("Slotted"), None);

@@ -235,12 +235,12 @@ pub struct App {
     /// that may have been saved since (ADR 0024).
     ///
     /// Set once more, at most, by [`App::address_node`] (LX-18): a node
-    /// built while its link had no address is named after the address it
-    /// gets, before anybody off this machine has heard its first name.
+    /// built while its link had no address takes its name again when the
+    /// address comes — the same host name, unless the machine has none
+    /// and is called by its address (N-28).
     machine_label: Mutex<String>,
     /// The address this machine's node was built with — what a controller
-    /// reads back in `href`, `manifest_href` and the generated
-    /// `LunaLux (<address>)` label.
+    /// reads back in `href` and `manifest_href`.
     ///
     /// Kept only so that [`App::stale_address_note`] can notice when it
     /// has stopped being true. It is deliberately *not* a thing that gets
@@ -935,9 +935,9 @@ impl App {
     /// Whether this machine is telling the network an address it no longer
     /// has, and what to do about it (R-24).
     ///
-    /// The node's `href`, every sender's `manifest_href` and the generated
-    /// `LunaLux (<address>)` label are all built from the media
-    /// interface's address at startup, and `interfaces/configuration.md`
+    /// The node's `href` and every sender's `manifest_href` are built
+    /// from the media interface's address at startup, and
+    /// `interfaces/configuration.md`
     /// ratifies that they stay that way for the life of the process. That
     /// is a sound rule for an operator editing a setting — and it was
     /// written before anybody unplugged a Thunderbolt adapter, which puts

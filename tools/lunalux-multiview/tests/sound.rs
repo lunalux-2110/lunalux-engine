@@ -435,7 +435,9 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
     assert_eq!(session(&out), session(&picture), "{out}\n{picture}");
     let senders = hosted.list("senders");
     assert!(
-        senders.iter().any(|s| s["label"] == format!("{MACHINE} · Multiview 1 · PGM sound")),
+        senders
+            .iter()
+            .any(|s| s["label"] == format!("{MACHINE} · Multiview 1 · PGM sound")),
         "{senders:?}"
     );
 

@@ -589,7 +589,10 @@ mod tests {
     /// applied to the sending side by ADR 0024 §3.
     #[test]
     fn a_row_says_whose_it_is_and_which_it_is() {
-        assert_eq!(label_for("Rack 3 Mac", "Pattern 1"), "Rack 3 Mac · Pattern 1");
+        assert_eq!(
+            label_for("Rack 3 Mac", "Pattern 1"),
+            "Rack 3 Mac · Pattern 1"
+        );
         assert_ne!(
             label_for("Rack 3 Mac", "Pattern 1"),
             label_for("Rack 4 Mac", "Pattern 1")

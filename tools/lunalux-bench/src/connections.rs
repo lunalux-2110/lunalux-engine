@@ -1334,12 +1334,9 @@ fn patch_offering(
     };
     if let Some(state) = current {
         if !state.transmitting {
-            source_client.set_transmitting(&sender, true).map_err(|e| {
-                format!(
-                    "{from} could not be started: {}",
-                    Explained(&e)
-                )
-            })?;
+            source_client
+                .set_transmitting(&sender, true)
+                .map_err(|e| format!("{from} could not be started: {}", Explained(&e)))?;
             // The device needs a moment before its own answer — and its
             // transport file — is true.
             std::thread::sleep(SETTLE);
@@ -1629,9 +1626,7 @@ fn follow_audio_of(
     let undo = |message: &mut String| {
         if started_sender {
             let _ = source_client.set_transmitting(audio_out, false);
-            message.push_str(&format!(
-                " {audio_from} was left as it was found."
-            ));
+            message.push_str(&format!(" {audio_from} was left as it was found."));
         }
     };
 
@@ -2242,7 +2237,10 @@ fn unpatch_on(target: Talking<'_>, receiver_id: &str) -> Result<String, String> 
         .disconnect_receiver(&receiver)
         .map_err(|e| explain(node, &e))?;
     std::thread::sleep(SETTLE);
-    let what = called(node, &listing_name(&receiver.label, &receiver.description).0);
+    let what = called(
+        node,
+        &listing_name(&receiver.label, &receiver.description).0,
+    );
     Ok(match client.receiver_active(&receiver) {
         Ok(state) if !state.enabled => format!("Unpatched {what}."),
         Ok(_) => format!("{what} was told to stop, but it says it is still receiving."),
@@ -5633,7 +5631,10 @@ mod tests {
             .expect("the sound follows");
         assert_eq!(fed.as_deref(), Some("r1a"), "{said}");
         assert_eq!(b.routed("r1a"), (true, Some("239.20.20.1:5006".into())));
-        assert!(said.contains("Its audio followed to Converter · SDI 1/Audio"), "{said}");
+        assert!(
+            said.contains("Its audio followed to Converter · SDI 1/Audio"),
+            "{said}"
+        );
         assert_eq!(
             b.activations("r1").len(),
             pictures_patched,

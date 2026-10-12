@@ -1315,18 +1315,8 @@ mod tests {
                 ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
                 // Two idle rows on one default group are not a clash.
                 ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
-                (
-                    "239.21.10.2:5004".into(),
-                    "the-brain".into(),
-                    true,
-                    false
-                ),
-                (
-                    "239.21.10.3:5004".into(),
-                    "the-brain".into(),
-                    true,
-                    false
-                ),
+                ("239.21.10.2:5004".into(), "the-brain".into(), true, false),
+                ("239.21.10.3:5004".into(), "the-brain".into(), true, false),
                 ("239.21.99.1:5004".into(), "lab-brat".into(), true, false),
             ]
         );

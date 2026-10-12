@@ -619,7 +619,8 @@ impl Service {
             let arriving = new_here || !service.receiver_on_node(&node_key);
             let registration = ReceiverRegistration {
                 key: node_key.clone(),
-                label: service.host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
+                label: service
+                    .host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
                 description: wire::optional_text(body, "description").unwrap_or_default(),
                 interface_bindings: bindings.clone(),
                 // OBS-10: what the app says it can decode. Absent is the
@@ -666,7 +667,8 @@ impl Service {
             let arriving = new_here || !service.sender_on_node(&node_key);
             let registration = SenderRegistration {
                 key: node_key.clone(),
-                label: service.host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
+                label: service
+                    .host_first(wire::optional_text(body, "label").unwrap_or_else(|| key.clone())),
                 description: wire::optional_text(body, "description").unwrap_or_default(),
                 sdp,
                 interface_bindings: bindings.clone(),
