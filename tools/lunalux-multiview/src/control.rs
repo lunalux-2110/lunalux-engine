@@ -823,6 +823,21 @@ impl Controller {
         // Nothing below here refuses.
         let name_changed = changed.iter().any(|f| f == "name");
         self.settings = next;
+        // N-28: an output nobody named is named for its wall, and a
+        // running one takes the wall's new name on the network without
+        // its stream stopping — one restarted above too, which started
+        // while the settings still had the old name.
+        if name_changed {
+            if let Some(resend) = &self.resend {
+                resend.relabel(&self.settings.resend_label());
+            }
+            if let Some(resend20) = &self.resend20 {
+                resend20.relabel(&self.settings.resend20_label());
+            }
+            if let Some(sound) = &self.resend30 {
+                sound.relabel(&self.settings.resend30_label());
+            }
+        }
 
         // MV-11: the sound output follows its own settings, and the
         // uncompressed picture whose session its description is cut from;

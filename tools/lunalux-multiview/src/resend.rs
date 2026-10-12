@@ -291,6 +291,14 @@ impl Resend {
         self.node.as_ref().and_then(SenderPresence::identity)
     }
 
+    /// What a controller calls it from now on (N-28) — the stream itself
+    /// goes on as it was.
+    pub fn relabel(&self, label: &str) {
+        if let Some(node) = &self.node {
+            node.relabel(label);
+        }
+    }
+
     /// What the flow calls itself (`pyrowave`).
     pub fn media_subtype(&self) -> &str {
         &self.media_subtype
