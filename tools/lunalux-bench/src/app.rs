@@ -637,6 +637,18 @@ impl App {
         let view = Arc::downgrade(&connections);
         self.node_service
             .name_senders(move |id| view.upgrade().and_then(|view| view.sender_name(id)));
+        // N-31: an engine follows its own senders; the patch path's
+        // recheck is for every other box.
+        let app = Arc::downgrade(self);
+        connections.engines_are(move |key| {
+            app.upgrade().is_some_and(|app| {
+                app.machines()
+                    .map(|machines| machines.machines())
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|machine| machine.nmos_name.as_deref() == Some(key))
+            })
+        });
         *self.connections.lock().unwrap() = Some(connections);
         *self.discovery.lock().unwrap() = Some(directory);
         self.spawn_follow();

@@ -412,7 +412,7 @@ struct Route {
     audio_receiver: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Shared {
     routing: Mutex<Routing>,
     stop: AtomicBool,
@@ -430,6 +430,22 @@ struct Shared {
     /// description changes is compared with, so a receiver that already
     /// holds the new one is not patched a second time.
     handed: Mutex<HashMap<(String, String), String>>,
+    /// Which node keys are LunaLux engines (N-31), as the App knows them:
+    /// an engine's own follower hands its senders' new descriptions on,
+    /// so the patch path's recheck is for every other box only.
+    engines: Mutex<Option<EngineTest>>,
+}
+
+/// Whether a node key is a LunaLux engine's.
+type EngineTest = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("routes", &self.routes)
+            .field("handed", &self.handed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Shared {
@@ -489,6 +505,17 @@ impl Connections {
                 .unwrap_or_else(PoisonError::into_inner),
             id,
         )
+    }
+
+    /// Tells the controller which nodes are LunaLux engines (N-31): a
+    /// sender on one of them is followed by that engine, so a patch that
+    /// switched it on does not read its description again here.
+    pub fn engines_are(&self, test: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self
+            .shared
+            .engines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(test));
     }
 
     /// Rebuilds on the next tick rather than at the next [`POLL`].
@@ -664,7 +691,14 @@ impl Connections {
             .iter()
             .find(|node| node.key == from_node)
             .is_some_and(|node| node.is_self);
-        if patched.started_sender && offered.is_none() && !source_is_self {
+        let source_is_engine = self
+            .shared
+            .engines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|test| test(from_node));
+        if patched.started_sender && offered.is_none() && !source_is_self && !source_is_engine {
             let shared = Arc::clone(&self.shared);
             let directory = Arc::clone(&self.directory);
             let (from, sender, to, receiver) = (
@@ -6039,6 +6073,61 @@ mod tests {
         assert_eq!(b.activations("r1").len(), 2, "handed once more, no more");
         std::thread::sleep(RECHECK_AFTER + Duration::from_millis(300));
         assert_eq!(b.activations("r1").len(), 2);
+    }
+
+    /// N-31: a sender on another LunaLux engine is that engine's to follow;
+    /// the patch path's recheck leaves it alone, so the receiver is never
+    /// handed the same new file twice.
+    #[test]
+    fn an_engines_sender_switched_on_by_a_patch_is_left_to_its_engine() {
+        let a = FakeNode::start(
+            "Pattern Mac",
+            FakeState {
+                senders: vec![(
+                    "s1".into(),
+                    "Pattern 1".into(),
+                    false,
+                    "239.20.20.1".into(),
+                    5004,
+                )],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Tile 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        connections.engines_are(|key| key == "a");
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        for sender in &mut a.state.lock().unwrap().senders {
+            sender.3 = "239.20.20.9".into();
+        }
+        std::thread::sleep(RECHECK_AFTER + Duration::from_millis(500));
+        assert_eq!(
+            b.activations("r1").len(),
+            1,
+            "its engine's follower is the one"
+        );
     }
 
     /// P-10: a pattern row's sound is a sender of its own, in its

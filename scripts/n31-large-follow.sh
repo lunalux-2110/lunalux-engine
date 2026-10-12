@@ -11,12 +11,14 @@
 # On the-brain, this branch's build from a scratch folder: a Bench of its
 # own (own ports, no PTP follower of its own) and a 2x2 wall attached to it
 # (`--name`, nothing saved) whose uncompressed output goes to 239.20.31.20.
-# On prawnstar, this branch's Viewer with a settings folder of its own (the
-# owner's windows are not touched), attached to prawnstar's engine; one
-# window, routed to the wall's output through the-brain's scratch Bench.
+# On prawnstar, the receiver: this branch's wall with one tile, attached to
+# prawnstar's engine and routed to the-brain's output through the-brain's
+# scratch Bench. A wall tile rather than a Viewer window because the Viewer
+# app writes no run log to time its NO SIGNAL by; both are lunalux-view's
+# one receive path. A real Viewer window is the owner's eyes-on.
 #
 # Evidence: fixtures/validation/n31-large-<time>/
-#   viewer.jsonl  the window's run log: every `signal` change, with times
+#   rx.jsonl      the receiving tile's run log: every `signal` change
 #   bench.txt     the scratch Bench's words: "...was handed the new one (N ms)"
 #   marks.txt     when each tick and untick was made (UTC)
 set -u
@@ -31,13 +33,11 @@ WALL_API="127.0.0.1:7840/api/v1/wall"
 
 source scripts/lib-gate-lock.sh
 cleanup() {
-    curl -s -X DELETE "127.0.0.1:7835/api/v1/viewer/windows/$WINDOW" > /dev/null 2>&1
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
     ssh the-brain "pkill -f '$SCRATCH/src/target/release/lunalux' ; true" 2>/dev/null
     wait 2>/dev/null
     gate_lock_release
 }
-WINDOW=""
 trap cleanup EXIT INT TERM HUP
 
 mark() {
@@ -45,7 +45,7 @@ mark() {
         | sed "s/$/ $1/" >> "$OUT/marks.txt"
 }
 
-cargo build --release -q -p lunalux-viewer-dev || exit 1
+cargo build --release -q -p lunalux-multiview || exit 1
 echo "==> building this branch on the-brain ($SCRATCH)"
 ssh the-brain "mkdir -p ~/$SCRATCH/src" || exit 1
 rsync -a --delete --exclude .git --exclude target --exclude spikes --exclude fixtures \
@@ -55,9 +55,6 @@ ssh the-brain "bash -l -c 'cd ~/$SCRATCH/src && source scripts/lib-gate-lock.sh 
 ssh the-brain "test -f ~/$SCRATCH/config.toml" || {
     echo "run scripts/n31-route-settle.sh once first: it writes the scratch Bench's settings"; exit 1; }
 
-# The Viewer's own settings folder: prawnstar's settings, read only.
-mkdir -p "$OUT/viewer-home"
-cp "$HOME/Library/Application Support/LunaLux/config.toml" "$OUT/viewer-home/config.toml"
 
 gate_lock_acquire
 ssh the-brain "cd ~/lunalux/engine && source scripts/lib-gate-lock.sh && gate_lock_acquire \
@@ -86,13 +83,9 @@ ssh -n the-brain "curl -s -X PATCH $WALL_API -H 'Content-Type: application/json'
     > "$OUT/wall-on.json"
 mark "wall output on, standard packets"
 
-target/release/viewer-dev --config "$OUT/viewer-home/config.toml" --page-port 7835 \
-    --node-service-port 7810 --log "$OUT/viewer.jsonl" > "$OUT/viewer.txt" 2>&1 &
+target/release/lunalux-multiview --name N31rx --layout 2x2 --labels on --duration 45 \
+    --log "$OUT/rx.jsonl" > "$OUT/rx.txt" 2>&1 &
 PIDS="$PIDS $!"
-for _ in $(seq 1 40); do curl -s 127.0.0.1:7835/api/v1/viewer > /dev/null && break; sleep 0.25; done
-WINDOW=$(curl -s -X POST 127.0.0.1:7835/api/v1/viewer/windows -H 'Content-Type: application/json' \
-    -d '{"name": "N31 large"}' | python3 -c 'import json, sys; print(json.load(sys.stdin).get("id", ""))')
-echo "window: $WINDOW"
 
 # Route the wall's output to the window through the scratch Bench.
 for _ in $(seq 1 30); do
@@ -108,7 +101,8 @@ for node in view.get("nodes", []):
                 sender = (node["key"], s["id"])
         for r in device.get("destinations", []):
             full = r.get("name", "") + " " + (r.get("also_called") or "")
-            if "N31 large" in full and r.get("essence") == "video":
+            if "N31rx" in full and ("Tile 1" in full or "Tile A" in full) \
+                    and r.get("essence") == "video":
                 receiver = (node["key"], r["id"])
 if not (sender and receiver):
     sys.exit(1)
