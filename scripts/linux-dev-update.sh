@@ -568,7 +568,10 @@ if [ -f "$TEMPLATE" ] && command -v systemctl >/dev/null 2>&1; then
         say "    no user manager to talk to from here (log in to the desktop, then run this again)."
     else
         systemctl --user enable --quiet "$UNIT" 2>/dev/null || true
-        if systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+        if systemctl is-enabled --quiet "lunalux-headless@$(id -un).service" 2>/dev/null; then
+            # LX-18: the desktop's does not start while headless is on.
+            say "    LunaLux runs headless here: the desktop's Bench does not start."
+        elif systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
             # The desktop is up: run the new build there now. A Bench that
             # is not the service's (started over ssh or from a terminal)
             # is stopped first — it holds the port the service needs.

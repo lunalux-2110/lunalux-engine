@@ -16,6 +16,9 @@
 #                                      the kernel had them, and the rings back
 #                                      to the size they were
 #   sudo lunalux-receive-cpus remove   undo install/setup's files, and unpin
+#   lunalux-receive-cpus wait          wait (up to 30 s) while this boot's
+#                                      pinning is still to run: what the
+#                                      desktop's LunaLux runs before it starts
 #
 # Why: a NIC's receive softirq (NET_RX) runs on the CPU its queue's
 # interrupt is delivered to, and a receive reader on that CPU loses packets
@@ -206,7 +209,7 @@ wanted_ring() {
 # Deepen each pinned interface's ring, recording the size it found once,
 # so a later `apply` (every boot) does not record its own size as the old.
 set_rings() {
-    local interface want now
+    local interface want now changes
     for interface in $1; do
         interface=$(owner_of "$interface")
         want=$(wanted_ring "$interface")
@@ -215,11 +218,61 @@ set_rings() {
         [ "$now" = "$want" ] && continue
         mkdir -p "$(dirname "$RINGS")"
         grep -q "^$interface " "$RINGS" 2>/dev/null || echo "$interface $now" >> "$RINGS"
+        changes=$(carrier_changes "$interface")
         if "$ETHTOOL" -G "$interface" rx "$want" 2>/dev/null; then
             say "Receive CPUs: $interface's receive ring $now -> $want (its link drops for a few seconds)."
+            wait_for_link "$interface" "$changes"
         else
             say "Receive CPUs: could not set $interface's receive ring to $want (it stays $now)."
         fi
+    done
+}
+
+# How many times $1's link has gone down or come up since boot ("" if the
+# kernel does not say).
+carrier_changes() {
+    cat "$ROOT/sys/class/net/$1/carrier_changes" 2>/dev/null
+}
+
+# LX-18: a ring change drops the link on most cards (the X540's for ~6 s).
+# Wait for it to come back, up to 20 s, so what starts after this unit (the
+# engine, a desktop login) starts on a link that is up. $2 is the count of
+# carrier changes before the change; a link that has not dropped within
+# 3 s is taken at its word.
+wait_for_link() {
+    local net="$ROOT/sys/class/net/$1" before=$2 now tick=0
+    [ -n "$before" ] || return 0
+    while [ "$tick" -lt 80 ]; do
+        now=$(carrier_changes "$1")
+        if [ "$(cat "$net/operstate" 2>/dev/null)" = up ]; then
+            if [ "$((${now:-$before} - before))" -ge 2 ]; then
+                say "Receive CPUs: $1's link is back."
+                return 0
+            fi
+            [ "${now:-$before}" = "$before" ] && [ "$tick" -ge 12 ] && return 0
+        fi
+        sleep 0.25
+        tick=$((tick + 1))
+    done
+    say "Receive CPUs: $1's link is not back after 20 s."
+}
+
+# LX-18: the desktop's LunaLux (a user service) cannot be ordered after this
+# system unit, so it runs `wait` first: up to 30 s while this boot's
+# pinning is queued or running, so the ring's link drop is over before the
+# engine starts. At once on any other day.
+wait_for_boot() {
+    [ -z "$ROOT" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    local tick=0
+    while [ "$tick" -lt 120 ]; do
+        case "$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null)" in
+            activating) ;;
+            inactive) [ -n "$(systemctl list-jobs --no-legend "$UNIT" 2>/dev/null)" ] || return 0 ;;
+            *) return 0 ;;
+        esac
+        sleep 0.25
+        tick=$((tick + 1))
     done
 }
 
@@ -458,6 +511,9 @@ Documentation=file:///etc/lunalux/receive-cpus.conf
 # A NIC's queue interrupts exist once its interface is up.
 After=network-online.target irqbalance.service
 Wants=network-online.target
+# LX-18: the ring change drops the link for seconds, so this runs before
+# LunaLux starts. The headless engine (lunalux-headless@) is ordered after
+# it; the desktop's, a user service, runs `lunalux-receive-cpus wait`.
 
 [Service]
 Type=oneshot
@@ -509,6 +565,9 @@ case "${1:-show}" in
         ;;
     unit)
         unit_text "${2:-/usr/bin/lunalux-receive-cpus}"
+        ;;
+    wait)
+        wait_for_boot
         ;;
     /*)
         # irqbalance: <sysfs device path> <irq>
