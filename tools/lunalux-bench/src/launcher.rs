@@ -495,6 +495,14 @@ fn with_log(args: Vec<String>, logging: bool) -> Vec<String> {
     args
 }
 
+/// Everything a process this engine starts is given: `args`, then
+/// `--watch-parent <this_pid>`, then `--log` when this engine is logging.
+/// Public so a tool's own tests can start it exactly as the engine does
+/// (LX-18: a wall refused the bare `--log` and exited 2).
+pub fn launch_args(args: &[String], this_pid: u32, logging: bool) -> Vec<String> {
+    with_log(with_watch_parent(args, this_pid), logging)
+}
+
 /// The real launcher: `cargo build` on demand, then a real child process.
 pub struct SystemProcessLauncher;
 
@@ -516,10 +524,7 @@ impl ProcessLauncher for SystemProcessLauncher {
             }
         }
         let path = ensure_binary(binary, on_stderr.as_ref())?;
-        let full_args = with_log(
-            with_watch_parent(args, std::process::id()),
-            lunalux_log::is_on(),
-        );
+        let full_args = launch_args(args, std::process::id(), lunalux_log::is_on());
         let mut command = Command::new(&path);
         crate::startup::release_held_signals(&mut command);
         let mut child = command

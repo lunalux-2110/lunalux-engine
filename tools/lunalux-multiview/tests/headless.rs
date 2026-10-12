@@ -656,3 +656,100 @@ fn a_restarted_wall_still_stops_with_whoever_started_it() {
     drop(successor_pid);
     drop(engine);
 }
+
+/// Every file under `dir` whose path has `part` in it and ends in `.jsonl`.
+fn logs_under(dir: &Path, part: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                logs_under(&path, part)
+            } else if path.to_string_lossy().contains(part)
+                && path.extension().is_some_and(|e| e == "jsonl")
+            {
+                vec![path]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// **LX-18: a wall the engine starts while Settings' run log is on.** The
+/// engine gave it a bare `--log`, which the wall refused ("a value is
+/// required for '--log [<PATH>]'") and exited 2 — TOOL-08's finding 5.
+/// Started here with the engine's own arguments, built by the engine's own
+/// functions, and two more flags after the `--log` (the shape that was
+/// reported): it runs, and it writes its log.
+#[test]
+fn a_wall_the_engine_starts_with_the_run_log_on_runs_and_logs() {
+    let hosted = Hosted::start();
+    let scratch = Scratch::new();
+    let home = scratch.0.join("home");
+    std::fs::create_dir_all(&home).expect("a home of its own");
+    let config = scratch.0.join("config.toml");
+    let results = scratch.0.join("results");
+    std::fs::write(
+        &config,
+        format!("[bench]\nresults = \"{}\"\n", results.display()),
+    )
+    .expect("a settings file");
+    let page_port = free_port();
+
+    let engine_args = lunalux_bench::launcher::launch_args(
+        &lunalux_bench::walls::wall_args("1", &config, hosted.port),
+        std::process::id(),
+        true,
+    );
+    assert_eq!(engine_args.last().map(String::as_str), Some("--log"));
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"));
+    command
+        .args(&engine_args)
+        .args([
+            "--page-port",
+            &page_port.to_string(),
+            "--codec-dir",
+            &codec_dir().display().to_string(),
+        ])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_DATA_HOME")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the multiviewer binary runs");
+    let stderr = child.stderr.take().expect("piped");
+    let (tx, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = tx.send(line);
+        }
+    });
+    let mut running = Running(child);
+    let mut transcript = Vec::new();
+
+    until(
+        "the wall's page to answer",
+        &mut running,
+        &said,
+        &mut transcript,
+        || wall(page_port).is_some(),
+    );
+    until(
+        "the wall's run log",
+        &mut running,
+        &said,
+        &mut transcript,
+        || !logs_under(&results, "multiview").is_empty(),
+    );
+}
