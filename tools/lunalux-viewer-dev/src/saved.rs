@@ -280,7 +280,34 @@ impl ViewerSettings {
             })
             .filter(|id| windows.iter().any(|w| &w.id == id));
         settings.windows = windows;
+        settings.name_slots_like_windows();
         Ok(settings)
+    }
+
+    /// One naming scheme for every window (N-28): a window carried over
+    /// from an old viewer slot whose name was only a place in the list —
+    /// `SLOT 1`, `Slot 2` — is called what Viewer calls a new window,
+    /// `Viewer 1`, rather than one word on one machine and another on the
+    /// next. Its id, so its route, is untouched; a slot the operator named
+    /// (`Raichu`) keeps its name.
+    fn name_slots_like_windows(&mut self) {
+        for index in 0..self.windows.len() {
+            let window = &self.windows[index];
+            let Some(number) = placeholder_slot(&window.name) else {
+                continue;
+            };
+            if window.from_slot.as_deref() != Some(window.name.as_str()) {
+                continue;
+            }
+            let id = window.id.clone();
+            let wanted = format!("Viewer {number}");
+            let name = if self.name_free(&wanted, Some(&id)) {
+                wanted
+            } else {
+                self.next_name()
+            };
+            self.windows[index].name = name;
+        }
     }
 
     pub fn window(&self, id: &str) -> Option<&WindowSettings> {
@@ -541,6 +568,15 @@ fn boolean(value: &Value, field: &str) -> Result<bool, String> {
 }
 
 /// A settings object's fields, for a test to look at.
+/// The number in a name that is only a place in a list — `SLOT 1`,
+/// `slot 12`, `Slot3` — and `None` for a name somebody chose.
+fn placeholder_slot(name: &str) -> Option<u32> {
+    let name = name.trim();
+    name.get(..4)
+        .filter(|word| word.eq_ignore_ascii_case("slot"))?;
+    name[4..].trim_start().parse().ok()
+}
+
 #[cfg(test)]
 fn fields(value: &Value) -> &serde_json::Map<String, Value> {
     value.as_object().expect("an object")
@@ -582,6 +618,33 @@ mod tests {
         assert_eq!(first.from_slot.as_deref(), Some("Pikachu"));
         assert!(first.labels && !first.stats && !first.open_on_route);
         assert!(!settings.windows[1].open);
+    }
+
+    /// N-28: "why is the viewer on lab brat I opened called viewer 1 if
+    /// opening a new one is called SLOT 1". A slot carried over under a
+    /// placeholder name is called the way every new window is; a slot the
+    /// operator named keeps its name, and a window the operator called
+    /// "Slot 4" themselves is theirs.
+    #[test]
+    fn a_slot_called_by_its_place_becomes_a_viewer_like_any_other() {
+        let written = json!({
+            "schema": 1, "next_id": 5,
+            "windows": [
+                {"id": "1", "name": "SLOT 1", "open": true, "from_slot": "SLOT 1"},
+                {"id": "2", "name": "Raichu", "from_slot": "Raichu"},
+                {"id": "3", "name": "Viewer 3"},
+                {"id": "4", "name": "slot 3", "from_slot": "slot 3"},
+                {"id": "5", "name": "Slot 4"}
+            ]
+        });
+        let settings = ViewerSettings::from_json(&written).expect("reads");
+        let names: Vec<&str> = settings.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["Viewer 1", "Raichu", "Viewer 3", "Viewer 2", "Slot 4"]);
+        assert_eq!(settings.windows[0].id, "1", "the same window, so the same route");
+        assert_eq!(placeholder_slot("SLOT 12"), Some(12));
+        assert_eq!(placeholder_slot("Slot3"), Some(3));
+        assert_eq!(placeholder_slot("Slotted"), None);
+        assert_eq!(placeholder_slot("Pichu"), None);
     }
 
     #[test]

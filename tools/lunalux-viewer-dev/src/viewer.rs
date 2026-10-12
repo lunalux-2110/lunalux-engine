@@ -92,12 +92,27 @@ pub fn audio_key(id: &str) -> String {
     format!("window/{id}/audio")
 }
 
-/// What a controller's list calls a window: `viewer.Program` — the node
-/// puts the machine's name in front (`the-brain · viewer.Program`), and
-/// the middle word says it is somewhere to look at video (M6-08's shape).
+/// What a controller's list calls a window: `Viewer · Program`, which the
+/// node service puts the machine's name in front of — `lab-brat · Viewer ·
+/// Program` (N-28). The middle word says it is somewhere to look at video
+/// (M6-08's shape); a window whose own name already says so — `Viewer 1`,
+/// every new window's — is not told twice: `lab-brat · Viewer 1`.
 fn label(name: &str) -> String {
-    format!("viewer.{name}")
+    let says_viewer = name
+        .get(..APP_WORD.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(APP_WORD))
+        && name[APP_WORD.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+    if says_viewer {
+        return name.to_string();
+    }
+    format!("{APP_WORD} · {name}")
 }
+
+/// The word a window's label is introduced by.
+const APP_WORD: &str = "Viewer";
 
 /// What Viewer is given to run with.
 pub struct Options {
@@ -1401,6 +1416,17 @@ impl Control {
         value
     }
 
+    /// What a controller lists window `name` as: the machine first, the
+    /// way the node service registers it (N-28) — or the window's own
+    /// label while there is no node to say what the machine is called.
+    fn network_name(&self, name: &str) -> String {
+        let label = label(name);
+        match self.client.as_ref().and_then(|c| c.presence().node_label) {
+            Some(machine) => format!("{machine} · {label}"),
+            None => label,
+        }
+    }
+
     fn window_state(&self, id: &str) -> Value {
         let route = self.routes.get(id);
         let live = self.live.get(id);
@@ -1433,7 +1459,7 @@ impl Control {
         json!({
             "open": live.is_some() && staying,
             "on_network": self.on_network.contains(id),
-            "label": label(&name),
+            "label": self.network_name(&name),
             "picture": picture,
             "sound": {
                 "routed": route.is_some_and(|route| route.audio.is_some()),
@@ -1495,7 +1521,10 @@ mod tests {
     fn a_window_is_keyed_by_id_and_labelled_by_name() {
         assert_eq!(video_key("3"), "window/3");
         assert_eq!(audio_key("3"), "window/3/audio");
-        assert_eq!(label("Program"), "viewer.Program");
+        assert_eq!(label("Program"), "Viewer · Program");
+        assert_eq!(label("Viewer 1"), "Viewer 1", "said once");
+        assert_eq!(label("viewer left"), "viewer left");
+        assert_eq!(label("Viewers"), "Viewer · Viewers");
     }
 
     /// A window is a one-tile wall named for the window, so its UMD says

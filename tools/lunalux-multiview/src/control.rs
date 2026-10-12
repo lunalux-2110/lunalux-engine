@@ -112,6 +112,10 @@ pub struct Context {
     /// stops with the engine too. Never written into a login item, where a
     /// process id would be stale by the next login.
     pub watch_parent: Option<u32>,
+    /// What this machine's node puts in front of every label the wall
+    /// registers — `prawnstar · ` — so the page shows a tile's NMOS name
+    /// as a controller lists it (N-28). Empty with no machine name.
+    pub machine_prefix: String,
 }
 
 /// A saved wall's disk half: where it lives, what the file says, and the
@@ -1098,7 +1102,7 @@ impl Controller {
                     codec_dir: self.context.codec_dir.clone(),
                     codec: output.codec.clone(),
                     key: format!("{prefix}{}", self.context.resend_key),
-                    label: output.label.clone(),
+                    label: self.settings.resend_label(),
                     no_nmos: self.context.no_resend_nmos,
                     node_service_port: self.context.node_service_port,
                     start_enabled: !self.context.resend_idle,
@@ -1116,7 +1120,7 @@ impl Controller {
                     height: output.height,
                     fps: output.fps_at(self.settings.rate),
                     key: format!("{prefix}{}", self.context.resend20_key),
-                    label: output.label.clone(),
+                    label: self.settings.resend20_label(),
                     no_nmos: self.context.no_resend20_nmos,
                     node_service_port: self.context.node_service_port,
                     start_enabled: !self.context.resend20_idle,
@@ -1181,7 +1185,7 @@ impl Controller {
                 self.settings.key_prefix(),
                 self.context.resend30_key
             ),
-            label: output.label,
+            label: self.settings.resend30_label(),
             no_nmos: self.context.no_resend30_nmos,
             node_service_port: self.context.node_service_port,
             start_enabled: !self.context.resend30_idle,
@@ -1320,7 +1324,11 @@ impl Controller {
                 "label": tile.label,
                 // MV-12: a difference tile is not on the network.
                 "nmos_label": tile.difference.is_none().then(|| {
-                    format!("{}.{}", self.settings.label_prefix(), tile.label)
+                    format!(
+                        "{}{}",
+                        self.context.machine_prefix,
+                        tiles::node_label(&self.settings.label_prefix(), &tile.label)
+                    )
                 }),
                 "difference": tile.difference.as_ref().map(|(a, b)| json!({ "a": a, "b": b })),
                 "source": tile.source,

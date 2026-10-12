@@ -137,7 +137,8 @@ pub struct Output {
     pub bpp: f64,
     /// The interface it leaves by; `None` is the wall's own.
     pub interface: Option<String>,
-    /// What a controller calls it.
+    /// What a controller calls it, as typed on the page. Empty — the
+    /// default — is `<wall name> · PGM` ([`WallSettings::resend_label`]).
     pub label: String,
     /// Whether the tiles' names are burnt into it — when the wall's own
     /// labels are on. Off is for a downstream that burns in its own.
@@ -207,7 +208,8 @@ pub struct SoundOutput {
     pub shape: Shape,
     /// The interface it leaves by; `None` is the wall's own.
     pub interface: Option<String>,
-    /// What a controller calls it.
+    /// What a controller calls it, as typed on the page. Empty — the
+    /// default — is `<wall name> · PGM sound`.
     pub label: String,
 }
 
@@ -256,7 +258,6 @@ impl WallSettings {
         // never land on the first's. The first wall's are the ones the
         // flags have always defaulted to.
         let base = (2 * (n as u32 - 1)).min(250) as u8;
-        let prefix = label_prefix(id);
         Self {
             id: id.map(str::to_string),
             name: format!("Multiview {n}"),
@@ -283,7 +284,7 @@ impl WallSettings {
                 codec: "pyrowave".to_string(),
                 bpp: 4.0,
                 interface: None,
-                label: format!("{prefix}.PGM"),
+                label: String::new(),
                 labels: true,
                 large_packets: false,
             },
@@ -297,7 +298,7 @@ impl WallSettings {
                 codec: String::new(),
                 bpp: 0.0,
                 interface: None,
-                label: format!("{prefix}.PGM raw"),
+                label: String::new(),
                 labels: true,
                 large_packets: false,
             },
@@ -312,7 +313,7 @@ impl WallSettings {
                 port: 20004,
                 shape: Shape::Standard,
                 interface: None,
-                label: format!("{prefix}.PGM sound"),
+                label: String::new(),
             },
         }
     }
@@ -327,10 +328,36 @@ impl WallSettings {
         }
     }
 
-    /// What a controller's list calls this wall's tiles: `multiview.Tile 1`
-    /// on wall 1, `multiview2.Tile 1` on wall 2.
+    /// What a controller's list calls this wall's tiles, before each
+    /// tile's own name: the wall's name, `Multiview 1` (N-28). The node
+    /// service puts the machine first, so tile 3 reads
+    /// `prawnstar · Multiview 1 · Tile 3`.
     pub fn label_prefix(&self) -> String {
-        label_prefix(self.id.as_deref())
+        self.name.clone()
+    }
+
+    /// What a controller calls the compressed output: the name typed on
+    /// the page, or `<wall name> · PGM` (N-28) — the machine in front of
+    /// either, put there by the node service.
+    pub fn resend_label(&self) -> String {
+        self.output_label(&self.resend.label, "PGM")
+    }
+
+    /// The uncompressed output's: `<wall name> · PGM raw` untyped.
+    pub fn resend20_label(&self) -> String {
+        self.output_label(&self.resend20.label, "PGM raw")
+    }
+
+    /// The sound output's: `<wall name> · PGM sound` untyped.
+    pub fn resend30_label(&self) -> String {
+        self.output_label(&self.resend30.label, "PGM sound")
+    }
+
+    fn output_label(&self, typed: &str, what: &str) -> String {
+        match typed.trim() {
+            "" => format!("{} · {what}", self.name),
+            typed => typed.to_string(),
+        }
     }
 
     /// Whether this wall is saved (opened as a saved wall) rather than
@@ -378,6 +405,19 @@ impl WallSettings {
     pub fn from_json(id: &str, value: &Value) -> Result<Self, String> {
         let mut wall = Self::new(Some(id));
         wall.apply(value, Unknown::Ignore)?;
+        // Before N-28 an untyped output name was written down as the
+        // default it then had, `multiview.PGM`: read it as what it was —
+        // nobody's choice — so it follows the machine and the wall now.
+        let old = old_label_prefix(wall.id.as_deref());
+        for (label, what) in [
+            (&mut wall.resend.label, "PGM"),
+            (&mut wall.resend20.label, "PGM raw"),
+            (&mut wall.resend30.label, "PGM sound"),
+        ] {
+            if *label == format!("{old}.{what}") {
+                label.clear();
+            }
+        }
         // Schema 1 wrote the only default there was as a number (see
         // [`SCHEMA`]); read it as what it was — nobody's choice.
         if value.get("schema").and_then(Value::as_u64).unwrap_or(1) < 2 {
@@ -489,7 +529,9 @@ const FIELDS: [&str; 17] = [
     "schema",
 ];
 
-fn label_prefix(id: Option<&str>) -> String {
+/// What wall `id`'s names started with before N-28: `multiview`,
+/// `multiview2`. Read only to recognise an output name nobody typed.
+fn old_label_prefix(id: Option<&str>) -> String {
     match id {
         None | Some("1") => "multiview".to_string(),
         Some(id) => format!("multiview{id}"),
@@ -541,7 +583,7 @@ fn apply_output(
             "codec" if coded => output.codec = name(value, &field)?,
             "bpp" if coded => output.bpp = bpp(value, &field)?,
             "interface" => output.interface = optional_text(value, &field)?,
-            "label" => output.label = name(value, &field)?,
+            "label" => output.label = output_name(value, &field)?,
             "labels" => output.labels = boolean(value, &field)?,
             "large_packets" => output.large_packets = boolean(value, &field)?,
             other => {
@@ -571,7 +613,7 @@ fn apply_sound_output(
             "port" => output.port = port(value, &field)?,
             "shape" => output.shape = shape(value)?,
             "interface" => output.interface = optional_text(value, &field)?,
-            "label" => output.label = name(value, &field)?,
+            "label" => output.label = output_name(value, &field)?,
             other => {
                 if unknown == Unknown::Refuse {
                     return Err(format!(
@@ -659,6 +701,16 @@ fn name(value: &Value, field: &str) -> Result<String, String> {
         return Err(format!("`{field}` is longer than 64 characters"));
     }
     Ok(text)
+}
+
+/// An output's name, or empty for its default (N-28): `null` and `""`
+/// both mean "not typed".
+fn output_name(value: &Value, field: &str) -> Result<String, String> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(text) if text.trim().is_empty() => Ok(String::new()),
+        _ => name(value, field),
+    }
 }
 
 /// Text or nothing: `null` and `""` both mean "not set".
@@ -1063,9 +1115,9 @@ mod tests {
     fn wall_one_keeps_the_keys_and_groups_every_wall_had_before() {
         let one = WallSettings::new(Some("1"));
         assert_eq!(one.key_prefix(), "");
-        assert_eq!(one.label_prefix(), "multiview");
-        assert_eq!(one.resend.label, "multiview.PGM");
-        assert_eq!(one.resend20.label, "multiview.PGM raw");
+        assert_eq!(one.label_prefix(), "Multiview 1");
+        assert_eq!(one.resend_label(), "Multiview 1 · PGM");
+        assert_eq!(one.resend20_label(), "Multiview 1 · PGM raw");
         assert_eq!(
             (one.resend.group, one.resend.port),
             ("239.20.2.1".parse().unwrap(), 20000)
@@ -1078,11 +1130,37 @@ mod tests {
         assert_eq!(one.name, "Multiview 1");
     }
 
+    /// N-28: an output nobody named is named for its wall, and follows a
+    /// rename; an old file's `multiview.PGM` was nobody's choice either;
+    /// a name the operator typed is kept, and clearing it gives the
+    /// default back.
+    #[test]
+    fn an_output_nobody_named_is_named_for_its_wall() {
+        let old = json!({
+            "name": "Studio wall",
+            "resend": { "label": "multiview2.PGM" },
+            "resend20": { "label": "Gallery feed" },
+            "resend30": { "label": "multiview2.PGM sound" }
+        });
+        let mut wall = WallSettings::from_json("2", &old).expect("reads");
+        assert_eq!(wall.resend_label(), "Studio wall · PGM");
+        assert_eq!(wall.resend20_label(), "Gallery feed");
+        assert_eq!(wall.resend30_label(), "Studio wall · PGM sound");
+        assert_eq!(wall.label_prefix(), "Studio wall");
+
+        wall.apply(&json!({ "name": "Wall B" }), Unknown::Refuse)
+            .expect("renames");
+        assert_eq!(wall.resend_label(), "Wall B · PGM");
+        wall.apply(&json!({ "resend20": { "label": "" } }), Unknown::Refuse)
+            .expect("clears");
+        assert_eq!(wall.resend20_label(), "Wall B · PGM raw");
+    }
+
     #[test]
     fn a_second_wall_claims_nothing_the_first_one_has() {
         let (one, two) = (WallSettings::new(Some("1")), WallSettings::new(Some("2")));
         assert_eq!(two.key_prefix(), "wall2/");
-        assert_eq!(two.resend.label, "multiview2.PGM");
+        assert_eq!(two.resend_label(), "Multiview 2 · PGM");
         assert_ne!(one.resend.group, two.resend.group);
         assert_ne!(one.resend20.group, two.resend20.group);
         assert_ne!(one.resend.group, two.resend20.group);
@@ -1099,8 +1177,8 @@ mod tests {
         assert_eq!((one.sound.as_deref(), one.pair), (None, 0));
         assert!(!one.resend30.enabled);
         assert_eq!(one.resend30.shape, Shape::Standard);
-        assert_eq!(one.resend30.label, "multiview.PGM sound");
-        assert_eq!(two.resend30.label, "multiview2.PGM sound");
+        assert_eq!(one.resend30_label(), "Multiview 1 · PGM sound");
+        assert_eq!(two.resend30_label(), "Multiview 2 · PGM sound");
         assert_ne!(one.resend30.group, two.resend30.group);
         for picture in [&one.resend, &one.resend20, &two.resend, &two.resend20] {
             for sound in [&one.resend30, &two.resend30] {

@@ -102,7 +102,7 @@ impl Hosted {
         self.node
             .register_receiver(&ReceiverRegistration {
                 key: lunalux_bench::viewer_app::window_key("1"),
-                label: "LunaLux (localhost).viewer.Pikachu".into(),
+                label: "prawnstar · Viewer · Pikachu".into(),
                 description: "A LunaLux Viewer window on this machine.".into(),
                 interface_bindings: Vec::new(),
                 media_types: vec!["video/raw".into()],
@@ -214,7 +214,7 @@ fn the_client_reads_only_the_viewer_windows_that_exist() {
     hosted.open_viewer_window();
     let receivers = client.receivers().expect("receivers must list");
     let names: Vec<&str> = receivers.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(names, ["LunaLux (localhost).viewer.Pikachu"]);
+    assert_eq!(names, ["prawnstar · Viewer · Pikachu"]);
 
     // Every one of them belongs to the device that publishes the
     // connection API — which is what tells a controller where to PATCH.
@@ -250,7 +250,7 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
         .receivers()
         .unwrap()
         .into_iter()
-        .find(|r| r.label.ends_with(".viewer.Pikachu"))
+        .find(|r| r.label.ends_with(" · Viewer · Pikachu"))
         .expect("the Viewer window is one of this machine's destinations");
 
     // Nothing is routed here yet, and that reads as "off" rather than as a
@@ -278,7 +278,7 @@ fn our_own_client_routes_a_stream_to_our_own_node_and_reads_it_back() {
         .into_iter()
         .find(|r| r.id == receiver.id)
         .unwrap();
-    assert_eq!(listed.label, "LunaLux (localhost).viewer.Pikachu");
+    assert_eq!(listed.label, "prawnstar · Viewer · Pikachu");
 
     // And unpatching puts it back, confirmed the same way.
     client.disconnect_receiver(&receiver).unwrap();

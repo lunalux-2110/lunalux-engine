@@ -53,6 +53,9 @@ mod resend;
 mod resend20;
 use lunalux_ports::free_port;
 
+/// The machine the test node is, whose name leads every label (N-28).
+const MACHINE: &str = "prawnstar";
+
 /// Small: this test is about control, and an uncompressed 160x90 frame is
 /// 72 000 bytes, which a loopback socket carries without the pool sizing
 /// becoming the subject.
@@ -60,8 +63,8 @@ const WIDTH: u32 = 160;
 const HEIGHT: u32 = 90;
 
 /// What a controller calls the two walls here.
-const RAW: &str = "multiview.PGM raw";
-const CODED: &str = "multiview.PGM";
+const RAW: &str = "Multiview 1 · PGM raw";
+const CODED: &str = "Multiview 1 · PGM";
 
 /// Where the null codec's dylib was built for this run — needed only by
 /// the *compressed* re-send, which the independence test runs beside this
@@ -128,7 +131,13 @@ struct Hosted {
 
 impl Hosted {
     fn start() -> Hosted {
-        let node = Arc::new(Node::new(NodeConfig::default(), Identity::in_memory()));
+        let node = Arc::new(Node::new(
+            NodeConfig {
+                label: MACHINE.into(),
+                ..NodeConfig::default()
+            },
+            Identity::in_memory(),
+        ));
         let service = Arc::new(Service::new(Arc::clone(&node)));
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().unwrap().port();
@@ -160,7 +169,7 @@ impl Hosted {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .find(|sender| sender["label"] == label)
+            .find(|sender| sender["label"] == format!("{MACHINE} · {label}"))
     }
 
     fn sender_id(&self, label: &str) -> String {

@@ -389,9 +389,10 @@ struct Cli {
     #[arg(long, value_name = "KEY", default_value = "wall")]
     resend_key: String,
 
-    /// What a controller calls the re-send.
-    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM")]
-    resend_label: String,
+    /// What a controller calls the re-send, after the machine's name.
+    /// Unset, it is the wall's name and `PGM`: `Multiview 1 · PGM`.
+    #[arg(long, value_name = "LABEL")]
+    resend_label: Option<String>,
 
     /// Do not advertise the re-send over NMOS. It still sends where
     /// `--resend-dest` says — the manual path is permanent.
@@ -478,9 +479,10 @@ struct Cli {
     #[arg(long, value_name = "KEY", default_value = "wall20")]
     resend20_key: String,
 
-    /// What a controller calls the uncompressed re-send.
-    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM raw")]
-    resend20_label: String,
+    /// What a controller calls the uncompressed re-send, after the
+    /// machine's name. Unset, it is `<wall name> · PGM raw`.
+    #[arg(long, value_name = "LABEL")]
+    resend20_label: Option<String>,
 
     /// Do not advertise the uncompressed re-send over NMOS. It still sends
     /// where `--resend20-dest` says — the manual path is permanent.
@@ -548,9 +550,10 @@ struct Cli {
     #[arg(long, value_name = "KEY", default_value = "wall30")]
     resend30_key: String,
 
-    /// What a controller calls the sound.
-    #[arg(long, value_name = "LABEL", default_value = "multiview.PGM sound")]
-    resend30_label: String,
+    /// What a controller calls the sound, after the machine's name. Unset,
+    /// it is `<wall name> · PGM sound`.
+    #[arg(long, value_name = "LABEL")]
+    resend30_label: Option<String>,
 
     /// Do not advertise the sound over NMOS. It still goes where
     /// `--resend30-dest` says.
@@ -734,6 +737,10 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             &wall_settings.key_prefix(),
             &wall_settings.label_prefix(),
         );
+    } else {
+        // Its window keeps the command line's title, but its tiles are
+        // called for the wall it is, as a saved wall's are (N-28).
+        wall = wall.labelled(&wall_settings.label_prefix());
     }
     let filled = initial_tiles(&cli, &wall, &wall_settings)?;
 
@@ -857,6 +864,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             reopen,
             headless: cli.headless,
             watch_parent: cli.watch_parent,
+            machine_prefix: format!("{} · ", settings.config.host_label()),
         },
         outputs_must_start: !as_saved,
     })?;
