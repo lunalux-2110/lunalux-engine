@@ -167,7 +167,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         return proxy_machine(app, request, rest, &query, body);
     }
     if let Some(rest) = path.strip_prefix("/apps/") {
-        return proxy_app(app, request, rest, &query, body);
+        return proxy_app(app, request, rest, &query, body, door);
     }
 
     // The machine node service (ADR 0022), under its own versioned prefix
@@ -412,12 +412,14 @@ fn proxy_machine(app: &Arc<App>, request: Request, rest: &str, query: &str, body
         Some(&token),
         body,
         &machine.label,
+        None,
     );
 }
 
 /// Forwards `/apps/<port>/<rest>` to one of this machine's own walls or
-/// its Viewer on loopback — only a port one of them is serving on.
-fn proxy_app(app: &Arc<App>, request: Request, rest: &str, query: &str, body: String) {
+/// its Viewer on loopback — only a port one of them is serving on. Its
+/// page gets Settings' bar on top (R-51), so it can be left again.
+fn proxy_app(app: &Arc<App>, request: Request, rest: &str, query: &str, body: String, door: Door) {
     let (port, path) = match rest.split_once('/') {
         Some((port, path)) => (port, format!("/{path}")),
         None => return redirect(request, &format!("{rest}/")),
@@ -434,6 +436,11 @@ fn proxy_app(app: &Arc<App>, request: Request, rest: &str, query: &str, body: St
             &json!({ "error": "No wall or Viewer is open on that port on this machine." }),
         );
     };
+    let bar = app_bar(
+        &crate::node::tab_name(&app.config()),
+        &found.name,
+        door == Door::Network,
+    );
     forward(
         request,
         "127.0.0.1",
@@ -443,7 +450,70 @@ fn proxy_app(app: &Arc<App>, request: Request, rest: &str, query: &str, body: St
         None,
         body,
         &found.name,
+        Some(&bar),
     );
+}
+
+/// R-51: Settings' bar on a wall's or Viewer's page, opened from Machines.
+/// The owner, bench day 3.5: "that page opens in settings and has no back
+/// button so I cannot escape back to lunalux settings; im stuck in the
+/// multiviewer." So the page says whose it is — the machine first, then
+/// the app — in a bar that never scrolls away, with Back to the Machines
+/// list of the engine the operator is using (`/` is always that one,
+/// however many engines the page came through), and the window's title
+/// says it too. Yellow when the page is another machine's (`remote`: it
+/// came in through this engine's network door), as the engine's own page
+/// is. Appended after the app's page rather than spliced into it: the
+/// bar is fixed, so where it sits in the document does not matter, and
+/// the app's page needs to know nothing about Settings.
+pub(crate) fn app_bar(machine: &str, app: &str, remote: bool) -> String {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let title = format!("LunaLux Settings — {machine} · {app}");
+    let (light, dark) = if remote {
+        (
+            "background:#a16207;color:#fff",
+            "background:#fbbf24;color:#08121b",
+        )
+    } else {
+        (
+            "background:#fff;color:#131720;border-bottom:1px solid #d9dfeb",
+            "background:#1c1f26;color:#e9edf5;border-bottom:1px solid #2b303b",
+        )
+    };
+    format!(
+        "\n<!-- R-51: LunaLux Settings' bar, added by the engine. -->\n\
+         <div id=\"lunalux-settings-bar\"><button type=\"button\" \
+         onclick=\"location.href='/#machines'\">Back</button>\
+         <span><b>{machine}</b> · {app}</span></div>\n\
+         <style>\
+         #lunalux-settings-bar{{position:fixed;top:0;left:0;right:0;height:40px;\
+         z-index:2147483647;box-sizing:border-box;display:flex;align-items:center;gap:12px;\
+         padding:0 16px;font:600 14px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;\
+         {light}}}\
+         @media (prefers-color-scheme:dark){{#lunalux-settings-bar{{{dark}}}}}\
+         #lunalux-settings-bar button{{font:inherit;font-size:13px;padding:5px 14px;\
+         border-radius:8px;border:1px solid currentColor;background:transparent;\
+         color:inherit;cursor:pointer}}\
+         #lunalux-settings-bar span{{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}\
+         body{{padding-top:40px !important}}\
+         </style>\n\
+         <script>(function(){{var want={title};\
+         function keep(){{if(document.title!==want)document.title=want;}}keep();\
+         new MutationObserver(keep).observe(document.head||document.documentElement,\
+         {{childList:true,subtree:true,characterData:true}});}})();</script>\n",
+        machine = escape(machine),
+        app = escape(app),
+        // A script's text is not HTML: the title goes in as a JS string,
+        // and `</` cannot end the script early.
+        title = serde_json::to_string(&title)
+            .unwrap_or_default()
+            .replace("</", "<\\/"),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,6 +526,7 @@ fn forward(
     token: Option<&str>,
     body: String,
     name: &str,
+    bar: Option<&str>,
 ) {
     let target = if query.is_empty() {
         path.to_string()
@@ -479,7 +550,15 @@ fn forward(
         crate::network::PROXY_TIMEOUT,
     ) {
         Ok(reply) => {
-            let mut response = Response::from_data(reply.body).with_status_code(reply.status);
+            let html = reply
+                .content_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().starts_with("text/html"));
+            let mut data = reply.body;
+            if let Some(bar) = bar.filter(|_| html && reply.status == 200) {
+                data.extend_from_slice(bar.as_bytes());
+            }
+            let mut response = Response::from_data(data).with_status_code(reply.status);
             if let Some(content_type) = reply.content_type {
                 if let Ok(header) =
                     Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes())

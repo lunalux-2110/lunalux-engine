@@ -15,6 +15,11 @@ way to quit it because there's no way to select it"). GTK 4 and WebKitGTK
 - The browser address keeps working (ADR 0033 §3-4): this is one more
   client of the page.
 
+R-51: the window's title is the page's ("LunaLux Settings — the-brain" on
+another machine's page, which keeps a fixed bar with Back at its top), and
+the page knows it is in this window (its user agent says LunaLuxSettings),
+so its "not running" cover offers Start LunaLux.
+
 Run by lunalux-bench-open once the page answers, with the page's address.
 Without WebKitGTK (a source build on a box that lacks gir1.2-webkit-6.0)
 it opens the page in the browser instead, as before R-43.
@@ -27,6 +32,7 @@ import sys
 import urllib.request
 
 APP_ID = "org.lunalux.bench"
+TITLE = "LunaLux Settings"
 URL = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7810").rstrip("/")
 
 
@@ -96,10 +102,12 @@ class Settings(Gtk.Application):
             return
         machine = (status() or {}).get("machine")
         self.window = Gtk.ApplicationWindow(application=self)
-        self.window.set_title("LunaLux Settings — %s" % machine if machine else "LunaLux Settings")
+        self.window.set_title("%s — %s" % (TITLE, machine) if machine else TITLE)
         self.window.set_default_size(1280, 860)
 
         self.web = WebKit.WebView()
+        self.web.get_settings().set_user_agent_with_application_details("LunaLuxSettings", None)
+        self.web.connect("notify::title", self.on_title)
         self.web.connect("decide-policy", self.on_decide_policy)
         self.web.connect("load-failed", self.on_load_failed)
         self.web.connect("create", self.on_create)
@@ -141,6 +149,16 @@ class Settings(Gtk.Application):
 
         self.web.load_uri(URL)
         self.window.present()
+
+    def on_title(self, web, _param):
+        # The page names its machine once its status answers; a wall's or
+        # Viewer's page, through the engine, is titled by the engine's bar.
+        # An engine from before R-51 still says "LunaLux Bench — <machine>".
+        title = (web.get_title() or "").strip()
+        if title.startswith("LunaLux Bench"):
+            title = TITLE + title[len("LunaLux Bench"):]
+        if title:
+            self.window.set_title(title)
 
     def open_elsewhere(self, url):
         Gio.AppInfo.launch_default_for_uri(url, None)

@@ -71,10 +71,10 @@ mod macos {
     use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-        NSApplicationActivationPolicy, NSApplicationDelegate, NSMenu, NSMenuItem, NSStatusBar,
-        NSVariableStatusItemLength,
+        NSApplicationActivationPolicy, NSApplicationDelegate, NSMenu, NSMenuItem,
+        NSRunningApplication, NSStatusBar, NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSBundle, NSNotification, NSObject, NSObjectProtocol, NSString};
 
     use lunalux_bench::app::App;
     use lunalux_config::Config;
@@ -223,6 +223,36 @@ mod macos {
         let folder = exe.parent()?.parent()?.parent()?.parent()?;
         let settings = folder.join("LunaLux Settings.app");
         settings.is_dir().then_some(settings)
+    }
+
+    /// R-51: Quit LunaLux leaves nothing in the Dock. LunaLux Settings is
+    /// the Dock's icon, so it goes too (bench day 3.5: "you cant tell me to
+    /// relaunch a still running app"). Only the Settings beside this
+    /// engine, found by its own bundle: a test engine's quit must not close
+    /// the owner's window.
+    fn quit_settings() {
+        let Some(ours) = settings_app().and_then(|p| p.canonicalize().ok()) else {
+            return;
+        };
+        let Some(id) = NSBundle::bundleWithPath(&NSString::from_str(&ours.to_string_lossy()))
+            .and_then(|bundle| bundle.bundleIdentifier())
+        else {
+            return;
+        };
+        let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+        for settings in running.iter() {
+            let path = settings
+                .bundleURL()
+                .and_then(|url| url.path())
+                .and_then(|path| {
+                    std::path::PathBuf::from(path.to_string())
+                        .canonicalize()
+                        .ok()
+                });
+            if path.as_ref() == Some(&ours) {
+                settings.terminate();
+            }
+        }
     }
 
     /// Opens this engine's page in LunaLux Settings (R-43) — its window
@@ -433,9 +463,13 @@ mod macos {
             /// out, a shutdown — comes through here, so it stops the same
             /// way each time. An engine this app adopted is asked to stop
             /// too, because to the operator there is one LunaLux and they
-            /// just quit it (LX-07).
+            /// just quit it (LX-07). LunaLux Settings goes too, so no icon
+            /// is left in the Dock (R-51). A signal (an update's restart,
+            /// `systemctl`-style stops) does not come through here, and
+            /// leaves Settings saying LunaLux is not running.
             #[unsafe(method(applicationWillTerminate:))]
             fn will_terminate(&self, _notification: &NSNotification) {
+                quit_settings();
                 match &self.ivars().served {
                     // What `/api/shutdown` does before it exits (N-04,
                     // ADR 0030): AppKit's exit runs no destructors, so the

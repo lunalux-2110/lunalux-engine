@@ -107,6 +107,14 @@ And large packets (N-20, ADR 0035):
 - Machines shows each machine's MTU, and Groups in use marks a
   large-packet sender.
 
+And the Settings window's way around (R-51):
+
+- Open, and a wall's or Viewer's name on a Machines row, are buttons;
+  a wall's name never wraps onto a second line;
+- another machine's bar stays at the top of the window when the page is
+  scrolled to its bottom, and its Back stays clickable even over the
+  "not answering" cover.
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -866,6 +874,51 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'remote-bar') {
+      // R-51: what N-12's /machines/<key>/ page shows, without serving the
+      // page from there: the bar as `refreshStatus` sets it, a page long
+      // enough to scroll, scrolled to its end, then the cover over it.
+      const was = location.hash;
+      const tall = document.createElement('div');
+      tall.style.height = '4000px';
+      try {
+        location.hash = '#machines';
+        showSection();
+        document.querySelector('main').appendChild(tall);
+        $('remote-banner-text').textContent = 'the-brain';
+        $('remote-banner-where').textContent = '· 10.0.0.155';
+        $('remote-banner').classList.remove('hidden');
+        document.body.classList.add('remote');
+        window.scrollTo(0, document.documentElement.scrollHeight);
+        const bar = $('remote-banner').getBoundingClientRect();
+        const back = $('remote-back').getBoundingClientRect();
+        const at = (r) => document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        const scrolled = window.scrollY;
+        const onTop = at(back) === $('remote-back');
+        $('dead-overlay').classList.remove('hidden');
+        const overCover = at(back) === $('remote-back');
+        results[scenario.name] = {
+          panel: 'remote-bar', scrolled, top: bar.top, height: bar.height,
+          text: $('remote-banner').textContent.replace(/\s+/g, ' ').trim(),
+          backTag: $('remote-back').tagName, onTop, overCover,
+          navTop: $('sidenav').getBoundingClientRect().top,
+        };
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
+        // Alone (a screenshot), the window is left as measured.
+        if (!ONLY) {
+          tall.remove();
+          $('dead-overlay').classList.add('hidden');
+          $('remote-banner').classList.add('hidden');
+          document.body.classList.remove('remote');
+          window.scrollTo(0, 0);
+          history.replaceState(null, '', was || '#');
+          showSection();
+        }
+      }
+      continue;
+    }
     if (scenario.panel === 'machines') {
       const was = location.hash;
       try {
@@ -877,18 +930,27 @@ DRIVER = r"""
         const rows = {};
         for (const tr of document.querySelectorAll('#machines-rows tr')) {
           const tds = [...tr.querySelectorAll('td')];
-          const open = tr.querySelector('a.open');
+          const open = tr.querySelector('.open');
           rows[tr.dataset.key] = {
             cells: tds.map((td) => td.textContent),
             problem: tr.querySelector('.problem') ? {
               text: tr.querySelector('.problem').textContent,
               color: getComputedStyle(tr.querySelector('.problem')).color} : null,
-            open: open ? open.getAttribute('href') : null,
+            // An older page's Open and app names were links (`--page`).
+            open: open ? (open.dataset.href || open.getAttribute('href')) : null,
+            // R-51: buttons, and a name on one line.
+            openTag: open ? open.tagName : null,
+            appButtons: [...tr.querySelectorAll('td.list .app')].map((b) => ({
+              tag: b.tagName, text: b.textContent, lines: b.getClientRects().length,
+              height: b.getBoundingClientRect().height,
+              lineHeight: parseFloat(getComputedStyle(b).fontSize) * 2,
+              whiteSpace: getComputedStyle(b).whiteSpace})),
             hot: [...tr.querySelectorAll('.util-hot')].map((el) => ({
               text: el.textContent, color: getComputedStyle(el).color})),
             broken: [...tr.querySelectorAll('.broken')].map((el) => ({
               text: el.textContent, title: el.title, color: getComputedStyle(el).color})),
-            apps: [...tr.querySelectorAll('td.list a')].map((a) => a.getAttribute('href')),
+            apps: [...tr.querySelectorAll('td.list [data-href], td.list a')]
+              .map((a) => a.dataset.href || a.getAttribute('href')),
             tags: [...tr.querySelectorAll('td.list .tag')].map((el) => ({
               text: el.textContent, title: el.title, color: getComputedStyle(el).color})),
           };
@@ -1631,6 +1693,8 @@ SCENARIOS = [
                {"press": {"row": "SDI 1", "button": "Patch"}}]},
     # N-12: every machine on the network, one row each, and the groups.
     {"name": "machines", "panel": "machines", "machines": machines_doc()},
+    # R-51: another machine's bar never scrolls away, and Back is on top.
+    {"name": "remote-bar", "panel": "remote-bar"},
     # UI-08: the PTP page — off, locked on each mechanism, after a step of
     # a running clock, and asked for but not running.
     {"name": "ptp-off", "panel": "ptp", "ptp": ptp(enabled=False, running=False)},
@@ -1871,6 +1935,25 @@ def check(results, tokens):
         if s in ran and (results[s]["lastPatch"] or {}).get("at_unix_ms") is not None:
             fail(s, "a patch with no time set carried one")
 
+    # R-51: "the yellow bar gets scrolled off the top of the screen and is
+    # useless." Scrolled to the bottom, it is still at the top, says the
+    # machine and its address, and Back is a button on top of everything.
+    s = "remote-bar"
+    if s in ran:
+        r = results[s]
+        if r["scrolled"] < 1000:
+            fail(s, f"the page scrolled only {r['scrolled']}px; the check proves nothing")
+        if abs(r["top"]) > 0.5:
+            fail(s, f"scrolled to the bottom, the bar is at {r['top']}px, not the top")
+        if r["text"] != "Back the-brain · 10.0.0.155":
+            fail(s, f"the bar reads {r['text']!r}")
+        if r["backTag"] != "BUTTON" or not r["onTop"]:
+            fail(s, f"Back is not a button on top: {r}")
+        if not r["overCover"]:
+            fail(s, "the not-answering cover hides Back")
+        if r["navTop"] < r["height"] - 0.5:
+            fail(s, f"the left list slides under the bar ({r['navTop']}px < {r['height']}px)")
+
     # N-12: the Machines page.
     s = "machines"
     if s in ran:
@@ -1904,6 +1987,17 @@ def check(results, tokens):
             fail(s, "the converter's group is not marked as not LunaLux")
         if r["token"] != "studio-b-7f3a":
             fail(s, f"the token field shows {r['token']!r}")
+        # R-51: "Open button is a hyper link. it should be a button"; the
+        # wall's name was a link "split across 2 lines".
+        if lab:
+            if lab["openTag"] != "BUTTON":
+                fail(s, f"lab-brat's Open is a {lab['openTag']}, not a button")
+            for b in lab["appButtons"]:
+                if b["tag"] != "BUTTON" or b["whiteSpace"] != "nowrap" or b["lines"] != 1 \
+                        or b["height"] > b["lineHeight"] * 1.5:
+                    fail(s, f"lab-brat's app {b['text']!r} is not a one-line button: {b}")
+            if not lab["appButtons"]:
+                fail(s, "lab-brat's wall has no button")
         # N-25: New token makes one lowercase adjective-animal word you can
         # say: ten presses, ten words of at least eight letters, a-z only.
         made = r.get("newTokens") or []
@@ -2944,6 +3038,11 @@ def summarise(results):
             continue
         if result.get("panel") == "processes":
             print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
+            continue
+        if result.get("panel") == "remote-bar":
+            print(f"  {name:<24} scrolled {result['scrolled']:.0f}px · bar at {result['top']:.0f}px "
+                  f"· {result['text']!r} · Back on top: {result['onTop']}, over the cover: "
+                  f"{result['overCover']}")
             continue
         if result.get("panel") == "machines":
             rows = " · ".join(

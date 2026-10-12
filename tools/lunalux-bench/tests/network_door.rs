@@ -30,6 +30,22 @@ struct Answer {
 }
 
 fn call(base: &str, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Answer {
+    let (status, headers, body) = call_text(base, method, path, token, body);
+    Answer {
+        status,
+        headers,
+        body: serde_json::from_str(&body).unwrap_or(Value::Null),
+    }
+}
+
+/// [`call`], with the answer's body as it came: a page rather than JSON.
+fn call_text(
+    base: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String, String) {
     let address = base.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).expect("it is listening");
     stream
@@ -59,11 +75,7 @@ fn call(base: &str, method: &str, path: &str, token: Option<&str>, body: Option<
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .expect("a status line");
-    Answer {
-        status,
-        headers: head.to_string(),
-        body: serde_json::from_str(body).unwrap_or(Value::Null),
-    }
+    (status, head.to_string(), body.to_string())
 }
 
 fn engine(name: &str, token: &str) -> Arc<App> {
@@ -367,4 +379,117 @@ fn one_engines_page_drives_another_engine_and_its_wall_through_itself() {
     far.set_site_token("studio-b-0000").expect("a new token");
     let refused = call(&page, "GET", "/machines/node-far/api/v1/engine", None, None);
     assert_eq!(refused.status, 401, "{}", refused.body);
+}
+
+/// A fake wall that serves a page as well as its API: `GET /` is HTML,
+/// everything else the wall's JSON.
+fn fake_wall_page() -> u16 {
+    let port = free_port();
+    let server = tiny_http::Server::http(("127.0.0.1", port)).expect("the fake wall binds");
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let (body, kind) = if request.url() == "/" {
+                (
+                    "<!doctype html><title>Multiview 1 — LunaLux Multiview</title><p>the wall</p>",
+                    "text/html; charset=utf-8",
+                )
+            } else {
+                (r#"{"wall":{"name":"Multiview 1"}}"#, "application/json")
+            };
+            let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], kind.as_bytes())
+                .expect("a valid header");
+            let _ = request.respond(tiny_http::Response::from_string(body).with_header(header));
+        }
+    });
+    port
+}
+
+/// R-51, bench day 3.5: a wall's page opened from Machines "has no back
+/// button so I cannot escape back to lunalux settings; im stuck in the
+/// multiviewer." Through the engine, the page carries Settings' bar —
+/// whose it is, fixed at the top, Back to the Machines list, and the
+/// window's title — yellow when it is another machine's. Its API answers
+/// are untouched.
+#[test]
+fn a_walls_page_through_the_engine_carries_settings_bar_and_its_api_does_not() {
+    let wall_port = fake_wall_page();
+    let far = engine("bar-far", TOKEN);
+    far.set_machines(Machines::fixed(
+        Vec::new(),
+        vec![LocalApp {
+            kind: "wall",
+            name: "Multiview 1".into(),
+            port: wall_port,
+        }],
+    ));
+    let far_door = open_door(&far);
+    let near = engine("bar-near", TOKEN);
+    near.set_machines(Machines::fixed(
+        vec![Machine {
+            key: "node-far".into(),
+            label: "the-brain".into(),
+            href: format!("{far_door}/"),
+            nmos_name: Some("the-brain".into()),
+            found_by: vec!["dns-sd"],
+            is_self: false,
+            engine: None,
+            problem: None,
+            checked_at_unix_ms: 0,
+        }],
+        Vec::new(),
+    ));
+
+    // The machine's own wall, from its own Settings.
+    let own_page = serve_for_test(&far);
+    let (status, _, own) = call_text(&own_page, "GET", &format!("/apps/{wall_port}/"), None, None);
+    assert_eq!(status, 200, "{own}");
+    assert!(
+        own.starts_with("<!doctype html><title>Multiview 1"),
+        "{own}"
+    );
+    assert!(own.contains("id=\"lunalux-settings-bar\""), "{own}");
+    assert!(own.contains(">Back</button>"), "{own}");
+    assert!(own.contains("location.href='/#machines'"), "{own}");
+    assert!(own.contains("position:fixed;top:0"), "{own}");
+    assert!(own.contains("· Multiview 1</span>"), "{own}");
+    assert!(own.contains("var want=\"LunaLux Settings — "), "{own}");
+    assert!(
+        !own.contains("#fbbf24"),
+        "this machine's wall is not yellow: {own}"
+    );
+
+    // Another machine's wall, through this engine and that one.
+    let page = serve_for_test(&near);
+    let (status, _, far_wall) = call_text(
+        &page,
+        "GET",
+        &format!("/machines/node-far/apps/{wall_port}/"),
+        None,
+        None,
+    );
+    assert_eq!(status, 200, "{far_wall}");
+    assert!(
+        far_wall.contains("id=\"lunalux-settings-bar\""),
+        "{far_wall}"
+    );
+    assert!(
+        far_wall.contains("#fbbf24"),
+        "another machine's wall is yellow: {far_wall}"
+    );
+    assert_eq!(
+        far_wall.matches("lunalux-settings-bar\"").count(),
+        1,
+        "one bar"
+    );
+
+    // The wall's API is the wall's own answer, byte for byte.
+    let (status, _, api) = call_text(
+        &page,
+        "GET",
+        &format!("/machines/node-far/apps/{wall_port}/api/v1/wall"),
+        None,
+        None,
+    );
+    assert_eq!(status, 200, "{api}");
+    assert_eq!(api, r#"{"wall":{"name":"Multiview 1"}}"#);
 }
