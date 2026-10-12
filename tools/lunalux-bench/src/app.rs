@@ -3392,7 +3392,7 @@ fn routes_to_restore(routing: &Routing, label: &str) -> Vec<RouteBack> {
                 sender_id: destination.source_id.clone().unwrap_or_default(),
                 to_node: node.key.clone(),
                 receiver_id: destination.id.clone(),
-                receiver_name: format!("{} on {}", destination.name, node.label),
+                receiver_name: crate::connections::called(&node.label, &destination.name),
             });
         }
     }
@@ -3517,7 +3517,7 @@ mod tests {
         let why = large_packets_refused_by(&routing, &routes).expect("the converter refuses");
         assert_eq!(
             why,
-            "SDI 1 on box takes standard-size packets only.\nUnpatch it first, or leave large \
+            "box · SDI 1 takes standard-size packets only.\nUnpatch it first, or leave large \
              packets off."
         );
         let to_tile: Vec<RouteBack> = routes.into_iter().filter(|r| r.to_node == "wall").collect();

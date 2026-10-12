@@ -271,7 +271,7 @@ fn assert_sound_on(app: &App, launches: &Launches, step: &str) {
     let senders = advertised(app);
     let (_, picture) = senders
         .iter()
-        .find(|(label, _)| label.ends_with(".Pattern 1"))
+        .find(|(label, _)| label.ends_with(" · Pattern 1"))
         .expect("the row's picture is advertised");
     let (_, sound) = senders
         .iter()
@@ -434,7 +434,7 @@ fn the_channel_ident_stays_with_its_picture_and_is_still_its_own_sender() {
     let senders = advertised(&app);
     let picture_sdp = &senders
         .iter()
-        .find(|(label, _)| label.ends_with(".Pattern 1"))
+        .find(|(label, _)| label.ends_with(" · Pattern 1"))
         .unwrap()
         .1;
     assert!(!picture_sdp.contains("m=audio"));

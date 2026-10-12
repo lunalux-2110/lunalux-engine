@@ -125,7 +125,7 @@ fn row_one(node_port: u16) -> String {
         .find(|s| {
             s["label"]
                 .as_str()
-                .is_some_and(|l| l.ends_with(".Pattern 1"))
+                .is_some_and(|l| l.ends_with(" · Pattern 1"))
         })
         .and_then(|s| s["id"].as_str())
         .expect("Pattern 1 is a sender")

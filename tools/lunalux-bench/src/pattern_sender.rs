@@ -44,7 +44,7 @@
 //! |---|---|---|
 //! | **name** | `Bars` | the operator, in Settings and on this machine's own page |
 //! | **key** | `pattern:Bars` | nobody — it is what the node's identity file remembers the row's UUID against |
-//! | **label** | `Rack 3 Mac.Bars` | a controller on another machine, in a flat list of every source on the network |
+//! | **label** | `Rack 3 Mac · Bars` | a controller on another machine, in a flat list of every source on the network |
 //!
 //! **The key is the name**, which is the whole of ADR 0024 §2: a name is
 //! what keeps a UUID across a restart. Keep the name and a controller's
@@ -57,13 +57,11 @@
 //! side's rule applied here: `Pattern 1` on two LunaLux machines reads
 //! identically in a controller's flat list, and the node label is already
 //! the one place an operator says which machine this is. An unnamed
-//! machine gets `LunaLux (10.0.0.5).Pattern 1`, which is ugly and
-//! unambiguous.
+//! machine is called by its host name: `the-brain · Pattern 1`.
 //!
-//! A sender label carries no middle component where a viewer slot's
-//! wrote `.viewer.` — `<machine>.<row>` is the spelling ADR 0024
-//! ratified, and both it and G-02's review write it out longhand as
-//! `Rack 3 Mac.Pattern 1`.
+//! ADR 0024 ratified `<machine>.<row>`; N-28 spells it `<machine> · <row>`,
+//! the separator a stream's own name and every other LunaLux label use,
+//! so a controller's list, a wall's UMD and Connections read alike.
 //!
 //! # The row that used to be called `pattern`
 //!
@@ -101,7 +99,7 @@
 
 use std::net::Ipv4Addr;
 
-use lunalux_config::{Config, DEFAULT_SENDER_ROWS};
+use lunalux_config::{Config, DEFAULT_SENDER_ROWS, STREAM_NAME_SEPARATOR};
 use lunalux_net::InterfaceSelector;
 use lunalux_nmos_node::{Identity, Node, SenderRegistration};
 use lunalux_stream::SenderConfig;
@@ -142,14 +140,13 @@ pub struct Row {
     /// The node resource key, which is also the line in the identity file
     /// that remembers this row's UUID.
     pub key: String,
-    /// What a controller elsewhere sees: `Rack 3 Mac.Bars`.
+    /// What a controller elsewhere sees: `Rack 3 Mac · Bars`.
     pub label: String,
     /// What the stream calls itself — its SDP's `s=` — and so what a
     /// multiviewer tile showing it says: `the-brain · Bars` (MV-09, ADR
     /// 0033 §5). The machine is the node label when one was given and the
-    /// host name when not, which is why this is not `label`: a controller
-    /// list's `LunaLux (10.0.0.5).Bars` is an identity, and this is words
-    /// on a wall across a gallery.
+    /// host name when not — since N-28 the same words as `label`, which
+    /// is the name a controller lists.
     pub stream: String,
 }
 
@@ -162,7 +159,7 @@ impl Row {
         format!("{SOUND_KEY_PREFIX}{}", self.name)
     }
 
-    /// What a controller calls this row's sound: `Rack 3 Mac.Bars/Audio`,
+    /// What a controller calls this row's sound: `Rack 3 Mac · Bars/Audio`,
     /// the way a converter's is `SDI 1/Audio`.
     pub fn sound_label(&self) -> String {
         format!("{}/Audio", self.label)
@@ -218,9 +215,11 @@ pub fn row_of_key<'a>(rows: &'a [Row], key: &str) -> Option<&'a Row> {
     rows.iter().find(|row| row.key == key)
 }
 
-/// What a controller elsewhere calls this machine's row `name`.
+/// What a controller elsewhere calls this machine's row `name`: the
+/// machine first, `the-brain · Pattern 1` (N-28) — the spelling every
+/// LunaLux label and stream name shares.
 pub fn label_for(machine: &str, name: &str) -> String {
-    format!("{machine}.{name}")
+    format!("{machine}{STREAM_NAME_SEPARATOR}{name}")
 }
 
 /// Moving G-02's positional keys onto ADR 0024's named ones: the whole
@@ -454,18 +453,16 @@ mod tests {
     }
 
     /// MV-09: the stream names its machine, so a wall showing two
-    /// machines' `Pattern 1` shows two different names. The controller's
-    /// label keeps ADR 0024's spelling; the stream's `s=` is the wall's.
+    /// machines' `Pattern 1` shows two different names — and since N-28
+    /// the controller's label says it the same way.
     #[test]
     fn a_rows_stream_is_named_for_its_machine() {
         let mut config = Config::default();
         config.node.label = "the-brain".into();
         let rows = declared(&config, "the-brain");
         assert_eq!(rows[0].stream, "the-brain · Pattern 1");
-        assert_eq!(
-            rows[0].label, "the-brain.Pattern 1",
-            "ADR 0024's label, unchanged"
-        );
+        assert_eq!(rows[0].label, "the-brain · Pattern 1", "host first");
+        assert_eq!(rows[0].sound_label(), "the-brain · Pattern 1/Audio");
         let registration =
             registration(&config, &node(), &rows[0]).expect("the default settings can send");
         let parsed = lunalux_sdp::parse(&registration.sdp).expect("a readable transport file");
@@ -482,7 +479,7 @@ mod tests {
         let registration =
             registration(&config, &node(), &rows[0]).expect("the default settings can send");
         assert_eq!(registration.key, "pattern:Pattern 1");
-        assert_eq!(registration.label, "Test Mac.Pattern 1");
+        assert_eq!(registration.label, "Test Mac · Pattern 1");
         assert!(registration.controllable);
 
         let parsed = lunalux_sdp::parse(&registration.sdp).expect("a readable transport file");
@@ -520,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
-            ["Rack 3 Mac.Pattern 1", "Rack 3 Mac.Pattern 2"]
+            ["Rack 3 Mac · Pattern 1", "Rack 3 Mac · Pattern 2"]
         );
     }
 
@@ -592,26 +589,28 @@ mod tests {
     /// applied to the sending side by ADR 0024 §3.
     #[test]
     fn a_row_says_whose_it_is_and_which_it_is() {
-        assert_eq!(label_for("Rack 3 Mac", "Pattern 1"), "Rack 3 Mac.Pattern 1");
+        assert_eq!(label_for("Rack 3 Mac", "Pattern 1"), "Rack 3 Mac · Pattern 1");
         assert_ne!(
             label_for("Rack 3 Mac", "Pattern 1"),
             label_for("Rack 4 Mac", "Pattern 1")
         );
     }
 
-    /// An unnamed machine is still distinguishable, because the generated
-    /// node label already carries this machine's address (M6-02).
+    /// An unnamed machine is still distinguishable: its rows lead with its
+    /// host name (N-28), and "LunaLux" is in none of them.
     #[test]
     fn a_machine_nobody_named_still_qualifies_its_rows() {
         let config = Config::default();
-        let rows = declared(&config, &config.node_label("10.0.0.5"));
+        let machine = config.node_label("10.0.0.5");
+        let rows = declared(&config, &machine);
         assert_eq!(
-            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
             [
-                "LunaLux (10.0.0.5).Pattern 1",
-                "LunaLux (10.0.0.5).Pattern 2"
+                format!("{machine} · Pattern 1"),
+                format!("{machine} · Pattern 2")
             ]
         );
+        assert!(rows.iter().all(|r| !r.label.contains("LunaLux")));
     }
 
     /// Keys are what the identity file remembers UUIDs against, so the

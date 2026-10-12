@@ -1006,7 +1006,7 @@ pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
                 .filter_map(move |source| {
                     Some((
                         source.destination.clone()?,
-                        format!("{} on {}", source.name, node.label),
+                        crate::connections::called(&node.label, &source.name),
                     ))
                 })
         })
@@ -1242,7 +1242,7 @@ mod tests {
         // name still says it is LunaLux.
         let mut older = node(
             "old-mac",
-            "LunaLux (10.0.0.155)",
+            "the-brain",
             false,
             vec![idle.clone(), source("Pattern 3", Some("239.21.10.3:5004"))],
         );
@@ -1308,16 +1308,16 @@ mod tests {
                 ),
                 ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
                 // Two idle rows on one default group are not a clash.
+                ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
                 (
                     "239.21.10.2:5004".into(),
-                    "LunaLux (10.0.0.155)".into(),
+                    "the-brain".into(),
                     true,
                     false
                 ),
-                ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
                 (
                     "239.21.10.3:5004".into(),
-                    "LunaLux (10.0.0.155)".into(),
+                    "the-brain".into(),
                     true,
                     false
                 ),
@@ -1329,15 +1329,15 @@ mod tests {
             vec![
                 (
                     "239.21.10.3:5004".to_string(),
-                    "Pattern 3 on LunaLux (10.0.0.155)".to_string()
+                    "the-brain · Pattern 3".to_string()
                 ),
                 (
                     "239.21.99.1:5004".to_string(),
-                    "Wall out on lab-brat".to_string()
+                    "lab-brat · Wall out".to_string()
                 ),
                 (
                     "239.21.10.1:5004".to_string(),
-                    "SDI 1 on BMD Converter".to_string()
+                    "BMD Converter · SDI 1".to_string()
                 ),
             ],
             "this machine's own, and an idle row, are not another sender's group in use"
