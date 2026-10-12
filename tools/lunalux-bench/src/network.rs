@@ -1204,6 +1204,7 @@ mod tests {
             note: None,
             media_type: None,
             sending: Some(true),
+            signal_in: Some(true),
             received_by: Vec::new(),
             kind: crate::connections::SourceKind::ThirdParty,
             max_udp: None,

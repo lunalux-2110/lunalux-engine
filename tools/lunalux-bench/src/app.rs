@@ -839,6 +839,8 @@ impl App {
             for source in node.devices.iter_mut().flat_map(|d| d.sources.iter_mut()) {
                 if let Some(sending) = self.own_sender_sending(&source.id) {
                     source.sending = Some(sending);
+                    // On, here, is sending (N-27).
+                    source.signal_in = sending.then_some(true);
                 }
             }
         }
@@ -3166,6 +3168,7 @@ mod tests {
             note: None,
             media_type: None,
             sending: Some(true),
+            signal_in: Some(true),
             received_by: Vec::new(),
             kind: crate::connections::SourceKind::ThirdParty,
             max_udp: None,

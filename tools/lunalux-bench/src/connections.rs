@@ -126,6 +126,12 @@ pub struct SourceView {
     /// page asks ([`crate::app::App::routing`]), so a generator that died
     /// a second ago already reads as idle here.
     pub sending: Option<bool>,
+    /// Whether anything is coming in on its input, for a sender that is on
+    /// (N-27): `Some(false)` is **on, no signal in** — IS-05 says on, and
+    /// IS-04's `subscription.active` beside it says nothing goes out, which
+    /// is what the bench converters say of an input with no signal.
+    /// `None` while it is off, or when it cannot say.
+    pub signal_in: Option<bool>,
     /// Every destination on this network receiving it, by name —
     /// `SDI 1 on BMD Unit B` (N-21). Filled in by [`credit_listeners`]
     /// from the same attribution a destination row reads. A source with
@@ -1843,6 +1849,15 @@ fn switch_sender(
     let state = client
         .active(&sender)
         .map_err(|e| format!("{who} cannot say whether it is on: {}", Explained(&e)))?;
+    // N-27: a sender already on is not an error, and is said as it is —
+    // with nothing on its input when IS-04 says nothing goes out.
+    if state.transmitting && on {
+        return Ok(if sender.subscription_active {
+            format!("{who} is on.")
+        } else {
+            format!("{who} is on. Nothing is coming in on its input.")
+        });
+    }
     if state.transmitting == on {
         return Ok(format!("{who} is already {word}."));
     }
@@ -2426,7 +2441,8 @@ fn publish(shared: &Arc<Shared>, routing: &Routing) {
 /// N-26: from `memory`, everything that cannot have changed since the last
 /// pass — a transport file whose sender's IS-04 `version` has not moved, a
 /// receiver's IS-05 `active` likewise — and a sender's on/off from IS-04's
-/// `subscription.active`, not a request per sender. Plus one round-robin
+/// `subscription.active` where that says active, and from IS-05 only where
+/// it does not (N-27). Plus one round-robin
 /// refresh a pass ([`NodeMemory::refresh_pick`]). `after_action` reads a
 /// sender whose `version` moved back from IS-05 once, in case the device's
 /// IS-04 lags its own switch, and every receiver's `active` again.
@@ -2616,21 +2632,26 @@ fn read_node(
                 let (name, also_called) = listing_name(&sender.label, &sender.description);
                 // Said only of a device that has a connection API: one
                 // without it cannot be switched, and its rows offer no
-                // switch. IS-04's `subscription.active` is what IS-05
-                // `master_enable` says (N-26), so it costs no request —
-                // except right after an action, for a sender whose IS-04
-                // moved, which is read back from IS-05 in case a device's
-                // IS-04 lags its own switch.
-                let sending = asks.then(|| {
-                    if after_action && moved.contains(&sender.id) {
-                        client
-                            .active(sender)
-                            .map(|state| state.transmitting)
-                            .unwrap_or(sender.subscription_active)
-                    } else {
-                        sender.subscription_active
-                    }
-                });
+                // switch. On/off is IS-05 `master_enable` (N-27). IS-04's
+                // `subscription.active` on the bench converters means
+                // *transmitting*: a sender switched on with nothing on its
+                // input reads false there. So a sender IS-04 says is active
+                // is on, at no cost, and only one it says is not is asked
+                // IS-05 — three reads a pass on a converter with three
+                // empty inputs, not nine. Right after an action a sender
+                // whose IS-04 moved is read back from IS-05 too, in case a
+                // device's IS-04 lags its own switch. A read that fails
+                // cannot say, which is not off.
+                let sending = if !asks {
+                    None
+                } else if !sender.subscription_active
+                    || (after_action && moved.contains(&sender.id))
+                {
+                    client.active(sender).ok().map(|state| state.transmitting)
+                } else {
+                    Some(true)
+                };
+                let signal_in = sending.filter(|on| *on).map(|_| sender.subscription_active);
                 SourceView {
                     id: sender.id.clone(),
                     name,
@@ -2642,6 +2663,7 @@ fn read_node(
                     max_udp: format.max_udp,
                     note: format.note,
                     sending,
+                    signal_in,
                     received_by: Vec::new(),
                     // Said by `classify`, which knows which nodes are
                     // LunaLux engines; a controller reading one node does
@@ -3038,7 +3060,13 @@ pub(crate) fn judge_signal(routing: &mut Routing) {
                 device
                     .sources
                     .iter()
-                    .map(move |source| (node.key.clone(), source.id.clone(), source.sending))
+                    // On with no signal in sends nothing (N-27).
+                    .map(move |source| {
+                        let sending = source
+                            .sending
+                            .map(|on| on && source.signal_in != Some(false));
+                        (node.key.clone(), source.id.clone(), sending)
+                    })
             })
         })
         .collect();
@@ -3485,16 +3513,19 @@ mod tests {
                 .senders
                 .iter()
                 .map(|(id, name, sending, group, sender_port)| {
-                    // As a real device does (N-26): IS-04's subscription
-                    // says what IS-05 `master_enable` says, and `version`
-                    // moves whenever the sender — or its transport file —
-                    // changes.
+                    // As a real device does (N-26): `version` moves
+                    // whenever the sender — or its transport file —
+                    // changes. IS-04's subscription says it is
+                    // *transmitting* (N-27): on, with nothing on its input
+                    // (an empty group, below), reads false, as the bench
+                    // converters' empty SDI inputs do.
                     let jumbo = state.jumbo.contains(id);
+                    let active = *sending && !group.is_empty();
                     format!(
                         r#"{{"id":"{id}","description":"{name}","label":"{name}",
                              "device_id":"{DEVICE}","flow_id":"flow-{id}",
                              "version":"{}:{sender_port}:{group}:{jumbo}",
-                             "subscription":{{"active":{sending},"receiver_id":null}},
+                             "subscription":{{"active":{active},"receiver_id":null}},
                              "manifest_href":"http://127.0.0.1:{port}/x-manifest/{id}.sdp"}}"#,
                         u8::from(*sending)
                     )
@@ -5922,6 +5953,7 @@ mod tests {
                             note: None,
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
+                            signal_in: Some(true),
                             received_by: Vec::new(),
                             kind: SourceKind::ThirdParty,
                             max_udp: None,
@@ -6220,6 +6252,7 @@ mod tests {
             note: None,
             media_type: None,
             sending: Some(true),
+            signal_in: Some(true),
             received_by: Vec::new(),
             kind: SourceKind::ThirdParty,
             max_udp: None,
@@ -6301,6 +6334,7 @@ mod tests {
                             note: None,
                             media_type: Some("video/raw".into()),
                             sending: Some(true),
+                            signal_in: Some(true),
                             received_by: Vec::new(),
                             kind: SourceKind::ThirdParty,
                             max_udp: None,
@@ -6730,7 +6764,7 @@ mod tests {
         );
 
         let again = switch_sender(("BMD Unit A", &client), "s2", true, &[]).unwrap();
-        assert_eq!(again, "SDI 2 on BMD Unit A is already on.");
+        assert_eq!(again, "SDI 2 on BMD Unit A is on.");
         assert_eq!(a.sender_patches(), ["s2"]);
     }
 
@@ -6968,11 +7002,27 @@ mod tests {
         std::mem::take(&mut node.state.lock().unwrap().requests)
     }
 
+    /// The senders a run of requests asked IS-05 `active` of, by id, sorted.
+    fn senders_asked(asked: &[String]) -> Vec<String> {
+        let mut ids: Vec<String> = asked
+            .iter()
+            .filter_map(|r| {
+                r.strip_prefix("GET /x-nmos/connection/v1.1/single/senders/")?
+                    .strip_suffix("/active")
+            })
+            .map(str::to_string)
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// The acceptance's first count: a steady pass asks a converter for
     /// its lists and one round-robin refresh — six requests, where every
-    /// pass used to cost 32 — and shows exactly what a first pass shows.
+    /// pass used to cost 32 — plus, since N-27, one IS-05 read for each
+    /// sender IS-04 says is not active, and shows exactly what a first pass
+    /// shows.
     #[test]
-    fn a_steady_pass_costs_a_converter_six_requests_and_shows_the_same() {
+    fn a_steady_pass_costs_six_requests_and_one_per_inactive_sender() {
         let node = converter();
         let discovered = node.discovered("bmd_nmos_10-0-0-2");
         let mut memory = NodeMemory::default();
@@ -6980,11 +7030,13 @@ mod tests {
         let first_cost = requests(&node).len();
         let steady = read_node(&discovered, false, &mut memory, false);
         let asked = requests(&node);
+        let inactive = ["s20", "s22", "s24", "s30", "s32", "s34"];
         assert!(
-            asked.len() <= 6,
+            asked.len() <= 6 + inactive.len(),
             "a steady pass asked {} things: {asked:#?}",
             asked.len()
         );
+        assert_eq!(senders_asked(&asked), inactive, "{asked:#?}");
         assert!(
             asked.iter().all(|request| request.starts_with("GET ")),
             "the poll only reads: {asked:?}"
@@ -7007,7 +7059,8 @@ mod tests {
     }
 
     /// A sender switched on another way — at the box, or by another
-    /// controller — reads on in the next pass, from IS-04 alone.
+    /// controller — reads on in the next pass, from IS-04 alone: a sender
+    /// IS-04 says is active is not asked IS-05.
     #[test]
     fn a_sender_switched_on_another_way_shows_on_in_the_next_pass() {
         let node = converter();
@@ -7025,11 +7078,10 @@ mod tests {
             .unwrap();
         assert_eq!(sdi2.sending, Some(true));
         let asked = requests(&node);
-        assert!(
-            !asked
-                .iter()
-                .any(|r| r.contains("/single/senders/") && r.ends_with("/active")),
-            "on/off came from IS-04, not a request per sender: {asked:?}"
+        assert_eq!(
+            senders_asked(&asked),
+            ["s22", "s24", "s30", "s32", "s34"],
+            "on came from IS-04; only the senders it says are not active were asked"
         );
         // Its transport file was read again, because its version moved.
         assert!(
@@ -7051,12 +7103,11 @@ mod tests {
         node.set_sending("s30", true);
         read_node(&discovered, false, &mut memory, true);
         let asked = requests(&node);
-        let actives: Vec<_> = asked
-            .iter()
-            .filter(|r| r.contains("/single/senders/") && r.ends_with("/active"))
-            .collect();
-        assert_eq!(actives.len(), 1, "only the sender that moved: {asked:?}");
-        assert!(actives[0].contains("/s30/"), "{actives:?}");
+        assert_eq!(
+            senders_asked(&asked),
+            ["s20", "s22", "s24", "s30", "s32", "s34"],
+            "the sender that moved, once, and those IS-04 says are not active: {asked:?}"
+        );
         let receiver_reads = asked
             .iter()
             .filter(|r| r.contains("/single/receivers/") && r.ends_with("/active"))
@@ -7065,8 +7116,8 @@ mod tests {
     }
 
     /// The first pass after a page arrives counts as one after an action;
-    /// a sender the poll has never seen has not moved, so no converter is
-    /// asked for every sender's IS-05 on a fresh engine.
+    /// a sender the poll has never seen has not moved, so a fresh engine
+    /// asks IS-05 only of the senders IS-04 says are not active.
     #[test]
     fn a_sender_seen_for_the_first_time_has_not_moved() {
         let node = converter();
@@ -7074,12 +7125,107 @@ mod tests {
         let mut memory = NodeMemory::default();
         read_node(&discovered, false, &mut memory, true);
         let asked = requests(&node);
-        assert!(
-            !asked
-                .iter()
-                .any(|r| r.contains("/single/senders/") && r.ends_with("/active")),
+        assert_eq!(
+            senders_asked(&asked),
+            ["s20", "s22", "s24", "s30", "s32", "s34"],
             "{asked:?}"
         );
+    }
+
+    /// Unit A at the bench, 2026-10-10 (N-27): every sender switched on, and
+    /// nothing on its three audio inputs — IS-04 `subscription.active` false
+    /// beside IS-05 `master_enable` true, and no transport file. Its nine
+    /// receivers idle, as they were.
+    fn unit_a() -> FakeNode {
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        for channel in 1..=3u16 {
+            for (suffix, offset) in [("", 0u16), ("/Audio", 2), ("/Ancillary", 4)] {
+                receivers.push((
+                    format!("r{channel}{offset}"),
+                    format!("SDI {channel}{suffix}"),
+                ));
+                // An empty group is this fake's "nothing on its input".
+                let group = if suffix == "/Audio" {
+                    String::new()
+                } else {
+                    format!("239.10.10.{channel}")
+                };
+                senders.push((
+                    format!("s{channel}{offset}"),
+                    format!("SDI {channel}{suffix}"),
+                    true,
+                    group,
+                    5004 + offset,
+                ));
+            }
+        }
+        FakeNode::start(
+            "BMD Unit A",
+            FakeState {
+                senders,
+                receivers,
+                routable: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// N-27: a sender switched on with no signal reads **on, no signal in**,
+    /// not off, and costs one IS-05 read a pass — three on Unit A, not nine.
+    #[test]
+    fn a_sender_on_with_no_signal_in_reads_on_no_signal_in() {
+        let node = unit_a();
+        let discovered = node.discovered("bmd_nmos_10-0-0-2");
+        let mut memory = NodeMemory::default();
+        read_node(&discovered, false, &mut memory, false);
+        requests(&node);
+        let view = read_node(&discovered, false, &mut memory, false);
+        let asked = requests(&node);
+        // This pass's round-robin refresh is a receiver. A pass whose turn
+        // falls on an audio sender's missing transport file costs one more:
+        // the client lists the senders again to word the 404 (N-27's notes).
+        assert!(asked.len() <= 6 + 3, "{asked:#?}");
+        assert_eq!(senders_asked(&asked), ["s12", "s22", "s32"], "{asked:#?}");
+
+        let sources: Vec<_> = view.devices.iter().flat_map(|d| &d.sources).collect();
+        let named = |name: &str| sources.iter().find(|s| s.name == name).unwrap();
+        for channel in 1..=3 {
+            let audio = named(&format!("SDI {channel}/Audio"));
+            assert_eq!(
+                (audio.sending, audio.signal_in),
+                (Some(true), Some(false)),
+                "on, no signal in"
+            );
+            let video = named(&format!("SDI {channel}"));
+            assert_eq!((video.sending, video.signal_in), (Some(true), Some(true)));
+        }
+    }
+
+    /// N-27: switching on a sender that is already on, with nothing on its
+    /// input, is not an error and asks the box nothing; the sentence says
+    /// what is true.
+    #[test]
+    fn switching_on_a_sender_on_with_no_signal_in_says_so() {
+        let node = unit_a();
+        let client = node.client("BMD Unit A");
+        let said = switch_sender(("BMD Unit A", &client), "s12", true, &[]).unwrap();
+        assert_eq!(
+            said,
+            "SDI 1/Audio on BMD Unit A is on. Nothing is coming in on its input."
+        );
+        assert!(node.sender_patches().is_empty());
+    }
+
+    /// N-27: the heading's switch acts only on senders IS-05 says are off,
+    /// so on Unit A it leaves the three with no signal in alone.
+    #[test]
+    fn the_heading_switch_leaves_a_sender_on_with_no_signal_in_alone() {
+        let node = unit_a();
+        let client = node.client("BMD Unit A");
+        let said = switch_device_on(("BMD Unit A", &client), DEVICE, "BMD Unit A").unwrap();
+        assert_eq!(said, "Every sender on BMD Unit A is already on.");
+        assert!(node.sender_patches().is_empty());
     }
 
     /// A node that stops answering is asked once — no retries — then left
