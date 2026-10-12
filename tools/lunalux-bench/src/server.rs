@@ -1282,6 +1282,9 @@ fn connections_json(routing: &Routing) -> Value {
                     "media_type": source.media_type,
                     // N-11: `true` sending, `false` off, `null` cannot say.
                     "sending": source.sending,
+                    // N-27: `false` is on, no signal in; `null` while off
+                    // or when it cannot say.
+                    "signal_in": source.signal_in,
                     // N-21: every destination receiving it, by name.
                     "received_by": source.received_by,
                     // N-20: pattern, wall, obs, viewer or third-party —
