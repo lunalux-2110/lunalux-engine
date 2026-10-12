@@ -380,28 +380,32 @@ fn an_empty_nmos_link_reads_as_unset_rather_than_as_an_interface() {
     assert_eq!(config.node_interface().as_deref(), Some("en7"));
 }
 
-/// Two Macs on one bench must never both read "LunaLux" in a controller's
-/// list — that is the confusion M6 exists to remove — so the default name
-/// carries the address that tells them apart
-/// (`interfaces/configuration.md`).
+/// Every machine runs LunaLux, so "LunaLux" names none of them: an
+/// unnamed node is called by its host name (N-28), and by its address only
+/// when the system will not say a host name.
 #[test]
-fn an_unnamed_node_is_lunalux_and_this_machines_address() {
+fn an_unnamed_node_is_called_by_its_host_name() {
     let config = Config::default();
     assert_eq!(config.node.port, DEFAULT_NODE_PORT);
     assert!(config.node.label.is_empty());
-    assert_eq!(config.node_label("10.9.9.5"), "LunaLux (10.9.9.5)");
-    assert_eq!(
-        config.node_label("localhost"),
-        "LunaLux (localhost)",
-        "a machine with no interface chosen still gets a name of its own"
-    );
+    let expected = host_name().unwrap_or_else(|| "10.9.9.5".to_string());
+    assert_eq!(config.node_label("10.9.9.5"), expected);
+    assert!(!config.node_label("10.9.9.5").contains("LunaLux"));
+    if host_name().is_some() {
+        assert_eq!(
+            config.node_label("10.9.9.5"),
+            config.host_label(),
+            "the node and the words on a wall call this machine one name"
+        );
+    }
 }
 
 #[test]
 fn a_node_label_of_only_spaces_is_no_label_at_all() {
     let mut config = Config::default();
     config.node.label = "   ".into();
-    assert_eq!(config.node_label("10.9.9.5"), "LunaLux (10.9.9.5)");
+    let expected = host_name().unwrap_or_else(|| "10.9.9.5".to_string());
+    assert_eq!(config.node_label("10.9.9.5"), expected);
 }
 
 /// The default group is a decision, not an accident, so it is pinned here:
