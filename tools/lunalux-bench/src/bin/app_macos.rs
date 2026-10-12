@@ -74,16 +74,13 @@ mod macos {
         NSApplicationActivationPolicy, NSApplicationDelegate, NSMenu, NSMenuItem,
         NSRunningApplication, NSStatusBar, NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSBundle, NSNotification, NSObject, NSObjectProtocol, NSString};
 
     use lunalux_bench::app::App;
     use lunalux_config::Config;
 
     use super::engine;
     use super::probe::{self, PortState};
-
-    /// LunaLux Settings.app's bundle identifier (`scripts/lib-build.sh`).
-    const SETTINGS_BUNDLE_ID: &str = "org.lunalux.settings";
 
     /// What this launch is going to do about the bench's port.
     enum Action {
@@ -231,14 +228,18 @@ mod macos {
     /// R-51: Quit LunaLux leaves nothing in the Dock. LunaLux Settings is
     /// the Dock's icon, so it goes too (bench day 3.5: "you cant tell me to
     /// relaunch a still running app"). Only the Settings beside this
-    /// engine: a test engine's quit must not close the owner's window.
+    /// engine, found by its own bundle: a test engine's quit must not close
+    /// the owner's window.
     fn quit_settings() {
         let Some(ours) = settings_app().and_then(|p| p.canonicalize().ok()) else {
             return;
         };
-        let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(SETTINGS_BUNDLE_ID),
-        );
+        let Some(id) = NSBundle::bundleWithPath(&NSString::from_str(&ours.to_string_lossy()))
+            .and_then(|bundle| bundle.bundleIdentifier())
+        else {
+            return;
+        };
+        let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
         for settings in running.iter() {
             let path = settings
                 .bundleURL()
@@ -419,8 +420,7 @@ mod macos {
 
             /// "Quit LunaLux": asks first when anything is on air, because
             /// quitting the engine takes every pattern and window it hosts
-            /// off with it (R-43). Nothing on air: quits at once. Settings
-            /// goes with it, so no icon is left in the Dock (R-51).
+            /// off with it (R-43). Nothing on air: quits at once.
             #[unsafe(method(quitEngine:))]
             fn quit_engine(&self, _sender: Option<&AnyObject>) {
                 let mtm = self.mtm();
@@ -443,7 +443,6 @@ mod macos {
                         return;
                     }
                 }
-                quit_settings();
                 app.terminate(None);
             }
         }
@@ -464,9 +463,13 @@ mod macos {
             /// out, a shutdown — comes through here, so it stops the same
             /// way each time. An engine this app adopted is asked to stop
             /// too, because to the operator there is one LunaLux and they
-            /// just quit it (LX-07).
+            /// just quit it (LX-07). LunaLux Settings goes too, so no icon
+            /// is left in the Dock (R-51). A signal (an update's restart,
+            /// `systemctl`-style stops) does not come through here, and
+            /// leaves Settings saying LunaLux is not running.
             #[unsafe(method(applicationWillTerminate:))]
             fn will_terminate(&self, _notification: &NSNotification) {
+                quit_settings();
                 match &self.ivars().served {
                     // What `/api/shutdown` does before it exits (N-04,
                     // ADR 0030): AppKit's exit runs no destructors, so the
