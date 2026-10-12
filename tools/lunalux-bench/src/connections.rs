@@ -654,6 +654,34 @@ impl Connections {
             destination: patched.destination,
             audio_receiver: patched.audio.map(|audio| audio.receiver_id),
         });
+        let source_is_self = self
+            .routing()
+            .nodes
+            .iter()
+            .find(|node| node.key == from_node)
+            .is_some_and(|node| node.is_self);
+        if patched.started_sender && offered.is_none() && !source_is_self {
+            let shared = Arc::clone(&self.shared);
+            let directory = Arc::clone(&self.directory);
+            let (from, sender, to, receiver) = (
+                from_node.to_string(),
+                sender_id.to_string(),
+                to_node.to_string(),
+                receiver_id.to_string(),
+            );
+            let media = target_is_self.then(|| local_media.clone());
+            let _ = std::thread::Builder::new()
+                .name("bench-recheck".into())
+                .spawn(move || {
+                    recheck_started(
+                        &shared,
+                        &directory,
+                        (&from, &sender),
+                        (&to, &receiver),
+                        media.as_ref(),
+                    );
+                });
+        }
         self.refresh_now();
         Ok(patched.message)
     }
@@ -1171,25 +1199,120 @@ impl Connections {
     /// rendering and the button being pressed is the ordinary case here,
     /// so it gets a sentence rather than a lookup failure.
     fn node(&self, key: &str) -> Result<(String, NmosClient<TcpTransport>), String> {
-        let label = self
-            .routing()
-            .nodes
-            .iter()
-            .find(|node| node.key == key)
-            .map(|node| node.label.clone())
-            .unwrap_or_else(|| key.to_string());
-        let node = self.directory.node(key).ok_or_else(|| {
-            format!(
-                "{label} is no longer on the network. Check that it is powered on, then try \
-                 again."
-            )
-        })?;
-        let client = node
-            .client()
-            .map_err(|e| format!("{} {}", e, e.what_to_do()))?
-            .called(&label);
-        Ok((label, client))
+        node_of(&self.shared, &self.directory, key)
     }
+}
+
+/// [`Connections::node`], for a thread that holds the controller's parts
+/// rather than the controller.
+fn node_of(
+    shared: &Shared,
+    directory: &NodeDirectory,
+    key: &str,
+) -> Result<(String, NmosClient<TcpTransport>), String> {
+    let label = shared
+        .routing
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .nodes
+        .iter()
+        .find(|node| node.key == key)
+        .map(|node| node.label.clone())
+        .unwrap_or_else(|| key.to_string());
+    let node = directory.node(key).ok_or_else(|| {
+        format!(
+            "{label} is no longer on the network. Check that it is powered on, then try \
+             again."
+        )
+    })?;
+    let client = node
+        .client()
+        .map_err(|e| format!("{} {}", e, e.what_to_do()))?
+        .called(&label);
+    Ok((label, client))
+}
+
+/// How long after a patch that switched its sender on that sender's
+/// transport file is read again (N-31).
+const RECHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// The patch path's half of a route following its sender (N-31): a sender
+/// this controller switched on to make a route may describe its stream
+/// differently once it is on — a converter's file read [`SETTLE`] after the
+/// switch is the one it kept while off. [`RECHECK_AFTER`] later the file is
+/// read again, and the receiver is handed it if it describes another
+/// stream. A sender on this machine's own node is the follower's
+/// ([`crate::follow`]); this is for every other box.
+fn recheck_started(
+    shared: &Arc<Shared>,
+    directory: &NodeDirectory,
+    (from_node, sender_id): (&str, &str),
+    (to_node, receiver_id): (&str, &str),
+    target_media: Option<&LocalMedia>,
+) {
+    std::thread::sleep(RECHECK_AFTER);
+    let key = (to_node.to_string(), receiver_id.to_string());
+    let held = || {
+        shared
+            .handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    };
+    // Unpatched meanwhile: nothing to follow.
+    let Some(given) = held() else {
+        return;
+    };
+    let Ok((source_node, source)) = node_of(shared, directory, from_node) else {
+        return;
+    };
+    let Some(sender) = source
+        .senders()
+        .ok()
+        .and_then(|senders| senders.into_iter().find(|sender| sender.id == sender_id))
+    else {
+        return;
+    };
+    let Ok(now) = source.transport_file(&sender) else {
+        return;
+    };
+    if same_stream(&given, &now) {
+        return;
+    }
+    let Ok((target_node, target)) = node_of(shared, directory, to_node) else {
+        return;
+    };
+    let name = listing_name(&sender.label, &sender.description).0;
+    match patch_offering(
+        (&source_node, &source),
+        sender_id,
+        (&target_node, &target),
+        receiver_id,
+        target_media,
+        Some(&now),
+        false,
+        &[],
+        &Activation::Immediate,
+    ) {
+        Ok(patched) => {
+            shared
+                .handed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, patched.sdp);
+            lunalux_log::say!(
+                "connections: {name} on {source_node} described its stream differently once it \
+                 was on, so the receiver was handed the new description. {}",
+                patched.message
+            );
+        }
+        Err(problem) => lunalux_log::say!(
+            "connections: {name} on {source_node} described its stream differently once it was \
+             on, and the receiver could not be handed the new description: {problem}"
+        ),
+    }
+    shared.wanted.store(true, Ordering::Release);
 }
 
 impl Drop for Connections {
@@ -5745,6 +5868,58 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].receiver_id, "r1");
         assert!(listeners_of(&routing, "s1", Some("239.20.99.1:5004")).is_empty());
+    }
+
+    /// N-31, the patch path: a sender this controller switched on to make
+    /// a route, which then describes its stream differently (a converter
+    /// whose file was the one it kept while off), has the receiver handed
+    /// the new description a second later — with nobody touching anything.
+    #[test]
+    fn a_sender_switched_on_by_a_patch_that_then_changes_is_followed() {
+        let a = FakeNode::start(
+            "Converter",
+            FakeState {
+                senders: vec![("s1".into(), "SDI 1".into(), false, "239.20.20.1".into(), 5004)],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let b = FakeNode::start(
+            "Wall Mac",
+            FakeState {
+                receivers: vec![("r1".into(), "Tile 1".into())],
+                routable: true,
+                ..Default::default()
+            },
+        );
+        let directory = Arc::new(NodeDirectory::for_test(vec![
+            (a.discovered("a"), false),
+            (b.discovered("b"), false),
+        ]));
+        let connections = Connections::start(Arc::clone(&directory));
+        wait_until(
+            || connections.routing().nodes.len() == 2,
+            Duration::from_secs(5),
+        );
+        let media = LocalMedia {
+            usable: true,
+            reason: None,
+        };
+        connections
+            .patch("a", "s1", "b", "r1", &media, false)
+            .expect("the patch must go through");
+        assert!(a.sending("s1"), "the patch switched it on");
+        assert_eq!(b.routed("r1").1.as_deref(), Some("239.20.20.1:5004"));
+        for sender in &mut a.state.lock().unwrap().senders {
+            sender.3 = "239.20.20.9".into();
+        }
+        wait_until(
+            || b.routed("r1").1.as_deref() == Some("239.20.20.9:5004"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(b.activations("r1").len(), 2, "handed once more, no more");
+        std::thread::sleep(RECHECK_AFTER + Duration::from_millis(300));
+        assert_eq!(b.activations("r1").len(), 2);
     }
 
     /// P-10: a pattern row's sound is a sender of its own, in its

@@ -2198,9 +2198,21 @@ impl App {
             self.start_demo_by(row, request, by)?;
             return Ok(format!("{} {restarted} with these settings.", this.name));
         }
+        // N-31: a PTP row described while the clock is settling would be
+        // described free-running, then start on PTP once it locks — black
+        // for the whole wait, and every receiver patched a second time with
+        // the real file (bench day 3: 12 s of black, then a hit ~20 s in).
+        // So the clock is waited for here, with the old stream still up.
+        let context = self.demo_context(this.clone());
+        if context.ptp && !demo::host_clock_locked() {
+            let deadline = Instant::now() + context.ptp_lock_wait;
+            while !demo::host_clock_locked() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         // Described before the stop: `--sdp-only` sends nothing, and the
         // old stream keeps the picture up while it runs.
-        let predicted = match demo::predict_sdp(&self.demo_context(this.clone()), &request) {
+        let predicted = match demo::predict_sdp(&context, &request) {
             // The picture's half: the sound is a sender of its own, and is
             // followed once it is on the wire (P-10).
             Ok(sdp) => demo::picture_part(&sdp),
