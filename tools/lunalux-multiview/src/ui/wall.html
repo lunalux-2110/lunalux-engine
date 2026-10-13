@@ -137,13 +137,14 @@
       <span class="small dim">Tiles that keep their key keep their route.</span>
     </div>
     <table>
-      <thead><tr><th>Key</th><th>Name</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th><th>Sound</th></tr></thead>
+      <thead><tr><th>Key</th><th>Name</th><th>Kind</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th><th>Sound</th></tr></thead>
       <tbody id="tiles"></tbody>
     </table>
     <div class="row"><button id="save-names">Save names</button></div>
     <details style="margin-top:10px">
       <summary class="small dim" style="cursor:pointer">Edit the layout as text</summary>
-      <p class="small dim">One tile a line: <code>tile x y w h key name</code>. Fractions of the window.</p>
+      <p class="small dim">One tile a line: <code>tile x y w h key name</code>. Fractions of the window.<br>
+        <code>diff x y w h key name</code> is a difference tile: A − B.</p>
       <textarea id="layout-text" data-form="layout-text" spellcheck="false"></textarea>
       <div class="row"><button id="save-layout-text">Save layout</button></div>
     </details>
@@ -330,13 +331,33 @@ function esc(text) {
 // A tile's source in the words of its UMD: the name, and beneath it
 // the group and sender it arrives from (MV-18).
 function sourceCell(t) {
-  // MV-12: a difference tile shows two tiles' pictures, subtracted, and
-  // takes no route of its own.
-  if (t.difference) return `<span class="dim">Difference: <code>${esc(t.difference.a)}</code> − ` +
-    `<code>${esc(t.difference.b)}</code><div class="small">Not on the network. Route to its two tiles.</div></span>`;
+  // MV-32: a difference tile shows A − B; each is routed like a tile.
+  if (t.difference) return ["a", "b"].map((side) => {
+    const input = t.difference[side];
+    return `<div><b>${side.toUpperCase()}</b> ` +
+      (input.source ? `<span class="dot on"></span>${esc(input.source)}` +
+        (input.address ? `<div class="small dim">${esc(input.address)}</div>` : "")
+        : `<span class="dim">nothing routed</span>`) + `</div>`;
+  }).join("");
   if (!t.source) return `<span class="dim">NO SIGNAL · nothing routed</span>`;
   return `<span class="dot on"></span>${esc(t.source)}` +
     (t.address ? `<div class="small dim">${esc(t.address)}</div>` : "");
+}
+
+// A count, or one per input of a difference tile (MV-32).
+function countCell(t, field) {
+  if (t.difference) return ["a", "b"].map((side) =>
+    t.difference[side].source ? t.difference[side][field] : "–").join("<br>");
+  return t.source ? String(t[field]) : "";
+}
+
+// MV-32: a tile is a picture, or the difference of two.
+function kindCell(t) {
+  const kind = t.difference ? "difference" : "picture";
+  return `<select data-kind="${esc(t.key)}">` +
+    [["picture", "Picture"], ["difference", "Difference"]].map(([value, text]) =>
+      `<option value="${value}"${value === kind ? " selected" : ""}>${text}</option>`).join("") +
+    `</select>`;
 }
 
 // MV-11: a tile's sound — its channels, and whether it is in the mix.
@@ -471,9 +492,10 @@ function render(next) {
     $("tiles").innerHTML = wall.tiles.map((t) => `<tr>
       <td><code>${esc(t.key)}</code></td>
       <td><input type="text" data-key="${esc(t.key)}" value="${esc(t.label)}"></td>
+      <td>${kindCell(t)}</td>
       <td>${sourceCell(t)}</td>
-      <td class="num">${t.source ? t.lost : ""}</td>
-      <td class="num">${t.source ? t.damaged : ""}</td>
+      <td class="num">${countCell(t, "lost")}</td>
+      <td class="num">${countCell(t, "damaged")}</td>
       <td>${soundCell(t)}</td></tr>`).join("");
     for (const input of $("tiles").querySelectorAll("input")) {
       input.addEventListener("input", () => dirty.add("names"));
@@ -483,11 +505,11 @@ function render(next) {
     const rows = $("tiles").querySelectorAll("tr");
     wall.tiles.forEach((t, i) => {
       const cells = rows[i] && rows[i].children;
-      if (!cells || cells.length < 6) return;
-      cells[2].innerHTML = sourceCell(t);
-      cells[3].textContent = t.source ? t.lost : "";
-      cells[4].textContent = t.source ? t.damaged : "";
-      cells[5].innerHTML = soundCell(t);
+      if (!cells || cells.length < 7) return;
+      cells[3].innerHTML = sourceCell(t);
+      cells[4].innerHTML = countCell(t, "lost");
+      cells[5].innerHTML = countCell(t, "damaged");
+      cells[6].innerHTML = soundCell(t);
     });
   }
   renderMix();
@@ -678,6 +700,14 @@ for (const key of ["resend", "resend20"]) {
     button.disabled = false;
   });
 }
+// MV-32: a tile made a difference tile, or a picture again, at once.
+// Its key stays; its receivers change (A and B, or its own).
+$("tiles").addEventListener("change", (e) => {
+  const select = e.target.closest("select[data-kind]");
+  if (!select) return;
+  change({ tile_kinds: Object.assign({}, wall.wall.tile_kinds, { [select.dataset.kind]: select.value }) },
+    "tiles-problem");
+});
 // MV-31: the mix. Each tick or side applies at once, as a switch does.
 $("matrix").addEventListener("change", (e) => {
   const box = e.target.closest("input[data-mix-tile]");

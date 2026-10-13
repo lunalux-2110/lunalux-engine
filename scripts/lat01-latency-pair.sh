@@ -2,13 +2,16 @@
 # LAT-01: see a codec's delay — the same frames raw beside compressed, in
 # one wall, with a pattern whose offset you can read.
 #
-#   scripts/lat01-latency-pair.sh --codec-dir DIR
+#   scripts/lat01-latency-pair.sh --codec-dir DIR [--difference]
 #                                 [--codec ID] [--size WxH] [--rate FPS]
 #                                 [--bpp BPP] [--iface IF]
+#                                 [--pattern NAME | --image PNG]
 #                                 [--dest ADDR:PORT] [--codec-dest ADDR:PORT]
 #                                 [--seconds S] [--snapshot-after S]
 #
 #   scripts/lat01-latency-pair.sh --codec-dir ../lunalux-codec-pyrowave/build
+#   scripts/lat01-latency-pair.sh --codec-dir ../lunalux-codec-pyrowave/build \
+#                                 --difference --image detail.png --bpp 1
 #
 # Runs two processes on this machine:
 #
@@ -22,6 +25,13 @@
 # tile's counter from the left one's, and count the ruler steps between the
 # two bars. The two numbers must agree. That number of frames is the
 # compressed path's delay.
+#
+# --difference (MV-32) looks at quality instead. The wall is one
+# difference tile: raw to its A, compressed to its B. Mid-grey is where
+# the codec kept the picture; its corner reads the PSNR. MENU sets the
+# gain. The pattern is `gradient` unless told: a moving picture, matched
+# by RTP timestamp. --image sends a still of your own (MV-12's hard frame
+# is fixtures/validation/mv-12-20260929/make-detail.py).
 #
 # Everything lands in fixtures/validation/lat-01-<timestamp>/: both SDPs,
 # both processes' logs, a snapshot of the wall, the snapshot's machine
@@ -45,9 +55,12 @@ DEST="127.0.0.1:20400"
 CODEC_DEST=""
 SECONDS_TO_RUN=""
 SNAPSHOT_AFTER=10
+LOOK="latency"
+PATTERN_NAME=""
+IMAGE=""
 
 usage() {
-    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -67,6 +80,9 @@ while [ $# -gt 0 ]; do
         --codec-dest) need "$1" $#; CODEC_DEST="$2"; shift 2 ;;
         --seconds) need "$1" $#; SECONDS_TO_RUN="$2"; shift 2 ;;
         --snapshot-after) need "$1" $#; SNAPSHOT_AFTER="$2"; shift 2 ;;
+        --difference) LOOK="difference"; shift ;;
+        --pattern) need "$1" $#; PATTERN_NAME="$2"; shift 2 ;;
+        --image) need "$1" $#; IMAGE="$2"; shift 2 ;;
         -h|--help) usage 0 ;;
         *) echo "lat01: unknown argument $1" >&2; usage 2 ;;
     esac
@@ -80,6 +96,20 @@ if [ -z "$CODEC_DIR" ]; then
 fi
 [ -d "$CODEC_DIR" ] || { echo "lat01: no such codec directory: $CODEC_DIR" >&2; exit 1; }
 CODEC_DIR="$(cd "$CODEC_DIR" && pwd)"
+
+# What is sent: an image, a named pattern, or each look's own.
+if [ -n "$IMAGE" ]; then
+    [ -z "$PATTERN_NAME" ] || { echo "lat01: --pattern or --image, not both" >&2; exit 2; }
+    [ -f "$IMAGE" ] || { echo "lat01: no such image: $IMAGE" >&2; exit 1; }
+    IMAGE="$(cd "$(dirname "$IMAGE")" && pwd)/$(basename "$IMAGE")"
+    PATTERN_ARGS="image $IMAGE"
+    PATTERN_NAME="image $(basename "$IMAGE")"
+else
+    if [ -z "$PATTERN_NAME" ]; then
+        if [ "$LOOK" = "difference" ]; then PATTERN_NAME="gradient"; else PATTERN_NAME="latency"; fi
+    fi
+    PATTERN_ARGS="$PATTERN_NAME"
+fi
 
 # A person at a terminal can look for as long as they like. Anything else
 # is an agent, and agents get 45 seconds.
@@ -107,7 +137,11 @@ fi
 export LUNALUX_CONFIG=/tmp/lunalux-tests-deliberately-absent-settings.toml
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT="fixtures/validation/lat-01-$STAMP"
+if [ "$LOOK" = "difference" ]; then
+    OUT="fixtures/validation/mv-32-difference-$STAMP"
+else
+    OUT="fixtures/validation/lat-01-$STAMP"
+fi
 mkdir -p "$OUT"
 
 echo "=== building (release) ==="
@@ -123,11 +157,15 @@ IFACE_ARGS=""
 DURATION_ARGS=""
 [ -n "$SECONDS_TO_RUN" ] && DURATION_ARGS="--duration $((SECONDS_TO_RUN + 5))"
 
+# An image is its own size.
+SIZE_ARGS="--size $SIZE"
+[ -n "$IMAGE" ] && SIZE_ARGS=""
+
 echo
-echo "=== the pattern: $SIZE@$RATE, raw to $DEST, $CODEC to $CODEC_DEST ==="
+echo "=== the pattern: $PATTERN_NAME, $SIZE@$RATE, raw to $DEST, $CODEC to $CODEC_DEST ==="
 # shellcheck disable=SC2086  # the *_ARGS are deliberately word-split
-"$PATTERN" latency \
-    --size "$SIZE" --rate "$RATE" \
+"$PATTERN" $PATTERN_ARGS \
+    $SIZE_ARGS --rate "$RATE" \
     --dest "$DEST" --codec-dest "$CODEC_DEST" \
     --codec "$CODEC" --codec-dir "$CODEC_DIR" --codec-bpp "$BPP" \
     --sdp-out "$OUT/raw.sdp" --codec-sdp-out "$OUT/coded.sdp" \
@@ -155,19 +193,30 @@ done
 sed 's/^/  /' "$OUT/pattern.log" | grep "pattern:" || true
 
 echo
-echo "=== the wall: raw on the left, $CODEC on the right, raw minus $CODEC beneath ==="
-if [ -n "$INTERACTIVE" ]; then
-    echo "  Read the delay: left counter minus right counter, and the ruler"
-    echo "  steps between the two bars. They must agree. Watch that it stays"
-    echo "  the same. The tile beneath is their difference (MV-12): mid-grey"
-    echo "  where the codec kept the picture. MENU sets its gain and PSNR."
-    echo "  Close the window when you are done."
+if [ "$LOOK" = "difference" ]; then
+    echo "=== the wall: one difference tile, raw to A, $CODEC to B ==="
+    WALL_LAYOUT="difference"
+    WALL_TILES="--tile diff/a=$OUT/raw.sdp --tile diff/b=$OUT/coded.sdp"
+    if [ -n "$INTERACTIVE" ]; then
+        echo "  Mid-grey is where the codec kept the picture. Structure is where"
+        echo "  it spent or lost bits. The corner reads the PSNR. MENU sets the"
+        echo "  gain. Close the window when you are done."
+    fi
+else
+    echo "=== the wall: raw on the left, $CODEC on the right ==="
+    WALL_LAYOUT="latency-pair"
+    WALL_TILES="--tile raw=$OUT/raw.sdp --tile coded=$OUT/coded.sdp"
+    if [ -n "$INTERACTIVE" ]; then
+        echo "  Read the delay: left counter minus right counter, and the ruler"
+        echo "  steps between the two bars. They must agree. Watch that it stays"
+        echo "  the same. Close the window when you are done."
+    fi
 fi
 WALL_DURATION=""
 [ -n "$SECONDS_TO_RUN" ] && WALL_DURATION="--duration $SECONDS_TO_RUN"
 # shellcheck disable=SC2086
-"$WALL" --layout latency-pair \
-    --tile "raw=$OUT/raw.sdp" --tile "coded=$OUT/coded.sdp" \
+"$WALL" --layout "$WALL_LAYOUT" \
+    $WALL_TILES \
     --codec-dir "$CODEC_DIR" --no-nmos \
     --snapshot "$OUT/wall.png" --snapshot-after "$SNAPSHOT_AFTER" \
     $IFACE_ARGS $WALL_DURATION \
@@ -175,6 +224,59 @@ WALL_DURATION=""
 
 stop_pattern
 trap - EXIT
+
+HOSTNAME_NOW="$(hostname -s 2>/dev/null || hostname)"
+
+# The difference look reads its own figure: the wall says it in its log.
+if [ "$LOOK" = "difference" ]; then
+    SAID="$(grep "difference tile" "$OUT/wall.log" 2>/dev/null | sed 's/^lunalux-view: //' || true)"
+    LAST="$(printf '%s\n' "$SAID" | grep "PSNR Y" | tail -n 1 | sed 's/.*\(PSNR Y .*\)$/\1/')"
+    echo
+    echo "=== what the difference tile said ==="
+    printf '%s\n' "${SAID:-(nothing — see $OUT/wall.log)}" | sed 's/^/  /'
+    SEEN=""
+    NOTES=""
+    if [ -n "$INTERACTIVE" ]; then
+        echo
+        echo "=== your reading ==="
+        printf "What did the grey show? (where the codec spent bits, enter to skip): "
+        read -r SEEN
+        printf "Anything else (enter to skip): "
+        read -r NOTES
+    fi
+    cat >"$OUT/README.md" <<EOF
+# MV-32 — $CODEC at $BPP bpp, its difference from the raw stream ($STAMP)
+
+Machine: $HOSTNAME_NOW. Pattern \`$PATTERN_NAME\` at $RATE fps, raw ST 2110-20 to
+\`$DEST\` (the difference tile's A), $CODEC at $BPP bpp to \`$CODEC_DEST\` (its B)${IFACE:+ on \`$IFACE\`}.
+Wall: \`lunalux-multiview --layout difference\`: one tile, A − B, mid-grey where they agree.
+
+| | |
+|---|---|
+| **last PSNR the tile said** | **${LAST:-—}** |
+| what the grey showed, by eye | ${SEEN:-—} |
+
+${NOTES:+Notes: $NOTES}
+
+## What the tile said, as it said it
+
+\`\`\`
+${SAID:-(nothing)}
+\`\`\`
+
+## Files
+
+| file | what it is |
+|---|---|
+| \`raw.sdp\`, \`coded.sdp\` | A and B, as the wall received them |
+| \`pattern.log\` | the sender: both streams' stats, once a second |
+| \`wall.log\` | the multiviewer |
+| \`wall.png\` | the wall, as shown, $SNAPSHOT_AFTER s in |
+EOF
+    echo
+    echo "=== written: $OUT ==="
+    exit 0
+fi
 
 echo
 echo "=== the snapshot, read by machine ==="
@@ -207,14 +309,12 @@ if [ -n "$INTERACTIVE" ]; then
     read -r NOTES
 fi
 
-HOSTNAME_NOW="$(hostname -s 2>/dev/null || hostname)"
 cat >"$OUT/README.md" <<EOF
 # LAT-01 — $CODEC path latency, raw beside compressed ($STAMP)
 
 Machine: $HOSTNAME_NOW. Pattern \`latency\` at $SIZE@$RATE, raw ST 2110-20 to
 \`$DEST\`, $CODEC at $BPP bpp to \`$CODEC_DEST\`${IFACE:+ on \`$IFACE\`}.
-Wall: \`lunalux-multiview --layout latency-pair\`, raw left, compressed right,
-their difference (raw − compressed, MV-12) centred beneath.
+Wall: \`lunalux-multiview --layout latency-pair\`, raw left, compressed right.
 
 ## The reading
 

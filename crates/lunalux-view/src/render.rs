@@ -549,8 +549,8 @@ fn follow<T>(old: Vec<T>, from: &[Option<usize>], fresh: impl IntoIterator<Item 
 }
 
 /// MV-12: the difference tiles of `fresh`'s layout, keeping each one
-/// `old` already had — same tile, same pair — with what it holds, unless
-/// the patch put a different stream in one of its two tiles.
+/// `old` already had — same tile, same inputs — with what it holds, unless
+/// the patch put a different stream in one of its two inputs.
 ///
 /// `from` is [`carried`]'s: for each fresh stream, the old stream it is.
 fn carry_differences(
@@ -577,13 +577,13 @@ fn carry_differences(
                 return new;
             };
             let (a, b) = kept.sources();
-            for tile in [a, b] {
-                // The stream now in that tile is the one that was there.
-                let stayed = fresh.stream_in_tile(tile).is_some_and(|stream| {
-                    from.get(stream).copied().flatten() == was.stream_in_tile(tile)
+            for place in [a, b] {
+                // The stream now in that input is the one that was there.
+                let stayed = fresh.stream_in_place(place).is_some_and(|stream| {
+                    from.get(stream).copied().flatten() == was.stream_in_place(place)
                 });
                 if !stayed {
-                    kept.forget(tile);
+                    kept.forget(place);
                 }
             }
             kept
@@ -1292,11 +1292,14 @@ impl WindowState {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
             view.gpu_pacer.update(&sessions[index].rate);
-            let differenced = self.composition.tile_of_stream(index).is_some_and(|tile| {
-                self.differences
-                    .iter()
-                    .any(|difference| difference.reads(tile))
-            });
+            let differenced = self
+                .composition
+                .place_of_stream(index)
+                .is_some_and(|place| {
+                    self.differences
+                        .iter()
+                        .any(|difference| difference.reads(place))
+                });
             if let Some(rtp) =
                 self.advance_picture(index, stream, view, now, sources.audio(), differenced)
             {
@@ -1440,19 +1443,19 @@ impl WindowState {
             ..
         } = self;
         for &(index, rtp) in shown {
-            let (Some(tile), Some(unpacker)) = (
-                composition.tile_of_stream(index),
+            let (Some(place), Some(unpacker)) = (
+                composition.place_of_stream(index),
                 tiles[index].unpacker.as_ref(),
             ) else {
                 continue;
             };
             for difference in differences.iter_mut() {
-                if difference.reads(tile) {
+                if difference.reads(place) {
                     difference.hold(
                         &gpu.device,
                         &gpu.queue,
                         difference_pass,
-                        tile,
+                        place,
                         unpacker,
                         rtp,
                     );
@@ -1462,9 +1465,9 @@ impl WindowState {
         // Readbacks (strips, squared errors) come back on a poll; this one
         // never waits.
         let _ = gpu.device.poll(wgpu::PollType::Poll);
-        let live = |tile: usize| {
+        let live = |place: usize| {
             composition
-                .stream_in_tile(tile)
+                .stream_in_place(place)
                 .and_then(|stream| tiles.get(stream))
                 .is_some_and(|tile| tile.live)
         };
@@ -1481,6 +1484,14 @@ impl WindowState {
                 psnr,
                 now,
             );
+            if let Some(line) = difference.report(&shown, now) {
+                let label = composition
+                    .layout()
+                    .tiles()
+                    .get(difference.tile)
+                    .map_or("", |tile| tile.label());
+                lunalux_log::say!("lunalux-view: difference tile {label}: {line}");
+            }
             if std::mem::take(&mut difference.resized) {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 for resend in resends.iter_mut() {

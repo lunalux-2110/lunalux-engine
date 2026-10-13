@@ -57,7 +57,7 @@ use lunalux_view::resend::WallSink;
 use crate::resend::{ReSendOptions, Resend};
 use crate::resend20::{ReSend20, ReSend20Options};
 use crate::resend30::{ReSend30, ReSend30Options};
-use crate::saved::{mix_json, pair_alone, Mix, Rate, Unknown, WallLock, WallSettings, WallStore};
+use crate::saved::{mix_json, pair_alone, Mix, Rate, TileKind, Unknown, WallLock, WallSettings, WallStore};
 use crate::tiles;
 
 /// How often the control thread looks at the window's switches when
@@ -837,7 +837,10 @@ impl Controller {
             // under a render thread about to pick it up.
             return Err("The wall is still opening. Try again in a moment.".to_string());
         }
-        if changed.iter().any(|f| f == "layout" || f == "tile_names") && self.tiles.is_none() {
+        let tiles_change = changed
+            .iter()
+            .any(|f| f == "layout" || f == "tile_names" || f == "tile_kinds");
+        if tiles_change && self.tiles.is_none() {
             return Err(
                 "This wall was opened with --no-nmos, so its tiles are fixed for this \
                         run. Open it without --no-nmos to change its layout."
@@ -853,7 +856,7 @@ impl Controller {
         }
         // The layout is checked before anything moves, because a layout
         // that does not read is a typo in the request.
-        let layout = if changed.iter().any(|f| f == "layout" || f == "tile_names") {
+        let layout = if tiles_change {
             Some(self.layout_for(&next)?)
         } else {
             None
@@ -1028,7 +1031,12 @@ impl Controller {
     /// names over it.
     fn layout_for(&self, settings: &WallSettings) -> Result<Layout, String> {
         let store = self.saved.as_ref().map(|saved| &saved.store);
-        resolve_layout(&settings.layout, store, &settings.tile_names)
+        resolve_layout(
+            &settings.layout,
+            store,
+            &settings.tile_names,
+            &settings.tile_kinds,
+        )
     }
 
     fn restart(&mut self) -> Result<(), String> {
@@ -1382,6 +1390,16 @@ impl Controller {
 
     // ------------------------------------------------------------ status
 
+    /// What a controller's list calls a receiver of this wall labelled
+    /// `label`: the machine, the wall, the tile (N-28).
+    fn nmos_label(&self, label: &str) -> String {
+        format!(
+            "{}{}",
+            self.context.machine_prefix,
+            tiles::node_label(&self.settings.label_prefix(), label)
+        )
+    }
+
     fn describe(&self) -> Value {
         let tiles = self.board.lock().unwrap_or_else(|p| p.into_inner()).clone();
         // MV-31: what is heard as of this change, not the board's last
@@ -1431,15 +1449,21 @@ impl Controller {
             "tiles": tiles.iter().map(|tile| json!({
                 "key": tile.key,
                 "label": tile.label,
-                // MV-12: a difference tile is not on the network.
-                "nmos_label": tile.difference.is_none().then(|| {
-                    format!(
-                        "{}{}",
-                        self.context.machine_prefix,
-                        tiles::node_label(&self.settings.label_prefix(), &tile.label)
-                    )
+                // MV-32: a difference tile is not a receiver; its A and B
+                // are, each with a name of its own.
+                "nmos_label": tile.difference.is_none().then(|| self.nmos_label(&tile.label)),
+                "difference": tile.difference.as_ref().map(|inputs| {
+                    let input = |input: &tiles::Input, letter: &str| json!({
+                        "nmos_label": self.nmos_label(&format!("{} · {letter}", tile.label)),
+                        "source": input.source,
+                        "address": input.address,
+                        "routed": input.routed,
+                        "packets": input.packets,
+                        "lost": input.lost,
+                        "damaged": input.damaged,
+                    });
+                    json!({ "a": input(&inputs[0], "A"), "b": input(&inputs[1], "B") })
                 }),
-                "difference": tile.difference.as_ref().map(|(a, b)| json!({ "a": a, "b": b })),
                 "source": tile.source,
                 "address": tile.address,
                 "routed": tile.routed,
@@ -1599,11 +1623,13 @@ fn first_sentence(text: &str) -> String {
 }
 
 /// A layout setting resolved: a preset by name, else a file (relative ones
-/// inside the walls directory), with the saved tile names over it.
+/// inside the walls directory), with the saved tile names and kinds over
+/// it.
 pub fn resolve_layout(
     layout: &str,
     store: Option<&WallStore>,
     names: &BTreeMap<String, String>,
+    kinds: &BTreeMap<String, TileKind>,
 ) -> Result<Layout, String> {
     let mut resolved = match Layout::preset(layout) {
         Some(preset) => preset,
@@ -1627,7 +1653,17 @@ pub fn resolve_layout(
         // simply has nothing to rename here.
         resolved.relabel(key, name);
     }
+    dress_kinds(&mut resolved, kinds);
     Ok(resolved)
+}
+
+/// MV-32: the saved kinds over a layout — a tile made a difference tile
+/// on the page, or one a file made one, made a picture again. A kind for
+/// a tile this layout does not have is kept, as a name is.
+pub fn dress_kinds(layout: &mut Layout, kinds: &BTreeMap<String, TileKind>) {
+    for (key, kind) in kinds {
+        layout.set_difference(key, *kind == TileKind::Difference);
+    }
 }
 
 fn available_codecs(dir: Option<&std::path::Path>) -> Vec<String> {
@@ -1705,16 +1741,62 @@ mod tests {
         let mut names = BTreeMap::new();
         names.insert("1".to_string(), "Program".to_string());
         names.insert("9".to_string(), "Ninth".to_string());
-        let quad = resolve_layout("2x2", None, &names).expect("a preset");
+        let quad = resolve_layout("2x2", None, &names, &BTreeMap::new()).expect("a preset");
         assert_eq!(quad.tiles()[0].label(), "Program");
         assert_eq!(quad.tiles()[1].label(), "Tile 2");
-        let nine = resolve_layout("3x3", None, &names).expect("a preset");
+        let nine = resolve_layout("3x3", None, &names, &BTreeMap::new()).expect("a preset");
         assert_eq!(nine.tiles()[8].label(), "Ninth");
+    }
+
+    /// MV-32: a tile of a normal wall made a difference tile on the
+    /// page, saved by key like its name, and the patch that does it.
+    #[test]
+    fn saved_tile_kinds_make_a_difference_tile_of_any_preset() {
+        let mut wall = WallSettings::new(Some("1"));
+        let changed = wall
+            .apply(
+                &json!({ "tile_kinds": { "4": "difference", "9": "difference" } }),
+                Unknown::Refuse,
+            )
+            .expect("a kind is a setting");
+        assert_eq!(changed, ["tile_kinds"]);
+        let quad =
+            resolve_layout("2x2", None, &wall.tile_names, &wall.tile_kinds).expect("a preset");
+        assert!(quad.tiles()[3].is_difference());
+        assert!(!quad.tiles()[0].is_difference());
+        assert_eq!(quad.tiles()[3].label(), "Tile 4", "its name stays");
+        let nine =
+            resolve_layout("3x3", None, &wall.tile_names, &wall.tile_kinds).expect("a preset");
+        assert!(
+            nine.tiles()[8].is_difference(),
+            "kept for a layout that has it"
+        );
+        assert_eq!(
+            WallSettings::from_json("1", &wall.to_json())
+                .expect("reads back")
+                .tile_kinds,
+            wall.tile_kinds
+        );
+
+        // And back to a picture; anything else is refused by name.
+        wall.apply(
+            &json!({ "tile_kinds": { "4": "picture" } }),
+            Unknown::Refuse,
+        )
+        .expect("a picture again");
+        let quad =
+            resolve_layout("2x2", None, &wall.tile_names, &wall.tile_kinds).expect("a preset");
+        assert!(!quad.tiles()[3].is_difference());
+        let problem = wall
+            .apply(&json!({ "tile_kinds": { "4": "grey" } }), Unknown::Refuse)
+            .expect_err("not a kind");
+        assert!(problem.contains("tile_kinds.4"), "{problem}");
     }
 
     #[test]
     fn a_layout_that_is_neither_preset_nor_file_is_named() {
-        let problem = resolve_layout("2x3", None, &BTreeMap::new()).expect_err("a typo");
+        let problem =
+            resolve_layout("2x3", None, &BTreeMap::new(), &BTreeMap::new()).expect_err("a typo");
         assert!(problem.contains("2x3"), "{problem}");
         assert!(problem.contains("2x2"), "{problem}");
     }

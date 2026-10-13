@@ -1,0 +1,5 @@
+snapshot: fixtures/validation/lat-01-20261013-050036/wall.png
+raw tile (left):         frame 12984527  (strip at row 788)
+compressed tile (right): frame 13045987  (strip at row 788)
+the compressed tile is 61460 frame(s) AHEAD of the raw one — check the tiles are the right way round
+frames_behind=-61460

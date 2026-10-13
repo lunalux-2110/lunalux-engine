@@ -254,7 +254,9 @@ struct Cli {
     sdp: Vec<PathBuf>,
 
     /// Put one stream in a named tile: `--tile pgm=camera1.sdp`. Mixes
-    /// freely with `--sdp`, which fills whatever tiles are left.
+    /// freely with `--sdp`, which fills whatever tiles are left. A
+    /// difference tile's inputs are its key and `/a` or `/b`: `--tile
+    /// diff/a=raw.sdp --tile diff/b=coded.sdp`.
     #[arg(long, value_name = "KEY=PATH")]
     tile: Vec<String>,
 
@@ -719,12 +721,14 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
             &wall_settings.layout,
             Some(&saved.store),
             &wall_settings.tile_names,
+            &wall_settings.tile_kinds,
         )?,
         None => {
             let mut layout = resolve_layout(&cli.layout)?;
             for (key, name) in &wall_settings.tile_names {
                 layout.relabel(key, name);
             }
+            control::dress_kinds(&mut layout, &wall_settings.tile_kinds);
             layout
         }
     };
@@ -762,7 +766,7 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // to, and this is the answer it does know about itself. Without it
     // such a wall opened no tap at all and refused the first stream
     // routed to it, which is the one thing it exists to accept.
-    let room = wall.layout().len().max(ROOM_FOR_RELAYOUT);
+    let room = wall.layout().place_count().max(ROOM_FOR_RELAYOUT);
     // MV-11: with its tiles on the node, every tile's sound is its own — a
     // receiver beside each picture, one heard at a time — so the one sound
     // a set of streams plays of itself (the first stream's own `m=audio`,
@@ -1483,24 +1487,15 @@ fn initial_tiles(
     wall: &tiles::Wall,
     settings: &WallSettings,
 ) -> Result<Vec<Option<tiles::Tenant>>, String> {
-    let mut filled: Vec<Option<tiles::Tenant>> = vec![None; wall.layout().len()];
+    // One per place (MV-32): a tile each, then each difference tile's A
+    // and B.
+    let mut filled: Vec<Option<tiles::Tenant>> = vec![None; wall.layout().place_count()];
 
     for assignment in &cli.tile {
         let (key, path) = assignment.split_once('=').ok_or_else(|| {
             format!("--tile wants `key=path`, and `{assignment}` has no `=` in it")
         })?;
-        let index = wall.layout().index_of(key).ok_or_else(|| {
-            format!(
-                "this layout has no tile called `{key}`. It has: {}",
-                wall.tile_keys().join(", ")
-            )
-        })?;
-        if let Some((a, b)) = wall.layout().tiles()[index].difference() {
-            return Err(format!(
-                "tile `{key}` shows `{a}` minus `{b}` and takes no stream of its own; give \
-                 `{a}` and `{b}` their streams instead"
-            ));
-        }
+        let index = wall.place_named(key)?;
         if filled[index].is_some() {
             return Err(format!("two streams were given for tile `{key}`"));
         }
@@ -1515,8 +1510,12 @@ fn initial_tiles(
     let mut free = filled
         .iter()
         .enumerate()
+        // Tiles only: a difference tile's inputs are named, never filled
+        // in order.
         .filter(|(index, spec)| {
-            spec.is_none() && wall.layout().tiles()[*index].difference().is_none()
+            spec.is_none()
+                && *index < wall.layout().len()
+                && !wall.layout().tiles()[*index].is_difference()
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>()
@@ -1727,6 +1726,13 @@ fn layout_help() -> String {
          defaults to the key; renaming it moves the name without moving the\n\
          identity. `name <text>` names the layout, `#` starts a comment.\n\
          \n\
+         \x20   diff <x> <y> <w> <h> <key> [label...]\n\
+         \n\
+         is a difference tile: two inputs of its own, A and B, and the tile\n\
+         shows A minus B, mid-grey where they are the same. Each input is a\n\
+         receiver a controller routes to; on the command line they are\n\
+         --tile <key>/a=... and --tile <key>/b=...\n\
+         \n\
          \x20   # one large tile with three small ones down the right\n\
          \x20   name Studio A\n\
          \n\
@@ -1755,41 +1761,44 @@ mod tests {
         opens_saved(wall.as_deref(), &typed)
     }
 
-    /// MV-12: a difference tile takes no stream, by `--tile` or in order.
+    /// MV-32: a difference tile takes its two streams by `--tile
+    /// <key>/a` and `<key>/b`, never in order and never in the tile itself.
     #[test]
-    fn a_difference_tile_takes_no_stream_from_the_command_line() {
+    fn a_difference_tiles_inputs_are_named_on_the_command_line() {
         let wall = tiles::Wall::new(
-            Layout::preset("latency-pair").expect("a preset"),
+            Layout::parse("tile 0 0 0.5 1 pgm\ndiff 0.5 0 0.5 1 diff\n").expect("a layout"),
             None,
             None,
         );
         let settings = WallSettings::new(None);
-        let cli = Cli::try_parse_from([
-            "lunalux-multiview",
-            "--layout",
-            "latency-pair",
-            "--tile",
-            "diff=/nonexistent.sdp",
-        ])
-        .expect("parses");
-        let Err(error) = initial_tiles(&cli, &wall, &settings) else {
-            panic!("a stream for the difference tile should be refused");
+        let refused = |tile: &str| {
+            let cli = Cli::try_parse_from(["lunalux-multiview", "--tile", tile]).expect("parses");
+            match initial_tiles(&cli, &wall, &settings) {
+                Err(error) => error,
+                Ok(_) => panic!("{tile} should be refused"),
+            }
         };
-        assert!(error.contains("takes no stream"), "{error}");
+        let error = refused("diff=/nonexistent.sdp");
+        assert!(error.contains("`diff/a` and `diff/b`"), "{error}");
+        let error = refused("pgm/a=/nonexistent.sdp");
+        assert!(error.contains("not a difference tile"), "{error}");
+        let error = refused("diff/a=/nonexistent.sdp");
         assert!(
-            error.contains("`raw`") && error.contains("`coded`"),
-            "{error}"
+            error.contains("nonexistent"),
+            "it got as far as the file: {error}"
         );
+        assert_eq!(wall.place_named("diff/a"), Ok(2));
+        assert_eq!(wall.place_named("diff/B"), Ok(3));
 
-        // Streams given in order fill raw and coded, and pass the
-        // difference by: a third has nowhere to go.
-        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "2"]).expect("parses");
-        let filled = initial_tiles(&cli, &wall, &settings).expect("two streams, two tiles");
+        // Streams given in order fill picture tiles only: a second has
+        // nowhere to go.
+        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "1"]).expect("parses");
+        let filled = initial_tiles(&cli, &wall, &settings).expect("one stream, one tile");
         assert_eq!(
             filled.iter().map(Option::is_some).collect::<Vec<_>>(),
-            vec![true, true, false]
+            vec![true, false, false, false]
         );
-        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "3"]).expect("parses");
+        let cli = Cli::try_parse_from(["lunalux-multiview", "--synthetic", "2"]).expect("parses");
         assert!(initial_tiles(&cli, &wall, &settings).is_err());
     }
 

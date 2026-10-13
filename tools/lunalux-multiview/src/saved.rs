@@ -259,6 +259,10 @@ pub struct WallSettings {
     pub layout: String,
     /// Tile names by key, over whatever the layout calls them.
     pub tile_names: BTreeMap<String, String>,
+    /// MV-32: what a tile is, by key, over what the layout says —
+    /// `"difference"` or `"picture"`. Kept when a layout without the tile
+    /// is chosen, like its name, so switching back brings it back.
+    pub tile_kinds: BTreeMap<String, TileKind>,
     pub labels: bool,
     /// Which of a UMD's two lines are drawn, when `labels` are on — the
     /// page's per-line switches (MV-18), `"umd": {"name", "address"}`.
@@ -305,6 +309,7 @@ impl WallSettings {
             name: format!("Multiview {n}"),
             layout: "2x2".to_string(),
             tile_names: BTreeMap::new(),
+            tile_kinds: BTreeMap::new(),
             labels: true,
             umd: UmdLines::ALL,
             stats: false,
@@ -417,6 +422,11 @@ impl WallSettings {
             "name": self.name,
             "layout": self.layout,
             "tile_names": self.tile_names,
+            "tile_kinds": self
+                .tile_kinds
+                .iter()
+                .map(|(key, kind)| (key.clone(), kind.as_str()))
+                .collect::<BTreeMap<_, _>>(),
             "labels": self.labels,
             "umd": { "name": self.umd.name, "address": self.umd.address },
             "stats": self.stats,
@@ -494,6 +504,7 @@ impl WallSettings {
                 "name" => next.name = name(value, "name")?,
                 "layout" => next.layout = text(value, "layout")?,
                 "tile_names" => next.tile_names = tile_names(value)?,
+                "tile_kinds" => next.tile_kinds = tile_kinds(value)?,
                 "labels" => next.labels = boolean(value, "labels")?,
                 "umd" => apply_umd(&mut next.umd, value, unknown)?,
                 "stats" => next.stats = boolean(value, "stats")?,
@@ -568,6 +579,7 @@ const FIELDS: [&str; 19] = [
     "name",
     "layout",
     "tile_names",
+    "tile_kinds",
     "labels",
     "umd",
     "stats",
@@ -890,6 +902,40 @@ fn tile_names(value: &Value) -> Result<BTreeMap<String, String>, String> {
         out.insert(key.clone(), label);
     }
     Ok(out)
+}
+
+/// What a tile is (MV-32): a picture a stream is routed to, or a
+/// difference of two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileKind {
+    Picture,
+    Difference,
+}
+
+impl TileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TileKind::Picture => "picture",
+            TileKind::Difference => "difference",
+        }
+    }
+}
+
+fn tile_kinds(value: &Value) -> Result<BTreeMap<String, TileKind>, String> {
+    let Some(map) = value.as_object() else {
+        return Err(
+            "`tile_kinds` is an object of tile key to \"picture\" or \"difference\"".to_string(),
+        );
+    };
+    map.iter()
+        .map(|(key, kind)| match kind.as_str() {
+            Some("picture") => Ok((key.clone(), TileKind::Picture)),
+            Some("difference") => Ok((key.clone(), TileKind::Difference)),
+            _ => Err(format!(
+                "`tile_kinds.{key}` is \"picture\" or \"difference\""
+            )),
+        })
+        .collect()
 }
 
 fn port(value: &Value, field: &str) -> Result<u16, String> {

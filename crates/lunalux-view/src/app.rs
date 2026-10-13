@@ -1886,7 +1886,7 @@ impl Viewer {
                         .layout()
                         .tiles()
                         .iter()
-                        .any(|tile| tile.difference().is_some()),
+                        .any(|tile| tile.is_difference()),
                     *desk,
                 );
                 wall.menu_rect = Some(rect);
@@ -3474,9 +3474,9 @@ fn draw_tiles(
         );
         // MV-12: a difference tile has no stream; what it says is its
         // own, and its name is its UMD like any tile's.
-        if tile.difference().is_some() {
+        if tile.is_difference() {
             let shown = differences.iter().find(|shown| shown.tile == index);
-            match difference_lines(layout, index, shown) {
+            match difference_lines(composition, sources, index, shown) {
                 Some(lines) => draw_tile_card(ctx, index, rect, w, &lines),
                 None => {
                     if let Some(shown) = shown {
@@ -3670,36 +3670,61 @@ fn draw_tile_card(ctx: &egui::Context, index: usize, rect: egui::Rect, w: f32, l
 
 /// MV-12: what a difference tile's card says, or `None` when its picture
 /// is up. The render pass's verdict; before its first, both are missing.
+///
+/// MV-32: its inputs are A and B, each named with what is routed to it,
+/// so NO SIGNAL says which one to look at.
 fn difference_lines(
-    layout: &crate::layout::Layout,
+    composition: &Composition,
+    sources: &RunningSources,
     index: usize,
     shown: Option<&crate::difference::DifferenceDisplay>,
 ) -> Option<Vec<String>> {
     use crate::difference::DifferenceState;
-    let tile = layout.tiles().get(index)?;
-    let (a, b) = tile.difference()?;
-    let name = |key: &str| {
-        layout
-            .index_of(key)
-            .map_or(key, |at| layout.tiles()[at].label())
-            .to_string()
+    use crate::layout::Side;
+    let layout = composition.layout();
+    if !layout.tiles().get(index)?.is_difference() {
+        return None;
+    }
+    // `A`, or `A (prawnstar · OBS)` when a stream is routed to it.
+    let input = |side: Side| {
+        let stream = layout
+            .side_place(index, side)
+            .and_then(|place| composition.stream_in_place(place))
+            .and_then(|stream| sources.streams().get(stream));
+        match stream {
+            Some(stream) => (format!("{} ({})", side.letter(), stream.label()), true),
+            None => (side.letter().to_string(), false),
+        }
     };
-    let (a, b) = (name(a), name(b));
+    let ((a, a_routed), (b, b_routed)) = (input(Side::A), input(Side::B));
+    let missing = |name: &str, routed: bool| match routed {
+        true => format!("{name} has no signal."),
+        false => format!("Nothing is routed to {name}."),
+    };
     let state = shown.map_or(DifferenceState::Missing { a: true, b: true }, |shown| {
         shown.state
     });
     let mut lines = vec![crate::labels::NO_SIGNAL_TEXT.to_string()];
     match state {
         DifferenceState::Live(_) => return None,
-        DifferenceState::Missing { a: true, b: true } => {
-            lines.push(format!("{a} and {b} have no signal."));
+        DifferenceState::Missing { a: true, b: true } if !a_routed && !b_routed => {
+            lines.push("Nothing is routed to A or B.".to_string());
         }
-        DifferenceState::Missing { a: true, .. } => lines.push(format!("{a} has no signal.")),
-        DifferenceState::Missing { .. } => lines.push(format!("{b} has no signal.")),
+        DifferenceState::Missing {
+            a: missing_a,
+            b: missing_b,
+        } => {
+            if missing_a {
+                lines.push(missing(&a, a_routed));
+            }
+            if missing_b {
+                lines.push(missing(&b, b_routed));
+            }
+        }
         DifferenceState::Unmatched => {
             lines.push(format!("{a} and {b} share no frame."));
             lines.push(format!(
-                "No RTP timestamp or frame strip in common in the last {} frames.",
+                "None of the last {} frames of one is a frame of the other.",
                 crate::difference::HELD
             ));
         }
@@ -3730,9 +3755,16 @@ fn draw_difference_readout(
         Some(psnr) => line.push_str(&format!("  PSNR Y {psnr:.1} dB")),
         None => {}
     }
-    if shown.state == crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Strip)
-    {
-        line.push_str("  by frame strip");
+    // How the two frames were found to be one: said unless by timestamp,
+    // the ordinary case.
+    match shown.state {
+        crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Strip) => {
+            line.push_str("  by frame strip")
+        }
+        crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Picture) => {
+            line.push_str("  by picture")
+        }
+        _ => {}
     }
     egui::Area::new(egui::Id::new(("tile-difference", index)))
         .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))
@@ -3807,12 +3839,12 @@ fn wall_words(
             // MV-23: the render pass's verdict, the one that decided
             // whether this tile's picture is composed into the output —
             // for a difference tile (MV-12), its own.
-            let fed = match tile.difference() {
-                Some(_) => differences.iter().any(|shown| {
+            let fed = match tile.is_difference() {
+                true => differences.iter().any(|shown| {
                     shown.tile == index
                         && matches!(shown.state, crate::difference::DifferenceState::Live(_))
                 }),
-                None => stream.is_some_and(|(_, shown)| shown.signal == SignalState::Live),
+                false => stream.is_some_and(|(_, shown)| shown.signal == SignalState::Live),
             };
             if !fed {
                 crate::labels::paint_no_signal(&painter, cell, style);
@@ -3821,7 +3853,7 @@ fn wall_words(
             // sound is this tile's (MV-31: among others), and a monitor
             // downstream should say so.
             let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()))
-                .heard(tile.difference().is_none() && mixed.contains_key(tile.key()));
+                .heard(!tile.is_difference() && mixed.contains_key(tile.key()));
             crate::labels::paint_umd(&painter, cell, &umd, style, umd_lines);
         }
     }
@@ -3875,7 +3907,7 @@ fn tile_at(composition: &Composition, screen: egui::Rect, at: egui::Pos2) -> Opt
             )
             .contains(at)
         })
-        .filter(|(_, tile)| tile.difference().is_none())
+        .filter(|(_, tile)| !tile.is_difference())
         .map(|(_, tile)| tile.key().to_string())
 }
 
@@ -4545,14 +4577,15 @@ mod tests {
             "off the wall"
         );
 
-        let pair = Composition::in_order(Layout::preset("latency-pair").expect("a preset"), 0);
-        let found: Vec<Option<String>> = [(10.0, 10.0), (790.0, 10.0), (400.0, 590.0)]
+        let pair = Composition::in_order(
+            Layout::parse("tile 0 0 0.5 1 raw\ndiff 0.5 0 0.5 1 diff\n").expect("a layout"),
+            0,
+        );
+        let found: Vec<Option<String>> = [(10.0, 10.0), (790.0, 10.0)]
             .into_iter()
             .map(|(x, y)| tile_at(&pair, screen, egui::pos2(x, y)))
             .collect();
-        assert!(found.contains(&Some("raw".to_string())), "{found:?}");
-        assert!(found.contains(&Some("coded".to_string())), "{found:?}");
-        assert!(!found.contains(&Some("diff".to_string())), "{found:?}");
+        assert_eq!(found, [Some("raw".to_string()), None]);
     }
 
     /// The whole window, as a single-stream grid gives it.
