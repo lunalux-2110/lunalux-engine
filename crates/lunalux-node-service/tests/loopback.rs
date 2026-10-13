@@ -881,7 +881,8 @@ fn with_no_service_there_is_no_presence_and_nothing_blocks() {
 
     assert!(!presence.attached);
     assert!(presence.note.contains("not available"), "{}", presence.note);
-    assert!(presence.note.contains("Bench"), "{}", presence.note);
+    assert!(presence.note.contains("LunaLux"), "{}", presence.note);
+    assert!(!presence.note.contains("Bench"), "R-41: {}", presence.note);
     assert!(
         presence.note.contains("works either way"),
         "the manual path is first-class and has to be said so: {}",

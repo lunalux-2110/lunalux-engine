@@ -555,7 +555,11 @@ fn with_no_service_the_abi_still_answers_and_says_so() {
 
     assert_eq!(attached, 0, "there is no node on this machine to be on");
     assert!(note.contains("not available"), "{note}");
-    assert!(note.contains("Bench"), "{note}");
+    assert!(note.contains("LunaLux"), "{note}");
+    assert!(
+        !note.contains("Bench"),
+        "R-41: no Bench in what the operator reads: {note}"
+    );
     assert!(
         note.contains("works either way"),
         "the manual path is first-class and the panel has to say so: {note}"
