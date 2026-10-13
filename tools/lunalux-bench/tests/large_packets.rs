@@ -134,7 +134,7 @@ fn bars(destination: &str, large_packets: bool) -> DemoRequest {
         height: 1080,
         rate: 60,
         moving: false,
-        group_index: 0,
+        use_anyway: false,
         destination: Some(destination.parse().unwrap()),
         channel: String::new(),
         watch: false,

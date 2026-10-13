@@ -886,7 +886,7 @@ pub unsafe extern "C" fn lunalux_node_host_version(
 /// on this machine serves. When the day comes that a daemon hosts the
 /// service instead of Bench, this is the line that changes and the C
 /// surface does not.
-fn settings_port() -> u16 {
+pub(crate) fn settings_port() -> u16 {
     let config = lunalux_config::Config::open(None)
         .map(|loaded| loaded.config)
         .unwrap_or_default();

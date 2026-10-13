@@ -587,6 +587,14 @@ window.fetch = async function (url, options) {
   if (path === '/api/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
   if (path === '/api/demo/start' && method === 'POST') {
     window.__FAKE.started = body;
+    window.__FAKE.posts = (window.__FAKE.posts || 0) + 1;
+    // N-29: as the server refuses a group someone else has.
+    const taken = window.__FAKE.demo && window.__FAKE.demo.taken;
+    if (taken && body.destination === taken.group && !body.use_anyway) {
+      return reply({ok: false, use_anyway: true,
+                    error: `${taken.group.split(':')[0]} is in use by ${taken.by}.\n` +
+                           'Pick another group, or use it anyway.'});
+    }
     // As the server does (UI-05): the row now advertises what was typed.
     const row = window.__FAKE.demo && window.__FAKE.demo.senders[body.sender || 0];
     if (row && body.destination) row.destination = body.destination;
@@ -849,6 +857,11 @@ DRIVER = r"""
       destination: {type: f('demo-group').type, value: f('demo-group').value,
                     offers: f('demo-group').list
                       ? [...f('demo-group').list.options].map((o) => o.value) : []},
+      // N-29: a group someone else has, named, and "Use it anyway".
+      refused: {shown: visible(f('demo-group-refused')),
+                text: f('demo-group-refused').textContent,
+                color: getComputedStyle(f('demo-group-refused')).color},
+      anyway: visible(f('demo-group-anyway')),
     };
   };
   const readSender = () => ({panel: 'sender', cards: DEMO_CARDS.map(readCard),
@@ -895,6 +908,10 @@ DRIVER = r"""
             }
           } else if (step.start) {
             $f(c, 'demo-start').click();
+            await sleep(500);
+          } else if (step.anyway) {
+            pictures.refusedBefore = readCard(c);
+            $f(c, 'demo-group-anyway').click();
             await sleep(500);
           }
         }
@@ -1402,11 +1419,12 @@ BPF_NEEDS_LOGIN = ("Capture is set up, but this login does not have it yet. "
 
 
 def demo_on_base(advertised=None):
-    """`/api/demo` on a machine whose send range starts at the owner's
+    """`/api/demo` on a machine whose pool starts at the owner's
     per-machine convention, 239.21.155.1. `advertised` is where the row
-    says it sends when that is not the range's first group (UI-05)."""
+    says it sends when that is not the pool's first group (UI-05); the
+    list offers free groups of the pool (N-29)."""
     base = demo()
-    base["groups"] = [{"index": n, "address": f"239.21.155.{n + 1}:5004"} for n in range(3)]
+    base["groups"] = [{"address": f"239.21.155.{n + 1}:5004"} for n in range(3)]
     base["senders"][0]["destination"] = advertised or "239.21.155.1:5004"
     return base
 
@@ -1436,10 +1454,10 @@ def demo(default_shape="embed", live=False, request=None, not_sending=None,
                  "watch": False, "stats": None, "log": [], "started_at": 1,
                  "request": request, "not_sending": not_sending,
                  "priority_warning": priority_warning, "receivers": receivers or []}
-    return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar.Pattern 1",
-                         "group_index": 0, "destination": "239.21.10.1:5004",
+    return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar · Pattern 1",
+                         "destination": "239.21.10.1:5004",
                          "state": state, "settings": settings}],
-            "groups": [{"index": 0, "address": "239.21.10.1:5004"}],
+            "groups": [{"address": "239.21.10.3:5004"}],
             "default_shape": default_shape, "clock_setting": "PTP",
             "large_packets_unavailable": large_packets_unavailable}
 
@@ -1488,7 +1506,7 @@ PICTURES = ["bars", "grid", "sync-test", "gradient", "latency", "solid", "image"
 # N-15: what a row restarted by Bench (N-11) was started with — the owner's
 # 720p grid, not the page's 1080p bars.
 GRID_720P = {"pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height": 720,
-             "rate": 60, "moving": False, "group_index": 0, "destination": None,
+             "rate": 60, "moving": False, "destination": None,
              "channel": "", "watch": False, "payload_budget": None}
 
 
@@ -1648,7 +1666,7 @@ SCENARIOS = [
     {"name": "sender-stopped-keeps-its-settings", "panel": "sender",
      "demo": demo(stopped=True, settings={
          "pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height": 720,
-         "rate": 60, "moving": False, "group_index": 0, "destination": None,
+         "rate": 60, "moving": False, "destination": None,
          "channel": "", "watch": False, "large_packets": False, "tone": True,
          "channel_id": False, "shape": "embed", "antiphase": False}),
      "steps": []},
@@ -1679,6 +1697,12 @@ SCENARIOS = [
     {"name": "sender-destination-typed", "panel": "sender", "demo": demo_on_base(),
      "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.44.7.19:20000"}},
                {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
+    # N-29 (ADR 0037): the-brain's Pattern 1 group typed on a new row is
+    # refused, naming the-brain, beside the box; Use it anyway sends it.
+    {"name": "sender-group-in-use", "panel": "sender",
+     "demo": {**demo(), "taken": {"group": "239.21.12.1:5021", "by": "the-brain · Pattern 1"}},
+     "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.21.12.1:5021"}},
+               {"card": 0, "start": True}, {"card": 0, "anyway": True}]},
     {"name": "sender-destination-follows-row", "panel": "sender",
      "demo": demo_on_base("239.21.155.77:5004"), "steps": []},
     {"name": "nothing-chosen", "fixture": fixture(), "steps": []},
@@ -2369,12 +2393,26 @@ def check(results, tokens):
         if d["type"] != "text":
             fail(s, f"the destination is a {d['type']!r}, not a box anything can be typed in")
         if d["offers"][:2] != ["239.21.155.1:5004", "239.21.155.2:5004"]:
-            fail(s, f"the list does not offer this machine's range: {d['offers']}")
+            fail(s, f"the list does not offer the pool's free groups: {d['offers']}")
         if d["value"] != "239.44.7.19:20000":
             fail(s, f"a refresh replaced what was typed with {d['value']!r}")
         posted = results[s]["started"] or {}
         if posted.get("destination") != "239.44.7.19:20000":
             fail(s, f"Start posted destination={posted.get('destination')!r}")
+    s = "sender-group-in-use"
+    if s in ran:
+        before = results[s]["pictures"].get("refusedBefore") or {}
+        refused = before.get("refused") or {}
+        if not refused.get("shown") or "the-brain · Pattern 1" not in refused.get("text", ""):
+            fail(s, f"the refusal does not name who has the group: {refused}")
+        if not before.get("anyway"):
+            fail(s, "no Use it anyway beside the refusal")
+        posted = results[s]["started"] or {}
+        if posted.get("use_anyway") is not True or posted.get("destination") != "239.21.12.1:5021":
+            fail(s, f"Use it anyway posted {posted}")
+        after = results[s]["cards"][0]
+        if after["refused"]["shown"] or after["anyway"]:
+            fail(s, "the refusal stays after the group was used anyway")
     s = "sender-destination-follows-row"
     if s in ran:
         d = results[s]["cards"][0]["destination"]

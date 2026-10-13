@@ -132,6 +132,7 @@ mod audio_receiver;
 mod codec;
 mod engine;
 mod error;
+mod groups;
 mod guard;
 mod node;
 mod receiver;
@@ -153,6 +154,7 @@ pub use error::{
     lunalux_last_error, LL_AGAIN, LL_ERR_CODEC, LL_ERR_CONFIG, LL_ERR_NULL_ARG, LL_ERR_OPEN,
     LL_ERR_PANIC, LL_ERR_SDP, LL_OK,
 };
+pub use groups::{lunalux_group_check, lunalux_group_suggest, LL_GROUP_TAKEN};
 pub use node::{
     lunalux_node_attach, lunalux_node_attach_as, lunalux_node_change_release, lunalux_node_detach,
     lunalux_node_host_version, lunalux_node_leave, lunalux_node_presence,

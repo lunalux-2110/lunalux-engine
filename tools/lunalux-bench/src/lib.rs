@@ -67,6 +67,7 @@ pub mod receiving;
 // has none. Off unless `--registry-port` names a port.
 pub mod registry;
 pub mod results;
+pub mod row_groups;
 pub mod run;
 // L-01: the Settings toggle that turns this launch's run log on, and
 // the two affordances for getting the file off this machine.

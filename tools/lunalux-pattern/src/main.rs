@@ -436,14 +436,16 @@ impl NmosOpts {
     }
 }
 
-/// Where this run sends (P-08): `--dest` as given — said once when another
-/// sender on this machine already sends to that group — or else the first
-/// group of the send range that nothing here sends to. See [`in_use`].
+/// Where this run sends (P-08, N-29): `--dest` as given — said once when
+/// someone on the network already has that group — or else the first free
+/// group of the site's pool, as this machine's engine checks it. See
+/// [`in_use`].
 fn destination(
     settings: &Config,
     flag: Option<SocketAddrV4>,
     nmos: &NmosOpts,
     twin: bool,
+    asking: &str,
 ) -> SocketAddrV4 {
     let engine = settings.bench_port(nmos.node_service_port);
     match flag {
@@ -453,22 +455,16 @@ fn destination(
         // Asked, the engine would name this very stream as the other one.
         Some(dest) if nmos.no_nmos => dest,
         Some(dest) => {
-            let senders = in_use::ask(engine).unwrap_or_default();
-            if let Some(line) = in_use::sharing(dest, &senders) {
+            if let Some(line) = in_use::sharing(engine, dest, asking) {
                 lunalux_log::say!("{line}");
             }
             dest
         }
-        None => match in_use::ask(engine) {
-            Some(senders) => {
-                let (dest, line) = in_use::choose(&settings.send.groups, &senders, twin);
-                if let Some(line) = line {
-                    lunalux_log::say!("{line}");
-                }
-                dest
-            }
-            None => settings.send_destination(None),
-        },
+        None => {
+            let (dest, line) = in_use::choose(engine, &settings.send.groups, asking, twin);
+            lunalux_log::say!("{line}");
+            dest
+        }
     }
 }
 
@@ -1244,7 +1240,7 @@ fn run_send(
     // chosen default must leave that one clear too.
     let twin = send.codec.is_some() && send.codec_dest.is_none();
     let mut config = SenderConfig::new(
-        destination(settings, send.dest, &send.nmos, twin),
+        destination(settings, send.dest, &send.nmos, twin, send.name()),
         format,
         width,
         height,
@@ -1793,7 +1789,7 @@ fn run_tone(
     settings_path: &Path,
     mut timing: StartupTiming,
 ) -> Result<ExitCode, String> {
-    let destination = destination(settings, send.dest, &send.nmos, false);
+    let destination = destination(settings, send.dest, &send.nmos, false, "");
     let audio = audio_opts.config(destination)?;
     let mut tone = Tone::new(&audio.format, freq, amplitude)?;
     if in_phase {

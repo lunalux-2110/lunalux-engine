@@ -397,6 +397,8 @@
   .bpf-warning { color: var(--warn); }
   /* LX-14: a sender row whose pacer runs at ordinary priority. */
   .priority-warning { color: var(--warn); margin: 8px 0 0; white-space: pre-line; }
+  /* N-29: a group someone else has, named beside the box. */
+  .group-refused { color: var(--bad); margin: 6px 0 4px; white-space: pre-line; }
   /* R-46: its one action, beside it. */
   button.capture-setup { margin-left: 8px; padding: 2px 10px; }
   /* R-34: the persistent reminder of what is about to be patched, so the
@@ -980,9 +982,10 @@
           <label>Destination</label>
           <input data-f="demo-group" type="text" autocomplete="off" spellcheck="false">
           <datalist data-f="demo-group-list"></datalist>
-          <span class="hint">Any multicast group, like 239.21.155.1:5004.
-            The list offers this machine's send range.<br>
-            Give each sender its own group.</span>
+          <span class="hint">This sender's own group.<br>
+            Type any multicast group, or pick a free one from the list.</span>
+          <p class="group-refused hidden" data-f="demo-group-refused"></p>
+          <button class="hidden" data-f="demo-group-anyway">Use it anyway</button>
         </div>
         <div class="field">
           <label>Patch onto this receiver (optional)</label>
@@ -1428,15 +1431,15 @@ Only LunaLux receivers on a jumbo network can take them.</p>
 
       <div class="settings" style="margin-top:14px;">
         <fieldset>
-          <legend>Multicast groups we send on</legend>
+          <legend>Send group pool</legend>
           <div class="trio">
             <div class="field">
               <label for="set-send-group">First group</label>
               <input id="set-send-group" type="text">
             </div>
             <div class="field">
-              <label for="set-send-count">How many</label>
-              <input id="set-send-count" type="number" min="1">
+              <label for="set-send-last">Last group</label>
+              <input id="set-send-last" type="text">
             </div>
             <div class="field">
               <label for="set-send-port">Port</label>
@@ -1444,12 +1447,19 @@ Only LunaLux receivers on a jumbo network can take them.</p>
             </div>
           </div>
           <div class="field" style="margin-top:8px;">
+            <label for="set-send-reserved">Reserved groups</label>
+            <input id="set-send-reserved" type="text" spellcheck="false">
+          </div>
+          <div class="field" style="margin-top:8px;">
             <label for="set-send-ttl">TTL</label>
             <input id="set-send-ttl" type="number" min="1" max="255" style="max-width:8em;">
           </div>
           <p class="hint" id="set-send-describes"></p>
-          <p class="hint">Pattern rows suggest these groups, one per row.<br>
-            Any other group can be typed on the row itself.</p>
+          <p class="hint">A new sender is offered the first free group here.<br>
+            Any group can be typed on the sender instead.<br>
+            Reserved: groups of senders that do not show up in NMOS. Never offered.<br>
+            Comma-separated: one group, a range (first-last) or a block (/24).<br>
+            Keep the pool the same on every machine.</p>
         </fieldset>
         <fieldset>
           <legend>Multicast groups we receive on</legend>
@@ -1457,10 +1467,6 @@ Only LunaLux receivers on a jumbo network can take them.</p>
             <div class="field">
               <label for="set-receive-group">First group</label>
               <input id="set-receive-group" type="text">
-            </div>
-            <div class="field">
-              <label for="set-receive-count">How many</label>
-              <input id="set-receive-count" type="number" min="1">
             </div>
             <div class="field">
               <label for="set-receive-port">Port</label>
@@ -3562,11 +3568,13 @@ function buildDemoCard(sender, defaults) {
   const row = sender.index;
   const card = $('demo-sender-template').content.firstElementChild.cloneNode(true);
   card.dataset.row = row;
-  card.dataset.group = sender.group_index;
   // A datalist is found by id, and every row has its own.
   $f(card, 'demo-group-list').id = 'demo-groups-' + row;
   $f(card, 'demo-group').setAttribute('list', 'demo-groups-' + row);
-  $f(card, 'demo-group').oninput = () => { card._groupTyped = true; };
+  $f(card, 'demo-group').oninput = () => {
+    card._groupTyped = true;
+    showGroupRefused(card, null);
+  };
   // The operator's own name on this machine's own page: the machine in
   // front of it (ADR 0024's `<machine>.<row>`) is for somebody reading a
   // flat list of every machine's sources, which this is not.
@@ -3601,6 +3609,7 @@ function buildDemoCard(sender, defaults) {
     $f(card, 'demo-sdp-name').value.trim(), $f(card, 'demo-sdp').value,
   );
   $f(card, 'demo-start').onclick = () => startDemo(card);
+  $f(card, 'demo-group-anyway').onclick = () => startDemo(card, true);
   $f(card, 'demo-stop').onclick = () => stopDemo(card);
   // Any edit may make — or unmake — a change worth applying. Listened for
   // on the card, after each field's own handler has run.
@@ -3684,7 +3693,6 @@ function fillDemoCard(card, request) {
   $f(card, 'demo-large-packets').checked = !!request.large_packets;
   value('demo-channel', request.channel);
   $f(card, 'demo-watch').checked = !!request.watch;
-  card.dataset.group = request.group_index || 0;
   card._tone = !!request.tone;
   card._ident = !!request.channel_id;
   if (has('shape')) value('demo-shape', request.shape);
@@ -3827,8 +3835,7 @@ function demoRequestFromCard(card) {
     moving: $f(card, 'demo-moving').checked,
     // N-20 (ADR 0035): one size, off unless the operator ticks it.
     large_packets: $f(card, 'demo-large-packets').checked,
-    // UI-05: where it goes, as typed. Blank is the row's own group.
-    group_index: Number(card.dataset.group) || 0,
+    // UI-05, N-29: where it goes, as typed. Blank is the row's own group.
     destination: $f(card, 'demo-group').value.trim(),
     channel,
     watch: $f(card, 'demo-watch').checked,
@@ -3860,7 +3867,14 @@ function updateApplyOffer(card) {
   $f(card, 'demo-stop').classList.toggle('hidden', !live);
 }
 
-async function startDemo(card) {
+// N-29 (ADR 0037): a group someone else has is refused naming them; the
+// card says so beside the box and offers "Use it anyway".
+function showGroupRefused(card, why) {
+  show($f(card, 'demo-group-refused'), why);
+  $f(card, 'demo-group-anyway').classList.toggle('hidden', !why);
+}
+
+async function startDemo(card, useAnyway) {
   const pattern = $f(card, 'demo-pattern').value;
   // Blank is a real answer — "patch nothing" — and has been since M6-07:
   // the field's own placeholder says so, the server accepts it, and
@@ -3882,8 +3896,10 @@ async function startDemo(card) {
       // that sender's own settings.
       { sender: Number(card.dataset.row) },
       demoRequestFromCard(card),
+      useAnyway ? { use_anyway: true } : {},
     ));
     if (answer && answer.message) toast(answer.message);
+    showGroupRefused(card, answer && answer.use_anyway ? answer.error : null);
     if (!answer || !answer.error) {
       // Started: the row now advertises what was typed, so follow it again.
       card._groupTyped = false;
@@ -3937,7 +3953,7 @@ function renderSettings(data) {
   // names read right from another machine.
   const rowLabels = data.settings.sender.labels || [];
   $('set-rows-hint').textContent = rowLabels.length
-    ? 'Comma-separated, in group order. Other machines see these as: '
+    ? 'Comma-separated. A new one is offered a free group. Other machines see these as: '
       + rowLabels.join(', ') + '.'
     : 'Comma-separated. With none named, this machine offers no test patterns at all.';
   $('set-streams').value = data.settings.streams.directory;
@@ -3948,12 +3964,12 @@ function renderSettings(data) {
   $('set-registry-serve').checked = data.settings.registry.serve;
   $('set-registry-serve-port').value = data.settings.registry.serve_port;
   $('set-send-group').value = data.settings.send.first_group;
-  $('set-send-count').value = data.settings.send.group_count;
+  $('set-send-last').value = data.settings.send.last_group;
+  $('set-send-reserved').value = data.settings.send.reserved || '';
   $('set-send-port').value = data.settings.send.port;
   $('set-send-ttl').value = data.settings.send.ttl;
   $('set-send-describes').textContent = data.settings.send.describes;
   $('set-receive-group').value = data.settings.receive.first_group;
-  $('set-receive-count').value = data.settings.receive.group_count;
   $('set-receive-port').value = data.settings.receive.port;
   $('set-receive-describes').textContent = data.settings.receive.describes;
   $('set-bench-port').value = data.settings.bench.port;
@@ -4742,13 +4758,13 @@ function settingsFromForm() {
     },
     send: {
       first_group: $('set-send-group').value,
-      group_count: $('set-send-count').value,
+      last_group: $('set-send-last').value,
+      reserved: $('set-send-reserved').value,
       port: $('set-send-port').value,
       ttl: $('set-send-ttl').value,
     },
     receive: {
       first_group: $('set-receive-group').value,
-      group_count: $('set-receive-count').value,
       port: $('set-receive-port').value,
     },
     node: {

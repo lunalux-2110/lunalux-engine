@@ -169,8 +169,8 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
         &json!({
             "interface": loopback,
             "device": { "address": "127.0.0.1", "port": device_port },
-            "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
-            "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
+            "send": { "first_group": "239.20.20.1", "last_group": "239.20.20.4", "port": 6000, "ttl": 8 },
+            "receive": { "first_group": "239.30.30.1", "port": 5006 },
             "bench": { "port": 9111, "results": elsewhere.display().to_string() },
         }),
     );

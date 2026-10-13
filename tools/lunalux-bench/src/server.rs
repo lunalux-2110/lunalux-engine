@@ -30,11 +30,9 @@ use crate::ui;
 use crate::verdict::Verdict;
 use crate::watch::WatchState;
 
-/// How many of a configured send range's groups the Test Pattern Sender panel offers —
-/// plenty for a bench with a handful of channels, and a hard ceiling so a
-/// mistyped `group_count` in Settings cannot hand the page an enormous
-/// dropdown.
-const MAX_DEMO_GROUPS: u32 = 32;
+/// How many free groups of the site's pool a row's destination box offers
+/// (N-29): a few to pick from, not the pool.
+const DEMO_SUGGESTIONS: usize = 4;
 
 /// Browser requests are handled on a few threads so one slow client cannot
 /// stall the page. Four is plenty for a single operator with one tab.
@@ -354,7 +352,7 @@ fn machines_json(app: &Arc<App>) -> Value {
         "looking": machines.is_some(),
         "site_token": config.bench.site_token,
         "machines": list.iter().filter(|m| !m.is_self).map(|m| m.to_json()).collect::<Vec<_>>(),
-        "groups": crate::network::groups_in_use(&app.routing(), &list),
+        "groups": crate::network::groups_in_use(app.senders_on_network(), &config.send.reserved),
     })
 }
 
@@ -1011,7 +1009,19 @@ fn start_demo(app: &Arc<App>, body: &str, by: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
     let row = sender_row(app, &body)?;
-    let request = DemoRequest::from_page_on(&body, row, app.config().send.groups.port)?;
+    let request = DemoRequest::from_page_on(&body, app.config().send.groups.port)?;
+    // N-29 (ADR 0037): a group someone else has is refused naming them,
+    // and the page offers "Use it anyway" — which sends `use_anyway`.
+    if let Some(this) = app.sender_row(row) {
+        if let Some(check) = app.group_refusal(&this, &request) {
+            return Ok(json!({
+                "ok": false,
+                "error": crate::app::group_refused(&check),
+                "group": lunalux_node_service::groups::check_json(&check),
+                "use_anyway": true,
+            }));
+        }
+    }
     // On a row that is already sending, this is the page's Apply: a new
     // format is a new stream, and its routes are put back (UI-04).
     let message = app.apply_demo_by(row, request, by)?;
@@ -1713,30 +1723,25 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
     })
 }
 
-/// The Test Pattern Sender panel's state, plus the destination groups it can offer —
-/// computed fresh from the settings file on every request, the same "the
-/// panel draws itself from the server's own answer" rule the Settings
-/// panel follows, so a `Save` that changes the send range shows up here
-/// without the page having to know it changed.
+/// The Test Pattern Sender panel's state, plus a few free groups it can
+/// offer — computed fresh on every request, the same "the panel draws
+/// itself from the server's own answer" rule the Settings panel follows.
 fn demo_json(app: &Arc<App>) -> Value {
     let config = app.config();
-    let groups: Vec<Value> = (0..config.send.groups.group_count.min(MAX_DEMO_GROUPS))
-        .filter_map(|index| {
-            config
-                .send
-                .groups
-                .socket(index)
-                .map(|addr| json!({ "index": index, "address": addr.to_string() }))
-        })
+    // N-29: free groups of the site's pool, as a new sender would be
+    // offered them — not the pool.
+    let groups: Vec<Value> = app
+        .suggest_groups("", DEMO_SUGGESTIONS)
+        .map(|suggestion| suggestion.groups)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|group| json!({ "address": group.to_string() }))
         .collect();
     // One entry per sender row, always all of them and always in order,
     // whether or not anything has ever been started in it: a row is a
     // source this machine advertises, so a page that hid the empty ones
     // would be hiding something a controller can already see.
-    // UI-05: where each row says it sends, read from what the node
-    // advertises — after an operator typed a group, that group, even once
-    // the row has stopped, because it is what a controller would start.
-    let advertised = crate::groups::advertised(&app.node());
+    // N-29: where each row sends is its own group, kept with the row.
     let senders: Vec<Value> = app
         .sender_rows()
         .iter()
@@ -1749,13 +1754,7 @@ fn demo_json(app: &Arc<App>) -> Value {
                 // that tells them what a controller will show (ADR 0024).
                 "name": row.name,
                 "label": row.label,
-                "group_index": row.index,
-                "destination": advertised
-                    .iter()
-                    .find(|(label, _)| *label == row.label)
-                    .map(|(_, destination)| *destination)
-                    .unwrap_or_else(|| crate::pattern_sender::destination(&config, row.index))
-                    .to_string(),
+                "destination": app.row_group(row).to_string(),
                 "state": state.as_ref().map(|state| {
                     let mut json = demo_state_json(state);
                     // P-10: who is receiving it is the node's to say, not

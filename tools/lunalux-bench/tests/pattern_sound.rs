@@ -141,7 +141,7 @@ fn start(directory: &Path) -> (Arc<App>, Launches) {
     );
     config.send.groups = lunalux_config::MulticastRange {
         first_group: std::net::Ipv4Addr::new(239, 44, 10, 1),
-        group_count: 2,
+        last_group: std::net::Ipv4Addr::new(239, 44, 10, 2),
         port: lunalux_ports::free_port(),
     };
     let launches: Launches = Arc::default();
@@ -186,7 +186,7 @@ fn grid(tone: Option<ToneRequest>) -> DemoRequest {
         height: 720,
         rate: 60,
         moving: false,
-        group_index: 0,
+        use_anyway: false,
         destination: None,
         channel: String::new(),
         watch: false,

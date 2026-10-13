@@ -3,8 +3,9 @@
 //! The owner, at the bench on 2026-09-26: *"I need the ability to
 //! arbitrarily define the multicast IP."* A pattern row started on a group
 //! nobody configured sends there and advertises it, and a second row asked
-//! for the same group and port is refused by name rather than started into
-//! the first one's stream.
+//! for the same group — any port of it (ADR 0037) — is refused by name
+//! rather than started into the first one's stream, unless the operator
+//! says to use it anyway.
 //!
 //! No socket and no generator: a fake launcher stands in for
 //! `lunalux-pattern` and writes the transport file the real one would, for
@@ -128,7 +129,7 @@ fn bars_to(destination: &str) -> DemoRequest {
         height: 1080,
         rate: 60,
         moving: false,
-        group_index: 0,
+        use_anyway: false,
         destination: Some(destination.parse().unwrap()),
         channel: String::new(),
         watch: false,
@@ -161,19 +162,124 @@ fn a_typed_group_is_where_the_row_sends_and_a_second_row_cannot_take_it() {
     let refused = app
         .start_demo(1, bars_to("239.44.7.19:20000"))
         .expect_err("two generators on one group and port are one broken stream");
-    assert!(refused.contains("already in use"), "{refused}");
+    assert!(refused.contains("is in use by"), "{refused}");
     assert!(refused.contains("Pattern 1"), "{refused}");
     assert_eq!(launched.lock().unwrap().len(), 1, "nothing else started");
 
-    // The same group on another port is another stream.
-    app.start_demo(1, bars_to("239.44.7.19:20002"))
-        .expect("a different port is a different destination");
+    // ADR 0037: a group is one source, whatever ports it carries — another
+    // port of it is refused too.
+    let refused = app
+        .start_demo(1, bars_to("239.44.7.19:20002"))
+        .expect_err("another port of a taken group");
+    assert!(refused.contains("Pattern 1"), "{refused}");
+
+    // Unless the operator says they mean it: legal, deliberate, never
+    // silent.
+    let mut anyway = bars_to("239.44.7.19:20002");
+    anyway.use_anyway = true;
+    app.start_demo(1, anyway).expect("used anyway");
+    until("the second generator", || {
+        launched.lock().unwrap().len() == 2
+    });
 
     // A row restarted on the group it already sends on is not a clash
-    // with itself (the page's Apply, UI-04).
+    // with itself (the page's Apply, UI-04) — nor with the row that was
+    // told to use it anyway.
     app.apply_demo(0, bars_to("239.44.7.19:20000"))
         .expect("Apply on the row's own group");
 
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR 0037: the site keeps groups for senders that do not advertise; a
+/// row is refused one, and says the setting.
+#[test]
+fn a_reserved_group_is_refused_and_says_so() {
+    let dir = scratch("reserved");
+    let mut config = lunalux_config::Config::default();
+    config.bench.results = dir.join("results");
+    config.send.reserved = lunalux_config::parse_reserved_list("239.10.10.0/24").unwrap();
+    let launched: Launched = Arc::default();
+    let app = App::new_with_launcher(
+        config,
+        dir.join("config.toml"),
+        Arc::new(FakeLauncher(Arc::clone(&launched))),
+    );
+    let refused = app
+        .start_demo(0, bars_to("239.10.10.7:5004"))
+        .expect_err("reserved");
+    assert!(
+        refused.contains("reserved in Settings (239.10.10.0-239.10.10.255)"),
+        "{refused}"
+    );
+    // Its own group is never re-checked, whatever else is true.
+    let mut own = bars_to("239.21.10.1:5004");
+    own.destination = None;
+    app.start_demo(0, own).expect("a row's own group");
+    until("the generator", || !launched.lock().unwrap().is_empty());
+    assert_eq!(
+        arg(&launched.lock().unwrap()[0], "--dest").map(String::as_str),
+        Some("239.21.10.1:5004")
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR 0037 (N-29): a row added in Settings is offered the first free
+/// group of the site's pool — clear of every row this machine has — and an
+/// app asking the node service hears who has a group.
+#[test]
+fn a_new_row_is_offered_a_free_group_and_the_node_service_names_who_has_one() {
+    let dir = scratch("new-row");
+    let (app, _launched) = start(&dir);
+
+    // The same Save adds a third row and reserves .3.
+    let mut config = app.config();
+    config.sender.rows = vec!["Pattern 1".into(), "Pattern 2".into(), "Pattern 3".into()];
+    config.send.reserved = lunalux_config::parse_reserved_list("239.21.10.3").unwrap();
+    app.save_settings(config).expect("a third row");
+    let third = app.sender_row(2).expect("three rows");
+    assert_eq!(
+        app.row_group(&third),
+        "239.21.10.4:5004".parse().unwrap(),
+        "the first group of the pool nothing has: .1 and .2 are the other rows', .3 is reserved"
+    );
+    let rows = app.sender_rows();
+    assert_eq!(
+        app.row_group(&rows[0]),
+        "239.21.10.1:5004".parse().unwrap(),
+        "an existing row keeps its group through a Save"
+    );
+
+    // The door an app on this machine asks through.
+    let service = app.node_service();
+    let answer = service.respond(
+        "POST",
+        "/node-service/v1/group-check",
+        Some(r#"{"group":"239.21.10.2:5004","for":"OBS"}"#),
+    );
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.body["free"], false);
+    assert!(
+        answer.body["sentence"]
+            .as_str()
+            .unwrap()
+            .contains("Pattern 2"),
+        "{}",
+        answer.body
+    );
+    let offered = service.respond(
+        "POST",
+        "/node-service/v1/group-suggest",
+        Some(r#"{"for":"OBS","count":2}"#),
+    );
+    assert_eq!(
+        offered.body["groups"],
+        serde_json::json!(["239.21.10.5:5004", "239.21.10.6:5004"]),
+        "{}",
+        offered.body
+    );
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

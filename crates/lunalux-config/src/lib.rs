@@ -126,8 +126,19 @@ pub const DEFAULT_RTP_PORT: u16 = 5004;
 /// ends up quietly colliding with it.
 pub const DEFAULT_FIRST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 21, 10, 1);
 
-/// How many consecutive groups the default ranges cover.
-pub const DEFAULT_GROUP_COUNT: u32 = 16;
+/// The last group of a range that names only its first: `.254` of the
+/// first group's third octet — `239.21.10.1` runs to `239.21.10.254`.
+///
+/// ADR 0037: `[send]` is the site's pool, not a machine's block of 16, so
+/// a range without a `last_group` is as wide as one third octet. A file
+/// written before N-29 has no `last_group`; its `group_count` was the
+/// machine's block and is not read as the pool's width. Not `.255`: an
+/// octet of 255 reads as broadcast at a glance (the owner, 2026-08-25 —
+/// [`DEFAULT_FIRST_GROUP`]).
+pub fn default_last_group(first: Ipv4Addr) -> Ipv4Addr {
+    let [a, b, c, _] = first.octets();
+    Ipv4Addr::new(a, b, c, 254).max(first)
+}
 
 /// The viewer slots a machine advertised when nobody had said otherwise.
 ///
@@ -219,18 +230,18 @@ fn short_host(full: &str) -> Option<String> {
 /// an operator can read and edit in place.
 const NAME_SEPARATOR: char = ',';
 
-/// A run of consecutive multicast groups on one port — the addresses this
-/// machine may send on, or expects to receive on.
+/// A run of consecutive multicast groups on one port.
 ///
-/// A range rather than a single group because a machine with several
-/// channels needs several groups and picking them by hand for each one is
-/// the sort of bookkeeping an operator should not be doing.
+/// For `[send]` it is the **site's pool** (ADR 0037): where a new sender's
+/// suggested group comes from. A sender carries its own group once it has
+/// one; the pool is never "this machine's groups", and there is no block
+/// per machine. For `[receive]`, it is where a tool told nothing listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MulticastRange {
     /// The lowest group in the range.
     pub first_group: Ipv4Addr,
-    /// How many consecutive groups the range covers, counting the first.
-    pub group_count: u32,
+    /// The highest group in the range, counting it.
+    pub last_group: Ipv4Addr,
     /// The UDP port every group in the range uses.
     pub port: u16,
 }
@@ -238,11 +249,14 @@ pub struct MulticastRange {
 impl MulticastRange {
     /// The `index`-th group, or `None` past the end of the range.
     pub fn nth(&self, index: u32) -> Option<Ipv4Addr> {
-        if index >= self.group_count {
-            return None;
-        }
         let base = u32::from(self.first_group);
-        base.checked_add(index).map(Ipv4Addr::from)
+        let group = base.checked_add(index)?;
+        (group <= u32::from(self.last_group)).then(|| Ipv4Addr::from(group))
+    }
+
+    /// Every group in the range, lowest first.
+    pub fn groups(&self) -> impl Iterator<Item = Ipv4Addr> {
+        (u32::from(self.first_group)..=u32::from(self.last_group)).map(Ipv4Addr::from)
     }
 
     /// The `index`-th group with the range's port, ready to send to or
@@ -257,31 +271,20 @@ impl MulticastRange {
         SocketAddrV4::new(self.first_group, self.port)
     }
 
-    /// The highest group in the range, saturating rather than wrapping
-    /// past `255.255.255.255`.
-    pub fn last_group(&self) -> Ipv4Addr {
-        let base = u32::from(self.first_group);
-        Ipv4Addr::from(base.saturating_add(self.group_count.saturating_sub(1)))
-    }
-
     /// Whether `group` falls inside the range.
     pub fn contains(&self, group: Ipv4Addr) -> bool {
-        let value = u32::from(group);
-        let base = u32::from(self.first_group);
-        value >= base && u64::from(value) < u64::from(base) + u64::from(self.group_count)
+        (self.first_group..=self.last_group).contains(&group)
     }
 
-    /// `239.21.10.1–239.21.10.16 port 5004`, for the Settings page and for
+    /// `239.21.10.1–239.21.10.255 port 5004`, for the Settings page and for
     /// a diagnostic.
     pub fn describe(&self) -> String {
-        if self.group_count <= 1 {
+        if self.last_group <= self.first_group {
             format!("{} port {}", self.first_group, self.port)
         } else {
             format!(
                 "{}–{} port {}",
-                self.first_group,
-                self.last_group(),
-                self.port
+                self.first_group, self.last_group, self.port
             )
         }
     }
@@ -291,10 +294,100 @@ impl Default for MulticastRange {
     fn default() -> Self {
         Self {
             first_group: DEFAULT_FIRST_GROUP,
-            group_count: DEFAULT_GROUP_COUNT,
+            last_group: default_last_group(DEFAULT_FIRST_GROUP),
             port: DEFAULT_RTP_PORT,
         }
     }
+}
+
+/// A run of multicast groups the site keeps for itself (ADR 0037): senders
+/// that do not advertise over IS-04 — a plain multicast source, a box with
+/// NMOS switched off — cannot be seen on the network, so their groups are
+/// written down here, listed as in use, and never suggested.
+///
+/// Every port of every group in it: a group is one source, whatever ports
+/// it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSpan {
+    /// The lowest group, counting it.
+    pub first: Ipv4Addr,
+    /// The highest group, counting it. Equal to `first` for one group.
+    pub last: Ipv4Addr,
+}
+
+impl GroupSpan {
+    /// Whether `group` is one of these.
+    pub fn contains(&self, group: Ipv4Addr) -> bool {
+        (self.first..=self.last).contains(&group)
+    }
+}
+
+impl std::fmt::Display for GroupSpan {
+    /// `239.10.10.7`, or `239.10.10.0-239.10.10.255` — the spelling
+    /// [`parse_reserved_list`] reads back.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+/// `[send] reserved` as typed: a comma-separated list of groups, each one
+/// address (`239.10.10.7`), a range (`239.10.10.1-239.10.10.40`) or a
+/// block (`239.10.10.0/24`). Empty is none. One scalar, the same shape as
+/// the two name lists (see [`NAME_SEPARATOR`]).
+pub fn parse_reserved_list(text: &str) -> Result<Vec<GroupSpan>, String> {
+    let mut spans = Vec::new();
+    for item in text.split(NAME_SEPARATOR) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let address = |text: &str| -> Result<Ipv4Addr, String> {
+            let text = text.trim();
+            let group: Ipv4Addr = text.parse().map_err(|_| {
+                format!("\"{text}\" is not an address. Write a group like 239.10.10.1.")
+            })?;
+            if !group.is_multicast() {
+                return Err(format!(
+                    "{group} is not a multicast group (those run from 224.0.0.0 to 239.255.255.255)."
+                ));
+            }
+            Ok(group)
+        };
+        let span = if let Some((first, last)) = item.split_once('-') {
+            let (first, last) = (address(first)?, address(last)?);
+            if last < first {
+                return Err(format!(
+                    "{item} runs backwards: write the lower group first."
+                ));
+            }
+            GroupSpan { first, last }
+        } else if let Some((base, bits)) = item.split_once('/') {
+            let bits: u32 = bits
+                .trim()
+                .parse()
+                .ok()
+                .filter(|bits| (4..=32).contains(bits))
+                .ok_or_else(|| format!("\"{item}\": a block is written like 239.10.10.0/24."))?;
+            let base = u32::from(address(base)?);
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            GroupSpan {
+                first: Ipv4Addr::from(base & mask),
+                last: Ipv4Addr::from(base | !mask),
+            }
+        } else {
+            let group = address(item)?;
+            GroupSpan {
+                first: group,
+                last: group,
+            }
+        };
+        spans.push(span);
+    }
+    Ok(spans)
 }
 
 /// Which interface LunaLux's media traffic uses.
@@ -707,18 +800,43 @@ fn parse_name_list(text: &str, kind: &NameList) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// The groups and ports this machine sends on.
+/// How this machine's senders are given groups (ADR 0037).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendSettings {
+    /// The site's pool: where a new sender's suggested group comes from.
+    /// Each sender keeps its own group once it has one.
     pub groups: MulticastRange,
+    /// Groups the site keeps for senders that do not advertise: listed as
+    /// in use, never suggested.
+    pub reserved: Vec<GroupSpan>,
     /// Multicast TTL for outgoing streams.
     pub ttl: u32,
+}
+
+impl SendSettings {
+    /// `reserved` as the settings file spells it.
+    pub fn reserved_setting(&self) -> String {
+        self.reserved
+            .iter()
+            .map(GroupSpan::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The reserved span `group` falls in, if any.
+    pub fn reserved_span(&self, group: Ipv4Addr) -> Option<GroupSpan> {
+        self.reserved
+            .iter()
+            .copied()
+            .find(|span| span.contains(group))
+    }
 }
 
 impl Default for SendSettings {
     fn default() -> Self {
         Self {
             groups: MulticastRange::default(),
+            reserved: Vec::new(),
             ttl: lunalux_net::DEFAULT_MULTICAST_TTL,
         }
     }
@@ -1528,30 +1646,42 @@ impl Config {
              another machine sees this list flat, next to every other\n\
              machine's, with this machine's name in front.\n\
              \n\
-             Comma-separated, and in order: the first row sends on the first\n\
-             group of [send] below, the second on the second, and so on.\n\
-             Rename a row and controllers see a new source; leave a name alone\n\
-             and it keeps its identity across restarts. Empty means this\n\
-             machine offers no test patterns at all.",
+             Comma-separated. Each row keeps its own group, chosen when it\n\
+             was added (pattern-rows.groups.json beside this file): a new row\n\
+             is offered the first free group of [send] below. Rename a row and\n\
+             controllers see a new source; leave a name alone and it keeps its\n\
+             identity across restarts. Empty means this machine offers no test\n\
+             patterns at all.",
         )
         .table("sender")
         .string("rows", &self.sender.to_setting())
         .blank();
 
-        w.comment("Multicast groups this machine sends on.")
-            .table("send")
-            .comment("The range runs from first_group upwards for group_count\naddresses, all on the same port.")
-            .string("first_group", &self.send.groups.first_group.to_string())
-            .integer("group_count", i64::from(self.send.groups.group_count))
-            .integer("port", i64::from(self.send.groups.port))
-            .comment("Multicast TTL for outgoing streams.")
-            .integer("ttl", i64::from(self.send.ttl))
-            .blank();
+        w.comment(
+            "The site's pool of send groups (ADR 0037). A new sender is offered\n\
+             the first group here that no sender on the network uses; any\n\
+             multicast group can be typed instead. Keep it the same on every\n\
+             machine.",
+        )
+        .table("send")
+        .string("first_group", &self.send.groups.first_group.to_string())
+        .string("last_group", &self.send.groups.last_group.to_string())
+        .integer("port", i64::from(self.send.groups.port))
+        .comment(
+            "Groups kept for senders that do not announce themselves over\n\
+                 NMOS: listed as in use, never offered. Comma-separated; each\n\
+                 one group, a range (239.10.10.1-239.10.10.40) or a block\n\
+                 (239.10.10.0/24).",
+        )
+        .string("reserved", &self.send.reserved_setting())
+        .comment("Multicast TTL for outgoing streams.")
+        .integer("ttl", i64::from(self.send.ttl))
+        .blank();
 
         w.comment("Multicast groups this machine expects to receive on.")
             .table("receive")
             .string("first_group", &self.receive.groups.first_group.to_string())
-            .integer("group_count", i64::from(self.receive.groups.group_count))
+            .string("last_group", &self.receive.groups.last_group.to_string())
             .integer("port", i64::from(self.receive.groups.port))
             .blank();
 
@@ -1663,6 +1793,10 @@ impl Config {
         }
 
         read_range(&doc, "send", &mut config.send.groups)?;
+        if let Some(reserved) = string(&doc, "send", "reserved")? {
+            config.send.reserved = parse_reserved_list(&reserved)
+                .map_err(|message| ConfigError::setting("send.reserved", message))?;
+        }
         if let Some(ttl) = integer(&doc, "send", "ttl")? {
             config.send.ttl = u32::try_from(ttl).map_err(|_| {
                 ConfigError::setting("send.ttl", format!("{ttl} is not a TTL between 0 and 255."))
@@ -1732,10 +1866,16 @@ const KNOWN_KEYS: &[&str] = &[
     "viewer.slots",
     "sender.rows",
     "send.first_group",
+    "send.last_group",
+    // Before N-29 (ADR 0037) a machine's block of groups. Read past
+    // without a warning so an older file loads quietly, and never
+    // written again.
     "send.group_count",
+    "send.reserved",
     "send.port",
     "send.ttl",
     "receive.first_group",
+    "receive.last_group",
     "receive.group_count",
     "receive.port",
     "streams.directory",
@@ -1758,17 +1898,14 @@ fn read_range(doc: &Document, table: &str, range: &mut MulticastRange) -> Result
             ));
         }
         range.first_group = parsed;
+        range.last_group = default_last_group(parsed);
     }
-    if let Some(count) = integer(doc, table, "group_count")? {
-        let setting = format!("{table}.group_count");
-        if count < 1 {
-            return Err(ConfigError::setting(
-                &setting,
-                format!("a range has to hold at least one group, not {count}."),
-            ));
-        }
-        range.group_count = u32::try_from(count)
-            .map_err(|_| ConfigError::setting(&setting, format!("{count} is too many groups.")))?;
+    if let Some(group) = string(doc, table, "last_group")? {
+        let setting = format!("{table}.last_group");
+        let parsed: Ipv4Addr = group.trim().parse().map_err(|_| {
+            ConfigError::setting(&setting, format!("`{group}` is not an IPv4 address."))
+        })?;
+        range.last_group = parsed;
     }
     if let Some(port) = port(doc, table, "port")? {
         range.port = port;
@@ -2129,20 +2266,21 @@ fn check_range(table: &str, range: &MulticastRange, problems: &mut Vec<Problem>)
                 range.first_group
             ),
         ));
-    } else if !range.last_group().is_multicast() {
+    } else if !range.last_group.is_multicast() {
         problems.push(Problem::blocking(
-            format!("{table}.group_count"),
+            format!("{table}.last_group"),
             format!(
-                "{} groups starting at {} runs past the end of the multicast range at \
-                 239.255.255.255.",
-                range.group_count, range.first_group
+                "{} is not a multicast group — those run from 224.0.0.0 to 239.255.255.255.",
+                range.last_group
             ),
         ));
-    }
-    if range.group_count == 0 {
+    } else if range.last_group < range.first_group {
         problems.push(Problem::blocking(
-            format!("{table}.group_count"),
-            "A range has to hold at least one group.",
+            format!("{table}.last_group"),
+            format!(
+                "The range runs backwards: {} is below {}.",
+                range.last_group, range.first_group
+            ),
         ));
     }
     if range.port == 0 {

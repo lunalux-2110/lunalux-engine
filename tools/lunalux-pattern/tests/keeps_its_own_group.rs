@@ -1,38 +1,34 @@
-//! P-08: a pattern keeps to its own group.
+//! P-08, N-29: a pattern keeps to a group of its own.
 //!
 //! MV-28 mixed two streams on one group: a pattern with no `--dest` took
 //! the first send group while Settings' "Pattern 1" was sending there on
-//! the same machine. Now a pattern asks this machine's engine what its
-//! senders use (`GET /api/v1/engine`) and keeps clear of it — or, given a
-//! `--dest` that is in use, sends there as asked and says so in one line.
+//! the same machine. Since N-29 (ADR 0037) a pattern asks this machine's
+//! engine, through its node service, for the first free group of the
+//! site's pool — free on the whole network, converters included — and says
+//! so; given a `--dest` someone has, it sends there as asked and names who.
 //!
-//! The engine here is the test host answering that one route with a
-//! document shaped like the real one (`network.rs` `senders_json`).
-//! `--sdp-only` is the whole run: the SDP it writes is where a real run
-//! with the same flags sends, and nothing goes on the wire.
+//! The engine here is the test host's node service with a fake network
+//! view (`common::Hosted::set_network`). `--sdp-only` is the whole run: the
+//! SDP it writes is where a real run with the same flags sends, and
+//! nothing goes on the wire.
 
 use std::process::{Command, Output, Stdio};
-
-use serde_json::json;
 
 mod common;
 use common::{no_settings_file, pattern_bin, Hosted};
 
-/// Settings' Pattern 1 sending on the first group of the default range,
-/// with its sound on the same group, and Pattern 2 switched off on the
+/// Settings' Pattern 1 on the first group with its sound beside it, a
+/// converter's SDI 1 on the second, and the-brain's Pattern 2 (off) on the
 /// third.
-fn engine_with_pattern_1() -> serde_json::Value {
-    json!({
-        "label": "Rack 3 Mac",
-        "senders": [
-            { "id": "1", "name": "Pattern 1", "essence": "video",
-              "destination": "239.21.10.1:5004", "sending": true, "kind": "pattern" },
-            { "id": "2", "name": "Pattern 1/Audio", "essence": "audio",
-              "destination": "239.21.10.1:5006", "sending": true, "kind": "pattern" },
-            { "id": "3", "name": "Pattern 2", "essence": "video",
-              "destination": "239.21.10.3:5004", "sending": false, "kind": "pattern" },
-        ]
-    })
+fn network() -> Hosted {
+    let host = Hosted::start();
+    host.set_network(&[
+        ("239.21.10.1:5004", "Rack 3 Mac · Pattern 1"),
+        ("239.21.10.1:5006", "Rack 3 Mac · Pattern 1"),
+        ("239.21.10.2:5010", "BMD Unit A · SDI 1"),
+        ("239.21.10.3:5004", "the-brain · Pattern 2"),
+    ]);
+    host
 }
 
 /// One `--sdp-only` run against the engine on `port`, plus `extra` flags.
@@ -64,73 +60,76 @@ fn said(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
-/// MV-28's case, the brief's acceptance in miniature: no `--dest` with
-/// Pattern 1 on the first group picks the next one, and says which and
-/// why.
+/// MV-28's case, the brief's acceptance in miniature: no `--dest` picks
+/// the first group nobody on the network has, and says it was checked.
 #[test]
-fn no_dest_keeps_out_of_a_group_this_machine_sends_to() {
-    let host = Hosted::start();
-    host.set_engine(engine_with_pattern_1());
+fn no_dest_takes_the_first_free_group_on_the_network() {
+    let host = network();
     let output = describe(host.port, &[]);
     assert!(output.status.success(), "{}", said(&output));
-    assert_eq!(group(&output), "239.21.10.2", "{}", said(&output));
+    assert_eq!(group(&output), "239.21.10.4", "{}", said(&output));
     let said = said(&output);
     assert!(
-        said.contains("sending to 239.21.10.2:5004") && said.contains("Pattern 1"),
-        "the pattern should say where it went and what it kept out of: {said}"
+        said.contains("sending to 239.21.10.4:5004 — free on this network"),
+        "the pattern should say where it went and that it was checked: {said}"
     );
 }
 
-/// The compressed twin takes the next group: with Pattern 2's group two
-/// along, `.2` would put the twin on it, so the pair goes to `.4` and `.5`.
+/// The compressed twin takes the next group: the pair needs two free
+/// groups in a row.
 #[test]
-fn a_compressed_twin_keeps_out_too() {
+fn a_compressed_twin_needs_a_free_pair() {
     let host = Hosted::start();
-    host.set_engine(engine_with_pattern_1());
+    host.set_network(&[
+        ("239.21.10.1:5004", "Rack 3 Mac · Pattern 1"),
+        ("239.21.10.3:5004", "the-brain · Pattern 2"),
+    ]);
     let output = describe(host.port, &["--codec", "null"]);
     // `--sdp-only` describes the raw stream; the codec need not load for
     // the choice to be made, and is not asked to (no codec dir here).
     assert_eq!(group(&output), "239.21.10.4", "{}", said(&output));
 }
 
-/// A `--dest` in use is sent to as asked — the operator may mean it — with
-/// one warning line naming the other sender.
+/// A `--dest` someone has is sent to as asked — the operator may mean it —
+/// with one warning line naming who, even on another port of the group.
 #[test]
 fn a_dest_in_use_is_sent_to_as_asked_with_one_warning() {
-    let host = Hosted::start();
-    host.set_engine(engine_with_pattern_1());
-    let output = describe(host.port, &["--dest", "239.21.10.1:5004"]);
+    let host = network();
+    let output = describe(host.port, &["--dest", "239.21.10.2:5004"]);
     assert!(output.status.success(), "{}", said(&output));
-    assert_eq!(group(&output), "239.21.10.1");
+    assert_eq!(group(&output), "239.21.10.2");
     let said = said(&output);
     let warnings: Vec<&str> = said.lines().filter(|l| l.contains("WARNING")).collect();
-    assert_eq!(warnings.len(), 1, "one line, not one per sender: {said}");
+    assert_eq!(warnings.len(), 1, "one line: {said}");
     assert!(
-        warnings[0].contains("Pattern 1") && warnings[0].contains("239.21.10.1"),
+        warnings[0].contains("239.21.10.2 is in use by BMD Unit A · SDI 1"),
         "{said}"
     );
 }
 
 /// `--no-nmos` with a `--dest` is how Settings starts its own rows, each
-/// already on the node at that group: warning would name the pattern's own
-/// row as the other sender.
+/// already on the node at that group: a check would name the pattern's
+/// own row as the other sender.
 #[test]
 fn a_settings_row_is_not_warned_about_itself() {
-    let host = Hosted::start();
-    host.set_engine(engine_with_pattern_1());
+    let host = network();
     let output = describe(host.port, &["--dest", "239.21.10.1:5004", "--no-nmos"]);
     assert!(output.status.success(), "{}", said(&output));
     assert_eq!(group(&output), "239.21.10.1");
     assert!(!said(&output).contains("WARNING"), "{}", said(&output));
 }
 
-/// No engine answering: nothing is known and nothing said — the first
-/// group, exactly as before P-08.
+/// No network view (a host that cannot see the network): the pool's
+/// first group, and the line says nothing was checked.
 #[test]
-fn with_no_engine_the_first_group_as_before() {
-    let host = Hosted::start(); // a node service, but no engine document
+fn with_no_network_view_the_first_group_and_it_says_so() {
+    let host = Hosted::start();
     let output = describe(host.port, &[]);
     assert!(output.status.success(), "{}", said(&output));
     assert_eq!(group(&output), "239.21.10.1");
-    assert!(!said(&output).contains("in use"), "{}", said(&output));
+    assert!(
+        said(&output).contains("no group was checked"),
+        "{}",
+        said(&output)
+    );
 }

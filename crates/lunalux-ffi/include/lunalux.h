@@ -102,6 +102,15 @@
 #define LL_ERR_PANIC -5
 
 /**
+ * [`lunalux_group_check`]: somebody on the network already has the group,
+ * the site reserved it, or the engine has not read the network yet (it
+ * has only just started). The sentence says which, and names who. Not an error: two
+ * senders on one group is legal and deliberate (ADR 0037) — the host asks
+ * the operator whether they mean it.
+ */
+#define LL_GROUP_TAKEN 2
+
+/**
  * [`LlSenderConfig::frames`]: the host fills wire-native ST 2110-20 pixel
  * groups through [`lunalux_sender_acquire`] and [`lunalux_sender_submit`].
  * What every sender took before OBS-11, and the zero a host that has not
@@ -1234,7 +1243,7 @@ typedef struct {
   /**
    * Frames a live take passed over for a newer one waiting behind them
    * (LAT-03, [`LL_TAKE_LIVE`]): the picture the host has now went out
-   * instead. It includes the first eight frames, which a live take
+   * instead. It includes the first sixteen frames, which a live take
    * watches to place its grid rather than sends. Zero for a queued take.
    * Not a fault: it is the host's timing against the slots, like
    * `slots_skipped`.
@@ -1512,6 +1521,48 @@ const char *lunalux_version(void);
  * string.
  */
 const char *lunalux_last_error(void);
+
+/**
+ * The first free group of the site's pool for a new sender called
+ * `sender` — the label it registers under — as this machine's engine
+ * offers it: `239.21.10.3:5004`, written into `out` as a NUL-terminated
+ * string.
+ *
+ * Returns [`LL_OK`]; or [`LL_ERR_OPEN`] when there is no answer to give —
+ * LunaLux is not running on this machine, or the pool is used up — with
+ * the sentence to show written into `out` and kept for
+ * `lunalux_last_error()`.
+ *
+ * # Safety
+ *
+ * `sender` must be null (no name) or a NUL-terminated C string. `out`
+ * must point to `out_len` writable bytes.
+ */
+int32_t lunalux_group_suggest(const char *sender, char *out, size_t out_len);
+
+/**
+ * What the network says about `group` (`239.21.10.3:5004`) for the sender
+ * called `sender`: a sender is never in its own way, and its own sound
+ * beside it is the same source.
+ *
+ * Returns [`LL_OK`] when the group is free, [`LL_GROUP_TAKEN`] when
+ * somebody has it, the site reserved it or the network could not be read
+ * yet, [`LL_ERR_CONFIG`] when `group`
+ * is not a group and port, and [`LL_ERR_OPEN`] when it could not be
+ * asked (LunaLux is not running here). Each writes one short sentence for
+ * a person into `sentence` — `239.21.12.1 is in use by the-brain ·
+ * Pattern 1.`
+ *
+ * # Safety
+ *
+ * `group` must be a NUL-terminated C string; `sender` null or one.
+ * `sentence` must be null (no sentence wanted) or point to `sentence_len`
+ * writable bytes.
+ */
+int32_t lunalux_group_check(const char *group,
+                            const char *sender,
+                            char *sentence,
+                            size_t sentence_len);
 
 /**
  * Attach this application to the machine's NMOS node service.

@@ -74,6 +74,18 @@ impl Hosted {
         }
     }
 
+    /// N-29: the engine's network view, as Bench's would answer it — the
+    /// default pool (`239.21.10.1–.254`, port 5004) and `taken`, each a
+    /// `(group, who)` on the network. A group is one source, whatever port.
+    pub fn set_network(&self, taken: &[(&str, &str)]) {
+        self.service.answer_groups(FakeNetwork(
+            taken
+                .iter()
+                .map(|(group, who)| (group.parse().unwrap(), who.to_string()))
+                .collect(),
+        ));
+    }
+
     /// Answers `GET /api/v1/engine` with `document` from now on.
     pub fn set_engine(&self, document: Value) {
         *self.engine.lock().unwrap() = Some(document);
@@ -194,5 +206,46 @@ pub fn spawn_with_stops_held(command: &mut Command) -> Child {
         let child = command.spawn();
         libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
         child.expect("spawn lunalux-pattern")
+    }
+}
+
+/// [`Hosted::set_network`]'s engine.
+struct FakeNetwork(Vec<(std::net::SocketAddrV4, String)>);
+
+impl FakeNetwork {
+    fn holders(&self, group: std::net::Ipv4Addr) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(taken, _)| *taken.ip() == group)
+            .map(|(_, who)| who.clone())
+            .collect()
+    }
+}
+
+impl lunalux_node_service::GroupOracle for FakeNetwork {
+    fn suggest(
+        &self,
+        _for: &str,
+        count: usize,
+    ) -> Result<lunalux_node_service::GroupSuggestion, String> {
+        let pool = lunalux_config::MulticastRange::default();
+        Ok(lunalux_node_service::GroupSuggestion {
+            groups: pool
+                .groups()
+                .filter(|group| self.holders(*group).is_empty())
+                .take(count)
+                .map(|group| std::net::SocketAddrV4::new(group, pool.port))
+                .collect(),
+            pool: pool.describe(),
+        })
+    }
+
+    fn check(&self, group: std::net::SocketAddrV4, _for: &str) -> lunalux_node_service::GroupCheck {
+        lunalux_node_service::GroupCheck {
+            group,
+            in_use_by: self.holders(*group.ip()),
+            reserved: None,
+            unchecked: None,
+        }
     }
 }

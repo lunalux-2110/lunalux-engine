@@ -71,6 +71,7 @@
 #![deny(missing_docs)]
 
 mod client;
+pub mod groups;
 mod http;
 pub mod ptp;
 pub mod report;
@@ -78,6 +79,7 @@ mod service;
 pub mod wire;
 
 pub use client::{Build, Client, Presence};
+pub use groups::{GroupCheck, GroupOracle, GroupSuggestion};
 pub use http::{Fault, Reply};
 pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
 pub use report::{
