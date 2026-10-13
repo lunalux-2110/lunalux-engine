@@ -260,6 +260,42 @@ def fixture_with_audio():
     return state
 
 
+def fixture_unrouting():
+    """UI-09, the owner unrouting a wall: a source chosen, then Unpatch on a
+    video row whose audio was routed with it, answered in three lines.
+    Nothing may move under the pointer — not a button, not a row, not the
+    bar above the lists."""
+    state = fixture_with_audio()
+    rows = state["nodes"][2]["devices"][0]["destinations"]
+    for row in rows:
+        if row["id"] == "sdi3":
+            row["unpatch_message"] = ("Unpatched SDI 3.\nIts audio, SDI 3/Audio, was unpatched too.\n"
+                                      "Programme was stopped: nothing else needs it.")
+    rows.insert(4, {"id": "sdi3a", "name": "SDI 3/Audio", "essence": "audio", "receiving": True,
+                    "source": "Programme audio on Mac B", "source_node": "mac-b",
+                    "source_id": "programme-audio", "listening_to": "239.20.20.9:5006",
+                    "also_called": None, "note": None})
+    return state
+
+
+def this_machine_status(sending=None, receiving=None):
+    """`/api/status` on prawnstar with no converter set: one pattern
+    sending, one Viewer window receiving."""
+    return {
+        "version": "v0.4.0-12-gabc", "machine": "prawnstar", "headless": False,
+        "endpoint": ":8090", "interface": {"name": "en5", "address": "10.0.0.100"},
+        "device_reachable": False, "device_configured": False, "ready_to_test": False,
+        "headline": "", "advice": None, "detail": None, "arrival_paused": False,
+        "channels": [], "registry": None, "nodes": {"missing": []},
+        "groups": {
+            "sending": [{"group": "239.21.155.1:5004", "name": "Pattern 1"}]
+            if sending is None else sending,
+            "receiving": [{"group": "239.21.99.1:5004", "name": "Viewer · Program"}]
+            if receiving is None else receiving,
+        },
+    }
+
+
 def fixture_tall():
     """A fleet too long for any screen: four Macs with six outputs each, and
     two converters with sixteen inputs each — so both lists have to scroll."""
@@ -547,7 +583,7 @@ window.fetch = async function (url, options) {
     if (row.wedged) return reply({error: `${row.name} refused the change (400).`});
     Object.assign(row, {receiving: false, source: null, source_node: null, source_id: null,
                         listening_to: null});
-    return reply({message: `Unpatched ${row.name}.`});
+    return reply({message: row.unpatch_message || `Unpatched ${row.name}.`});
   }
   // N-21: a sender's switch, and a device's Turn all on.
   const sourcesOf = (node) => {
@@ -715,6 +751,22 @@ DRIVER = r"""
     // The bar reaches the top of the window; then each list scrolls.
     window.scrollTo(0, document.documentElement.scrollHeight);
     const [sources, destinations] = picks;
+    // UI-09: the scroll affordance, read before anything is scrolled — the
+    // well, and the shaded "more" edge at the foot of each list with rows
+    // cut off — then again with the destinations scrolled to their end.
+    const shadeOf = (pick) => {
+      const shade = pick.parentElement.querySelector('.shade.below');
+      if (!shade) return null;
+      const r = shade.getBoundingClientRect(), p = pick.getBoundingClientRect();
+      return {shown: getComputedStyle(shade).display !== 'none' && r.height > 0,
+              atFoot: Math.abs(r.bottom - p.bottom) < 3, text: shade.textContent.trim()};
+    };
+    const panelBg = getComputedStyle(document.querySelector('#connections-section .panel')).backgroundColor;
+    if (typeof updateScrollShades === 'function') updateScrollShades();
+    const affordance = {
+      well: picks.map((p) => getComputedStyle(p).backgroundColor !== panelBg),
+      shadeAtStart: picks.map(shadeOf),
+    };
     const pageAt = window.scrollY;
     const before = sources.scrollTop;
     destinations.scrollTop = 400;
@@ -728,6 +780,14 @@ DRIVER = r"""
     sources.scrollTop = 300;
     scrolled.sources = sources.scrollTop;
     scrolled.destinationsAfter = destinations.scrollTop;
+    destinations.scrollTop = destinations.scrollHeight;
+    if (typeof updateScrollShades === 'function') updateScrollShades();
+    affordance.shadeAtEnd = shadeOf(destinations);
+    affordance.headingShadowAtEnd = getComputedStyle(destinations.querySelector('h3')).boxShadow;
+    // Back to the top, so a screenshot shows the "more" edge an operator
+    // first sees.
+    destinations.scrollTop = 0;
+    if (typeof updateScrollShades === 'function') updateScrollShades();
     const bar = document.getElementById('patchbar');
     return {
       panel: 'layout',
@@ -741,7 +801,75 @@ DRIVER = r"""
       lines: lines.length,
       tallestRowInLines: tallest,
       scrolled,
+      affordance,
     };
+  };
+
+  // UI-09: where every row and every button is, to the pixel, so a step
+  // can be checked for moving anything under the pointer.
+  const geometry = () => {
+    const at = (el) => { const r = el.getBoundingClientRect();
+                         return {left: r.left, top: r.top, width: r.width, height: r.height}; };
+    const rows = {};
+    for (const row of document.querySelectorAll('#connections-destinations .port-row')) {
+      const buttons = {};
+      for (const b of row.querySelectorAll('button')) buttons[b.textContent] = at(b);
+      rows[row.querySelector('.port b').textContent] = {row: at(row), buttons};
+    }
+    return {rows, bar: at(document.getElementById('patchbar')),
+            bay: at(document.querySelector('#connections-section .patchbay'))};
+  };
+
+  // UI-09: no section opens with prose. Every page, every section heading:
+  // the first thing an operator reads under it is not a sentence, and its
+  // help is there, hidden, until asked.
+  const readProse = () => {
+    const words = (text) => text.trim().split(/\s+/).filter(Boolean).length;
+    const shownEl = (el) => !el.closest('.hidden') && el.getBoundingClientRect().height > 0
+      && getComputedStyle(el).visibility !== 'hidden';
+    const pages = {};
+    const names = [...document.querySelectorAll('#sidenav a')].map((a) => a.dataset.section);
+    for (const name of names) {
+      location.hash = '#' + name;
+      showSection();
+      const page = document.getElementById('section-' + name);
+      const sections = [];
+      for (const h2 of page.querySelectorAll('h2')) {
+        if (!shownEl(h2) || h2.closest('template')) continue;
+        const help = h2.querySelector('.help');
+        const tip = help && help.querySelector('.tip');
+        const hiddenTip = tip ? getComputedStyle(tip).display === 'none' : null;
+        let askedTip = null;
+        if (help) { help.focus(); askedTip = getComputedStyle(tip).display !== 'none'; help.blur(); }
+        // The first visible element under the heading that holds words of
+        // its own, in reading order.
+        const holder = h2.parentElement;
+        let first = null;
+        for (const el of holder.querySelectorAll('*')) {
+          if (el === h2 || h2.contains(el) || !(h2.compareDocumentPosition(el) & 4)) continue;
+          if (!shownEl(el)) continue;
+          const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ');
+          if (words(own) === 0) continue;
+          // What the page writes there as things happen (an id or a card
+          // field) is a status, not the section's introduction.
+          first = {tag: el.tagName, cls: el.className, text: el.textContent.trim().slice(0, 120),
+                   words: words(el.textContent), live: !!(el.id || (el.dataset && el.dataset.f))};
+          break;
+        }
+        sections.push({title: [...h2.childNodes].filter((n) => n.nodeType === 3)
+                         .map((n) => n.textContent).join('').trim(),
+                       help: !!help, hiddenTip, askedTip,
+                       tipText: tip ? tip.textContent.trim() : null, first});
+      }
+      pages[name] = sections;
+      // UI-09's words: no "box", no "bench", no "This Mac" on screen.
+      // A process's own name (`lunalux-bench-app`) is its name, not a word.
+      const said = document.body.innerText.match(/(?<![\w-])(box|boxes|bench|this mac)(?![\w-])/gi);
+      if (said) pages[name].push({badWords: [...new Set(said)]});
+    }
+    return {panel: 'prose', pages,
+            nav: [...document.querySelectorAll('#sidenav a')].map((a) => a.textContent.trim()),
+            statusTitle: document.querySelector('.statusbar h2').textContent.trim()};
   };
 
   const rowNamed = (name) => [...document.querySelectorAll('#connections-destinations .port-row')]
@@ -923,7 +1051,9 @@ DRIVER = r"""
         const card = document.getElementById('viewer-card');
         results[scenario.name] = {
           panel: 'viewer',
-          advice: card.querySelector('.advice').textContent.trim(),
+          // UI-09: the card's one line is its heading's hover help now.
+          advice: (card.closest('section').querySelector('h2 .tip')
+                   || card.querySelector('.advice')).textContent.trim(),
           open: {label: open.textContent.trim(), disabled: open.disabled,
                  background: getComputedStyle(open).backgroundColor},
           link: {label: link.textContent.trim(), href: link.getAttribute('href'),
@@ -1039,8 +1169,9 @@ DRIVER = r"""
             document.activeElement.blur();
             return made;
           })(),
-          tokenAdvice: document.querySelector('#site-token').closest('section')
-            .querySelector('.advice').textContent,
+          tokenAdvice: (document.querySelector('#site-token').closest('section')
+            .querySelector('h2 .tip') || document.querySelector('#site-token').closest('section')
+            .querySelector('.advice')).textContent,
         };
       } catch (e) {
         results[scenario.name] = {error: String(e && e.stack || e)};
@@ -1116,13 +1247,15 @@ DRIVER = r"""
       // N-19: the Processes panel, drawn from one `/api/ps` answer.
       try {
         const was = location.hash;
-        location.hash = '#settings';
+        location.hash = '#system';
         showSection();
         renderPs(JSON.parse(JSON.stringify(scenario.ps)));
         const itself = document.getElementById('ps-itself');
+        // UI-09: it lives in the heading's hover help, so it is read
+        // whether or not the help is open.
         results[scenario.name] = {
           panel: 'processes',
-          itself: shown('ps-itself') ? itself.textContent : null,
+          itself: !itself.classList.contains('hidden') && itself.textContent ? itself.textContent : null,
           chip: shown('ps-indicator') ? document.getElementById('ps-indicator').textContent : null,
           rows: [...document.querySelectorAll('#ps-rows tr')].map((tr) => ({
             text: tr.textContent, color: getComputedStyle(tr).color})),
@@ -1187,6 +1320,46 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'this-machine') {
+      // UI-09: the status bar, drawn from one `/api/status` answer.
+      try {
+        renderStatus(JSON.parse(JSON.stringify(scenario.status)));
+        const el = (id) => document.getElementById(id);
+        const items = (id) => [...el(id).querySelectorAll('.item')].map((i) => ({
+          group: i.querySelector('.group').textContent, name: i.querySelector('.who').textContent}));
+        const dts = [...document.querySelectorAll('#status-onair dt')];
+        results[scenario.name] = {
+          panel: 'this-machine',
+          title: document.querySelector('.statusbar h2').textContent.trim(),
+          labels: dts.map((dt) => dt.textContent.trim()),
+          // Label left of its list, on the same line.
+          beside: dts.every((dt) => { const k = dt.getBoundingClientRect(),
+                                          v = dt.nextElementSibling.getBoundingClientRect();
+                                      return k.right <= v.left && Math.abs(k.top - v.top) < 2; }),
+          sending: items('status-sending'), receiving: items('status-receiving'),
+          sendingText: el('status-sending').textContent.trim(),
+          receivingText: el('status-receiving').textContent.trim(),
+          headline: el('status-headline').classList.contains('hidden') ? null : el('status-headline').textContent,
+          advice: el('status-advice').classList.contains('hidden') ? null : el('status-advice').textContent,
+          channels: !el('channels-section').classList.contains('hidden'),
+          where: el('where').textContent,
+        };
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      }
+      continue;
+    }
+    if (scenario.panel === 'prose') {
+      const was = location.hash;
+      try {
+        results[scenario.name] = readProse();
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      } finally {
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
     if (scenario.panel === 'utilization') {
       try {
         window.__FAKE.utilization = scenario.utilization;
@@ -1224,18 +1397,11 @@ DRIVER = r"""
       delete LAST_PAYLOAD.connections;
       changed('connections', first);
       renderConnections(first);
-      // N-12: every scenario starts patching now, unless it sets a time.
-      // (An older page, checked with --page, has no time to set.)
-      const patchAt = document.getElementById('patch-at');
-      if (patchAt) {
-        patchAt.value = '';
-        patchAt.dispatchEvent(new Event('input'));
-      }
+      const snaps = {};
       for (const step of scenario.steps) {
-        if (step.patchAt) {
-          if (!patchAt) throw new Error('this page has no Patch at field');
-          patchAt.value = step.patchAt;
-          patchAt.dispatchEvent(new Event('input'));
+        if (step.snap) {
+          // UI-09: where everything is right now.
+          snaps[step.snap] = geometry();
         } else if (step.choose) {
           const button = [...document.querySelectorAll('#connections-sources button.port')]
             .find((b) => b.querySelector('b').textContent === step.choose);
@@ -1282,7 +1448,10 @@ DRIVER = r"""
         }
       }
       results[scenario.name] = scenario.panel === 'layout' ? readLayout()
-        : {...read(), lastPatch: window.__FAKE.lastPatch || null,
+        : {...read(), snaps, lastPatch: window.__FAKE.lastPatch || null,
+           // ADR 0036: no "patch at" anywhere on the panel.
+           patchAt: !!document.getElementById('patch-at')
+             || /patch at/i.test(document.getElementById('connections-section').innerText),
            lastSwitch: window.__FAKE.lastSwitch || null,
            destinationsShown: [...document.querySelectorAll('#connections-destinations .port-row .port b')]
              .map((b) => b.textContent),
@@ -1753,10 +1922,21 @@ SCENARIOS = [
     {"name": "raster-mismatch", "fixture": fixture_raster_mismatch(), "steps": []},
     # N-31: two senders on one group are said, frames or not.
     {"name": "two-senders", "fixture": fixture_two_senders(), "steps": []},
-    # N-12: Patch at hh:mm:ss sends the moment; the button still says Patch.
-    {"name": "patch-at", "fixture": fixture(),
-     "steps": [{"patchAt": "23:59:59"}, {"choose": SHORT_NAME},
-               {"press": {"row": "SDI 1", "button": "Patch"}}]},
+    # ADR 0036, UI-09: no "patch at" — no field, no words, nothing posted.
+    {"name": "no-patch-at", "fixture": fixture(),
+     "steps": [{"choose": SHORT_NAME}, {"press": {"row": "SDI 1", "button": "Patch"}}]},
+    # UI-09: this machine — Sending on and Receiving on, as lists — and no
+    # sentence about a device it does not drive.
+    {"name": "this-machine", "panel": "this-machine", "status": this_machine_status()},
+    {"name": "this-machine-idle", "panel": "this-machine",
+     "status": this_machine_status(sending=[], receiving=[])},
+    # UI-09: no section opens with prose; its help waits on the heading.
+    {"name": "no-intro-prose", "panel": "prose"},
+    # UI-09: the owner unrouting a wall — choosing a source, then an
+    # Unpatch answered in three lines, moves nothing under the pointer.
+    {"name": "buttons-stay-put", "fixture": fixture_unrouting(),
+     "steps": [{"snap": "start"}, {"choose": SHORT_NAME}, {"snap": "chosen"},
+               {"press": {"row": "SDI 3", "button": "Unpatch"}}, {"snap": "unpatched"}]},
     # N-12: every machine on the network, one row each, and the groups.
     {"name": "machines", "panel": "machines", "machines": machines_doc()},
     # R-51: another machine's bar never scrolls away, and Back is on top.
@@ -1877,6 +2057,13 @@ def run_chrome(chrome, url, profile, extra, until, timeout=60, size=(1400, 1100)
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # A Chrome helper in the group this user may not signal (seen
+            # with --screenshot on macOS, UI-09): Chrome itself still goes.
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         process.wait()
     return out
 
@@ -2004,16 +2191,123 @@ def check(results, tokens):
         if row.get("stateColour") != tokens["bad"]:
             fail(s, f"SDI 3's state is {row.get('stateColour')}, not --bad {tokens['bad']}")
 
-    # N-12: Patch at hh:mm:ss — the moment goes with the patch, the button
-    # still says Patch and its tooltip says when; a plain patch sends none.
-    s = "patch-at"
+    # ADR 0036, UI-09: "patch at" is gone — no field, no words, and a
+    # patch carries no time.
+    s = "no-patch-at"
     if s in ran:
+        if results[s]["patchAt"]:
+            fail(s, "the Connections panel still has a Patch at field or says \"patch at\"")
         sent = results[s]["lastPatch"] or {}
-        if not isinstance(sent.get("at_unix_ms"), int):
-            fail(s, f"the patch carried no time: {sent}")
-    for s in ("patched-unattributable", "both-carries-audio"):
-        if s in ran and (results[s]["lastPatch"] or {}).get("at_unix_ms") is not None:
-            fail(s, "a patch with no time set carried one")
+        if not sent:
+            fail(s, "nothing was patched, so the check proves nothing")
+        if "at_unix_ms" in sent:
+            fail(s, f"the patch still carries a time: {sent}")
+
+    # UI-09: "a field for Sending on: and then a list of multicast groups,
+    # as well as receiving on … but a sentence is weird".
+    for s in ("this-machine", "this-machine-idle"):
+        if s not in ran:
+            continue
+        r = results[s]
+        if r["title"] != "This machine":
+            fail(s, f"the status bar is titled {r['title']!r}")
+        if r["labels"] != ["Sending on", "Receiving on"] or not r["beside"]:
+            fail(s, f"the fields are {r['labels']} (label beside its list: {r['beside']})")
+        if r["headline"] or r["advice"]:
+            fail(s, f"a machine with no device still says {r['headline']!r} / {r['advice']!r}")
+        if r["channels"]:
+            fail(s, "Device channels is shown on a machine that drives no device")
+        if "device" in r["where"]:
+            fail(s, f"the header names a device that is not set: {r['where']!r}")
+    s = "this-machine"
+    if s in ran:
+        r = results[s]
+        if r["sending"] != [{"group": "239.21.155.1:5004", "name": "Pattern 1"}]:
+            fail(s, f"Sending on lists {r['sending']}")
+        if r["receiving"] != [{"group": "239.21.99.1:5004", "name": "Viewer · Program"}]:
+            fail(s, f"Receiving on lists {r['receiving']}")
+    s = "this-machine-idle"
+    if s in ran and (results[s]["sendingText"] != "—" or results[s]["receivingText"] != "—"):
+        fail(s, f"nothing on air reads {results[s]['sendingText']!r} / {results[s]['receivingText']!r}, "
+                "not a dash")
+
+    # UI-09: no section opens with prose. Each heading's explanation is an
+    # ⓘ, hidden until asked; the first thing under a heading is never a
+    # sentence; and the page's words are the operator's.
+    s = "no-intro-prose"
+    if s in ran:
+        r = results[s]
+        expect_help = {
+            "machines": ["Machines", "Groups in use", "Site token"],
+            "nmos": ["Connections"],
+            "viewer": ["Viewer", "Watch a device channel", "Point a receiver at a stream"],
+            "sender": ["Test Pattern Sender"],
+            "ptp": ["Find grandmasters"],
+            "timing": ["Timing"],
+            "system": ["Configuration", "Every LunaLux process running on this machine"],
+        }
+        for page, titles in expect_help.items():
+            sections = {x["title"]: x for x in r["pages"].get(page, []) if "title" in x}
+            for title in titles:
+                x = sections.get(title)
+                if not x:
+                    fail(s, f"{page}: no section called {title!r} (have {list(sections)})")
+                elif not x["help"]:
+                    fail(s, f"{page} · {title}: no ⓘ help on the heading")
+                elif not (x["hiddenTip"] and x["askedTip"]):
+                    fail(s, f"{page} · {title}: the help is not hidden until asked "
+                            f"(hidden {x['hiddenTip']}, shown when asked {x['askedTip']})")
+        for page, sections in r["pages"].items():
+            for x in sections:
+                if "badWords" in x:
+                    fail(s, f"{page}: the page says {x['badWords']}")
+                    continue
+                first = x.get("first")
+                if first and first["tag"] == "P" and not first["live"] and first["words"] >= 8:
+                    fail(s, f"{page} · {x['title']} opens with prose: {first['text']!r}")
+        if "System" not in r["nav"] or "Settings" in r["nav"]:
+            fail(s, f"the left list is {r['nav']}, not System for processes and configuration")
+        if r["statusTitle"] != "This machine":
+            fail(s, f"the status bar is titled {r['statusTitle']!r}, not 'This machine'")
+
+    # UI-09: the owner unrouting a wall. Choosing a source and unpatching a
+    # row move nothing that was under the pointer.
+    s = "buttons-stay-put"
+    if s in ran:
+        snaps = results[s].get("snaps", {})
+        start, chosen, unpatched = snaps.get("start"), snaps.get("chosen"), snaps.get("unpatched")
+        if not (start and chosen and unpatched):
+            fail(s, f"the steps did not all run: {list(snaps)}")
+        else:
+            def near(a, b):
+                return all(abs(a[k] - b[k]) < 0.5 for k in ("left", "top", "width"))
+            for before, after, what in ((start, chosen, "choosing a source"),
+                                        (chosen, unpatched, "unpatching SDI 3")):
+                if abs(before["bar"]["height"] - after["bar"]["height"]) > 0.5:
+                    fail(s, f"{what} changed the bar's height "
+                            f"({before['bar']['height']:.0f} → {after['bar']['height']:.0f}px)")
+                if abs(before["bay"]["top"] - after["bay"]["top"]) > 0.5:
+                    fail(s, f"{what} moved the lists ({before['bay']['top']:.0f} → "
+                            f"{after['bay']['top']:.0f}px)")
+                for name, row in before["rows"].items():
+                    other = after["rows"].get(name)
+                    if not other:
+                        fail(s, f"{what}: {name} left the list")
+                        continue
+                    if abs(row["row"]["top"] - other["row"]["top"]) > 0.5 or \
+                            abs(row["row"]["height"] - other["row"]["height"]) > 0.5:
+                        fail(s, f"{what} moved {name} ({row['row']['top']:.0f}/{row['row']['height']:.0f} → "
+                                f"{other['row']['top']:.0f}/{other['row']['height']:.0f}px)")
+                    for label, box in row["buttons"].items():
+                        if label in other["buttons"] and not near(box, other["buttons"][label]):
+                            to = other["buttons"][label]
+                            fail(s, f"{what} moved {name}'s {label} "
+                                    f"({box['left']:.0f},{box['top']:.0f} → {to['left']:.0f},{to['top']:.0f}px)")
+            # The audio row under SDI 3 still offers Unpatch exactly where it was.
+            a = chosen["rows"].get("SDI 3/Audio", {}).get("buttons", {}).get("Unpatch")
+            b = unpatched["rows"].get("SDI 3/Audio", {}).get("buttons", {}).get("Unpatch")
+            if not (a and b and near(a, b)):
+                fail(s, f"SDI 3/Audio's Unpatch is not where it was: {a} → {b}")
 
     # R-51: "the yellow bar gets scrolled off the top of the screen and is
     # useless." Scrolled to the bottom, it is still at the top, says the
@@ -2622,7 +2916,7 @@ def check(results, tokens):
         r = results[s]
         if r["rows"]:
             fail(s, f"logs listed on a machine with none: {r['rows']!r}")
-        if "Turn logging on in Settings" not in r["root"]:
+        if "Turn logging on in System" not in r["root"]:
             fail(s, f"nothing says how to get a log: {r['root']!r}")
         if not r["empty"]:
             fail(s, "'Nothing loaded yet' is not shown")
@@ -2822,9 +3116,9 @@ def check(results, tokens):
         # machine's own pattern is a LunaLux sender (on, not clickable),
         # and so is Mac B's Programme (off, not clickable).
         expect_switch(s, SHORT_NAME, on=True, clickable=False,
-                      title_has="Stop it on the Sender tab.")
+                      title_has="Sending.\nStop it in Test Pattern Sender.")
         expect_switch(s, "Programme", on=False, clickable=False,
-                      title_has="Start it on the Sender tab.")
+                      title_has="Off.\nStart it in Test Pattern Sender.")
 
     s = "all-senders-off"
     if s in ran:
@@ -2978,6 +3272,21 @@ def check(results, tokens):
             fail(s, f"a list does not scroll: {sc}")
         if sc["sourcesAfter"] or sc["pageAfter"] or sc["destinationsAfter"] != sc["destinations"]:
             fail(s, f"scrolling one list moved something else: {sc}")
+        # UI-09: "it's impossible for the user to know that those sections
+        # scroll". Each list is a well of its own colour; while rows are cut
+        # off below, a shaded "more" edge sits at its foot; scrolled to the
+        # end, the edge goes and the heading carries a shadow instead.
+        aff = r.get("affordance") or {}
+        if not all(aff.get("well") or [False]):
+            fail(s, f"a list is the panel's own colour, not a well: {aff.get('well')}")
+        for side, shade in zip(("sources", "destinations"), aff.get("shadeAtStart") or [None, None]):
+            if not shade or not shade["shown"] or not shade["atFoot"]:
+                fail(s, f"the {side} list has rows cut off and no shaded edge at its foot: {shade}")
+        end = aff.get("shadeAtEnd")
+        if not end or end["shown"]:
+            fail(s, f"scrolled to its end, the destinations list still shows more below: {end}")
+        if not aff.get("headingShadowAtEnd") or aff["headingShadowAtEnd"] == "none":
+            fail(s, "scrolled down, nothing says rows have gone above")
 
     # N-20 (ADR 0035 decision 5): a large-packet source is never offered to
     # a receiver that has not said it takes one — the converter's Patch is
@@ -3143,6 +3452,15 @@ def summarise(results):
             continue
         if result.get("panel") == "processes":
             print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
+            continue
+        if result.get("panel") == "this-machine":
+            print(f"  {name:<24} sending on {result['sendingText']!r} · receiving on "
+                  f"{result['receivingText']!r}")
+            continue
+        if result.get("panel") == "prose":
+            helps = sum(1 for sections in result["pages"].values() for x in sections if x.get("help"))
+            print(f"  {name:<24} {len(result['pages'])} pages · {helps} headings with help · "
+                  f"left list: {', '.join(result['nav'])}")
             continue
         if result.get("panel") == "remote-bar":
             print(f"  {name:<24} scrolled {result['scrolled']:.0f}px · bar at {result['top']:.0f}px "

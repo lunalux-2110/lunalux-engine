@@ -652,7 +652,7 @@ fn set_logging(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let on = body
         .get("on")
         .and_then(Value::as_bool)
-        .ok_or("The Settings panel did not say whether to turn logging on or off.")?;
+        .ok_or("The System page did not say whether to turn logging on or off.")?;
     let message = app.set_logging(on)?;
     let mut status = crate::runlog::status(&app.config());
     status["message"] = json!(message);
@@ -763,7 +763,7 @@ fn settings_json(app: &Arc<App>) -> Value {
 /// refusal here.
 fn save_settings(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
-        .map_err(|_| "The Settings panel sent something unreadable.".to_string())?;
+        .map_err(|_| "The System page sent something unreadable.".to_string())?;
     let requested = settings::parse(&body, &app.config())?;
     let message = app.save_settings(requested)?;
     Ok(json!({ "ok": true, "message": message }))
@@ -1158,6 +1158,36 @@ fn set_up_capture() -> Result<Value, String> {
     Ok(json!({ "ok": true, "message": crate::capture_setup::run()? }))
 }
 
+/// UI-09: what this machine's own node is sending on and receiving on —
+/// each group with what is using it. A machine sends on a group only while
+/// a sender of its is on, and receives on one only while a receiver of its
+/// is patched; nothing configured counts.
+fn groups_json(routing: &Routing) -> Value {
+    let devices = routing
+        .nodes
+        .iter()
+        .filter(|node| node.is_self)
+        .flat_map(|node| &node.devices);
+    let sending: Vec<Value> = devices
+        .clone()
+        .flat_map(|device| &device.sources)
+        .filter(|source| source.sending == Some(true))
+        .filter_map(|source| {
+            let group = source.destination.as_ref()?;
+            Some(json!({ "group": group, "name": source.name }))
+        })
+        .collect();
+    let receiving: Vec<Value> = devices
+        .flat_map(|device| &device.destinations)
+        .filter(|destination| destination.receiving)
+        .filter_map(|destination| {
+            let group = destination.listening_to.as_ref()?;
+            Some(json!({ "group": group, "name": destination.name }))
+        })
+        .collect();
+    json!({ "sending": sending, "receiving": receiving })
+}
+
 fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> Value {
     // One reading of it, so every field below describes the same moment —
     // and one pass over the registrar's lock rather than seven.
@@ -1183,6 +1213,9 @@ fn status_json(status: &BenchStatus, discovered: &Directory, app: &Arc<App>) -> 
         // question "Quit LunaLux" asks first (the Mac's menu-bar item and
         // LunaLux Settings' own Quit LunaLux…, and the Linux window's).
         "on_air": { "sending": on_air.sending, "receiving": on_air.receiving },
+        // UI-09: the groups this machine is sending on and receiving on
+        // now, for the page's "Sending on" and "Receiving on".
+        "groups": groups_json(&app.routing()),
         "endpoint": status.endpoint,
         "interface": {
             "name": status.interface_name,
@@ -1435,30 +1468,13 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .get("follow_audio")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    // N-12: `at_unix_ms`, when present, is the moment the receiver takes
-    // the stream — an IS-05 scheduled activation. Absent is now. A moment
-    // already past is refused rather than sent: the box would carry it out
-    // at once, which is not what the operator asked for.
-    let at_unix_ms = match body.get("at_unix_ms") {
-        None | Some(Value::Null) => None,
-        Some(value) => {
-            let at = value
-                .as_u64()
-                .ok_or("The patch time is not a time. Write it as hh:mm:ss.")?;
-            if at <= crate::clock::unix_ms() {
-                return Err("That time has already passed. Give a time later today.".to_string());
-            }
-            Some(at)
-        }
-    };
-    let outcome = app.patch_connection(
-        &from_node,
-        &sender,
-        &to_node,
-        &receiver,
-        follow_audio,
-        at_unix_ms,
-    );
+    // ADR 0036: scheduled routing ("patch at") is not this page's. A
+    // script still asking for a time is refused rather than patched now —
+    // now is not what it asked for.
+    if body.get("at_unix_ms").is_some_and(|at| !at.is_null()) {
+        return Err("Patching at a time is gone from LunaLux. Patch without one.".to_string());
+    }
+    let outcome = app.patch_connection(&from_node, &sender, &to_node, &receiver, follow_audio);
     // L-01 asks for "patches made and refused with their reasons". A
     // refusal is the more interesting of the two — it is the one somebody
     // will want explained on another machine — so both go in, told apart
@@ -1470,11 +1486,7 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
             .field("sender", sender.as_str())
             .field("to_node", to_node.as_str())
             .field("receiver", receiver.as_str())
-            .field("follow_audio", follow_audio)
-            .field(
-                "at_unix_ms",
-                at_unix_ms.map_or(lunalux_log::Value::Null, lunalux_log::Value::U64),
-            );
+            .field("follow_audio", follow_audio);
         match &outcome {
             Ok(message) => event.field("made", true).message(message.clone()).emit(),
             Err(reason) => event.field("made", false).message(reason.clone()).emit(),
@@ -2115,6 +2127,26 @@ mod tests {
         assert_eq!(rows[0]["kind"], "service-failing");
         assert!(rows[0]["note"].as_str().unwrap().contains("answering"));
         assert!(rows[0]["advice"].as_str().unwrap().contains("Power-cycle"));
+    }
+
+    /// ADR 0036, UI-09: "patch at" is gone from the page and from this
+    /// route. A request still asking for a time is refused with a reason —
+    /// patching now is not what it asked for — and before anything is
+    /// looked up.
+    #[test]
+    fn a_patch_asking_for_a_time_is_refused_not_made_now() {
+        let dir = std::env::temp_dir().join(format!("lunalux-bench-ui09-{}", std::process::id()));
+        let mut config = lunalux_config::Config::default();
+        config.bench.results = dir.join("results");
+        config.streams.directory = dir.join("streams");
+        let app = App::new(config, dir.join("config.toml"));
+        let refused = patch_connection(
+            &app,
+            r#"{"from_node":"a","sender":"s","to_node":"b","receiver":"r","at_unix_ms":1790596800000}"#,
+        )
+        .expect_err("a time is refused");
+        assert!(refused.contains("Patch without one"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The normal bench: nothing has gone away, so there is nothing to

@@ -81,10 +81,12 @@ pub fn is_reachable_from_the_network(host: &str) -> bool {
 /// It is a normal state — every self-contained check this bench runs uses
 /// loopback — so it is a note rather than an error, and it names the
 /// setting that would change it.
+///
+/// UI-09: what it means and what changes it, in two short lines — never
+/// "everything on this machine still works", which only a developer acts on.
 pub const LOOPBACK_NOT_ADVERTISED: &str = concat!(
-    "This machine is set up for loopback, so it is not announcing itself to the network. ",
-    "Other machines cannot route video here until the NMOS link names a real interface. ",
-    "Everything on this machine still works.",
+    "Not on the network: the NMOS link is loopback.\n",
+    "Choose a real interface for the NMOS link in System.",
 );
 
 /// This machine's node, on the network, for as long as this value lives.

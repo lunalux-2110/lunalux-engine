@@ -212,7 +212,7 @@ impl DnsSdError {
             }
             DnsSdError::Failed { code, .. } if *code == sys::kDNSServiceErr_NameConflict => {
                 "Another device on this network is already using that name. Give this machine a \
-                 different one in Settings."
+                 different one in System."
             }
             DnsSdError::Failed { .. } => {
                 "Check that this machine is on the network you expect, then try again."

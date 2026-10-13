@@ -79,7 +79,7 @@ pub fn nmos_link(config: &Config) -> Result<NmosLink, String> {
     let Some(name) = config.node_interface() else {
         return Err(
             "This machine's NMOS node is not running: no NMOS link is chosen, so there is no \
-             network to advertise it on. Choose one in Settings — LunaLux will not fall back to \
+             network to advertise it on. Choose one in System — LunaLux will not fall back to \
              announcing itself on every network this machine is attached to."
                 .to_string(),
         );
@@ -90,7 +90,7 @@ pub fn nmos_link(config: &Config) -> Result<NmosLink, String> {
         .ok_or_else(|| {
             format!(
                 "This machine's NMOS node is not running: there is no interface called {name} on \
-                 this machine. Choose the NMOS link in Settings — LunaLux will not fall back to \
+                 this machine. Choose the NMOS link in System — LunaLux will not fall back to \
                  announcing itself somewhere nobody chose."
             )
         })?;
@@ -515,7 +515,7 @@ mod tests {
         let refusal =
             nmos_link(&Config::default()).expect_err("nothing named is not 'every interface'");
         assert!(refusal.contains("no NMOS link is chosen"), "{refusal}");
-        assert!(refusal.contains("Settings"), "{refusal}");
+        assert!(refusal.contains("System"), "{refusal}");
     }
 
     /// Unset follows the media network, and the media network is where a

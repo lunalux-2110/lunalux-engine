@@ -266,7 +266,7 @@ impl NodeDirectory {
             if !dnssd::SUPPORTED {
                 directory.message = Some(
                     "This build of LunaLux cannot look for devices on the network — name them by \
-                     address in Settings."
+                     address in System."
                         .to_string(),
                 );
             }

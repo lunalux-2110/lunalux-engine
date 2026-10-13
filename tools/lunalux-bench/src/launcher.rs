@@ -99,8 +99,8 @@ fn no_display_in(
     Some(if headless {
         HEADLESS_NO_VIEWER
     } else {
-        "this machine has no display for a viewer. LunaLux Bench is running outside the \
-         desktop session. Open LunaLux Bench from the app grid to run it on the desktop."
+        "this machine has no display for a viewer. LunaLux is running outside the \
+         desktop session. Open LunaLux Settings from the app grid to run it on the desktop."
     })
 }
 

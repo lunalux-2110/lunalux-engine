@@ -404,13 +404,7 @@ impl App {
         loopback_arrival_budget: demo::ArrivalBudget,
     ) -> Arc<Self> {
         let settings = Settings::from_config(config);
-        let status = status::poll(
-            &settings.device,
-            &interface_of(&settings.config),
-            false,
-            settings.config.send_destination(None),
-            settings.config.receive_destination(None, None),
-        );
+        let status = status::poll(&settings.device, &interface_of(&settings.config), false);
         let node_address = crate::node::host(&settings.config);
         let machine_label = settings.config.node_label(&node_address);
         let node = crate::node::build(
@@ -1158,23 +1152,15 @@ impl App {
         to_node: &str,
         receiver_id: &str,
         follow_audio: bool,
-        at_unix_ms: Option<u64>,
     ) -> Result<String, String> {
         let local_media = self.local_media();
-        // N-12: "Patch at hh:mm:ss" — the page turns the operator's time
-        // into a wall-clock moment, and the receiver switches then.
-        let when = at_unix_ms.map_or(
-            lunalux_nmos::Activation::Immediate,
-            lunalux_nmos::Activation::at_unix_ms,
-        );
-        self.connections()?.patch_at(
+        self.connections()?.patch(
             from_node,
             sender_id,
             to_node,
             receiver_id,
             &local_media,
             follow_audio,
-            &when,
         )
     }
 
@@ -1509,22 +1495,11 @@ impl App {
     /// bench is measuring or showing on screen.
     pub fn refresh_status(&self) {
         let sample_arrival = !self.receiving.is_active();
-        let (device, interface, send_destination, receive_source) = {
+        let (device, interface) = {
             let settings = self.settings.lock().unwrap();
-            (
-                settings.device.clone(),
-                interface_of(&settings.config),
-                settings.config.send_destination(None),
-                settings.config.receive_destination(None, None),
-            )
+            (settings.device.clone(), interface_of(&settings.config))
         };
-        let fresh = status::poll(
-            &device,
-            &interface,
-            sample_arrival,
-            send_destination,
-            receive_source,
-        );
+        let fresh = status::poll(&device, &interface, sample_arrival);
         // L-01: the machine's own state, logged when it *changes* rather
         // than on every poll. A file repeating the same headline every
         // three seconds would bury the one line where the device stopped
@@ -1777,7 +1752,7 @@ impl App {
             Ok(state) if !state.enabled => format!("{channel} disconnected."),
             Ok(_) => format!(
                 "{channel} was told to disconnect, but the device still reports it as \
-                 receiving — check the box directly."
+                 receiving — check the device itself."
             ),
             Err(e) => format!(
                 "{channel} was told to disconnect, but that could not be confirmed: {} {}",
@@ -1802,7 +1777,7 @@ impl App {
         let interface = self.interface();
         let local = self.interface_address().ok_or_else(|| {
             if interface.is_empty() {
-                "No network interface is chosen — set one in Settings.".to_string()
+                "No network interface is chosen — set one in System.".to_string()
             } else {
                 format!("This machine has no address on {interface} to listen with.")
             }
@@ -1835,12 +1810,12 @@ impl App {
                 Some(dest) => format!("{channel} is now receiving {dest}."),
                 None => format!(
                     "{channel} was patched, but the device has not resolved a destination for \
-                     it yet — check the box directly."
+                     it yet — check the device itself."
                 ),
             },
             Ok(_) => format!(
                 "{channel} was patched, but the device reports it is not receiving — check the \
-                 box directly."
+                 device itself."
             ),
             Err(e) => format!(
                 "{channel} was patched, but that could not be confirmed: {} {}",
@@ -2724,7 +2699,6 @@ impl App {
                 &route.to_node,
                 &route.receiver_id,
                 follow_audio,
-                None,
             );
             if let Some(h) = handle() {
                 h.note(match outcome {
@@ -3039,7 +3013,7 @@ impl App {
         }
         if port_changed {
             message.push_str(&format!(
-                " The page's port is now {}, which takes effect the next time LunaLux Bench \
+                " The page's port is now {}, which takes effect the next time LunaLux \
                  starts.",
                 requested.bench.port
             ));
@@ -3086,7 +3060,7 @@ impl App {
         if let Some(config) = persisted {
             if let Err(e) = config.write(&self.config_path) {
                 message.push_str(&format!(
-                    " (The switch is set, but {} could not be updated: {e} — it will be off again                      next time LunaLux Bench starts.)",
+                    " (The switch is set, but {} could not be updated: {e} — it will be off again                      next time LunaLux starts.)",
                     self.config_path.display()
                 ));
             }
@@ -3158,11 +3132,11 @@ fn stale_address_note(was: &str, now: &str, interface: &str) -> Option<String> {
         (_, "localhost") => format!(
             "This machine is telling the network it is at {was}, but {interface} has no address \
              now. Anything routed here will not arrive until {interface} is back and LunaLux \
-             Bench has been restarted."
+             has been restarted."
         ),
         (_, has) => format!(
             "This machine is telling the network it is at {was}, but {interface} is now at {has}. \
-             Restart LunaLux Bench so its node moves with it — until then a controller is being \
+             Restart LunaLux so its node moves with it — until then a controller is being \
              handed an address that is no longer here."
         ),
     })
@@ -3213,8 +3187,8 @@ fn restart_to_start_note(interface: &str) -> String {
         interface
     };
     format!(
-        "Settings changed since launch. Quit and reopen LunaLux Bench to start the node on \
-         {interface}."
+        "The configuration changed since launch. Quit and reopen LunaLux to start the node \
+         on {interface}."
     )
 }
 
@@ -3246,7 +3220,7 @@ fn local_media(name: Option<&str>, interfaces: &[lunalux_net::Interface]) -> Loc
         reason: Some(reason),
     };
     let Some(name) = name else {
-        return unusable("no media interface is chosen in Settings".to_string());
+        return unusable("no media interface is chosen in System".to_string());
     };
     let Some(interface) = interfaces.iter().find(|i| i.name == name) else {
         return unusable(format!(
@@ -3274,11 +3248,7 @@ fn network_split_note(nmos: Option<&str>, media: Option<&str>) -> Option<String>
     if nmos == media {
         return None;
     }
-    Some(format!(
-        "NMOS discovery and control run on {nmos}. Video runs on {media}. \
-         That is deliberate, not a fault — change it in Settings. \
-         A node found here may carry video on a network this machine cannot see."
-    ))
+    Some(format!("NMOS on {nmos} · video on {media}."))
 }
 
 /// The configured interface's kernel name, or `""` — the spelling the
@@ -3779,8 +3749,8 @@ mod tests {
         assert_eq!(
             stale_address_note("localhost", "10.0.0.100", "en12").as_deref(),
             Some(
-                "Settings changed since launch. Quit and reopen LunaLux Bench to start the node \
-                 on en12."
+                "The configuration changed since launch. Quit and reopen LunaLux to start the \
+                 node on en12."
             )
         );
     }
