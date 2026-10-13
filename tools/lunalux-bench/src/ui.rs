@@ -199,7 +199,7 @@ mod tests {
     fn the_machines_clock_has_a_page_of_its_own() {
         assert!(PAGE.contains("<a href=\"#ptp\" data-section=\"ptp\">"));
         assert!(
-            PAGE.contains("'sender', 'ptp', 'bench'"),
+            PAGE.contains("'sender', 'ptp', 'tests'"),
             "the nav order moved"
         );
         assert!(PAGE.contains("<section id=\"section-ptp\" class=\"page\">"));
@@ -921,7 +921,7 @@ mod tests {
         // works through N-12's proxy — and saving what it draws.
         assert!(PAGE.contains("<a href=\"#timing\" data-section=\"timing\">Timing</a>"));
         assert!(PAGE.contains("<section id=\"section-timing\" class=\"page\">"));
-        assert!(PAGE.contains("'bench', 'timing',"));
+        assert!(PAGE.contains("'tests', 'timing',"));
         assert!(PAGE.contains("getJSON('api/v1/timing')"));
         assert!(PAGE.contains("fetch('api/v1/timing/log?id=' + encodeURIComponent(log.id))"));
         assert!(PAGE.contains("canvas.toBlob("));
@@ -1756,16 +1756,16 @@ mod tests {
         assert!(PAGE.contains("const token = $('site-token').value.trim().toLowerCase();"));
         assert!(PAGE.contains("toast('A site token is one word, with no spaces.');"));
     }
-    /// R-41 (ADR 0033 "The words"): the tests are the Bench tab, and no
-    /// other word the operator reads says Bench — not the title, not a
-    /// heading, not a message. Comments are the page's own business.
+    /// R-41: no word the operator reads says Bench — not the title, not a
+    /// tab, not a heading, not a message (the owner, bench days 3 and 3.5;
+    /// UI-09 named the tests' tab Tests). Comments are the page's own
+    /// business. A `#bench` link lands on Tests.
     #[test]
-    fn bench_is_a_tab_and_nothing_else_the_operator_reads() {
-        assert!(PAGE.contains("<a href=\"#bench\" data-section=\"bench\">Bench</a>"));
-        assert!(PAGE.contains("<section id=\"section-bench\" class=\"page\">"));
+    fn nothing_the_operator_reads_says_bench() {
+        assert!(PAGE.contains("<a href=\"#tests\" data-section=\"tests\">Tests</a>"));
         assert!(
-            PAGE.contains("tests: 'bench'"),
-            "an old #tests link still lands"
+            PAGE.contains("bench: 'tests'"),
+            "a #bench link lands on Tests"
         );
         let mut text = String::new();
         let mut rest = PAGE;
@@ -1790,7 +1790,6 @@ mod tests {
                 _ => line,
             })
             .filter(|line| line.contains("Bench"))
-            .filter(|line| !line.contains(">Bench</a>"))
             .collect();
         assert!(spoken.is_empty(), "{spoken:#?}");
     }

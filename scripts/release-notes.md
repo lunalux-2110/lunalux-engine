@@ -6,7 +6,7 @@ LunaLux has the names it will keep (ADR 0033):
   process `lunalux`. It was **LunaLux Bench**. Installing 0.4 removes
   `LunaLux Bench.app`.
 - **LunaLux Settings** is its page, in a window. The tests are its
-  **Bench** tab.
+  **Tests** page.
 - **LunaLux Viewer**, **LunaLux Multiview** and **LunaLux Sender** are the
   apps. Sender is new: Settings, opened on the Test Pattern Sender.
 - Every route of the page's API is under **`/api/v1/`** now. The old

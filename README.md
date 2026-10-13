@@ -19,7 +19,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-view` | The window: received streams unpacked on the GPU and composed into one surface, and the layouts that say where each picture goes. `viewer-dev` and `lunalux-multiview` are both binaries over it. |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
 | `crates/lunalux-log` | Opt-in run logs: one process lifetime, one self-contained JSON Lines file you can hand to someone on another machine. Off by default, and off costs the hot paths one atomic load. |
-| `tools/lunalux-bench` | The engine — `lunalux`, on screen just "LunaLux" (ADR 0033) — and LunaLux Settings, the page it serves, whose Bench tab runs the hardware tests. Also `LunaLux.app`'s menu-bar wrapper and the Settings/Sender window on the Mac. |
+| `tools/lunalux-bench` | The engine — `lunalux`, on screen just "LunaLux" (ADR 0033) — and LunaLux Settings, the page it serves, whose Tests page runs the hardware tests. Also `LunaLux.app`'s menu-bar wrapper and the Settings/Sender window on the Mac. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender, and the 2110-30 tone. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer, socket-timestamp and PTP behaviour. |

@@ -713,7 +713,7 @@
   <div class="where" id="build"></div>
   <!-- R-22: a test keeps measuring even while another tab is open, so
        leaving Tests must never hide that it is still running. -->
-  <a href="#bench" class="run-indicator hidden" id="run-indicator">Test running…</a>
+  <a href="#tests" class="run-indicator hidden" id="run-indicator">Test running…</a>
   <!-- P-03: nonzero here means "something LunaLux-spawned is still using
        this machine" — visible from every section, not only Settings,
        which is where the full list with carrier detail lives. -->
@@ -771,10 +771,9 @@
     <a href="#viewer" data-section="viewer">Viewer</a>
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
     <a href="#ptp" data-section="ptp">PTP clock</a>
-    <!-- R-41 (ADR 0033 "The words"): Bench is the tests — the loopback
-         check, the soaks, their history — a tab of LunaLux Settings, no
-         longer the app's name. -->
-    <a href="#bench" data-section="bench">Bench</a>
+    <!-- R-41: ADR 0033 called this tab Bench; the owner's later rule (bench
+         days 3 and 3.5, UI-09) is that no word on screen says Bench. -->
+    <a href="#tests" data-section="tests">Tests</a>
     <a href="#timing" data-section="timing">Timing</a>
     <a href="#utilization" data-section="utilization">Utilization</a>
     <!-- UI-09: System, not Settings — the window is LunaLux Settings, so
@@ -917,7 +916,7 @@
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
         <span class="hint">The SDP text itself. A <a href="#sender">pattern row</a> and the
-          <a href="#bench">Loopback check</a> each show theirs.</span>
+          <a href="#tests">Loopback check</a> each show theirs.</span>
       </div>
 
       <div class="understood hidden" id="sdp-understood"></div>
@@ -1265,7 +1264,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   </section>
   </section>
 
-  <section id="section-bench" class="page">
+  <section id="section-tests" class="page">
   <section id="run-section" class="hidden">
     <h2>Test in progress</h2>
     <div class="panel">
@@ -1662,11 +1661,11 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'bench', 'timing', 'utilization', 'system'];
+const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'timing', 'utilization', 'system'];
 const DEFAULT_SECTION = 'nmos';
 // UI-09: Settings became System; a link or a bookmark to the old name
 // still lands there.
-const SECTION_ALIASES = {settings: 'system', tests: 'bench'};
+const SECTION_ALIASES = {settings: 'system', bench: 'tests'};
 function currentSection() {
   const asked = location.hash.replace(/^#/, '');
   const name = SECTION_ALIASES[asked] || asked;

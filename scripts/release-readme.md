@@ -96,7 +96,7 @@ exact same binaries the apps wrap, for scripting or development.
 
 | Binary | What it does |
 |---|---|
-| `lunalux` | The engine: serves LunaLux Settings (with its Bench tab of tests) and hosts this machine's nodes. Run it, then open the URL it prints. |
+| `lunalux` | The engine: serves LunaLux Settings (with its Tests page) and hosts this machine's nodes. Run it, then open the URL it prints. |
 | `lunalux-bench` | 0.3's name for `lunalux`: says so and runs it. Gone in the release after 0.4. |
 | `lunalux-probe` | CLI analyzer: pcap or live ST 2110 streams → stats and PNG frame dumps. |
 | `lunalux-pattern` | Test-pattern / static-image ST 2110 sender. |
