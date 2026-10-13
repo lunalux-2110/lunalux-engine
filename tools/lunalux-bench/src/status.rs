@@ -9,14 +9,13 @@
 //! a state of its own here rather than something a reader infers from two
 //! numbers.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use lunalux_net::find_interface;
 use lunalux_nmos::{HttpTransport, NmosClient, NmosError, NodeCondition};
 
 use crate::arrival;
-use crate::catalog;
 
 /// How long to listen when checking a channel for arriving video.
 ///
@@ -131,17 +130,10 @@ impl BenchStatus {
 /// same groups from a second socket is extra work for a kernel that is,
 /// at the rates this bench cares about, the thing under test.
 ///
-/// `send_destination` and `receive_source` are this machine's configured
-/// groups — the addresses that actually carry video, independent of
-/// whether a device control address is set (R-17). They are only used to
-/// name what a no-device first run can still do; the rest of a poll never
-/// touches them.
 pub fn poll<T: HttpTransport>(
     device: &NmosClient<T>,
     interface_name: &str,
     sample_arrival: bool,
-    send_destination: SocketAddrV4,
-    receive_source: SocketAddrV4,
 ) -> BenchStatus {
     let interface = find_interface(interface_name).ok().flatten();
     let interface_address = interface.as_ref().and_then(|i| i.primary_ipv4());
@@ -186,26 +178,13 @@ pub fn poll<T: HttpTransport>(
     // send, receive, or loop a stream back to yourself, so a machine with
     // none set is told what it can do right now rather than what is
     // missing (R-17).
+    // UI-09: no device to drive is nothing to say. The device control
+    // address only drives a third-party converter; sending, receiving and
+    // loopback never needed it, and telling the operator so was a line
+    // only a developer would act on (the owner: "well of course they work
+    // stop telling me random UI"). The page's Sending on / Receiving on
+    // lists say what this machine is doing instead.
     if !status.device_configured {
-        status.headline =
-            "No device control address is set — sending, receiving, and loopback all still \
-             work."
-                .to_string();
-        // R-18: this used to name lunalux-pattern/lunalux-viewer-dev as the
-        // interim way to prove that — the honest answer at the time, since
-        // the Bench page itself had no device-free path through its own
-        // Test list. Now it does, so the advice points at the click instead
-        // of the command line: R2 says the operator path is double-
-        // clickable, and printing terminal invocations here would teach the
-        // habit that requirement exists to remove.
-        let test_name = catalog::find("loopback").map_or("the loopback test", |t| t.name);
-        status.advice = Some(format!(
-            "This machine sends on {send_destination} and listens on {}:{}. A control address \
-             is only for driving a converter's channels for you — click \"{test_name}\" in the \
-             Tests tab to send and receive a stream on this machine alone.",
-            receive_source.ip(),
-            receive_source.port()
-        ));
         return status;
     }
 
@@ -372,8 +351,8 @@ fn addressless_interface_headline(status: &BenchStatus) -> Option<(String, Optio
             lunalux_config::bridge0_caveat(&status.interface_name)
         ),
         Some(format!(
-            "Plug the bench network cable into {}, or choose the interface the video is on in \
-             Settings.",
+            "Plug the network cable into {}, or choose the interface the video is on in \
+             System.",
             status.interface_name
         )),
     ))
@@ -392,7 +371,7 @@ fn interface_headline(status: &BenchStatus) -> Option<(String, Option<String>)> 
         return Some((
             "No network interface has been chosen for this machine.".to_string(),
             Some(
-                "Open the Settings tab and pick the interface the video arrives on — the list \
+                "Open System and pick the interface the video arrives on — the list \
                  there is this machine's own."
                     .to_string(),
             ),
@@ -661,54 +640,29 @@ mod tests {
             headline,
             "No network interface has been chosen for this machine."
         );
-        assert!(advice.unwrap().contains("Settings"));
+        assert!(advice.unwrap().contains("System"));
     }
 
     #[test]
-    fn no_device_control_address_says_what_still_works_rather_than_whats_missing() {
+    fn no_device_control_address_is_nothing_to_say() {
         // R-17: an unconfigured control address is a normal state, not a
-        // fault, and the operator is told what already works without one —
-        // which needs a real, addressed interface (R-28 made an addressless
-        // one outrank this), so this asks the machine running the test for
-        // one rather than naming a NIC that may not exist here.
+        // fault. UI-09: and not a sentence either — the owner, of "No
+        // device control address is set — sending, receiving and loopback
+        // all still work": "well of course they work stop telling me
+        // random UI that only means something to me as a developer". This
+        // needs a real, addressed interface (R-28 made an addressless one
+        // outrank it), so it asks the machine running the test for one.
         use lunalux_nmos::TcpTransport;
         let device: NmosClient<TcpTransport> = NmosClient::connect("", 8090);
-        let send = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 1), 5004);
-        let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
-        let status = poll(&device, &an_addressed_interface(), false, send, receive);
+        let status = poll(&device, &an_addressed_interface(), false);
 
         assert!(!status.device_configured);
-        assert!(
-            !status.headline.to_lowercase().contains("video device"),
-            "{}",
-            status.headline
+        assert_eq!(
+            status.headline, "",
+            "a machine with no device has no headline"
         );
-        assert!(
-            status.headline.contains("still work"),
-            "{}",
-            status.headline
-        );
-        let advice = status.advice.expect("a no-device poll explains itself");
-        // Names both configured groups — the addresses that actually carry
-        // video — so the operator learns what this machine is set up to do
-        // rather than what it lacks.
-        assert!(advice.contains(&send.to_string()), "{advice}");
-        assert!(advice.contains(&receive.ip().to_string()), "{advice}");
-        assert!(!advice.to_lowercase().contains("video device"), "{advice}");
-        // Deliberately *not* asserting a command line. An earlier version
-        // of this test required the string "--synthetic", which pinned the
-        // page to teaching terminal flags — the habit R2 exists to remove.
-        // Naming the tools is allowed; requiring an invocation is not.
-        assert!(
-            !advice.contains("--addr") && !advice.contains("--port"),
-            "the operator surface should not be handing out command lines: {advice}"
-        );
-        // R-18: the interim "use the CLI tools" wording is gone. The advice
-        // now points at the catalog entry that needs no device instead.
-        assert!(!advice.contains("lunalux-pattern"), "{advice}");
-        assert!(!advice.contains("lunalux-viewer-dev"), "{advice}");
-        assert!(advice.contains("Loopback check"), "{advice}");
-        assert!(advice.to_lowercase().contains("click"), "{advice}");
+        assert_eq!(status.advice, None);
+        assert_eq!(status.detail, None);
     }
 
     #[test]
@@ -717,7 +671,7 @@ mod tests {
         status.interface_address = None;
         let (headline, advice) = summarize(&status);
         assert!(headline.contains("no network address on en5"));
-        assert!(advice.unwrap().contains("bench network cable"));
+        assert!(advice.unwrap().contains("network cable"));
         assert!(!status.ready_to_test());
     }
 
@@ -730,21 +684,14 @@ mod tests {
     fn an_addressless_configured_interface_outranks_no_device_configured() {
         use lunalux_nmos::TcpTransport;
         let device: NmosClient<TcpTransport> = NmosClient::connect("", 8090);
-        let send = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 1), 5004);
-        let receive = SocketAddrV4::new(Ipv4Addr::new(239, 21, 10, 2), 5004);
         // Not a real interface, so it resolves with no address — the same
         // shape as bridge0 with nothing plugged into Thunderbolt.
-        let status = poll(&device, "bridge0", false, send, receive);
+        let status = poll(&device, "bridge0", false);
 
         assert!(!status.device_configured, "the bug needs both true at once");
         assert!(
             status.headline.contains("no network address on bridge0"),
             "{}",
-            status.headline
-        );
-        assert!(
-            !status.headline.contains("still work"),
-            "an addressless interface makes that claim false: {}",
             status.headline
         );
         assert!(

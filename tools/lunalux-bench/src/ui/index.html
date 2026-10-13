@@ -56,7 +56,18 @@
      visible no matter which section is open — a patch made from NMOS must
      read as a status change even while looking at Settings. */
   .statusbar { padding: 14px 24px; border-bottom: 1px solid var(--edge); }
-  .statusbar .headline { font-size: 16px; margin: 0; }
+  .statusbar .headline { font-size: 16px; margin: 0 0 4px; }
+  /* UI-09: what this machine sends and receives on, as two labelled lists
+     (the owner: "a field for Sending on: and then a list of multicast
+     groups, as well as receiving on … but a sentence is weird"). */
+  .onair { display: grid; grid-template-columns: max-content 1fr; gap: 2px 18px;
+           margin: 0; font-size: 13px; }
+  .onair dt { color: var(--dim); }
+  .onair dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .onair .group { font-family: ui-monospace, monospace; font-size: 12px; }
+  .onair .who { color: var(--dim); margin-left: 6px; }
+  .onair .none { color: var(--dim); }
+  .onair .item + .item { margin-left: 16px; }
   .run-indicator { display: inline-flex; align-items: center; gap: 6px;
                     font-size: 11px; padding: 2px 9px; border-radius: 999px;
                     border: 1px solid var(--warn); color: var(--warn);
@@ -76,6 +87,26 @@
   section { margin-bottom: 28px; }
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
        color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  /* UI-09: what a section is for is hover help on its title, hidden until
+     asked — never a paragraph the section opens with. The owner: "these
+     paragraphs … feel like tooltips. can they be hidden until you
+     mouseover a section." The ⓘ is OBS's own property help (OBS-20), which
+     the owner praised the same day. A bridge above the tip keeps it open
+     while the pointer moves onto it, so a link inside it can be clicked. */
+  .help { position: relative; display: inline-block; margin-left: 6px; cursor: help;
+          text-transform: none; letter-spacing: 0; font-weight: 400; color: var(--dim);
+          vertical-align: baseline; }
+  .help::before { content: '\24D8'; font-size: 14px; }
+  .help:hover, .help:focus { color: var(--accent); outline: none; }
+  .help .tip { display: none; position: absolute; left: -8px; top: calc(100% + 6px); z-index: 50;
+               width: max-content; max-width: min(420px, 80vw); padding: 8px 12px;
+               background: var(--panel); color: var(--ink); border: 1px solid var(--edge);
+               border-radius: 8px; font-size: 13px; line-height: 1.45; white-space: normal;
+               box-shadow: 0 8px 22px rgba(0, 0, 0, .35); cursor: auto; }
+  .help .tip::before { content: ''; position: absolute; left: 0; right: 0; top: -8px; height: 8px; }
+  .help:hover .tip, .help:focus .tip, .help:focus-within .tip { display: block; }
+  .help .tip .line { display: block; margin-top: 6px; }
+  .help .tip .line.hidden { display: none; }
   .panel { background: var(--panel); border: 1px solid var(--edge);
            border-radius: 12px; padding: 18px; }
   .headline { font-size: 20px; line-height: 1.35; margin: 0; }
@@ -164,9 +195,12 @@
   .field select, .field input { width: 100%; }
   fieldset { border: 1px solid var(--edge); border-radius: 10px; padding: 12px 14px; margin: 0; }
   fieldset legend { font-size: 12px; color: var(--dim); padding: 0 6px; }
+  /* UI-09: a hint under a group of fields reads as one, not as body text. */
+  fieldset p.hint { font-size: 11px; color: var(--dim); margin: 8px 0 0; }
   .trio { display: grid; gap: 8px; grid-template-columns: 2fr 1fr 1fr; }
   .problem { margin-top: 10px; padding: 8px 12px; border-radius: 8px;
-             border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; }
+             border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px;
+             white-space: pre-line; }
   .problem.blocking { border-left-color: var(--bad); color: var(--ink); }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
@@ -225,8 +259,31 @@
   .patchbay { display: grid; gap: 16px; margin-top: 8px;
               grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
               height: calc(100vh - var(--patchbar-height, 56px) - 8px - var(--patchbay-below, 72px));
-              min-height: 360px; }
-  .patchbay .pick { overflow-y: auto; min-height: 0; padding-right: 4px; }
+              min-height: 360px;
+              --well: color-mix(in srgb, var(--bg) 55%, var(--panel)); }
+  /* UI-09: a list that scrolls has to look like one. The owner: "it's
+     impossible for the user to know that those sections scroll … you spend
+     a bunch of time looking for a machine in the list that you swear isnt
+     there". Each list sits in a slightly darker well, its scrollbar is
+     always drawn while there is more to see, and a shaded edge with "more"
+     sits on whichever end has rows cut off (`updateScrollShades`). */
+  .patchbay .pick-wrap { position: relative; min-height: 0; display: flex; flex-direction: column; }
+  .patchbay .pick { flex: 1 1 auto; overflow-y: auto; min-height: 0; padding: 0 6px 6px 8px;
+                    background: var(--well); border: 1px solid var(--edge); border-radius: 10px;
+                    scrollbar-gutter: stable; }
+  .patchbay .pick::-webkit-scrollbar { width: 9px; }
+  .patchbay .pick::-webkit-scrollbar-track { background: transparent; }
+  .patchbay .pick::-webkit-scrollbar-thumb { background: var(--dim); border-radius: 5px;
+                                             border: 2px solid var(--well); }
+  .patchbay .shade { position: absolute; left: 1px; right: 10px; height: 34px; z-index: 2;
+                     pointer-events: none; display: none; align-items: flex-end;
+                     justify-content: center; font-size: 11px; color: var(--ink);
+                     letter-spacing: .06em; text-transform: uppercase; }
+  .patchbay .shade.below { bottom: 1px; padding-bottom: 3px; border-radius: 0 0 10px 10px;
+                           background: linear-gradient(to bottom, transparent, var(--well) 70%); }
+  .patchbay .pick-wrap.more-below .shade.below { display: flex; }
+  /* Rows scrolled away above: the list's sticky heading carries a shadow. */
+  .patchbay .pick-wrap.more-above .pick h3 { box-shadow: 0 7px 8px -6px rgba(0, 0, 0, .55); }
   /* A window too narrow for two readable halves stacks them, in the page's
      own scroll, rather than truncating — an operator picking the wrong SDI
      because a name was cut off is what this panel exists to prevent. */
@@ -243,14 +300,22 @@
               display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
               padding: 8px 0; margin-top: 8px; min-height: 40px; }
   .patchbar .chip { margin-top: 0; }
-  .patchbar .result { margin: 0; padding: 5px 12px; flex: 1 1 320px; }
+  /* UI-09: nothing in the bar changes its height. The owner unrouting a
+     wall: "the unpatch and patch button UI jumps around as soon as I click
+     on something meaning I usually end up unpatching the audio" — a result
+     that wrapped onto another line pushed both lists down under the
+     pointer. The chosen source has a fixed slot, and the result line is
+     always two lines tall, there or not, scrolling past that (the whole
+     of it on hover). */
+  .patchbar .picked { flex: 0 1 360px; min-width: 0; height: calc(2.8em + 10px);
+                     display: flex; align-items: center; font-size: 13px; }
+  .patchbar .picked .chip { max-width: 100%; padding: 4px 6px 4px 12px; white-space: nowrap; }
+  .patchbar .picked .chip b { min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                              white-space: nowrap; }
+  .patchbar .result { margin: 0; padding: 4px 12px; flex: 1 1 320px; font-size: 13px;
+                      line-height: 1.4; height: calc(2.8em + 10px); overflow-y: auto; }
+  #connections-result.hidden { display: block; visibility: hidden; }
   .patchbar .empty-note { margin: 0; font-size: 13px; }
-  /* N-12: Patch at hh:mm:ss — one time for every Patch on the page. */
-  .patch-at { font-size: 12px; color: var(--dim); display: inline-flex; gap: 6px;
-              align-items: center; text-transform: none; letter-spacing: 0;
-              font-weight: 400; margin-left: 6px; }
-  .patch-at input { font-size: 13px; }
-  .patch-at.set { color: var(--warn); font-weight: 600; }
   .essences { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px;
               overflow: hidden; flex: none; }
   .essences button { border: none; border-radius: 0; padding: 5px 12px; font-size: 13px; }
@@ -261,9 +326,9 @@
      are looking at — the sticky sidenav (R-22) sets the precedent for
      `top: 0`, and an opaque background is what keeps rows from sliding
      through the header rather than under it. */
-  .pick h3 { position: sticky; top: 0; z-index: 1; background: var(--panel);
+  .pick h3 { position: sticky; top: 0; z-index: 1; background: var(--well, var(--panel));
              font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
-             color: var(--dim); margin: 0 0 8px; padding: 4px 0; font-weight: 600; }
+             color: var(--dim); margin: 0 -6px 8px -8px; padding: 6px 6px 4px 8px; font-weight: 600; }
   /* UI-01 Part 2: a real fleet (two Macs, two converters, several ports
      each) does not fit on screen as two long flat lists — every
      node-group is a <summary>/<details> pair so a node the operator is
@@ -308,6 +373,9 @@
                        color: var(--dim); }
   .port .sub { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
                color: var(--dim); font-size: 12px; }
+  /* UI-09: a row is always two lines, so one losing its detail when it is
+     unpatched never pulls the row under it up beneath the pointer. */
+  .port .sub:empty::before { content: '\00a0'; }
   .port b { font-weight: 600; }
   .port span { display: block; color: var(--dim); font-size: 12px; }
   .port.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
@@ -350,12 +418,16 @@
      action column's *right edge* in one place down the whole list
      whether a row shows one button or two, which is what makes a long
      destination list scannable. */
-  .port-row .actions { display: flex; gap: 6px; justify-content: flex-end;
-                       flex: 0 1 auto; min-width: 84px; }
-  /* A row showing both does not need the alignment floor twice. Unpatch
-     holds the column's right edge; the re-route beside it shrinks to its
-     own label rather than squeezing the row's text onto a second line. */
-  .port-row .actions button.take:not(:only-child) { min-width: 0; }
+  /* UI-09: two fixed slots, Patch then Unpatch, on every row, whether or
+     not a row offers both. A button that is not offered leaves its slot
+     empty rather than letting the other slide into it: picking a source or
+     unpatching a row never moves a button under the pointer (the owner kept
+     "unpatching the audio" when the buttons jumped). */
+  .port-row .actions { display: grid; grid-template-columns: 76px 84px; gap: 6px;
+                       flex: none; }
+  .port-row .actions .slot { display: block; }
+  .port-row .actions button.take, .port-row .actions button.unpatch {
+    min-width: 0; max-width: none; width: 100%; }
   /* A refused action drops the colour rather than dimming it: a faded green
      still reads as "go" across a bench room, and this one is not. */
   .port-row button:disabled {
@@ -370,14 +442,26 @@
      device with its own connection API gets a clickable one. */
   .source-row { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 4px; }
   .source-row .port { margin-bottom: 0; flex: 1 1 auto; min-width: 0; }
+  /* UI-09: drawn as a switch — a track and a knob — so off reads as a
+     switch set to off, not as an empty bullet (the owner: "these switches
+     dont look like switches"). Knob left on an outlined track is off; knob
+     right on green is on; on amber, on with no signal in — its hover says
+     so first ("what is a yellow switch"); knob in the middle on a half-green
+     track, some of a device's senders on. */
   .switch {
-    flex: none; width: 14px; height: 14px; margin-top: 4px; padding: 0;
-    border-radius: 50%; border: 2px solid var(--dim); background: transparent;
+    flex: none; position: relative; width: 28px; height: 16px; margin-top: 3px; padding: 0;
+    border-radius: 999px; border: 1.5px solid var(--dim); background: var(--bg);
+  }
+  .switch::after {
+    content: ''; position: absolute; top: 1.5px; left: 1.5px; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--dim); transition: left .12s;
   }
   .switch.on { background: var(--good); border-color: var(--good); }
   .switch.no-input { background: var(--warn); border-color: var(--warn); }
+  .switch.on::after, .switch.no-input::after { left: 13.5px; background: var(--action-ink); }
   .switch.mixed { border-color: var(--good);
-                  background: linear-gradient(to right, var(--good) 50%, transparent 50%); }
+                  background: linear-gradient(to right, var(--good) 50%, var(--bg) 50%); }
+  .switch.mixed::after { left: 7.5px; background: var(--ink); }
   .switch:not(:disabled):hover { border-color: var(--accent); }
   /* Dimmed only when off and non-clickable (a LunaLux sender at rest, or a
      device that is not answering) — an "on" switch never dims just
@@ -620,7 +704,7 @@
 </div>
 
 <header>
-  <h1>LunaLux Bench</h1>
+  <h1>LunaLux Settings</h1>
   <span class="mode hidden" id="mode-badge"></span>
   <!-- MV-14: a machine with no desktop, on purpose. Said once, here. -->
   <span class="mode hidden" id="headless-badge"
@@ -633,7 +717,7 @@
   <!-- P-03: nonzero here means "something LunaLux-spawned is still using
        this machine" — visible from every section, not only Settings,
        which is where the full list with carrier detail lives. -->
-  <a href="#settings" class="run-indicator hidden" id="ps-indicator"></a>
+  <a href="#system" class="run-indicator hidden" id="ps-indicator"></a>
   <!-- PTP-04: shown only when the clock is asked for and is not delivering.
        An operator sending to a converter needs to know that from whichever
        tab they are on — and when time is fine there is nothing to say, so
@@ -665,10 +749,17 @@
 
 <!-- Stays global, above the nav: this is "the headline/status line" the
      brief keeps out of any one section (a patch made from NMOS must still
-     read as a status change while looking at Settings). -->
+     read as a status change while looking at System).
+     UI-09: this machine, as labelled lists — what it sends on and what it
+     receives on. A headline only when there is something to say about a
+     device it drives; no sentence about what still works. -->
 <div class="statusbar">
-  <h2>The bench right now</h2>
+  <h2>This machine</h2>
   <p class="headline" id="status-headline">Looking…</p>
+  <dl class="onair" id="status-onair">
+    <dt>Sending on</dt><dd id="status-sending"><span class="none">—</span></dd>
+    <dt>Receiving on</dt><dd id="status-receiving"><span class="none">—</span></dd>
+  </dl>
   <p class="advice hidden" id="status-advice"></p>
   <p class="detail hidden" id="status-detail"></p>
 </div>
@@ -683,18 +774,18 @@
     <a href="#tests" data-section="tests">Tests</a>
     <a href="#timing" data-section="timing">Timing</a>
     <a href="#utilization" data-section="utilization">Utilization</a>
-    <a href="#settings" data-section="settings">Settings</a>
+    <!-- UI-09: System, not Settings — the window is LunaLux Settings, so
+         "Settings → Settings" named nothing. It holds this machine's
+         configuration, its processes and its run log. -->
+    <a href="#system" data-section="system">System</a>
   </nav>
 <main>
   <section id="section-nmos" class="page">
-    <section>
-      <h2>Device channels</h2>
+    <!-- UI-09: only when this machine drives a device. With none set
+         there is nothing to list and nothing to say about it. -->
+    <section id="channels-section" class="hidden">
+      <h2>Device channels <span class="help" tabindex="0" aria-label="About this"><span class="tip">The channels of the device this machine drives.<br>Turn each one&rsquo;s sending on or off.<br>Arriving is measured here: a device can say it sends while nothing is on the wire.</span></span></h2>
       <div class="panel">
-        <p class="advice">
-          This box's own channels: turn its built-in sending on or off, and see whether
-          anything is actually arriving on each — a device can report a channel as
-          transmitting while nothing is on the wire.
-        </p>
         <div class="channels" id="channels"></div>
       </div>
     </section>
@@ -705,12 +796,8 @@
          Connections because a converter that has stopped answering is the
          reason its ports are missing from the list below. -->
     <section id="gone-section" class="hidden">
-      <h2>Devices that have gone quiet</h2>
+      <h2>Devices that have gone quiet <span class="help" tabindex="0" aria-label="About this"><span class="tip">Seen on this network, not answering now.<br>LunaLux asked each one directly.<br>Forget one that has left for good.</span></span></h2>
       <div class="panel">
-        <p class="advice">
-          LunaLux has seen these on this network and cannot see them now, so it went and
-          asked them directly. A box that has genuinely left the bench can be dismissed.
-        </p>
         <div id="gone-list"></div>
       </div>
     </section>
@@ -721,20 +808,19 @@
          panel (Viewer) is untouched and stays that way — typed addresses
          and pasted SDPs are how debugging works (goals/app-family.md). -->
     <section id="connections-section">
-      <h2>Connections</h2>
+      <h2>Connections <span class="help" tabindex="0" aria-label="About this"><span class="tip">Pick a source, then press Patch on each destination.<br>Patching starts the source.<br>Unpatching stops it, if nothing else needs it.<br>A switch on a source row is green when it is sending, amber when it is on with no signal in.</span></span></h2>
       <div class="panel">
-        <!-- UI-06: two short lines, not a paragraph. -->
-        <p class="advice">
-          Pick a source, then press Patch on each destination.<br>
-          Patching starts the source. Unpatching stops it, if nothing else needs it.
-        </p>
         <!-- N-04. How this machine is found, which is invisible from the
              list below: a registered machine and a peer-to-peer one look
              identical here, and which of the two it is decides whether a
              controller that cannot browse can see this machine at all.
              Never hidden — "no registry" is a real answer and the one an
-             operator most often needs to read. -->
-        <p class="advice" id="registry-line"></p>
+             operator most often needs to read. UI-09: a labelled field. -->
+        <dl class="onair" id="registry-facts">
+          <dt>Registry</dt><dd id="registry-line"></dd>
+          <dt class="hidden" id="registry-hosting-k">Hosting</dt><dd class="hidden" id="registry-hosting"></dd>
+          <dt class="hidden" id="registry-others-k">Also found</dt><dd class="hidden" id="registry-others"></dd>
+        </dl>
         <p class="advice hidden" id="connections-message"></p>
         <!-- R-34: the source, chosen once, travels with the operator down the
              page — this is what turns "patch this to five destinations" into
@@ -751,29 +837,33 @@
                     title="Pictures only. Patching one leaves every audio route alone.">Video</button>
             <button data-essences="audio" title="Audio senders and receivers only.">Audio</button>
           </div>
-          <div class="chip hidden" id="patch-from-chip">
-            Patching from: <b id="patch-from-chip-name"></b>
-            <span id="patch-from-chip-where"></span>
-            <button id="patch-from-chip-clear">change</button>
+          <div class="picked">
+            <div class="chip hidden" id="patch-from-chip">
+              Patching from: <b id="patch-from-chip-name"></b>
+              <span id="patch-from-chip-where"></span>
+              <button id="patch-from-chip-clear">change</button>
+            </div>
+            <p class="empty-note" id="patch-from-none">Pick a source to patch from.</p>
           </div>
-          <p class="empty-note" id="patch-from-none">Pick a source to patch from.</p>
           <p class="result hidden" id="connections-result"></p>
         </div>
+        <!-- UI-09: each list in its own well, with a shaded "more" edge
+             wherever rows are cut off. ADR 0036: no "patch at" — scheduled
+             routing is the Router's, if anyone's. -->
         <div class="patchbay">
-          <div class="pick">
-            <h3>Send this</h3>
-            <div id="connections-sources"></div>
+          <div class="pick-wrap">
+            <div class="pick">
+              <h3>Send this</h3>
+              <div id="connections-sources"></div>
+            </div>
+            <div class="shade below" aria-hidden="true">more &#9662;</div>
           </div>
-          <div class="pick">
-            <h3>To here
-              <!-- N-12: an IS-05 scheduled activation. Empty is now. Here
-                   rather than on the bar, which must not change height. -->
-              <label class="patch-at" id="patch-at-label"
-                     title="Every Patch waits until this time. Clear it to patch now.">
-                · patch at <input type="time" step="1" id="patch-at">
-              </label>
-            </h3>
-            <div id="connections-destinations"></div>
+          <div class="pick-wrap">
+            <div class="pick">
+              <h3>To here</h3>
+              <div id="connections-destinations"></div>
+            </div>
+            <div class="shade below" aria-hidden="true">more &#9662;</div>
           </div>
         </div>
       </div>
@@ -785,11 +875,10 @@
        its windows, and each one is on NMOS once it exists. This page only
        opens it and links to its page. -->
   <section>
-    <h2>Viewer</h2>
+    <h2>Viewer <span class="help" tabindex="0" aria-label="About this"><span class="tip">Viewer windows are made in LunaLux Viewer.</span></span></h2>
     <div class="panel" id="viewer-card">
-      <p class="advice">Viewer windows are made in LunaLux Viewer.</p>
-      <p class="advice hidden" id="viewer-headless">This machine is headless. It has no screen for a viewer window.<br>
-        Its walls send their pictures. Route a wall to a viewer on another machine.</p>
+      <p class="advice hidden" id="viewer-headless">No screen on this machine.<br>
+        Route its walls to a Viewer on another machine.</p>
       <div class="row" id="viewer-buttons">
         <button class="go" id="viewer-open">Open Viewer</button>
         <a class="button" id="viewer-settings" href="#viewer"
@@ -799,25 +888,15 @@
   </section>
 
   <section>
-    <h2>Watch a device channel</h2>
+    <h2>Watch a device channel <span class="help" tabindex="0" aria-label="About this"><span class="tip">A window on this machine showing one channel.<br>A channel with nothing arriving shows an empty window until something starts.<br>Channels come from the device this machine drives (<a href="#system">System</a>), or from a stream pasted below and watched.</span></span></h2>
     <div class="panel">
-      <p class="advice">
-        Open a picture of any channel on this screen, on this machine. Works whether or not
-        it is sending right now — a channel with nothing arriving just shows an empty window
-        until something starts.
-      </p>
       <div id="watch-list"></div>
     </div>
   </section>
 
   <section>
-    <h2>Point a receiver at a stream</h2>
+    <h2>Point a receiver at a stream <span class="help" tabindex="0" aria-label="About this"><span class="tip">For a sender without NMOS.<br>Paste the SDP you were handed: from the device&rsquo;s own page, an email, a chat.<br>LunaLux shows what it understood before anything is sent to the device.</span></span></h2>
     <div class="panel">
-      <p class="advice">
-        Patches the box's receiver onto a stream from a non-NMOS sender. Paste the SDP
-        you were handed — from the device's own web page, an email, a chat message — and
-        LunaLux says what it understood before anything is sent to the box.
-      </p>
 
       <div class="row" id="saved-streams-row">
         <label for="stream-saved" class="advice" style="font-size:13px;">Saved streams</label>
@@ -834,9 +913,8 @@
       <div class="field" style="margin-top:12px;">
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
-        <span class="hint">Paste the SDP text itself. Sending from this machine? The
-          <a href="#sender">Test Pattern Sender</a> panel and the <a href="#tests">Loopback check</a>
-          each show the SDP of the stream they send.</span>
+        <span class="hint">The SDP text itself. A <a href="#sender">pattern row</a> and the
+          <a href="#tests">Loopback check</a> each show theirs.</span>
       </div>
 
       <div class="understood hidden" id="sdp-understood"></div>
@@ -853,13 +931,10 @@
         <button id="receiver-disconnect">Disconnect</button>
       </div>
 
-      <p class="advice" style="margin-top:14px; font-size:12px;">
-        Or name an SDP file on this machine — what
-        <code style="display:inline;padding:1px 6px;">lunalux-pattern --sdp-out &lt;path&gt;</code>
-        writes. Used only when the box above is empty.
-      </p>
-      <div class="row">
-        <input id="receiver-sdp-path" type="text" placeholder="/path/to/pattern.sdp" style="flex:1; min-width:16em;">
+      <div class="field" style="margin-top:14px;">
+        <label for="receiver-sdp-path">SDP file on this machine</label>
+        <input id="receiver-sdp-path" type="text" placeholder="/path/to/pattern.sdp">
+        <span class="hint">Used when the SDP field is empty.</span>
       </div>
 
       <p class="result hidden" id="receiver-result"></p>
@@ -869,20 +944,7 @@
 
   <section id="section-sender" class="page">
   <section>
-    <h2>Test Pattern Sender</h2>
-    <p class="advice">
-      Sends test patterns from this machine.<br>
-      Each sender below is its own stream, on its own multicast group, with its own
-      Start and Stop.<br>
-      Name a receiver and this machine patches the box onto it too — the whole loop,
-      with nothing typed in a terminal.<br>
-      Every controller on the network sees each of these by name, so anyone can start
-      one from there instead.<br>
-      Name them in Settings — one sender per name, in group order.<br>
-      Each sender at once is more work than the last. On a fanless Mac, expect the
-      second one to cost pacing before it costs pictures — watch the <em>late</em>
-      counter.
-    </p>
+    <h2>Test Pattern Sender <span class="help" tabindex="0" aria-label="About this"><span class="tip">Test patterns sent from this machine.<br>Each row is its own stream, on its own group, with its own Start and Stop.<br>Every controller on the network sees each row by name.<br>Name the rows in <a href="#system">System</a>.<br>Each row at once is more work: on a fanless Mac, watch the <em>late</em> counter.</span></span></h2>
     <div id="demo-senders"></div>
   </section>
   </section>
@@ -1041,7 +1103,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
           </tr>
         </table>
         <div class="sdp-box hidden" data-f="demo-sdp-box">
-          <p class="advice lead">This stream's SDP — paste it into any receiver, or keep it:</p>
+          <p class="advice lead">This stream&rsquo;s SDP</p>
           <textarea data-f="demo-sdp" readonly spellcheck="false"></textarea>
           <div class="row">
             <button data-f="demo-sdp-copy">Copy SDP</button>
@@ -1167,14 +1229,8 @@ Only LunaLux receivers on a jumbo network can take them.</p>
        "what is my clock doing", this is "what is out there", and an
        operator reaching for this usually has no clock yet. -->
   <section id="ptp-scan-section">
-    <h2>Find grandmasters</h2>
+    <h2>Find grandmasters <span class="help" tabindex="0" aria-label="About this"><span class="tip">Which domain does this facility use?<br>This lists every grandmaster announcing on the PTP network, on all 128 domains at once.<br>It only listens: nothing is sent, and a running clock is not disturbed.</span></span></h2>
     <div class="panel">
-      <p class="advice">
-        Don't know which domain this facility uses?<br>
-        This listens for every grandmaster announcing on the PTP network — all
-        128 domains at once — and lists what it hears.<br>
-        It only listens. Nothing is sent, and a running clock is not disturbed.
-      </p>
       <div class="row">
         <button class="primary" id="ptp-scan-go">Listen for grandmasters</button>
         <label for="ptp-scan-seconds" class="hint">for</label>
@@ -1222,7 +1278,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
       <svg class="spark hidden" id="run-spark" viewBox="0 0 300 60" preserveAspectRatio="none"></svg>
       <img class="snapshot hidden" id="run-snapshot" alt="What the stream looked like">
       <div class="sdp-box hidden" id="run-sdp-box">
-        <p class="advice lead">This test signal's SDP — paste it into any receiver, or keep it:</p>
+        <p class="advice lead">This test signal&rsquo;s SDP</p>
         <textarea id="run-sdp" readonly spellcheck="false"></textarea>
         <div class="row">
           <button id="run-sdp-copy">Copy SDP</button>
@@ -1254,9 +1310,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
        serves to any automation and the network view reads per machine. -->
   <section id="section-machines" class="page">
   <section>
-    <h2>Machines</h2>
-    <p class="advice">Every LunaLux machine on this network.<br>
-      Open one to change its settings from here.</p>
+    <h2>Machines <span class="help" tabindex="0" aria-label="About this"><span class="tip">Every LunaLux machine on this network.<br>Open one to change its settings from here.</span></span></h2>
     <table id="machines-table">
       <thead><tr><th>Machine</th><th>Version</th><th>MTU</th><th>PTP</th><th>Load</th>
         <th>Sending</th><th>Receiving</th><th>Apps</th></tr></thead>
@@ -1265,9 +1319,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
     <p class="util-note" id="machines-note"></p>
   </section>
   <section>
-    <h2>Groups in use</h2>
-    <p class="advice">Every multicast group a sender on this network uses, LunaLux or not.<br>
-      Red is a group two senders share.</p>
+    <h2>Groups in use <span class="help" tabindex="0" aria-label="About this"><span class="tip">Every multicast group a sender on this network uses, LunaLux or not.<br>Red: two senders share it.</span></span></h2>
     <table id="groups-table">
       <thead><tr><th>Group</th><th>Node</th><th>Sender</th><th>Sending</th></tr></thead>
       <tbody id="groups-rows"></tbody>
@@ -1275,10 +1327,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
     <p class="util-note hidden" id="groups-empty">No sender on this network says where it sends.</p>
   </section>
   <section>
-    <h2>Site token</h2>
-    <p class="advice">One lowercase word, the same on every machine.<br>
-      New token makes one you can say.<br>
-      Then each one's Settings can open the others.</p>
+    <h2>Site token <span class="help" tabindex="0" aria-label="About this"><span class="tip">One lowercase word, the same on every machine.<br>New token makes one you can say.<br>Then each machine can open the others from Machines.</span></span></h2>
     <div class="row">
       <input id="site-token" type="text" autocomplete="off" spellcheck="false"
              placeholder="none set">
@@ -1328,17 +1377,15 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   </section>
   </section>
 
-  <section id="section-settings" class="page">
+  <!-- UI-09: System — this machine's configuration, its processes and its
+       run log. -->
+  <section id="section-system" class="page">
   <section id="settings-section">
-    <h2>Settings</h2>
+    <h2>Configuration <span class="help" tabindex="0" aria-label="About this"><span class="tip">Which network this machine uses, the groups it sends and receives on, and the device it drives, if any.<br>Saved in a file you can copy to another machine.</span></span></h2>
     <div class="panel">
-      <p class="advice">
-        What this machine is: which network it uses, which groups it sends and receives on,
-        and — if you have one — the control address of a device it drives. Saved to
-        <code style="display:inline;padding:1px 6px;" id="settings-path"></code>, which you
-        can also copy to another machine.
-      </p>
-      <p class="advice" id="settings-mode"></p>
+      <dl class="onair">
+        <dt>Saved in</dt><dd><code style="display:inline;padding:1px 6px;" id="settings-path"></code></dd>
+      </dl>
       <div id="settings-problems"></div>
 
       <!-- The two networks (ADR 0020), side by side and in their own row so
@@ -1389,7 +1436,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
 
       <div class="settings" style="margin-top:14px;">
         <fieldset>
-          <legend>Device control (optional)</legend>
+          <legend>Device control (optional) <span class="help" tabindex="0" aria-label="About this"><span class="tip">The NMOS control address of a converter this machine drives: its channels, and patching it from a pattern row.</span></span></legend>
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-device-address">Address</label>
@@ -1400,13 +1447,9 @@ Only LunaLux receivers on a jumbo network can take them.</p>
               <input id="set-device-port" type="number" min="1" max="65535">
             </div>
           </div>
-          <p class="hint">
-            The NMOS control API of a third-party converter — only needed to switch its
-            channels or read its formats. Sending, receiving, and loopback don't use this.
-          </p>
         </fieldset>
         <fieldset>
-          <legend>NMOS registry (optional)</legend>
+          <legend>NMOS registry (optional) <span class="help" tabindex="0" aria-label="About this"><span class="tip">The registry this machine registers with.<br>Leave it empty to be found directly.</span></span></legend>
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label for="set-registry-address">Address</label>
@@ -1417,10 +1460,6 @@ Only LunaLux receivers on a jumbo network can take them.</p>
               <input id="set-registry-port" type="number" min="1" max="65535">
             </div>
           </div>
-          <p class="hint">
-            Where to find the registry this machine registers with.<br>
-            Leave it empty on a bench, where devices are talked to directly.
-          </p>
           <div class="trio" style="grid-template-columns:2fr 1fr;">
             <div class="field">
               <label><input id="set-registry-serve" type="checkbox">
@@ -1431,13 +1470,8 @@ Only LunaLux receivers on a jumbo network can take them.</p>
               <input id="set-registry-serve-port" type="number" min="1" max="65535">
             </div>
           </div>
-          <p class="hint">
-            Turn this on only for a facility that has no registry of its own.<br>
-            If there is already one, leave it off: a second registry is how two
-            halves of a plant stop seeing each other.<br>
-            Hosting one and using one are separate — this machine can host a
-            registry and still register with another.
-          </p>
+          <p class="hint">Only where the facility has no registry of its own.<br>
+            A second registry splits the network in two.</p>
         </fieldset>
       </div>
 
@@ -1493,25 +1527,13 @@ Only LunaLux receivers on a jumbo network can take them.</p>
         <div class="field">
           <label for="set-bench-port">Port this page is served on</label>
           <input id="set-bench-port" type="number" min="1" max="65535" style="max-width:10em;">
-          <span class="hint">Takes effect the next time LunaLux Bench starts.</span>
+          <span class="hint">Takes effect when LunaLux next starts.</span>
         </div>
       </div>
 
       <div class="settings" style="margin-top:14px;">
         <fieldset>
-          <legend>Run log (L-01)</legend>
-          <p class="hint">
-            One file per launch, holding this run's stats ticks and everything that
-            changed — enough for somebody on another machine to read the run cold.<br>
-            Off by default; turning it on starts logging immediately, with no restart.<br>
-            Older files are rotated away, the last <span id="log-keep">5</span> kept.
-          </p>
-          <p class="hint">
-            <strong>Turn this on before a bench day.</strong><br>
-            Every glitch lands in the file with the millisecond it happened, the packets
-            it lost and the stream it was on.<br>
-            It is the difference between &ldquo;it glitched&rdquo; and a diagnosis.
-          </p>
+          <legend>Run log <span class="help" tabindex="0" aria-label="About this"><span class="tip">One file per launch: this run&rsquo;s stats and everything that changed.<br>Every glitch lands in it with the millisecond, the packets lost and the stream.<br>Starts at once, no restart. The last <span id="log-keep">5</span> are kept.</span></span></legend>
           <div class="row">
             <label><input id="log-enabled" type="checkbox"> write a run log</label>
             <span class="hint" id="log-state"></span>
@@ -1541,17 +1563,11 @@ Only LunaLux receivers on a jumbo network can take them.</p>
        not from what this running Bench remembers starting, so a process
        from an old session or a script run by hand shows up here too. -->
   <section id="ps-section">
-    <h2>Processes</h2>
+    <!-- UI-09: the owner's own words for the heading; which two of these
+         are LunaLux itself is on its hover. -->
+    <h2>Every LunaLux process running on this machine <span class="help" tabindex="0" aria-label="About this"><span class="tip">For a sender: where it is aimed, and whether that network is still there.<br>Nothing here stops on its own. Stop ends one.<span class="line hidden" id="ps-itself"></span></span></span></h2>
     <div class="panel">
-      <p class="advice">
-        Every LunaLux process on this machine right now — name, how long it has been running,
-        who started it, and for a sender: where it is aimed, and whether that interface still
-        has carrier or has left this machine altogether. Nothing here stops on its own — a
-        process left running after you are done with it keeps costing this machine until
-        something ends it, and <strong>Stop</strong> is how you are that something.
-      </p>
       <p class="advice" id="ps-error"></p>
-      <p class="advice hidden" id="ps-itself"></p>
       <table id="ps-table" class="hidden">
         <thead>
           <tr>
@@ -1601,9 +1617,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   <!-- TOOL-05: where each frame's time goes, drawn from a run's log. -->
   <section id="section-timing" class="page">
   <section>
-    <h2>Timing</h2>
-    <p class="advice">Where each frame's time goes.<br>
-      Tick a log from this machine, or open a file or a run's folder.</p>
+    <h2>Timing <span class="help" tabindex="0" aria-label="About this"><span class="tip">Where each frame&rsquo;s time goes.<br>Tick a log from this machine, or open a file or a run&rsquo;s folder.</span></span></h2>
     <div class="panel">
       <div class="row" style="margin-top:0">
         <button id="timing-refresh">Refresh</button>
@@ -1642,10 +1656,14 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'timing', 'utilization', 'settings'];
+const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'timing', 'utilization', 'system'];
 const DEFAULT_SECTION = 'nmos';
+// UI-09: Settings became System; a link or a bookmark to the old name
+// still lands there.
+const SECTION_ALIASES = {settings: 'system'};
 function currentSection() {
-  const name = location.hash.replace(/^#/, '');
+  const asked = location.hash.replace(/^#/, '');
+  const name = SECTION_ALIASES[asked] || asked;
   return SECTIONS.includes(name) ? name : DEFAULT_SECTION;
 }
 let currentSectionShown = null;
@@ -1662,6 +1680,7 @@ function showSection() {
   // its readable column.
   document.querySelector('main').classList.toggle('wide', name === 'nmos');
   measurePatchbar();
+  updateScrollShades();
 }
 window.addEventListener('hashchange', () => {
   const was = currentSectionShown;
@@ -1949,7 +1968,27 @@ function measurePatchbar() {
     (bay.getBoundingClientRect().bottom + window.scrollY);
   section.style.setProperty('--patchbay-below', `${Math.max(0, Math.round(below))}px`);
 }
-window.addEventListener('resize', measurePatchbar);
+window.addEventListener('resize', () => { measurePatchbar(); updateScrollShades(); });
+
+// UI-09: a list with rows cut off says so — a shaded "more" edge at the
+// foot while there is more below, a shadow under its heading once rows
+// have scrolled away above. Read again on every scroll, redraw, fold and
+// resize, since any of them can change what is cut off.
+function updateScrollShades() {
+  for (const pick of document.querySelectorAll('#connections-section .pick')) {
+    const wrap = pick.parentElement;
+    const scrolls = getComputedStyle(pick).overflowY !== 'visible';
+    const below = scrolls && pick.scrollHeight - pick.scrollTop - pick.clientHeight > 2;
+    wrap.classList.toggle('more-below', below);
+    wrap.classList.toggle('more-above', scrolls && pick.scrollTop > 2);
+  }
+}
+for (const pick of document.querySelectorAll('#connections-section .pick')) {
+  pick.addEventListener('scroll', updateScrollShades, {passive: true});
+  // A node folded or opened changes the list's height; `toggle` does not
+  // bubble, so it is caught on the way down.
+  pick.addEventListener('toggle', updateScrollShades, true);
+}
 
 function renderConnections(data) {
   CONNECTIONS = data;
@@ -1998,6 +2037,7 @@ function renderConnections(data) {
   drawPorts($('connections-destinations'), 'destinations');
   updatePatchFromChip();
   measurePatchbar();
+  updateScrollShades();
 }
 
 // The chosen source as this refresh describes it: its name, its node's
@@ -2193,9 +2233,9 @@ function isLunaLux(source) {
 }
 
 // N-20: where a LunaLux sender is started and stopped, for its switch's
-// hover — by its `kind`.
+// hover — by its `kind`. UI-09: by the name the operator clicks.
 const LUNALUX_HOME = {
-  pattern: {start: 'Start it on the Sender tab.', stop: 'Stop it on the Sender tab.'},
+  pattern: {start: 'Start it in Test Pattern Sender.', stop: 'Stop it in Test Pattern Sender.'},
   wall: {start: "Turn on the wall's output on its page.",
          stop: "Turn off the wall's output on its page."},
   obs: {start: 'Start the output in OBS.', stop: 'Stop the output in OBS.'},
@@ -2338,9 +2378,11 @@ function drawSource(node, device, source) {
     sw.title = `${source.name} does not say whether it is on.`;
   } else if (isLunaLux(source)) {
     // M6-07: started and stopped on its own tab, never clicked here.
+    // UI-09: what the switch shows comes first — amber is named, not left
+    // to be guessed ("what is a yellow switch").
     sw.disabled = true;
     const home = lunaluxHome(source.kind);
-    sw.title = on ? home.stop : home.start;
+    sw.title = `${word}.\n${on ? home.stop : home.start}`;
   } else {
     // N-21: off is refused while anything listed here is receiving it —
     // the row's second line already says who.
@@ -2459,9 +2501,16 @@ function drawDestination(node, destination) {
     .filter(Boolean).join('\n');
   row.appendChild(info);
 
+  // UI-09: Patch's slot, then Unpatch's, on every row — an action that is
+  // not offered leaves its slot empty, so nothing moves under the pointer.
   const actions = document.createElement('div');
   actions.className = 'actions';
   row.appendChild(actions);
+  const emptySlot = () => {
+    const slot = document.createElement('span');
+    slot.className = 'slot';
+    return slot;
+  };
 
   // UI-03, and the whole of this change: **the action follows the
   // receiver's actual state**, read back off the box by the 5s poll —
@@ -2497,20 +2546,17 @@ function drawDestination(node, destination) {
     take.disabled = !!refusal;
     take.title = refusal || (busy
       ? `Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to ${hostFirst(node.label, destination.name)} instead`
-      : `Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to ${hostFirst(node.label, destination.name)}`) + patchAtWords();
+      : `Patch ${hostFirst(PATCH_FROM.nodeLabel, PATCH_FROM.name)} to ${hostFirst(node.label, destination.name)}`);
     take.onclick = async () => {
       if (!PATCH_FROM || !node.can_be_routed) return;
       take.disabled = true;
       try {
-        const at = patchAtUnixMs();
-        showConnectionsBusy(at ? `Scheduling ${destination.name}…` : `Patching ${destination.name}…`);
+        showConnectionsBusy(`Patching ${destination.name}…`);
         const answer = await postJSON('api/connections/patch', {
           from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
           to_node: node.key, receiver: destination.id,
           // UI-06: a pictures-only page leaves the audio where it is.
           follow_audio: ESSENCES === 'both',
-          // N-12: when the receiver switches, if a time is set.
-          at_unix_ms: at,
         });
         showConnectionsResult(answer);
         await settleConnections();
@@ -2522,6 +2568,8 @@ function drawDestination(node, destination) {
       }
     };
     actions.appendChild(take);
+  } else {
+    actions.appendChild(emptySlot());
   }
 
   if (busy) {
@@ -2551,6 +2599,8 @@ function drawDestination(node, destination) {
       }
     };
     actions.appendChild(stop);
+  } else {
+    actions.appendChild(emptySlot());
   }
   return row;
 }
@@ -2664,32 +2714,65 @@ $('patch-from-chip-clear').onclick = () => {
 // The sentence itself is written on the Rust side, where the state lives,
 // so the page and a log say the same thing; what is added here is the
 // failover order, which only matters when there is more than one.
+// UI-09: labelled fields — the registry, the one this machine hosts, the
+// others it could move to — not a sentence. The server's own sentence is
+// the field's hover.
+const REGISTRY_WORDS = {
+  'no-registry': () => 'None · found directly',
+  'registering': (at) => `Joining ${at}`,
+  'registered': (at, n) => `${at} · ${n} resources`,
+  'failing-over': (at) => `${at} · not answering, still trying`,
+};
 function renderRegistry(registry) {
   const line = $('registry-line');
-  if (!registry) { line.textContent = ''; return; }
-  let said = registry.line;
-  if (registry.fault) said += ' ' + registry.fault;
+  const field = (id, value) => {
+    $(id).textContent = value || '';
+    $(id).classList.toggle('hidden', !value);
+    $(id + '-k').classList.toggle('hidden', !value);
+  };
+  if (!registry) { line.textContent = '—'; field('registry-hosting', ''); field('registry-others', ''); return; }
+  const at = registry.active ? registry.active.endpoint : null;
+  const word = at || registry.state === 'no-registry' ? REGISTRY_WORDS[registry.state] : null;
+  let said = word ? word(at, registry.resources) : 'Looking';
+  if (registry.fault) said += ' · ' + registry.fault;
+  line.textContent = said;
+  line.title = registry.line || '';
   // A machine hosting the registry and a machine that merely found one
   // look identical in every other field, and only one of them is yours to
   // fix when it goes quiet (ADR 0023).
-  if (registry.hosted) {
-    said += ' This machine is hosting a registry, at ' + registry.hosted.endpoint + '.';
-  }
+  field('registry-hosting', registry.hosted ? registry.hosted.endpoint : '');
   // Only worth saying when there is a choice to be made between them.
   const others = (registry.known || []).filter(
     r => !registry.active || r.endpoint !== registry.active.endpoint);
-  if (others.length) {
-    said += ' Also on this network: ' + others.map(r => r.endpoint).join(', ') + '.';
-  }
-  line.textContent = said;
+  field('registry-others', others.map(r => r.endpoint).join(', '));
+}
+
+// UI-09: "Sending on" and "Receiving on" — the groups this machine's own
+// senders and receivers are using now, each with what is using it. An
+// empty list is a dash: nothing sending is not a problem to explain.
+function renderOnAir(groups) {
+  const fill = (id, items) => {
+    const cell = $(id);
+    if (!items || !items.length) {
+      cell.innerHTML = '<span class="none">—</span>';
+      return;
+    }
+    cell.innerHTML = items.map((item) =>
+      `<span class="item"><span class="group">${escapeHtml(item.group)}</span>` +
+      `<span class="who">${escapeHtml(item.name)}</span></span>`).join('');
+  };
+  fill('status-sending', groups && groups.sending);
+  fill('status-receiving', groups && groups.receiving);
 }
 
 function renderStatus(status) {
   STATUS = status;
   renderRegistry(status.registry);
+  // UI-09: the device this machine drives is named only when there is one.
   $('where').textContent =
-    `device ${status.endpoint} · interface ${status.interface.name}` +
-    (status.interface.address ? ` (${status.interface.address})` : ' (no address)');
+    `interface ${status.interface.name}` +
+    (status.interface.address ? ` (${status.interface.address})` : ' (no address)') +
+    (status.device_configured ? ` · device ${status.endpoint}` : '');
   // The running build, not just a version number that a whole week of
   // commits shares (R-02: this is what tells a stale bench apart from the
   // one an operator just started).
@@ -2698,9 +2781,12 @@ function renderStatus(status) {
   $('headless-badge').classList.toggle('hidden', !status.headless);
   $('viewer-headless').classList.toggle('hidden', !status.headless);
   $('viewer-buttons').classList.toggle('hidden', !!status.headless);
-  $('status-headline').textContent = status.headline;
+  show($('status-headline'), status.headline);
   show($('status-advice'), status.advice);
   show($('status-detail'), status.detail);
+  renderOnAir(status.groups);
+  // UI-09: Device channels only on a machine that drives a device.
+  $('channels-section').classList.toggle('hidden', !status.device_configured);
 
   renderGoneQuiet(status.nodes && status.nodes.missing);
 
@@ -2789,10 +2875,11 @@ function renderWatchSection() {
     if (!known.has(name)) channels.push({name, transmitting: false, pasted: true});
   }
   if (!channels.length) {
+    // UI-09: one word for nothing to list; where channels come from is
+    // the heading's help.
     const p = document.createElement('p');
-    p.className = 'advice';
-    p.innerHTML = 'No channels yet. Paste an SDP in the receiver panel and press ' +
-      '"Watch on this machine", or set a device control address in <a href="#settings">Settings</a>.';
+    p.className = 'empty-note';
+    p.textContent = 'No channels.';
     container.appendChild(p);
     return;
   }
@@ -2860,7 +2947,7 @@ function renderCatalog(catalog) {
       // Settings save) after the catalog is drawn once.
       const note = document.createElement('p');
       note.className = 'facts advice device-note';
-      note.innerHTML = 'Needs a device control address, set in <a href="#settings">Settings</a>.';
+      note.innerHTML = 'Needs a device control address, set in <a href="#system">System</a>.';
       card.appendChild(note);
     }
     if (test.steps && test.steps.length) {
@@ -3554,7 +3641,7 @@ function updateDemoFields(card) {
 // trip through the sync test — whose beeps force Tone on — hands them back.
 const SHAPE_HINTS = {
   standard: 'For LunaLux and most software receivers.',
-  embed: 'What an SDI converter embeds.<br>The Blackmagic box plays stereo as silence.',
+  embed: 'What an SDI converter embeds.<br>A Blackmagic converter plays stereo as silence.',
 };
 
 function updateDemoAudio(card) {
@@ -3780,8 +3867,11 @@ function renderDemoSender(card, sender, clockSetting) {
     ? (state.not_sending ? 'Not sending on ' : 'Sending on ')
       + (state.destination || sender.destination)
       + (state.clock ? ' · ' + state.clock : '')
-    : 'Offered to controllers as "' + sender.label + '" on ' + sender.destination
+    // UI-09: the name other machines see it by, its group, its clock —
+    // fields, not a sentence.
+    : sender.label + ' · ' + sender.destination
       + (clockSetting ? ' · clock: ' + clockSetting : '');
+  $f(card, 'demo-where').title = live ? '' : 'What other machines see this row as, and where it sends.';
   // While sending, Start becomes Apply: new settings restart the stream
   // with a new SDP, and its receivers get that SDP before it starts (a
   // description change is a new route).
@@ -3840,7 +3930,11 @@ function demoStatus(state, live) {
     const receivers = state.receivers || [];
     if (receivers.length) return word + ' to ' + receivers.join(', ');
   }
-  return state.message ? word + ' — ' + state.message : word;
+  // UI-09: never the word twice ("Stopped — Stopped"), whatever an older
+  // engine still puts in its message.
+  const message = (state.message || '').trim();
+  if (!message || message.toLowerCase().replace(/[.…]+$/, '') === word.toLowerCase()) return word;
+  return word + ' — ' + message;
 }
 
 async function refreshDemo() {
@@ -3979,8 +4073,8 @@ function renderSettings(data) {
     const badge = $('mode-badge');
     badge.textContent = data.mode.name + ' mode';
     badge.classList.remove('hidden');
+    // UI-09: what the mode means is the badge's hover, not a paragraph.
     badge.title = data.mode.explanation;
-    $('settings-mode').textContent = data.mode.name + ' mode. ' + data.mode.explanation;
   }
 
   fillInterfacePicker(data.interfaces, data.settings.interface || '');
@@ -4061,31 +4155,6 @@ function renderSettings(data) {
 // TOOL-06. The server does every sum and every threshold (`hot_above`
 // comes with the numbers), so this only draws; `null` is "this machine
 // cannot say" and is written as such, never shown as zero.
-// ------------------------------------------------------------ patch at
-// N-12: "Patch at hh:mm:ss". The time is this computer's clock, today; the
-// server turns it into an IS-05 scheduled activation and refuses one that
-// has passed. Empty is now.
-function patchAtUnixMs() {
-  const value = $('patch-at').value;
-  if (!value) return null;
-  const [h, m, sec] = value.split(':').map(Number);
-  const at = new Date();
-  at.setHours(h, m, sec || 0, 0);
-  return at.getTime();
-}
-// The button stays "Patch" (UI-02); the time is on the bar, lit, and in
-// each button's tooltip.
-function patchAtWords() {
-  const value = $('patch-at').value;
-  return value ? `, at ${value.length === 5 ? value + ':00' : value}` : '';
-}
-$('patch-at').addEventListener('input', () => {
-  $('patch-at-label').classList.toggle('set', !!$('patch-at').value);
-  for (const button of document.querySelectorAll('button.take:not(:disabled)')) {
-    button.title = button.title.replace(/, at [0-9:]+$/, '') + patchAtWords();
-  }
-});
-
 // ------------------------------------------------------------ machines
 // N-12 (ADR 0033 §3): every engine this one can find, read from each one's
 // own `/api/v1/engine` by this engine's worker, and every multicast group
@@ -4715,7 +4784,7 @@ function renderPs(data) {
   itself.classList.toggle('hidden', !(app && settings));
   if (app && settings) {
     itself.textContent = 'LunaLux itself is two of these: ' + app.name +
-      ' and its Settings window, ' + settings.name + '. That is normal.';
+      ' and its Settings window, ' + settings.name + '.';
   }
 
   empty.classList.toggle('hidden', processes.length !== 0);
@@ -5786,7 +5855,7 @@ function renderTimingList() {
   list.classList.toggle('hidden', TIMING.logs.length === 0);
   $('timing-root').textContent = TIMING.logs.length
     ? `From ${TIMING.root}`
-    : `No logs in ${TIMING.root || 'the results folder'} yet. Turn logging on in Settings.`;
+    : `No logs in ${TIMING.root || 'the results folder'} yet. Turn logging on in System.`;
 }
 
 async function loadTimingLog(log) {

@@ -543,7 +543,7 @@ pub fn stop(pid: u32) -> Result<String, String> {
     }
     if pid == std::process::id() {
         return Err(
-            "That is LunaLux Bench itself — the process drawing this page. Quit it the ordinary \
+            "That is LunaLux itself — the process drawing this page. Quit it the ordinary \
              way instead."
                 .to_string(),
         );
@@ -1216,7 +1216,7 @@ mod tests {
     fn bench_will_not_stop_itself_from_its_own_page() {
         let refusal =
             stop(std::process::id()).expect_err("this process is the one serving the button");
-        assert!(refusal.contains("LunaLux Bench itself"), "{refusal}");
+        assert!(refusal.contains("LunaLux itself"), "{refusal}");
     }
 
     /// The guard that matters most: this panel must not become a way to

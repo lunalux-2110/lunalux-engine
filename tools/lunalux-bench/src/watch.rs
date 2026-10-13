@@ -573,7 +573,7 @@ fn run(
                     )
                 };
                 s.advice = (!clean).then(|| {
-                    "Check that a GPU is available on this machine — nothing else on the bench was \
+                    "Check that a GPU is available on this machine — nothing else on this machine was \
                      affected — and try Watch again."
                         .to_string()
                 });

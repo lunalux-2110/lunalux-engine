@@ -166,7 +166,7 @@ impl RunState {
             format: None,
             requested_format,
             phase: Phase::Preparing,
-            message: "Getting the bench ready…".to_string(),
+            message: "Getting ready…".to_string(),
             advice: None,
             detail: None,
             waiting: None,
@@ -571,7 +571,7 @@ fn await_arrival(
                 "This machine has no network address on {}.",
                 context.interface
             ),
-            "Plug the bench network cable in, or restart the tool with the interface the video \
+            "Plug the network cable in, or restart the tool with the interface the video \
              is on.",
         ));
     };
@@ -618,7 +618,7 @@ fn await_arrival(
                 return Err(Halt::Failed {
                     message: format!("This machine could not listen for {channel}."),
                     advice: Some(
-                        "Check that nothing else is already using that port, and that the bench \
+                        "Check that nothing else is already using that port, and that the \
                          interface is the one the video is on."
                             .to_string(),
                     ),
@@ -794,8 +794,8 @@ fn await_test_signal(
                 "This machine has no network address on {}.",
                 context.interface
             ),
-            "Plug the bench network cable in, or choose the interface the video is on in \
-             Settings.",
+            "Plug the network cable in, or choose the interface the video is on in \
+             System.",
         ));
     };
 
@@ -829,7 +829,7 @@ fn await_test_signal(
                 return Err(Halt::Failed {
                     message: "This machine could not listen for its own test signal.".to_string(),
                     advice: Some(
-                        "Check that nothing else is already using that port, and that the bench \
+                        "Check that nothing else is already using that port, and that the \
                          interface is the right one."
                             .to_string(),
                     ),
@@ -848,7 +848,7 @@ fn await_test_signal(
         ),
         format!(
             "The signal was sent and listened for on {} — if that is not where the send group \
-             {destination} can be reached, check the multicast groups in Settings.",
+             {destination} can be reached, check the multicast groups in System.",
             context.interface
         ),
     ))

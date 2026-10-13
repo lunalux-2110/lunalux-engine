@@ -254,7 +254,7 @@ impl MeasureError {
                     .to_string()
             }
             MeasureError::CannotJoin { .. } => {
-                "Check that the bench network interface is the one the video is on, and that \
+                "Check that the network interface is the one the video is on, and that \
                  nothing else is already listening on that port."
                     .to_string()
             }

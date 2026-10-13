@@ -111,13 +111,16 @@ mod tests {
     fn the_page_is_a_whole_document_with_the_panels_the_brief_asks_for() {
         assert!(PAGE.starts_with("<!doctype html>"));
         for panel in [
-            "The bench right now",
+            // UI-09: this machine, as labelled lists.
+            "This machine",
+            "Sending on",
+            "Receiving on",
             "Tests",
             "Earlier runs",
             "Test in progress",
             // R-01: the operator changes what this machine is from here,
-            // not from a text editor.
-            "Settings",
+            // not from a text editor. UI-09: under System.
+            "Configuration",
             // M4-11: the sender half of the loop, not just the
             // receiver-patching panel that already existed. Renamed from
             // "Demo mode" by the owner at M6-07 — "Demo" was a working
@@ -171,7 +174,7 @@ mod tests {
     fn utilization_has_a_page_and_reads_the_automation_api() {
         assert!(PAGE.contains("<a href=\"#utilization\" data-section=\"utilization\">"));
         assert!(PAGE.contains("<section id=\"section-utilization\" class=\"page\">"));
-        assert!(PAGE.contains("'utilization', 'settings'"));
+        assert!(PAGE.contains("'utilization', 'system'"));
         assert!(PAGE.contains("fetch('api/v1/utilization')"));
         for control in [
             "util-nic-rows",
@@ -679,8 +682,10 @@ mod tests {
     #[test]
     fn the_page_says_which_mode_it_is_working_in() {
         assert!(PAGE.contains("mode-badge"));
-        assert!(PAGE.contains("settings-mode"));
-        assert!(PAGE.contains("data.mode.explanation"));
+        // UI-09: what the mode means is the badge's hover, never a
+        // paragraph opening the section.
+        assert!(PAGE.contains("badge.title = data.mode.explanation;"));
+        assert!(!PAGE.contains("id=\"settings-mode\""));
     }
 
     /// R-02: a stale tab must say so, unmistakably — the bug was an

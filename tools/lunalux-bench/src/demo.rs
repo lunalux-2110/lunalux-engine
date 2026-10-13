@@ -1215,7 +1215,7 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
         None
     } else if !crate::status::names_a_device(&context.device.endpoint()) {
         handle.log(
-            "No device control address is set, so no box was patched. Still sending — \
+            "Not patched: no device control address is set. Still sending — \
              use the SDP above to point a receiver here yourself."
                 .to_string(),
         );
@@ -1239,8 +1239,9 @@ fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
             }
             Err(e) => {
                 handle.log(format!(
-                    "The box was not patched — {e}. {} Still sending; use the SDP above to \
+                    "{} was not patched — {e}. {} Still sending; use the SDP above to \
                      point a receiver here yourself.",
+                    request.channel.trim(),
                     e.what_to_do()
                 ));
                 None
@@ -1411,7 +1412,7 @@ fn wait_for_arrival(
                 "this machine has no network address on {}",
                 context.interface
             ),
-            "Plug the bench network cable in, or choose the right interface in Settings.",
+            "Plug the network cable in, or choose the right interface in System.",
         );
         return Arrival::Fatal;
     };
@@ -1450,7 +1451,7 @@ fn wait_for_arrival(
                 fail(
                     handle,
                     &format!("could not check whether video is arriving: {e}"),
-                    "Check that nothing else is already using that port, and that the bench \
+                    "Check that nothing else is already using that port, and that the \
                      interface is the right one.",
                 );
                 return Arrival::Fatal;
@@ -1858,12 +1859,12 @@ fn confirm_patch(
             Some(dest) => format!("{channel} is now receiving {dest}."),
             None => format!(
                 "{channel} was patched, but the device has not resolved a destination for it \
-                 yet — check the box directly."
+                 yet — check the device itself."
             ),
         },
         Ok(_) => format!(
-            "{channel} was patched, but the device reports it is not receiving — check the box \
-             directly."
+            "{channel} was patched, but the device reports it is not receiving — check the device \
+             itself."
         ),
         Err(e) => format!(
             "{channel} was patched, but that could not be confirmed: {} {}",
@@ -1908,7 +1909,7 @@ fn disconnect(device: &NmosClient<TcpTransport>, channel: &str) -> Option<String
         Ok(state) if !state.enabled => format!("{channel} disconnected."),
         Ok(_) => format!(
             "{channel} was told to disconnect, but the device still reports it as receiving — \
-             check the box directly."
+             check the device itself."
         ),
         Err(e) => format!(
             "{channel} was told to disconnect, but that could not be confirmed: {} {}",

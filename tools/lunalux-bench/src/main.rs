@@ -195,11 +195,11 @@ fn main() -> ExitCode {
     }
     match config.device.endpoint() {
         Some(endpoint) => println!("  device    {endpoint}"),
-        None => println!("  device    not set yet — name one in Settings"),
+        None => println!("  device    not set yet — name one in System"),
     }
     match config.interface(None) {
         Some(name) => println!("  interface {name}"),
-        None => println!("  interface not set yet — choose one in Settings"),
+        None => println!("  interface not set yet — choose one in System"),
     }
     println!("  results   {}", config.bench.results.display());
     if cli.headless {

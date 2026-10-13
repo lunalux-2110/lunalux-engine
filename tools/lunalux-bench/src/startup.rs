@@ -548,7 +548,7 @@ pub fn clear_leftovers() -> Vec<String> {
     let mut notes = Vec::new();
     for process in stale {
         let what = format!(
-            "{} (pid {}, running {}) was left behind by a LunaLux Bench that is no longer here",
+            "{} (pid {}, running {}) was left behind by a LunaLux that is no longer here",
             process.name, process.pid, process.runtime
         );
         notes.push(match crate::procs::stop(process.pid) {
@@ -1221,8 +1221,8 @@ mod tests {
             .expect("a real interface saves cleanly");
 
         let expected = format!(
-            "Settings changed since launch. Quit and reopen LunaLux Bench to start the node on \
-             {}.",
+            "The configuration changed since launch. Quit and reopen LunaLux to start the node \
+             on {}.",
             real.name
         );
 
