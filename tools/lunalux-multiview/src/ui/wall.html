@@ -71,6 +71,14 @@
   .dot.on { background: var(--good); } .dot.off { background: var(--dim); }
   .dot.fail { background: var(--bad); } .dot.held { background: var(--warn); }
   code { font-family: ui-monospace, monospace; font-size: 12px; }
+  /* MV-31: the mix — tiles down, channels across. */
+  .matrix-wrap { overflow-x: auto; }
+  table.matrix { width: auto; }
+  table.matrix th, table.matrix td { text-align: center; padding: 3px 2px; min-width: 34px; }
+  table.matrix th:first-child, table.matrix td:first-child { text-align: left; padding-right: 10px; min-width: 0; white-space: nowrap; }
+  table.matrix td.on { background: color-mix(in srgb, var(--good) 16%, transparent); }
+  table.matrix input { margin: 0; cursor: pointer; }
+  table.matrix button.side { display: block; margin: 2px auto 0; padding: 0 4px; font-size: 11px; min-width: 28px; }
   footer { color: var(--dim); font-size: 12px; padding: 4px 22px 22px; }
   footer code { word-break: break-all; }
 </style>
@@ -132,13 +140,7 @@
       <thead><tr><th>Key</th><th>Name</th><th>Showing</th><th class="num">Lost</th><th class="num">Damaged</th><th>Sound</th></tr></thead>
       <tbody id="tiles"></tbody>
     </table>
-    <div class="row" id="pair-row" hidden>
-      <label for="pair" class="dim">Channels</label>
-      <select id="pair"></select>
-      <span class="small dim">of the heard tile, on the speakers and a standard sound output.</span>
-    </div>
-    <div class="row"><button id="save-names">Save names</button>
-      <span class="small dim">On the wall: click a tile, or press its number, to hear it. 0 hears none.</span></div>
+    <div class="row"><button id="save-names">Save names</button></div>
     <details style="margin-top:10px">
       <summary class="small dim" style="cursor:pointer">Edit the layout as text</summary>
       <p class="small dim">One tile a line: <code>tile x y w h key name</code>. Fractions of the window.</p>
@@ -146,6 +148,18 @@
       <div class="row"><button id="save-layout-text">Save layout</button></div>
     </details>
     <div class="problem" id="tiles-problem"></div>
+  </details>
+
+  <details class="panel" open id="p-sound">
+    <summary>Sound <span class="state" id="sound-state"></span></summary>
+    <div class="matrix-wrap"><table class="matrix" id="matrix"></table></div>
+    <div class="row">
+      <button id="mix-none" class="stop">None</button>
+      <span class="small dim" id="mix-speakers"></span>
+    </div>
+    <p class="small dim">Stereo. Each side shares full scale between its channels: never clips.<br>
+      On the wall: click a tile, or press its number, for its pair alone. 0: none.</p>
+    <div class="problem" id="sound-problem"></div>
   </details>
 
   <details class="panel" open id="p-resend">
@@ -214,8 +228,8 @@ Only LunaLux receivers on a jumbo network can take them.</div></div>
       <button id="resend30-toggle">…</button>
       <span class="small dim" id="resend30-live" style="white-space:pre-line"></span>
     </div>
-    <p class="small dim">The heard tile's sound. Cut from the uncompressed output's session,
-      so a converter routed to it from Connections gets the sound as well.</p>
+    <p class="small dim">The wall's sound, in stereo. SDI embed: on channels 1–2.<br>
+      Paired with the uncompressed output, so its sound follows it to a converter.</p>
     <div class="grid">
       <label>Multicast group</label>
       <div><input type="text" class="mid" data-field="group" data-form="resend30">
@@ -325,13 +339,70 @@ function sourceCell(t) {
     (t.address ? `<div class="small dim">${esc(t.address)}</div>` : "");
 }
 
-// MV-11: a tile's sound — heard, or a button to hear it — and its channels.
+// MV-11: a tile's sound — its channels, and whether it is in the mix.
 function soundCell(t) {
   if (!t.sound) return `<span class="dim">—</span>`;
-  const ch = `<span class="small dim">${t.sound.channels} ch</span>`;
-  return t.heard
-    ? `<span class="dot on"></span>Heard <button class="stop" data-hear="">Stop</button> ${ch}`
-    : `<button data-hear="${esc(t.key)}">Hear</button> ${ch}`;
+  return (t.heard ? `<span class="dot on"></span>Heard · ` : "") +
+    `<span class="small dim">${t.sound.channels} ch</span>`;
+}
+
+// MV-31: the mix, as a matrix — a row per tile with sound (or in the mix),
+// a column per channel. A ticked channel shows its side; a click on the
+// side moves it L → R → L+R.
+const SIDES = ["L", "R", "LR"];
+const sideWords = (side) => (side === "LR" ? "L+R" : side);
+// A ticked channel's side when nobody said: odd left, even right; a
+// sound of one channel in both ears.
+const defaultSide = (channel, channels) => (channels === 1 ? "LR" : channel % 2 ? "L" : "R");
+
+function mixCopy() {
+  return JSON.parse(JSON.stringify(wall.wall.mix || {}));
+}
+
+function renderMix() {
+  const mix = wall.wall.mix || {};
+  const rows = wall.tiles.filter((t) => !t.difference && (t.sound || mix[t.key]));
+  const widest = Math.max(0, ...rows.map((t) => Math.max(t.sound ? t.sound.channels : 0,
+    ...Object.keys(mix[t.key] || {}).map(Number))));
+  // Counted as the wall counts them: ticked channels the sound carries.
+  let left = 0, right = 0;
+  for (const t of rows) {
+    for (const [ch, side] of Object.entries(mix[t.key] || {})) {
+      if (!t.sound || Number(ch) > t.sound.channels) continue;
+      if (side !== "R") left++;
+      if (side !== "L") right++;
+    }
+  }
+  const heard = wall.tiles.filter((t) => t.heard).length;
+  const db = (n) => (n > 1 ? ` ${(20 * Math.log10(1 / n)).toFixed(1)} dB` : "");
+  $("sound-state").innerHTML = heard
+    ? `<span class="dot on"></span>${heard} tile${heard > 1 ? "s" : ""} · L ${left}${db(left)} · R ${right}${db(right)}`
+    : `<span class="dot off"></span>off`;
+  $("mix-none").disabled = Object.keys(mix).length === 0;
+  const speakers = wall.speakers;
+  $("mix-speakers").textContent = !speakers ? "" :
+    speakers.problem ? `Speakers: ${speakers.problem}` :
+    speakers.device ? `Speakers: ${speakers.device}` : "Speakers: opening";
+  if (!rows.length) {
+    $("matrix").innerHTML = `<tr><td class="dim">No tile has sound.</td></tr>`;
+    return;
+  }
+  const head = `<tr><th>Tile</th>${[...Array(widest).keys()].map((c) => `<th>${c + 1}</th>`).join("")}</tr>`;
+  const body = rows.map((t) => {
+    const has = t.sound ? t.sound.channels : 0;
+    const cells = [...Array(widest).keys()].map((i) => {
+      const ch = i + 1;
+      const side = (mix[t.key] || {})[ch];
+      if (ch > has && !side) return `<td></td>`;
+      const title = ch > has ? ` title="Not in this tile's sound now"` : "";
+      return `<td class="${side ? "on" : ""}"${title}>` +
+        `<input type="checkbox" data-mix-tile="${esc(t.key)}" data-mix-ch="${ch}" data-mix-of="${has}"${side ? " checked" : ""}>` +
+        (side ? `<button class="side" data-side-tile="${esc(t.key)}" data-side-ch="${ch}">${sideWords(side)}</button>` : "") +
+        `</td>`;
+    }).join("");
+    return `<tr><td>${esc(t.label)}${has ? "" : ` <span class="small dim">no sound</span>`}</td>${cells}</tr>`;
+  }).join("");
+  $("matrix").innerHTML = head + body;
 }
 
 function render(next) {
@@ -351,8 +422,8 @@ function render(next) {
     .filter((k) => wall.outputs[k].state === "sending")
     .map((k) => ({ resend: "compressed output on", resend20: "uncompressed output on",
                    resend30: "sound output on" })[k]);
-  const heard = wall.tiles.find((t) => t.heard);
-  if (heard) outs.unshift(`hearing ${heard.label}`);
+  const heard = wall.tiles.filter((t) => t.heard).map((t) => t.label);
+  if (heard.length) outs.unshift(`hearing ${heard.join(" + ")}`);
   $("status").textContent =
     `${wall.tiles.length} tiles · ${showing} showing a picture` +
     (w.rate === "half" ? " · half rate" : "") +
@@ -419,13 +490,7 @@ function render(next) {
       cells[5].innerHTML = soundCell(t);
     });
   }
-  // The heard tile's channel pairs, when it has more than one.
-  const pairs = heard && heard.sound ? Math.ceil(heard.sound.channels / 2) : 0;
-  $("pair-row").hidden = pairs < 2;
-  if (pairs >= 2) {
-    const choices = [...Array(pairs).keys()].map((p) => [String(p), `${2 * p + 1}–${2 * p + 2}`]);
-    options($("pair"), choices, String(Math.min(w.pair, pairs - 1)));
-  }
+  renderMix();
   if (!dirty.has("layout-text")) $("layout-text").value = wall.layout_text;
 
   // Outputs.
@@ -511,7 +576,7 @@ function renderSound() {
   toggle.className = running ? "stop" : "go";
   $("resend30-live").textContent = running
     ? `${s.shape} → ${s.destination} · ${s.packets_sent} packets · ` +
-      (s.carrying ? `carrying ${s.carrying}` : "no tile heard, so silence") +
+      (s.carrying ? `carrying ${s.carrying}` : "nothing heard: silence") +
       (s.gaps ? ` · ${s.gaps} gaps` : "") +
       (s.refused_rate ? ` · ${s.refused_rate} Hz sound refused, nothing is resampled` : "") +
       (s.paired_with_resend20 ? "" : "\nNot paired: the uncompressed output was off when this started.") +
@@ -613,12 +678,28 @@ for (const key of ["resend", "resend20"]) {
     button.disabled = false;
   });
 }
-// MV-11: hear a tile, or none; its pair; the sound output.
-$("tiles").addEventListener("click", (e) => {
-  const button = e.target.closest("button[data-hear]");
-  if (button) change({ sound: button.dataset.hear || null }, "tiles-problem");
+// MV-31: the mix. Each tick or side applies at once, as a switch does.
+$("matrix").addEventListener("change", (e) => {
+  const box = e.target.closest("input[data-mix-tile]");
+  if (!box) return;
+  const mix = mixCopy();
+  const key = box.dataset.mixTile, ch = Number(box.dataset.mixCh);
+  const sides = mix[key] || {};
+  if (box.checked) sides[ch] = defaultSide(ch, Number(box.dataset.mixOf));
+  else delete sides[ch];
+  if (Object.keys(sides).length) mix[key] = sides; else delete mix[key];
+  change({ mix }, "sound-problem");
 });
-$("pair").addEventListener("change", () => change({ pair: Number($("pair").value) }, "tiles-problem"));
+$("matrix").addEventListener("click", (e) => {
+  const button = e.target.closest("button[data-side-tile]");
+  if (!button) return;
+  const mix = mixCopy();
+  const key = button.dataset.sideTile, ch = button.dataset.sideCh;
+  mix[key][ch] = SIDES[(SIDES.indexOf(mix[key][ch]) + 1) % SIDES.length];
+  change({ mix }, "sound-problem");
+});
+$("mix-none").addEventListener("click", () => change({ mix: {} }, "sound-problem"));
+// MV-11: the sound output.
 $("resend30-apply").addEventListener("click", async () => {
   $("resend30-apply").disabled = true;
   await change({ resend30: soundPatch() }, "resend30-problem", "resend30");
