@@ -37,7 +37,7 @@ use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::Patcher;
 use lunalux_view::audio::{MixFeed, Side, SoundMix};
 use lunalux_view::chrome::ChromeState;
-use lunalux_view::layout::{Composition, Layout, Side};
+use lunalux_view::layout::{Composition, Layout, Side as DiffSide};
 use lunalux_view::source::{self, RunningSource, SdpInput, Sound, SourceSpec};
 
 /// How often the patch thread asks the node service what it has been told.
@@ -335,7 +335,9 @@ impl Wall {
     pub fn place_named(&self, name: &str) -> Result<usize, String> {
         let layout = &self.layout;
         let (key, side) = match name.rsplit_once('/') {
-            Some((key, side)) if Side::from_key(side).is_some() => (key, Side::from_key(side)),
+            Some((key, side)) if DiffSide::from_key(side).is_some() => {
+                (key, DiffSide::from_key(side))
+            }
             _ => (name, None),
         };
         let index = layout.index_of(key).ok_or_else(|| {
@@ -360,7 +362,7 @@ impl Wall {
 
     /// The tile key and side of place `place`: what it is known by across
     /// a change of layout.
-    fn place_id(&self, place: usize) -> Option<(String, Option<Side>)> {
+    fn place_id(&self, place: usize) -> Option<(String, Option<DiffSide>)> {
         let (tile, side) = self.layout.place(place)?;
         Some((self.layout.tiles()[tile].key().to_string(), side))
     }
@@ -1015,7 +1017,7 @@ fn publish(
             let tenant = filled.get(index).and_then(Option::as_ref);
             let meter = counters.and_then(|c| c.get(index).copied().flatten());
             // MV-32: what is in a difference tile's A and B.
-            let input = |side: Side| {
+            let input = |side: DiffSide| {
                 let place = wall.layout().side_place(index, side)?;
                 let tenant = filled.get(place).and_then(Option::as_ref);
                 let meter = counters.and_then(|c| c.get(place).copied().flatten());
@@ -1037,7 +1039,9 @@ fn publish(
                 packets: meter.map_or(0, |m| m.packets),
                 lost: meter.map_or(0, |m| m.packets_lost),
                 damaged: meter.map_or(0, |m| m.frames_damaged),
-                difference: input(Side::A).zip(input(Side::B)).map(|(a, b)| [a, b]),
+                difference: input(DiffSide::A)
+                    .zip(input(DiffSide::B))
+                    .map(|(a, b)| [a, b]),
                 sound_channels: sounds
                     .get(tile.key())
                     .map_or(0, |sound| sound.monitor().essence_channels()),

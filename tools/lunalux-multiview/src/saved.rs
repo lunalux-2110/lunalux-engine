@@ -575,7 +575,7 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 19] = [
+const FIELDS: [&str; 20] = [
     "name",
     "layout",
     "tile_names",

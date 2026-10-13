@@ -57,7 +57,9 @@ use lunalux_view::resend::WallSink;
 use crate::resend::{ReSendOptions, Resend};
 use crate::resend20::{ReSend20, ReSend20Options};
 use crate::resend30::{ReSend30, ReSend30Options};
-use crate::saved::{mix_json, pair_alone, Mix, Rate, TileKind, Unknown, WallLock, WallSettings, WallStore};
+use crate::saved::{
+    mix_json, pair_alone, Mix, Rate, TileKind, Unknown, WallLock, WallSettings, WallStore,
+};
 use crate::tiles;
 
 /// How often the control thread looks at the window's switches when

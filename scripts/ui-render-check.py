@@ -3652,6 +3652,7 @@ def summarise(results):
             first = (result["all"]["rows"] or [{"cells": ["", "", "nothing"]}])[0]["cells"]
             print(f"  {name:<24} {len(result['all']['rows'])} lines · newest: {first[2]} · "
                   f"problems {len(result['problems']['rows'])}")
+            continue
         if result.get("panel") == "this-machine":
             print(f"  {name:<24} sending on {result['sendingText']!r} · receiving on "
                   f"{result['receivingText']!r}")
