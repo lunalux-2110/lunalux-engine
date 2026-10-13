@@ -58,6 +58,7 @@ use lunalux_pcap::{Pacing, PcapReplaySource};
 
 use crate::audio::AudioMonitor;
 use crate::synthetic::{self, SyntheticSender};
+use crate::viewstats::PictureLedger;
 
 /// An SDP the viewer was given, and what to call it in a message.
 ///
@@ -264,9 +265,18 @@ pub struct RunningSource {
     /// than its first one (TR-10), so a patch gives its slot back to the
     /// group it took it from.
     on_large_group: bool,
+    /// What this stream's picture did on screen (TOOL-09): written by the
+    /// render thread, read for the receiver's report.
+    picture: PictureLedger,
 }
 
 impl RunningSource {
+    /// Each time this stream's picture went black, as the screen judged
+    /// it (MV-23) — what the receiver's report carries to Events.
+    pub fn picture(&self) -> &PictureLedger {
+        &self.picture
+    }
+
     /// The uncompressed receiver, or `None` for a compressed stream.
     ///
     /// Narrower than it looks: everything the window needs is on
@@ -1505,6 +1515,7 @@ fn grow(
                 spec: specs[*index].clone(),
                 _generator: generators[*index].take(),
                 on_large_group: false,
+                picture: PictureLedger::default(),
             });
         }
     }
@@ -1581,6 +1592,7 @@ fn grow(
             spec: specs[index].clone(),
             _generator: generators[index].take(),
             on_large_group,
+            picture: PictureLedger::default(),
         });
         prepared[index] = Prepared::Done;
     }
@@ -1614,6 +1626,7 @@ fn grow(
             spec: specs[index].clone(),
             _generator: generators[index].take(),
             on_large_group: false,
+            picture: PictureLedger::default(),
         });
     }
 
@@ -1729,6 +1742,7 @@ fn join_one(
                 spec: spec.clone(),
                 _generator: None,
                 on_large_group: feed.2,
+                picture: PictureLedger::default(),
             })
         }
         SourceSpec::Synthetic {
@@ -1758,6 +1772,7 @@ fn join_one(
                 // Held by the tile, so unpatching it stops the generator.
                 _generator: Some(generator),
                 on_large_group: false,
+                picture: PictureLedger::default(),
             })
         }
         SourceSpec::Pcap { path, .. } => Err(format!(

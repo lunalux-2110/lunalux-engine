@@ -118,6 +118,7 @@ impl LlReceiver {
                     frames_damaged: stats.frames_damaged,
                     raster_mismatch: stats.raster_mismatch,
                     two_senders: stats.two_senders,
+                    picture: None,
                 }
             }
             Incoming::Coded { receiver, .. } => {
@@ -132,6 +133,7 @@ impl LlReceiver {
                     // ABI); this is the uncompressed path's word only.
                     raster_mismatch: None,
                     two_senders: stats.two_senders,
+                    picture: None,
                 }
             }
         }

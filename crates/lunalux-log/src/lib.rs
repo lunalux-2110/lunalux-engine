@@ -89,6 +89,7 @@
 //! sediment of several.
 
 mod clock;
+mod happened;
 mod header;
 mod json;
 mod name;
@@ -96,6 +97,7 @@ mod record;
 mod watch;
 mod writer;
 
+pub use happened::{happened, recent, Happened, HAPPENED, KEPT};
 pub use header::{Header, MachineFacts};
 pub use name::{Name, NAME_BYTES};
 pub use record::{Event, Record, Value, ViewerCounters};

@@ -1710,6 +1710,22 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
             let address = |n: usize| pair.get(n)?.as_str()?.parse().ok();
             Some((address(0)?, address(1)?))
         }),
+        // TOOL-09: the window's dropouts, as its screen counted them.
+        picture: object
+            .get("picture")
+            .filter(|p| p.is_object())
+            .map(|picture| {
+                let count = |field: &str| picture.get(field).and_then(Value::as_u64).unwrap_or(0);
+                lunalux_node_service::Picture {
+                    dropouts: count("dropouts"),
+                    not_drawn: count("not_drawn"),
+                    black_ms: count("black_ms"),
+                    black_now: picture
+                        .get("black_now_ms")
+                        .and_then(Value::as_u64)
+                        .map(std::time::Duration::from_millis),
+                }
+            }),
     })
 }
 

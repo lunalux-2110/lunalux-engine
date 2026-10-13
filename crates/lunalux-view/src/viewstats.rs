@@ -21,6 +21,7 @@
 //!   can look plausible; the indicator is the only thing that says
 //!   otherwise, which is why it flashes rather than merely incrementing.
 
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use lunalux_stream::{DeliveredFrame, FrameIntegrity};
@@ -509,6 +510,121 @@ impl Default for ViewStats {
     }
 }
 
+/// What a stream's picture did on screen, kept for the receiver's report
+/// (TOOL-09): how often it went black after showing, for how long, and
+/// how often that was the screen's fault rather than the stream's.
+///
+/// The owner's rule: "we cant lie to the user. if we're dropping frames
+/// we need to drop frames" — and then say so where an engineer can look
+/// afterwards. MV-23 already blacks a tile a tenth of a second after its
+/// last frame; this counts each time it does, by that same verdict, so the
+/// Events table and the tile can never disagree about a dropout.
+///
+/// Written by the render thread on every pass ([`PictureLedger::observe`],
+/// whether or not the run log is on: an operator reads Events after the
+/// fact), read by whichever thread sends the receiver's report
+/// ([`PictureLedger::snapshot`]). Atomics, so neither waits for the other
+/// and a pass allocates nothing.
+#[derive(Debug)]
+pub struct PictureLedger {
+    /// Times the picture went from showing to black.
+    dropouts: AtomicU64,
+    /// Of those, the times frames were still arriving: the screen fell
+    /// behind (a busy machine, a stalled GPU), not the stream.
+    not_drawn: AtomicU64,
+    /// Black time across dropouts that have ended, in milliseconds.
+    black_ms: AtomicU64,
+    /// When the current dropout began, as nanoseconds after `epoch`;
+    /// [`NOT_BLACK`] when the picture is showing.
+    black_since_ns: AtomicU64,
+    /// The verdict the last pass gave, as [`signal_code`] writes it.
+    last: AtomicU8,
+    epoch: Instant,
+}
+
+/// What [`PictureLedger::snapshot`] reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PictureCount {
+    pub dropouts: u64,
+    pub not_drawn: u64,
+    /// Across the dropouts that have ended.
+    pub black_ms: u64,
+    /// How long the current one has lasted, while the picture is black.
+    pub black_now: Option<Duration>,
+}
+
+const NOT_BLACK: u64 = u64::MAX;
+
+fn signal_code(signal: SignalState) -> u8 {
+    match signal {
+        SignalState::NeverSeen => 0,
+        SignalState::Live => 1,
+        SignalState::Lost => 2,
+    }
+}
+
+impl Default for PictureLedger {
+    fn default() -> Self {
+        PictureLedger {
+            dropouts: AtomicU64::new(0),
+            not_drawn: AtomicU64::new(0),
+            black_ms: AtomicU64::new(0),
+            black_since_ns: AtomicU64::new(NOT_BLACK),
+            last: AtomicU8::new(signal_code(SignalState::NeverSeen)),
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl PictureLedger {
+    /// This pass's verdict on the picture. `arrivals_fresh` is whether a
+    /// frame had arrived within the screen's own no-picture time, which is
+    /// what tells "nothing came" from "it came and was not drawn".
+    ///
+    /// One writer — the render thread — so a load and a store are enough.
+    pub fn observe(&self, signal: SignalState, arrivals_fresh: bool, now: Instant) {
+        let was = self.last.load(Ordering::Relaxed);
+        let is = signal_code(signal);
+        if was == is {
+            return;
+        }
+        self.last.store(is, Ordering::Relaxed);
+        let at_ns = u64::try_from(now.saturating_duration_since(self.epoch).as_nanos())
+            .unwrap_or(NOT_BLACK - 1);
+        if was == signal_code(SignalState::Live) && signal == SignalState::Lost {
+            if arrivals_fresh {
+                self.not_drawn.fetch_add(1, Ordering::Relaxed);
+            }
+            self.black_since_ns.store(at_ns, Ordering::Relaxed);
+            // Last, so a reader that sees the count also sees the start.
+            self.dropouts.fetch_add(1, Ordering::Release);
+        } else if signal == SignalState::Live {
+            let since = self.black_since_ns.swap(NOT_BLACK, Ordering::Relaxed);
+            if since != NOT_BLACK {
+                let ms = at_ns.saturating_sub(since) / 1_000_000;
+                self.black_ms.fetch_add(ms, Ordering::Release);
+            }
+        }
+    }
+
+    /// The totals as of `now`.
+    pub fn snapshot(&self, now: Instant) -> PictureCount {
+        let dropouts = self.dropouts.load(Ordering::Acquire);
+        let black_ms = self.black_ms.load(Ordering::Acquire);
+        let since = self.black_since_ns.load(Ordering::Relaxed);
+        let black_now = (since != NOT_BLACK).then(|| {
+            let at = self.epoch + Duration::from_nanos(since);
+            now.saturating_duration_since(at)
+        });
+        PictureCount {
+            dropouts,
+            not_drawn: self.not_drawn.load(Ordering::Relaxed),
+            black_ms,
+            black_now,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +1019,54 @@ mod signal_tests {
             SignalState::Lost,
             "past the threshold is lost, not live — and a tenth of a second, \
              not two"
+        );
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// TOOL-09: a picture that showed, went black for 1 s and came back is
+    /// one dropout of a second; one that never showed is none; a dropout
+    /// while frames still arrived is the screen's, and one in progress
+    /// says how long so far.
+    #[test]
+    fn the_ledger_counts_each_time_the_picture_went_black() {
+        let ledger = PictureLedger::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        ledger.observe(SignalState::NeverSeen, false, ms(0));
+        assert_eq!(
+            ledger.snapshot(ms(10)),
+            PictureCount::default(),
+            "never seen is not a dropout"
+        );
+        ledger.observe(SignalState::Live, true, ms(100));
+        ledger.observe(SignalState::Live, true, ms(116));
+        ledger.observe(SignalState::Lost, false, ms(1_000));
+        let during = ledger.snapshot(ms(1_500));
+        assert_eq!(during.dropouts, 1);
+        assert_eq!(during.black_now, Some(Duration::from_millis(500)));
+        ledger.observe(SignalState::Lost, false, ms(1_600));
+        ledger.observe(SignalState::Live, true, ms(2_000));
+        let after = ledger.snapshot(ms(2_100));
+        assert_eq!(
+            after,
+            PictureCount {
+                dropouts: 1,
+                not_drawn: 0,
+                black_ms: 1_000,
+                black_now: None
+            }
+        );
+        // Frames kept arriving: the screen fell behind.
+        ledger.observe(SignalState::Lost, true, ms(3_000));
+        ledger.observe(SignalState::Live, true, ms(3_120));
+        let both = ledger.snapshot(ms(3_200));
+        assert_eq!(
+            (both.dropouts, both.not_drawn, both.black_ms),
+            (2, 1, 1_120)
         );
     }
 }

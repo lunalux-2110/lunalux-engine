@@ -1312,6 +1312,14 @@ impl WindowState {
             view.stats
                 .record_arrivals(sessions[index].frames_assembled(), now);
             view.signal = view.stats.signal(now);
+            // TOOL-09: the same verdict, counted for the receiver's report,
+            // with whether frames were still arriving — "nothing came" and
+            // "it came and was not drawn" have different causes.
+            let arrivals_fresh = view.stats.last_arrival_at().is_some_and(|at| {
+                now.saturating_duration_since(at)
+                    <= crate::viewstats::no_picture_after(view.stats.shown_period())
+            });
+            stream.picture().observe(view.signal, arrivals_fresh, now);
             let tile = &mut self.tiles[index];
             tile.live = tile.has_picture && view.signal == SignalState::Live;
         }

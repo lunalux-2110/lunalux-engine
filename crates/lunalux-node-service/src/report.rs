@@ -89,6 +89,38 @@ pub struct Counters {
     /// Two senders heard on the stream's group, `(first, other)`, as the
     /// session judges it now (N-31) — not a total, the session's word.
     pub two_senders: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// What the screen did with the frames (TOOL-09), for a receiver that
+    /// has one — a wall tile, a Viewer window. `None` for one that does
+    /// not draw (an OBS source, a sound).
+    pub picture: Option<Picture>,
+}
+
+/// A picture's dropouts, by the screen's own rule (MV-23: black a tenth
+/// of a second after its last frame) — what the Events table lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Picture {
+    /// Times the picture went black after showing.
+    pub dropouts: u64,
+    /// Of those, times frames were still arriving and were not drawn in
+    /// time: the machine fell behind, not the stream.
+    pub not_drawn: u64,
+    /// Black time across the dropouts that have ended, in milliseconds.
+    pub black_ms: u64,
+    /// How long the picture has been black now, when it is.
+    pub black_now: Option<Duration>,
+}
+
+impl Picture {
+    /// Counted from `start`: what happened since then. The dropout in
+    /// progress stays as it is.
+    fn since(&self, start: &Picture) -> Picture {
+        Picture {
+            dropouts: self.dropouts.saturating_sub(start.dropouts),
+            not_drawn: self.not_drawn.saturating_sub(start.not_drawn),
+            black_ms: self.black_ms.saturating_sub(start.black_ms),
+            black_now: self.black_now,
+        }
+    }
 }
 
 impl Counters {
@@ -134,6 +166,9 @@ pub struct ReceiverReport {
     /// packets interleave into one stream. Frames may still arrive, so this
     /// is a reason that can stand beside a signal.
     pub two_senders: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// The picture's dropouts since it began listening to this stream
+    /// (TOOL-09), when the receiver draws one.
+    pub picture: Option<Picture>,
 }
 
 impl ReceiverReport {
@@ -148,6 +183,7 @@ impl ReceiverReport {
         raster_mismatch: None,
         nothing_arrived: false,
         two_senders: None,
+        picture: None,
     };
 
     /// Whether frames are arriving, by the receiver's own account.
@@ -193,6 +229,10 @@ impl ReceiverReport {
             listening: self.listening.map(|d| d + elapsed),
             last_frame_age: self.last_frame_age.map(|d| d + elapsed),
             bytes_per_s: if stale { 0.0 } else { self.bytes_per_s },
+            picture: self.picture.map(|picture| Picture {
+                black_now: picture.black_now.map(|d| d + elapsed),
+                ..picture
+            }),
             frames_per_s: if stale { 0.0 } else { self.frames_per_s },
             ..*self
         }
@@ -240,6 +280,12 @@ pub fn report_json(report: &ReceiverReport) -> Value {
         "two_senders": report
             .two_senders
             .map(|(first, other)| json!([first.to_string(), other.to_string()])),
+        "picture": report.picture.map(|picture| json!({
+            "dropouts": picture.dropouts,
+            "not_drawn": picture.not_drawn,
+            "black_ms": picture.black_ms,
+            "black_now_ms": picture.black_now.map(millis),
+        })),
         "signal": report.signal(),
         "reason": report.reason(),
     })
@@ -289,6 +335,23 @@ pub fn report_of(value: &Value) -> ReceiverReport {
             let address = |n: usize| pair.get(n)?.as_str()?.parse::<Ipv4Addr>().ok();
             Some((address(0)?, address(1)?))
         }),
+        // Missing (a receiver older than TOOL-09, or one with no screen)
+        // reads as "not said", never as "no dropouts".
+        picture: value
+            .get("picture")
+            .filter(|p| p.is_object())
+            .map(|picture| {
+                let count = |field: &str| picture.get(field).and_then(Value::as_u64).unwrap_or(0);
+                Picture {
+                    dropouts: count("dropouts"),
+                    not_drawn: count("not_drawn"),
+                    black_ms: count("black_ms"),
+                    black_now: picture
+                        .get("black_now_ms")
+                        .and_then(Value::as_u64)
+                        .map(Duration::from_millis),
+                }
+            }),
     }
 }
 
@@ -407,6 +470,14 @@ impl Meter {
                 && stream.latest.1.payload_bytes == stream.at_join.payload_bytes
                 && stream.latest.1.frames == stream.at_join.frames,
             two_senders: stream.latest.1.two_senders,
+            picture: stream
+                .latest
+                .1
+                .picture
+                .map(|now| match &stream.at_join.picture {
+                    Some(start) => now.since(start),
+                    None => now,
+                }),
         };
         // Made as of the newest sample and aged from there, so a receiver
         // that stops sampling ages exactly as one that stops reporting.
@@ -427,7 +498,59 @@ mod tests {
             frames_damaged: 0,
             raster_mismatch: None,
             two_senders: None,
+            picture: None,
         }
+    }
+
+    /// TOOL-09: a picture's dropouts are counted from the join, the one in
+    /// progress is carried and ages with the report, it crosses the wire,
+    /// and a receiver with no screen says nothing rather than "none".
+    #[test]
+    fn a_pictures_dropouts_count_from_the_join_and_cross_the_wire() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let with = |frames: u64, picture: Picture| Counters {
+            picture: Some(picture),
+            ..counters(frames)
+        };
+        let mut meter = Meter::new();
+        let before = Picture {
+            dropouts: 2,
+            not_drawn: 1,
+            black_ms: 300,
+            black_now: None,
+        };
+        meter.sample(at(0), Some(with(10, before)));
+        let now = Picture {
+            dropouts: 4,
+            not_drawn: 1,
+            black_ms: 1_300,
+            black_now: Some(Duration::from_millis(250)),
+        };
+        meter.sample(at(1_000), Some(with(70, now)));
+        let report = meter.report(at(1_000));
+        assert_eq!(
+            report.picture,
+            Some(Picture {
+                dropouts: 2,
+                not_drawn: 0,
+                black_ms: 1_000,
+                black_now: Some(Duration::from_millis(250)),
+            })
+        );
+        let aged = report.aged(Duration::from_millis(500));
+        assert_eq!(
+            aged.picture.unwrap().black_now,
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(report_of(&report_json(&report)), report);
+
+        let mut blind = Meter::new();
+        blind.sample(at(0), Some(counters(10)));
+        let report = blind.report(at(0));
+        assert_eq!(report.picture, None);
+        assert!(report_json(&report)["picture"].is_null());
+        assert_eq!(report_of(&report_json(&report)).picture, None);
     }
 
     /// N-31: two senders on one group is said while frames still arrive,
@@ -688,6 +811,7 @@ mod tests {
             raster_mismatch: None,
             nothing_arrived: false,
             two_senders: None,
+            picture: None,
         };
         let soon = report.aged(Duration::from_millis(900));
         assert_eq!(soon.bytes_per_s, 1e9);
@@ -710,6 +834,7 @@ mod tests {
             raster_mismatch: None,
             nothing_arrived: false,
             two_senders: None,
+            picture: None,
         };
         assert_eq!(report_of(&report_json(&report)), report);
         assert_eq!(
