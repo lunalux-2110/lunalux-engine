@@ -108,7 +108,7 @@ pub unsafe extern "C" fn lunalux_group_check(
     }
     // SAFETY: the caller contract for both strings.
     let (group, sender) = unsafe { (text(group), text(sender)) };
-    let mut out: &mut [u8] = if sentence.is_null() {
+    let out: &mut [u8] = if sentence.is_null() {
         &mut []
     } else {
         // SAFETY: the caller contract: `sentence_len` writable bytes.
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn lunalux_group_check(
     };
     let Ok(wanted) = group.trim().parse::<SocketAddrV4>() else {
         let why = format!("\"{group}\" is not a group and port, like 239.21.10.1:5004.");
-        write_c_text(&why, &mut out);
+        write_c_text(&why, out);
         return set_error(LL_ERR_CONFIG, why);
     };
     let asked = guard::catch(move || {
@@ -124,7 +124,7 @@ pub unsafe extern "C" fn lunalux_group_check(
     });
     match asked {
         Ok(Ok(check)) => {
-            write_c_text(&check.sentence(), &mut out);
+            write_c_text(&check.sentence(), out);
             clear_error();
             if check.is_free() {
                 LL_OK
@@ -133,7 +133,7 @@ pub unsafe extern "C" fn lunalux_group_check(
             }
         }
         Ok(Err(why)) => {
-            write_c_text(&why, &mut out);
+            write_c_text(&why, out);
             set_error(LL_ERR_OPEN, why)
         }
         Err(message) => set_error(crate::error::LL_ERR_PANIC, message),
