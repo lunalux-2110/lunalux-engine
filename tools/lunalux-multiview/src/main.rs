@@ -670,6 +670,14 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
         if created && cli.headless {
             on_disk.open_at_login = true;
         }
+        // N-29 (ADR 0037): a new wall's outputs are senders, each offered a
+        // free group of the site's pool when it is made.
+        if created {
+            offer_groups(
+                &mut on_disk,
+                settings.config.bench_port(cli.node_service_port),
+            );
+        }
         let mut running = on_disk.clone();
         running
             .apply(&overrides(&cli, &given, true)?, Unknown::Refuse)
@@ -1088,6 +1096,33 @@ fn open_saved(
         .claim(&id)?
         .ok_or_else(|| format!("wall {id} is being opened by another process"))?;
     Ok((WallSettings::new(Some(&id)), lock, true))
+}
+
+/// A new wall's three outputs each take a free group of the site's pool,
+/// as the machine's engine offers them, keeping the wall's own ports
+/// (ADR 0037, N-29). With no engine answering, the wall keeps the groups
+/// [`WallSettings::new`] gave it and says the network was not checked.
+fn offer_groups(wall: &mut WallSettings, engine: u16) {
+    match lunalux_node_service::groups::suggest(engine, &wall.resend_label(), 3) {
+        Ok(offered) => {
+            let groups: Vec<std::net::Ipv4Addr> =
+                offered.groups.iter().map(|group| *group.ip()).collect();
+            if let [pgm, raw, sound] = groups[..] {
+                wall.resend.group = pgm;
+                wall.resend20.group = raw;
+                wall.resend30.group = sound;
+                lunalux_log::say!(
+                    "lunalux-multiview: {} sends on {pgm}, {raw} and {sound}: free on this \
+                     network.",
+                    wall.name
+                );
+            }
+        }
+        Err(why) => lunalux_log::say!(
+            "lunalux-multiview: {} keeps its own groups — {why}",
+            wall.name
+        ),
+    }
 }
 
 /// The command line's say about the wall's settings, as a change to them.

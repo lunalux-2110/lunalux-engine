@@ -773,8 +773,61 @@ impl Controller {
 
     // ------------------------------------------------------------ changes
 
+    /// Why `next` may not move an output onto its new group, or `None`
+    /// (ADR 0037, N-29): every output whose group this change moves is
+    /// checked against the network through the machine's engine, and a
+    /// group somebody else has is refused naming them. With no engine to
+    /// ask, nothing is known and the change goes ahead, as before N-29.
+    fn group_refusal(&self, next: &WallSettings) -> Option<String> {
+        let now = &self.settings;
+        let moves = [
+            (
+                now.resend.group,
+                next.resend.group,
+                next.resend.port,
+                next.resend_label(),
+            ),
+            (
+                now.resend20.group,
+                next.resend20.group,
+                next.resend20.port,
+                next.resend20_label(),
+            ),
+            (
+                now.resend30.group,
+                next.resend30.group,
+                next.resend30.port,
+                next.resend30_label(),
+            ),
+        ];
+        moves
+            .into_iter()
+            .filter(|(was, group, _, _)| was != group)
+            .find_map(|(_, group, port, label)| {
+                let check = lunalux_node_service::groups::check(
+                    self.context.node_service_port,
+                    SocketAddrV4::new(group, port),
+                    &label,
+                )
+                .ok()?;
+                (!check.is_free()).then(|| {
+                    format!(
+                        "{}\nPick another group, or use it anyway.",
+                        check.sentence()
+                    )
+                })
+            })
+    }
+
     fn apply(&mut self, patch: &Value) -> Result<(), String> {
         let mut patch = patch.clone();
+        // N-29: the operator saw who has a group and means it anyway. One
+        // change's answer, never a setting.
+        let use_anyway = patch
+            .as_object_mut()
+            .and_then(|fields| fields.remove("use_anyway"))
+            .and_then(|anyway| anyway.as_bool())
+            .unwrap_or(false);
         // A layout typed on the page arrives as text and is saved as the
         // wall's own layout file before the setting names it.
         if let Some(text) = patch
@@ -787,6 +840,11 @@ impl Controller {
 
         let mut next = self.settings.clone();
         let changed = next.apply(&patch, Unknown::Refuse)?;
+        if !use_anyway {
+            if let Some(why) = self.group_refusal(&next) {
+                return Err(why);
+            }
+        }
         if changed.is_empty() {
             // Nothing changes in this run, but the file may still differ:
             // a value this run's command line set (`--page-port`), now
