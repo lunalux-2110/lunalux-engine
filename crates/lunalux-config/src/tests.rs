@@ -435,7 +435,11 @@ fn the_default_group_is_administratively_scoped_and_reads_as_multicast() {
     );
     assert_eq!(
         config.receive.groups.describe(),
-        "239.21.10.1–239.21.10.16 port 5004"
+        "239.21.10.1–239.21.10.254 port 5004"
+    );
+    assert!(
+        !config.send.groups.last_group.octets().contains(&255),
+        "nor does the pool's end"
     );
 }
 
@@ -445,7 +449,7 @@ fn the_default_group_is_administratively_scoped_and_reads_as_multicast() {
 fn a_range_walks_upwards_and_stops_at_its_end() {
     let range = MulticastRange {
         first_group: Ipv4Addr::new(239, 21, 0, 250),
-        group_count: 8,
+        last_group: Ipv4Addr::new(239, 21, 1, 1),
         port: 5004,
     };
     assert_eq!(range.nth(0), Some(Ipv4Addr::new(239, 21, 0, 250)));
@@ -455,7 +459,7 @@ fn a_range_walks_upwards_and_stops_at_its_end() {
         "a range carries over into the next octet rather than stopping at .255"
     );
     assert_eq!(range.nth(8), None);
-    assert_eq!(range.last_group(), Ipv4Addr::new(239, 21, 1, 1));
+    assert_eq!(range.groups().count(), 8);
     assert!(range.contains(Ipv4Addr::new(239, 21, 1, 0)));
     assert!(!range.contains(Ipv4Addr::new(239, 21, 1, 2)));
     assert_eq!(
@@ -477,13 +481,14 @@ fn a_configuration_survives_a_trip_through_the_file() {
     config.registry.port = 8235;
     config.send.groups = MulticastRange {
         first_group: Ipv4Addr::new(239, 20, 20, 1),
-        group_count: 4,
+        last_group: Ipv4Addr::new(239, 20, 20, 4),
         port: 6000,
     };
+    config.send.reserved = parse_reserved_list("239.10.10.0/24, 239.30.1.1-239.30.1.9").unwrap();
     config.send.ttl = 8;
     config.receive.groups = MulticastRange {
         first_group: Ipv4Addr::new(239, 30, 30, 1),
-        group_count: 2,
+        last_group: Ipv4Addr::new(239, 30, 30, 2),
         port: 5006,
     };
     config.node.port = 7999;
@@ -579,7 +584,15 @@ fn an_unusable_setting_is_refused_by_name() {
             "[send]\nfirst_group = \"10.0.0.1\"",
             "is not a multicast group",
         ),
-        ("[receive]\ngroup_count = 0", "at least one group"),
+        ("[receive]\nlast_group = \"nope\"", "is not an IPv4 address"),
+        (
+            "[send]\nreserved = \"10.0.0.1\"",
+            "is not a multicast group",
+        ),
+        (
+            "[send]\nreserved = \"239.1.1.9-239.1.1.1\"",
+            "runs backwards",
+        ),
         ("[send]\nttl = 900", "not a TTL"),
     ] {
         let error = Config::from_toml(text).unwrap_err();
@@ -951,16 +964,82 @@ fn a_range_that_runs_off_the_end_of_multicast_is_refused() {
     let mut config = Config::default();
     config.send.groups = MulticastRange {
         first_group: Ipv4Addr::new(239, 255, 255, 250),
-        group_count: 32,
+        last_group: Ipv4Addr::new(240, 0, 0, 25),
         port: 5004,
     };
     let problems = config.problems(&a_machine());
     assert!(
         problems
             .iter()
-            .any(|p| p.setting == "send.group_count" && p.blocking),
+            .any(|p| p.setting == "send.last_group" && p.blocking),
         "{problems:?}"
     );
+    config.send.groups.last_group = Ipv4Addr::new(239, 255, 255, 1);
+    assert!(
+        config
+            .problems(&a_machine())
+            .iter()
+            .any(|p| p.setting == "send.last_group" && p.message.contains("backwards")),
+        "a range that runs backwards is refused too"
+    );
+}
+
+/// ADR 0037: `[send]` is the site's pool. A file from before N-29 still
+/// loads — its `group_count`, the machine's old block, is read past
+/// quietly and is not the pool's width — and is never written again.
+#[test]
+fn a_file_from_before_n29_loads_and_its_block_becomes_the_pool() {
+    let old = "[send]\nfirst_group = \"239.21.12.1\"\ngroup_count = 16\nport = 5021\n\
+               [receive]\nfirst_group = \"239.21.12.1\"\ngroup_count = 16\nport = 5041\n";
+    let (config, warnings) = Config::from_toml(old).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        config.send.groups.first_group,
+        Ipv4Addr::new(239, 21, 12, 1)
+    );
+    assert_eq!(
+        config.send.groups.last_group,
+        Ipv4Addr::new(239, 21, 12, 254)
+    );
+    assert_eq!(config.send.groups.port, 5021);
+    assert_eq!(
+        config.send.groups.describe(),
+        "239.21.12.1–239.21.12.254 port 5021"
+    );
+    let written = config.to_toml();
+    assert!(!written.contains("group_count"), "{written}");
+    assert!(
+        written.contains("last_group = \"239.21.12.254\""),
+        "{written}"
+    );
+}
+
+#[test]
+fn reserved_groups_are_one_group_a_range_or_a_block() {
+    let spans =
+        parse_reserved_list(" 239.10.10.7, 239.10.10.20-239.10.10.40 ,239.255.0.0/16,").unwrap();
+    assert_eq!(spans.len(), 3);
+    assert!(spans[0].contains(Ipv4Addr::new(239, 10, 10, 7)));
+    assert!(!spans[0].contains(Ipv4Addr::new(239, 10, 10, 8)));
+    assert!(spans[1].contains(Ipv4Addr::new(239, 10, 10, 33)));
+    assert_eq!(spans[2].first, Ipv4Addr::new(239, 255, 0, 0));
+    assert_eq!(spans[2].last, Ipv4Addr::new(239, 255, 255, 255));
+    assert_eq!(spans[1].to_string(), "239.10.10.20-239.10.10.40");
+    assert_eq!(parse_reserved_list("").unwrap(), Vec::new());
+    for (typed, says) in [
+        ("239.1.1", "not an address"),
+        ("10.0.0.0/8", "not a multicast group"),
+        ("239.1.1.0/40", "a block is written like"),
+    ] {
+        let why = parse_reserved_list(typed).unwrap_err();
+        assert!(why.contains(says), "{typed}: {why}");
+    }
+    let send = SendSettings {
+        reserved: parse_reserved_list("239.10.10.0/24").unwrap(),
+        ..SendSettings::default()
+    };
+    assert!(send.reserved_span(Ipv4Addr::new(239, 10, 10, 3)).is_some());
+    assert_eq!(send.reserved_setting(), "239.10.10.0-239.10.10.255");
 }
 
 // ------------------------------------------------------------ viewer slots
