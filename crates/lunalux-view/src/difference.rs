@@ -1,14 +1,15 @@
-//! MV-12: a difference tile — one tile's picture minus another's.
+//! MV-12: a difference tile — one picture minus another.
 //!
 //! The owner's bench notes of 2026-09-26: *"Comparing pyrowave is tough
 //! visually. I feel like we should do the old invert and add pixel trick
 //! where you take the uncompressed and the compressed streams, invert one
 //! of them, add the pixels together to show the difference."*
 //!
-//! A layout's `diff` line (see [`crate::layout`]) names two tiles, `a` and
-//! `b`. This module shows `mid-grey + gain × (a − b)` on each sample, in
-//! the tile the line places, with a gain of ×1, ×4 or ×16
-//! ([`GAINS`]) so a 1-code difference can be seen.
+//! A layout's `diff` line (see [`crate::layout`]) is a tile with two
+//! inputs of its own, A and B (MV-32: on a wall, two receivers a
+//! controller routes to). This module shows `mid-grey + gain × (A − B)`
+//! on each sample, in the tile the line places, with a gain of ×1, ×4 or
+//! ×16 ([`GAINS`]) so a 1-code difference can be seen.
 //!
 //! # Which frames are subtracted
 //!
@@ -27,16 +28,18 @@
 //!   slipped one stream against the other (MV-12's first run); or
 //! - **by RTP timestamp** for any other source: two streams of one
 //!   camera stamped on one clock carry the same timestamp for the same
-//!   instant.
+//!   instant — one sender's twin streams (`lunalux-pattern --codec`, the
+//!   wall's own two outputs), or two senders on one PTP clock fed the
+//!   same frames on the same grid.
 //!
 //! [`pair`] is that choice on plain values.
 //!
 //! # When it is black
 //!
 //! One verdict a pass, as MV-23 has it for every tile: the difference is
-//! up only while **both** its tiles are live and the two share a frame
+//! up only while **both** its inputs are live and the two share a frame
 //! among those held. Otherwise it is black with NO SIGNAL, and the window
-//! says why beneath — which tile has no signal, or that the two share no
+//! says why beneath — which of A and B has no signal, or that the two share no
 //! frame, or that they are different sizes. A difference is never a
 //! frozen picture: the held frames slide on as frames arrive, so two
 //! streams that stop matching stop being subtracted within [`HELD`]
@@ -104,7 +107,7 @@ pub enum MatchedBy {
 pub enum DifferenceState {
     /// The difference is up.
     Live(MatchedBy),
-    /// Tile `a`, tile `b`, or both have no picture (`true` for each that
+    /// Input A, input B, or both have no picture (`true` for each that
     /// has none).
     Missing { a: bool, b: bool },
     /// Both have pictures, and none of the frames held of one is a frame
@@ -568,7 +571,8 @@ impl Side {
 
 /// One difference tile of the window.
 pub(crate) struct DifferenceTile {
-    /// The layout tile it draws in, and the two it subtracts, `a − b`.
+    /// The layout tile it draws in, and the places of the two inputs it
+    /// subtracts, `a − b` ([`crate::layout::Layout::place`]).
     pub(crate) tile: usize,
     a: usize,
     b: usize,
@@ -601,9 +605,13 @@ impl DifferenceTile {
             .tiles()
             .iter()
             .enumerate()
-            .filter_map(|(tile, spec)| {
-                let (a, b) = spec.difference()?;
-                Some(Self::new(tile, layout.index_of(a)?, layout.index_of(b)?))
+            .filter(|(_, spec)| spec.is_difference())
+            .filter_map(|(tile, _)| {
+                Some(Self::new(
+                    tile,
+                    layout.side_place(tile, crate::layout::Side::A)?,
+                    layout.side_place(tile, crate::layout::Side::B)?,
+                ))
             })
             .collect()
     }
@@ -627,31 +635,32 @@ impl DifferenceTile {
         }
     }
 
-    /// The layout tiles it subtracts, `(a, b)`.
+    /// The places it subtracts, `(a, b)`.
     pub(crate) fn sources(&self) -> (usize, usize) {
         (self.a, self.b)
     }
 
-    /// Whether this tile reads layout tile `tile`.
-    pub(crate) fn reads(&self, tile: usize) -> bool {
-        self.a == tile || self.b == tile
+    /// Whether this tile reads the stream in place `place`.
+    pub(crate) fn reads(&self, place: usize) -> bool {
+        self.a == place || self.b == place
     }
 
-    /// Forget the frames held of layout tile `tile`: a patch put a
-    /// different stream there.
-    pub(crate) fn forget(&mut self, tile: usize) {
-        if self.a == tile {
+    /// Forget the frames held of place `place`: a patch put a different
+    /// stream there.
+    pub(crate) fn forget(&mut self, place: usize) {
+        if self.a == place {
             self.sides[0].reset();
         }
-        if self.b == tile {
+        if self.b == place {
             self.sides[1].reset();
         }
         self.shown = None;
         self.psnr.clear();
     }
 
-    /// Layout tile `tile` has just shown a frame, whose pgroups are in
-    /// `unpacker`'s source buffer: hold a copy, if this tile reads it.
+    /// The stream in place `tile` has just shown a frame, whose pgroups
+    /// are in `unpacker`'s source buffer: hold a copy, if this tile reads
+    /// it.
     pub(crate) fn hold(
         &mut self,
         device: &wgpu::Device,
@@ -679,7 +688,7 @@ impl DifferenceTile {
 
     /// This pass's verdict, and the subtraction if it is a new pair.
     ///
-    /// `a_live` and `b_live` are the two tiles' own verdicts this pass
+    /// `a_live` and `b_live` are the two inputs' own verdicts this pass
     /// (MV-23). `gain` is the wall's; `psnr` whether the wall wants one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
