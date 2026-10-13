@@ -1,0 +1,13 @@
+lunalux-multiview: T09 (opened from the command line; nothing is saved)
+lunalux-multiview: tiles accept video/raw, video/pyrowave
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as prawnstar TOOL-09 scratch.
+lunalux-multiview: tile Tile 1 ← prawnstar TOOL-09 scratch · Pattern 1 (239.20.9.1:5004 · 10.0.0.100)
+lunalux-view: a patch kept 0 tile(s) as they were, started 1 and took off 0
+lunalux-multiview: tile Tile 1 ← prawnstar TOOL-09 scratch · Pattern 1 (239.20.9.1:5004 · 10.0.0.100)
+multiview: prawnstar TOOL-09 scratch · Pattern 1 left the wall — 371718 packets, 0 lost, 0 damaged frames
+lunalux-multiview: asked to quit — saving and leaving the network
+viewer-dev: GPU ms/frame: tiles 0.04 · window 0.32 = 0.36, 2 % of the GPU at 59.9 passes/s (1328 of 1331 passes timed)
+lunalux-multiview: [prawnstar TOOL-09 scratch · Pattern 1] 447 frames ok, 1 damaged, 1 dropped (0 consumer, 0 no buffer); 863212 packets placed, 0 lost in 0 events; rx 864940 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar TOOL-09 scratch · Pattern 1] shown 448 / repeated 659 / skipped 0; upload 0.00 ms copy + 0.05 ms submit (worst 0.03 / 0.16) over 448 frames
