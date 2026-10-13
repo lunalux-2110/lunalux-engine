@@ -939,20 +939,21 @@ fn the_planar_door_refuses_what_it_cannot_do_by_name() {
     }
 }
 
+/// What one flow's datagrams said, in arrival order: each one's RTP
+/// sequence number and the port it left from.
+type Heard = std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>;
+
 /// Every datagram's RTP sequence number and source port on `port`, until
 /// `stop`.
 fn listen(
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (
-    std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
-    std::thread::JoinHandle<()>,
-) {
+) -> (Heard, std::thread::JoinHandle<()>) {
     let socket = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("bind");
     socket
         .set_read_timeout(Some(Duration::from_millis(20)))
         .expect("a read timeout");
-    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard: Heard = Default::default();
     let into = std::sync::Arc::clone(&heard);
     let thread = std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
