@@ -1961,8 +1961,12 @@ fn events_json(app: &Arc<App>, query: &str) -> Value {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(200)
         .clamp(1, lunalux_log::KEPT);
+    // `newest` lets a reader that asked for "after 900" from an engine
+    // that has since restarted (and is at 12) see it should start again.
+    let newest = lunalux_log::recent(0, 1).first().map_or(0, |h| h.seq);
     json!({
         "machine": app.machine_label(),
+        "newest": newest,
         "events": lunalux_log::recent(after, limit).iter().map(|h| json!({
             "seq": h.seq,
             "at_unix_ms": h.at_unix_ms,

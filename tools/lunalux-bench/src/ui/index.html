@@ -553,6 +553,16 @@
                                margin: 1px 0; }
   #groups-table tr.shared td { color: var(--bad); }
   #groups-table td.group { font-family: ui-monospace, monospace; white-space: nowrap; }
+  /* TOOL-09: Events. One line per thing that happened; red for a
+     problem, green for a recovery, nothing for the rest. */
+  .events-filters label { display: flex; gap: 6px; align-items: center; }
+  #events-table td { vertical-align: top; }
+  #events-table td.when { white-space: nowrap; font-family: ui-monospace, monospace; }
+  #events-table td.machine { white-space: nowrap; }
+  #events-table .what { font-weight: 600; }
+  #events-table .detail { color: var(--dim); }
+  #events-table tr.problem .what { color: var(--bad); }
+  #events-table tr.good .what { color: var(--good); }
   #site-token { font-family: ui-monospace, monospace; width: 22em; }
   /* R-51: whose page this is stays on screen. The owner started the-brain's
      pattern believing it was prawnstar's: "the yellow bar gets scrolled off
@@ -1551,6 +1561,34 @@ Only LunaLux receivers on a jumbo network can take them.</p>
       <p class="advice" id="ps-empty">Nothing found.</p>
     </div>
   </section>
+
+  <!-- TOOL-09: "we cant lie to the user. if we're dropping frames we need
+       to drop frames" — and say so here, with why when the engine can
+       tell. Every machine's, newest first; kept always, not only with
+       the run log on. -->
+  <section id="events-section">
+    <h2 title="What happened on each machine, newest first.&#10;A dropout is a picture that went black: how long, and why when the engine can tell.&#10;Each machine keeps its last 1000.">Events</h2>
+    <div class="panel">
+      <div class="row events-filters" style="margin-top:0">
+        <label>Machine <select id="events-machine"><option value="">All</option></select></label>
+        <label>Show <select id="events-kind">
+          <option value="">Everything</option>
+          <option value="problem">Problems</option>
+          <option value="route">Routes and senders</option>
+          <option value="clock">Clock and machine</option>
+        </select></label>
+        <label>Stream <input type="search" id="events-stream" placeholder="Any"></label>
+      </div>
+      <p class="advice hidden" id="events-error"></p>
+      <table id="events-table" class="hidden">
+        <thead>
+          <tr><th>Time</th><th>Machine</th><th>What</th><th>Stream</th><th>Cause</th></tr>
+        </thead>
+        <tbody id="events-rows"></tbody>
+      </table>
+      <p class="advice" id="events-empty">Nothing has happened yet.</p>
+    </div>
+  </section>
   </section>
   <!-- TOOL-05: where each frame's time goes, drawn from a run's log. -->
   <section id="section-timing" class="page">
@@ -1626,6 +1664,7 @@ window.addEventListener('hashchange', () => {
   if (currentSectionShown === 'utilization' && was !== 'utilization') refreshUtilization();
   if (currentSectionShown === 'machines' && was !== 'machines') refreshMachines();
   if (currentSectionShown === 'timing' && was !== 'timing') refreshTiming();
+  if (eventsOnScreen() && !EVENTS_SECTIONS.includes(was)) refreshEvents();
 });
 
 // Whether the run engine has anything going, updated on every run poll —
@@ -4051,6 +4090,146 @@ $('machines-rows').addEventListener('click', (e) => {
   if (target) location.href = target.dataset.href;
 });
 
+// ---------------------------------------------------------------- Events
+// TOOL-09: what happened on this machine and on every other, newest
+// first. Each engine keeps its own (`api/v1/events`); another machine's
+// is read through this one's `machines/<key>/` door, as Machines does.
+// Only what is newer than the last line seen is asked for, so a poll
+// where nothing happened is a few bytes.
+const EVENTS = {by: new Map(), drawn: ''};
+// The System section, by either of its names (UI-09 renames it).
+const EVENTS_SECTIONS = ['settings', 'system'];
+const EVENTS_KEPT = 1000;
+// Red for a problem, green for its recovery, nothing for the rest.
+const EVENT_TONE = {
+  'Dropout': 'problem', 'No picture': 'problem', 'Two senders on one group': 'problem',
+  'PTP lost lock': 'problem', 'PTP step': 'problem', 'Machine busy': 'problem',
+  'Patch refused': 'problem', 'Unpatch refused': 'problem',
+  'Picture back': 'good', 'PTP locked': 'good',
+};
+
+function eventsOnScreen() {
+  return EVENTS_SECTIONS.includes(currentSectionShown);
+}
+
+// Which of the Show filters a line answers to. A recovery is shown with
+// the problems, so a dropout's return is never filtered away from it.
+function eventShows(what, filter) {
+  if (!filter) return true;
+  const clock = what.startsWith('PTP') || what === 'Machine busy';
+  if (filter === 'clock') return clock;
+  if (filter === 'problem') return Boolean(EVENT_TONE[what]);
+  return !clock && !EVENT_TONE[what];
+}
+
+async function refreshEvents() {
+  let machines = [];
+  try {
+    machines = (await getJSON('api/v1/machines')).machines || [];
+  } catch (e) {}
+  const doors = [{key: '', base: '', label: ''}].concat(machines.map((m) => ({
+    key: m.key, base: `machines/${encodeURIComponent(m.key)}/`, label: m.label})));
+  await Promise.all(doors.map(fetchEventsFrom));
+  renderEvents();
+}
+
+async function fetchEventsFrom(door) {
+  const had = EVENTS.by.get(door.key) || {name: door.label, newest: 0, events: [], problem: ''};
+  const ask = (after) => getJSON(`${door.base}api/v1/events?after=${after}&limit=${EVENTS_KEPT}`);
+  try {
+    let answer = await ask(had.newest);
+    if (!Array.isArray(answer.events)) throw new Error('no events');
+    if ((answer.newest || 0) < had.newest) {
+      // That engine restarted: its numbers began again.
+      answer = await ask(0);
+      had.events = [];
+    }
+    had.name = answer.machine || had.name;
+    had.events = answer.events.concat(had.events).slice(0, EVENTS_KEPT);
+    had.newest = answer.newest || had.newest;
+    had.problem = '';
+  } catch (e) {
+    had.problem = 'keeps no events (an older LunaLux) or did not answer';
+  }
+  EVENTS.by.set(door.key, had);
+}
+
+function eventTime(ms) {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString([], {hour12: false});
+  return new Date().toDateString() === d.toDateString()
+    ? time
+    : `${d.toLocaleDateString([], {month: 'short', day: 'numeric'})} ${time}`;
+}
+
+function renderEvents() {
+  const select = $('events-machine');
+  const filter = {machine: select.value, kind: $('events-kind').value,
+                  stream: $('events-stream').value.trim().toLowerCase()};
+  const machines = [...EVENTS.by.entries()];
+  const lines = [];
+  for (const [key, had] of machines) {
+    for (const e of had.events) lines.push({...e, key, machine: had.name});
+  }
+  // Drawn again only when something new came or a filter moved.
+  const stamp = JSON.stringify([filter, machines.map(([k, h]) => [k, h.name, h.newest, h.problem])]);
+  if (stamp === EVENTS.drawn) return;
+  EVENTS.drawn = stamp;
+
+  const chosen = select.value;
+  select.innerHTML = '<option value="">All</option>';
+  for (const [key, had] of machines) {
+    const option = document.createElement('option');
+    option.value = key || 'here';
+    option.textContent = had.problem ? `${had.name} (${had.problem})` : had.name;
+    select.appendChild(option);
+  }
+  select.value = [...select.options].some((o) => o.value === chosen) ? chosen : '';
+
+  lines.sort((a, b) => b.at_unix_ms - a.at_unix_ms || b.seq - a.seq);
+  const shown = lines.filter((e) =>
+    (!filter.machine || (e.key || 'here') === filter.machine)
+    && eventShows(e.what, filter.kind)
+    && (!filter.stream || (e.stream || '').toLowerCase().includes(filter.stream)));
+  const rows = $('events-rows');
+  rows.innerHTML = '';
+  for (const e of shown.slice(0, 500)) {
+    const tr = document.createElement('tr');
+    if (EVENT_TONE[e.what]) tr.className = EVENT_TONE[e.what];
+    const cell = (className, text) => {
+      const td = document.createElement('td');
+      td.className = className;
+      td.textContent = text;
+      tr.appendChild(td);
+      return td;
+    };
+    cell('when', eventTime(e.at_unix_ms)).title = new Date(e.at_unix_ms).toISOString();
+    cell('machine', e.machine);
+    const what = cell('', '');
+    const name = document.createElement('span');
+    name.className = 'what';
+    name.textContent = e.what;
+    what.appendChild(name);
+    if (e.detail) {
+      const detail = document.createElement('span');
+      detail.className = 'detail';
+      detail.textContent = ' ' + e.detail;
+      what.appendChild(detail);
+    }
+    cell('stream', e.stream || '');
+    cell('cause', e.cause || '');
+    rows.appendChild(tr);
+  }
+  $('events-table').classList.toggle('hidden', shown.length === 0);
+  $('events-empty').classList.toggle('hidden', shown.length !== 0);
+  $('events-empty').textContent = lines.length
+    ? 'Nothing matches.'
+    : 'Nothing has happened yet.';
+}
+
+for (const id of ['events-machine', 'events-kind']) $(id).addEventListener('change', renderEvents);
+$('events-stream').addEventListener('input', renderEvents);
+
 async function refreshMachines() {
   let data;
   try {
@@ -5480,6 +5659,11 @@ $('settings-section').addEventListener('change', markSettingsDirty);
   // caches this for a couple of seconds, so several tabs polling at once
   // cost one `ps` between them, not one each.
   poll(refreshPs, 5000);
+  // TOOL-09: every 2 s while System is on screen — a dropout should be on
+  // the table about as soon as the tile has come back — and once a minute
+  // otherwise: each engine keeps its own, so nothing is missed by asking
+  // seldom.
+  poll(refreshEvents, () => eventsOnScreen() ? 2000 : 60000);
   // PTP-04: a 1-second poll, and this is the one place on the page that
   // earns it outright (R-31). An offset is the number an operator watches
   // change — "is it settling or wandering" is a question about the shape

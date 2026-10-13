@@ -599,6 +599,18 @@ window.fetch = async function (url, options) {
     return reply({ok: true, message: 'Opening LunaLux Viewer.'});
   }
   if (path === '/api/v1/machines') return reply(window.__FAKE.machines || {});
+  // TOOL-09: each machine's events — this one's, and another's through
+  // its `machines/<key>/` door; a machine with none is an older engine.
+  const events = path === '/api/v1/events' ? 'here'
+    : (path.match(/^\/machines\/([^/]+)\/api\/v1\/events$/) || [])[1];
+  if (events) {
+    const kept = (window.__FAKE.events || {})[decodeURIComponent(events)];
+    if (!kept) return reply({error: 'Not found'}, 404);
+    const after = Number((String(url).match(/[?&]after=(\d+)/) || [])[1] || 0);
+    return reply({machine: kept.machine, newest: Math.max(0, ...kept.events.map((e) => e.seq)),
+                  events: kept.events.filter((e) => e.seq > after)
+                    .sort((a, b) => b.seq - a.seq)});
+  }
   // UI-08: this machine's clock, as the node service reports it.
   if (path === '/api/v1/ptp') return reply(window.__FAKE.ptp || {});
   // TOOL-05: the Timing page's list, and one log's text.
@@ -1133,6 +1145,48 @@ DRIVER = r"""
       }
       continue;
     }
+    if (scenario.panel === 'events') {
+      // TOOL-09: System → Events, every machine's, then each filter as an
+      // operator would pick it.
+      try {
+        window.__FAKE.machines = scenario.machines;
+        window.__FAKE.events = scenario.events;
+        const was = location.hash;
+        location.hash = '#settings';
+        showSection();
+        await refreshEvents();
+        const read = () => ({
+          rows: [...document.querySelectorAll('#events-rows tr')].map((tr) => ({
+            cells: [...tr.children].map((td) => td.textContent),
+            tone: tr.className,
+            whatColour: getComputedStyle(tr.querySelector('.what')).color})),
+          empty: shown('events-empty') ? document.getElementById('events-empty').textContent : null,
+        });
+        const all = read();
+        const head = [...document.querySelectorAll('#events-table th')].map((th) => th.textContent);
+        const machines = [...document.getElementById('events-machine').options].map((o) => o.textContent);
+        const pick = (id, value) => {
+          const el = document.getElementById(id);
+          el.value = value;
+          el.dispatchEvent(new Event(el.tagName === 'INPUT' ? 'input' : 'change'));
+          return read();
+        };
+        const problems = pick('events-kind', 'problem');
+        const routes = pick('events-kind', 'route');
+        pick('events-kind', '');
+        const lab = pick('events-machine', 'lab');
+        pick('events-machine', '');
+        const wall = pick('events-stream', 'wall 1');
+        const none = pick('events-stream', 'nothing called this');
+        pick('events-stream', '');
+        results[scenario.name] = {panel: 'events', head, machines, all, problems, routes, lab, wall, none,
+                                  hover: document.querySelector('#events-section h2').title};
+        if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
+      }
+      continue;
+    }
     if (scenario.panel === 'timing') {
       try {
         window.__FAKE.timing = scenario.timing;
@@ -1626,7 +1680,37 @@ TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/res
 ]}
 
 
+def events_two_machines():
+    """TOOL-09: prawnstar stopped and restarted its pattern for a second;
+    lab-brat's wall, receiving it, went black for that second; shrimpbrat
+    runs a LunaLux older than Events."""
+    t = 1_760_000_000_000
+    def e(seq, ms, what, stream, detail, cause=None):
+        return {"seq": seq, "at_unix_ms": t + ms, "what": what, "stream": stream,
+                "cause": cause, "detail": detail}
+    machines = {"machines": [
+        {"key": "lab", "label": "lab-brat (10.0.0.99)"},
+        {"key": "old", "label": "shrimpbrat (10.0.0.50)"},
+    ]}
+    events = {
+        "here": {"machine": "prawnstar (10.0.0.100)", "events": [
+            e(1, 0, "Sender stopped", "prawnstar · Pattern 1", "Stopped sending to 239.21.10.1:5004."),
+            e(2, 1_000, "Sender started", "prawnstar · Pattern 1", "Sending to 239.21.10.1:5004."),
+        ]},
+        "lab": {"machine": "lab-brat (10.0.0.99)", "events": [
+            e(7, -60_000, "Route made", "lab-brat · Wall 1 · SDI 1", "Now receiving prawnstar · Pattern 1."),
+            e(8, 1_300, "Dropout", "lab-brat · Wall 1 · SDI 1", "Black for 1.0 s (about 60 frames).",
+              "No frames arrived: its sender paused, or the network did not carry them."),
+        ]},
+    }
+    return machines, events
+
+
+EVENTS_MACHINES, EVENTS_LOGGED = events_two_machines()
+
 SCENARIOS = [
+    {"name": "events-a-dropout-and-its-cause", "panel": "events",
+     "machines": EVENTS_MACHINES, "events": EVENTS_LOGGED},
     {"name": "sender-every-picture", "panel": "sender", "demo": demo(),
      "steps": [{"card": 0, "everyPicture": True}]},
     {"name": "sender-channel-id", "panel": "sender", "demo": demo(),
@@ -2617,6 +2701,45 @@ def check(results, tokens):
             if canvas["colours"] < 6:
                 fail(s, f"{canvas['id']} drew {canvas['colours']} colours: is it blank?")
 
+    # TOOL-09: every machine's events on one table, newest first, each by
+    # its host; the dropout red, with its length and cause; each filter
+    # leaves what it says; an older engine is named, not an error.
+    s = "events-a-dropout-and-its-cause"
+    if s in ran:
+        r = results[s]
+        if r["head"] != ["Time", "Machine", "What", "Stream", "Cause"]:
+            fail(s, f"the columns are {r['head']!r}")
+        whats = [row["cells"][2].split(" ")[0] for row in r["all"]["rows"]]
+        if whats != ["Dropout", "Sender", "Sender", "Route"]:
+            fail(s, f"not newest first across machines: {whats!r}")
+        rows = r["all"]["rows"]
+        if rows:
+            dropout = rows[0]["cells"]
+            if dropout[1] != "lab-brat (10.0.0.99)" or dropout[3] != "lab-brat · Wall 1 · SDI 1":
+                fail(s, f"the dropout is not lab-brat's wall: {dropout!r}")
+            if "Black for 1.0 s (about 60 frames)." not in dropout[2]:
+                fail(s, f"the dropout does not say how long: {dropout[2]!r}")
+            if not dropout[4].startswith("No frames arrived"):
+                fail(s, f"the dropout's cause reads {dropout[4]!r}")
+            if rows[0]["whatColour"] != tokens["bad"]:
+                fail(s, f"a dropout is {rows[0]['whatColour']}, not red")
+            if rows[1]["whatColour"] == tokens["bad"] or rows[1]["tone"]:
+                fail(s, "a sender starting is coloured as a problem")
+        if [row["cells"][2].split(" ")[0] for row in r["problems"]["rows"]] != ["Dropout"]:
+            fail(s, f"Problems shows {r['problems']['rows']!r}")
+        if len(r["routes"]["rows"]) != 3:
+            fail(s, f"Routes and senders shows {len(r['routes']['rows'])} lines, not 3")
+        if {row["cells"][1] for row in r["lab"]["rows"]} != {"lab-brat (10.0.0.99)"}:
+            fail(s, "the machine filter lets other machines through")
+        if len(r["wall"]["rows"]) != 2:
+            fail(s, f"the stream filter 'wall 1' shows {len(r['wall']['rows'])} lines, not 2")
+        if r["none"]["rows"] or r["none"]["empty"] != "Nothing matches.":
+            fail(s, f"a filter matching nothing reads {r['none']['empty']!r}")
+        if not any(m.startswith("shrimpbrat") and "older LunaLux" in m for m in r["machines"]):
+            fail(s, f"an engine with no events is not named as such: {r['machines']!r}")
+        if "how long" not in r["hover"]:
+            fail(s, f"the heading's hover does not say what a dropout is: {r['hover']!r}")
+
     s = "timing-nothing-logged"
     if s in ran:
         r = results[s]
@@ -3143,6 +3266,11 @@ def summarise(results):
             continue
         if result.get("panel") == "processes":
             print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
+            continue
+        if result.get("panel") == "events":
+            first = (result["all"]["rows"] or [{"cells": ["", "", "nothing"]}])[0]["cells"]
+            print(f"  {name:<24} {len(result['all']['rows'])} lines · newest: {first[2]} · "
+                  f"problems {len(result['problems']['rows'])}")
             continue
         if result.get("panel") == "remote-bar":
             print(f"  {name:<24} scrolled {result['scrolled']:.0f}px · bar at {result['top']:.0f}px "
