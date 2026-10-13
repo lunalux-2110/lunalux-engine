@@ -186,6 +186,7 @@ impl Plan {
             audio_only: 0,
             payload_budget: 0,
             take: 0,
+            continue_from: std::ptr::null(),
         }
     }
 }
@@ -936,4 +937,103 @@ fn the_planar_door_refuses_what_it_cannot_do_by_name() {
         lunalux_sender_free(packed);
         lunalux_engine_free(engine);
     }
+}
+
+/// Every datagram's RTP sequence number and source port on `port`, until
+/// `stop`.
+fn listen(
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let socket = std::net::UdpSocket::bind(("127.0.0.1", port)).expect("bind");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("a read timeout");
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = std::sync::Arc::clone(&heard);
+    let thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok((len, from)) = socket.recv_from(&mut buf) {
+                if len >= 12 {
+                    into.lock()
+                        .unwrap()
+                        .push((u16::from_be_bytes([buf[2], buf[3]]), from.port()));
+                }
+            }
+        }
+    });
+    (heard, thread)
+}
+
+/// OBS-22: a compressed programme restarted with `continue_from` goes on
+/// from where it left off — the picture's session and the sound's session
+/// beside it, each its own sequence and port.
+#[test]
+fn a_restarted_compressed_programme_goes_on_from_where_it_left_off() {
+    let dir = CodecDir::new("continuity");
+    let port = free_ports(4);
+    let plan = Plan::compressed(port, "null", &dir).with_audio(port);
+    let engine = lunalux_engine_new();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (video, video_thread) = listen(port, std::sync::Arc::clone(&stop));
+    let (audio, audio_thread) = listen(port + 2, std::sync::Arc::clone(&stop));
+
+    let run = |sender: *mut LlSender| {
+        for number in 0..6 {
+            send_one(sender, number);
+            std::thread::sleep(Duration::from_millis(17));
+        }
+        let mut ended = LlSenderContinuity::default();
+        // SAFETY: a live handle, finished exactly once.
+        unsafe { lunalux_sender_finish(sender, &mut ended) };
+        std::thread::sleep(Duration::from_millis(50));
+        ended
+    };
+
+    let first = open_sender(engine, &plan).expect("the first opens");
+    let ended = run(first);
+    let (video_before, audio_before) = (video.lock().unwrap().len(), audio.lock().unwrap().len());
+    assert!(video_before > 0 && audio_before > 0, "the first sent");
+    assert_eq!((ended.video, ended.audio), (1, 1));
+    let (last_video, video_port) = video.lock().unwrap()[video_before - 1];
+    let (last_audio, audio_port) = audio.lock().unwrap()[audio_before - 1];
+    assert_eq!(ended.video_next_sequence as u16, last_video.wrapping_add(1));
+    assert_eq!(ended.audio_next_sequence, last_audio.wrapping_add(1));
+
+    let mut config = plan.config();
+    config.continue_from = &ended;
+    let mut second = ptr::null_mut();
+    // SAFETY: a live engine, a config whose strings and record outlive the
+    // call, storage for one pointer.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut second) },
+        LL_OK,
+        "open again: {}",
+        last_error()
+    );
+    run(second);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    video_thread.join().unwrap();
+    audio_thread.join().unwrap();
+
+    let video = video.lock().unwrap();
+    let audio = audio.lock().unwrap();
+    assert!(
+        video.len() > video_before && audio.len() > audio_before,
+        "the second sent"
+    );
+    assert_eq!(
+        video[video_before],
+        (last_video.wrapping_add(1), video_port)
+    );
+    assert_eq!(
+        audio[audio_before],
+        (last_audio.wrapping_add(1), audio_port)
+    );
+    // SAFETY: freeing the engine this test opened, exactly once.
+    unsafe { lunalux_engine_free(engine) };
 }

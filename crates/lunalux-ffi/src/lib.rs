@@ -166,11 +166,12 @@ pub use node::{
 pub use runlog::{lunalux_log_close, lunalux_log_open, lunalux_log_stages, lunalux_log_wanted};
 pub use sender::{
     lunalux_sender_acquire, lunalux_sender_audio_push, lunalux_sender_describe,
-    lunalux_sender_fill_planar, lunalux_sender_frame_release, lunalux_sender_free,
-    lunalux_sender_info, lunalux_sender_open, lunalux_sender_sdp, lunalux_sender_stats,
-    lunalux_sender_submit, lunalux_sender_take_interval, LlCodecInterval, LlEssence, LlPlanarFill,
-    LlPlanarFrame, LlSender, LlSenderConfig, LlSenderFrame, LlSenderInfo, LlSenderStats,
-    LlThreadReservation, LL_FRAMES_PGROUPS, LL_FRAMES_PLANAR_444, LL_TAKE_LIVE, LL_TAKE_QUEUED,
+    lunalux_sender_fill_planar, lunalux_sender_finish, lunalux_sender_frame_release,
+    lunalux_sender_free, lunalux_sender_info, lunalux_sender_open, lunalux_sender_sdp,
+    lunalux_sender_stats, lunalux_sender_submit, lunalux_sender_take_interval, LlCodecInterval,
+    LlEssence, LlPlanarFill, LlPlanarFrame, LlSender, LlSenderConfig, LlSenderContinuity,
+    LlSenderFrame, LlSenderInfo, LlSenderStats, LlThreadReservation, LL_FRAMES_PGROUPS,
+    LL_FRAMES_PLANAR_444, LL_TAKE_LIVE, LL_TAKE_QUEUED,
 };
 
 pub use receiver::{

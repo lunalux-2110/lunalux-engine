@@ -279,6 +279,10 @@ pub struct Sender {
     description: StreamDescription,
     destination: SocketAddrV4,
     local_addr: SocketAddrV4,
+    /// The audio flow's own source address, when there is one (OBS-22).
+    audio_local_addr: Option<SocketAddrV4>,
+    /// Whether the video essence is sent (`SenderConfig::send_video`).
+    sends_video: bool,
     rtcp_port: Option<u16>,
     audio: Option<crate::AudioConfig>,
     send_path: SendPath,
@@ -414,6 +418,26 @@ impl Sender {
     /// and the source a receiver's source-specific join will filter on.
     pub fn local_addr(&self) -> SocketAddrV4 {
         self.local_addr
+    }
+
+    /// Where the video flow has got to — once the session has stopped,
+    /// where it left off — for a new sender of the same stream to go on
+    /// from ([`SenderConfig::continues`], OBS-22). `None` for an
+    /// audio-only sender.
+    pub fn video_continuity(&self) -> Option<crate::Continuity> {
+        self.sends_video.then(|| crate::Continuity {
+            next_sequence: self.stats.next_sequence(),
+            source_port: self.local_addr.port(),
+        })
+    }
+
+    /// The audio flow's half of [`Self::video_continuity`]
+    /// ([`crate::AudioConfig::continues`]). `None` with no audio essence.
+    pub fn audio_continuity(&self) -> Option<crate::Continuity> {
+        self.audio_local_addr.map(|addr| crate::Continuity {
+            next_sequence: u32::from(self.stats.audio_next_sequence()),
+            source_port: addr.port(),
+        })
     }
 
     /// Where this sender's RTCP Sender Reports are going, or `None` if it
@@ -643,6 +667,17 @@ impl CodedSender {
     /// The address the flow actually leaves from.
     pub fn local_addr(&self) -> SocketAddrV4 {
         self.local_addr
+    }
+
+    /// Where the flow has got to — once the session has stopped, where it
+    /// left off — for a new sender of the same stream to go on from
+    /// ([`CodedSenderConfig::continues`](crate::CodedSenderConfig::continues),
+    /// OBS-22).
+    pub fn continuity(&self) -> crate::Continuity {
+        crate::Continuity {
+            next_sequence: self.stats.next_sequence(),
+            source_port: self.local_addr.port(),
+        }
     }
 
     /// Counters as of now — including the three a compressed essence owes
@@ -1987,6 +2022,8 @@ impl Engine {
             description,
             destination: config.destination,
             local_addr: handles.local_addr,
+            audio_local_addr: handles.audio_local_addr,
+            sends_video: config.send_video,
             rtcp_port: config.rtcp_port,
             audio: config.audio.clone(),
             send_path: handles.send_path,

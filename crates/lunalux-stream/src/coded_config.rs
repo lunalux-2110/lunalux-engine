@@ -229,6 +229,9 @@ pub struct CodedSenderConfig {
     /// When the sender takes a frame from its queue, and which one —
     /// [`SenderConfig::take`](crate::SenderConfig::take) (LAT-03).
     pub take: crate::TakeMode,
+    /// Where an earlier session's flow left off, to go on from (OBS-22),
+    /// or `None` to start fresh — [`crate::Continuity`].
+    pub continues: Option<crate::Continuity>,
 }
 
 impl CodedSenderConfig {
@@ -272,6 +275,7 @@ impl CodedSenderConfig {
             burst_period_ns: None,
             rtp_from_clock: false,
             take: crate::TakeMode::Queued,
+            continues: None,
         };
         this.validate()?;
         Ok(this)
