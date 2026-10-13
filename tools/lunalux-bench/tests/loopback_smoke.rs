@@ -300,12 +300,15 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
     let page = serve_for_test(&app);
 
     // The whole point of R-18: a fresh machine with no device.address still
-    // sees this test in the list, and the status panel says what still
-    // works instead of pointing at a command line.
+    // sees this test in the list. UI-09: and the status says nothing about
+    // the device it does not have — no headline, no advice — only what
+    // this machine is sending on and receiving on.
     let status = get(&page, "/api/status").unwrap();
     assert_eq!(status["device_configured"], Value::Bool(false));
-    let advice = status["advice"].as_str().unwrap_or_default();
-    assert!(advice.contains("Loopback check"), "{advice}");
+    assert_eq!(status["headline"], "", "{status}");
+    assert_eq!(status["advice"], Value::Null, "{status}");
+    assert!(status["groups"]["sending"].is_array(), "{status}");
+    assert!(status["groups"]["receiving"].is_array(), "{status}");
 
     let catalog = get(&page, "/api/catalog").unwrap();
     let tests = catalog["tests"].as_array().unwrap();
