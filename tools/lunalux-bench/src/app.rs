@@ -30,7 +30,7 @@ use lunalux_net::find_interface;
 use lunalux_nmos::registration::{Registrar, RegistrationState, RegistrationStatus};
 use lunalux_nmos::{Destination, NmosClient, Receiver, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, ReceiverChange, SenderChange};
-use lunalux_node_service::Service;
+use lunalux_node_service::{GroupCheck, GroupSuggestion, Service};
 
 use crate::arrival;
 use crate::catalog;
@@ -157,6 +157,9 @@ pub struct App {
     /// (P-10), so its card and a controller's start show the row's own
     /// picture rather than the defaults.
     row_settings: StartedRows,
+    /// Each row's own group (N-29, ADR 0037), written by the node's build
+    /// before this was opened.
+    row_groups: crate::row_groups::RowGroups,
     /// Whether this launch has started those rows again yet. Once per
     /// process: after that the file only follows the operator.
     resumed: AtomicBool,
@@ -321,14 +324,15 @@ fn setting_changed(setting: &str, requested: &Config, current: &Config) -> bool 
         "network.interface" => requested.network.interface != current.network.interface,
         "node.interface" => requested.node.interface != current.node.interface,
         "send.first_group" => requested.send.groups.first_group != current.send.groups.first_group,
-        "send.group_count" => requested.send.groups.group_count != current.send.groups.group_count,
+        "send.last_group" => requested.send.groups.last_group != current.send.groups.last_group,
+        "send.reserved" => requested.send.reserved != current.send.reserved,
         "send.port" => requested.send.groups.port != current.send.groups.port,
         "send.ttl" => requested.send.ttl != current.send.ttl,
         "receive.first_group" => {
             requested.receive.groups.first_group != current.receive.groups.first_group
         }
-        "receive.group_count" => {
-            requested.receive.groups.group_count != current.receive.groups.group_count
+        "receive.last_group" => {
+            requested.receive.groups.last_group != current.receive.groups.last_group
         }
         "receive.port" => requested.receive.groups.port != current.receive.groups.port,
         "bench.results" => requested.bench.results != current.bench.results,
@@ -424,6 +428,7 @@ impl App {
         node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
         let row_settings = StartedRows::settings_beside(&config_path);
+        let row_groups = crate::row_groups::RowGroups::beside(&config_path);
         let app = Arc::new(Self {
             node,
             node_service,
@@ -447,6 +452,7 @@ impl App {
             demos: Mutex::new(HashMap::new()),
             started,
             row_settings,
+            row_groups,
             resumed: AtomicBool::new(false),
             launcher,
             demo_arrival_budget,
@@ -463,6 +469,11 @@ impl App {
         app.node_service.set_max_udp_provider(move || {
             weak.upgrade().and_then(|app| app.media_interface_mtu_cap())
         });
+        // N-29 (ADR 0037): an app on this machine — the OBS output, a wall,
+        // a pattern from a terminal — asks here for a new sender's group
+        // and for who has one. Weak, for the same reason.
+        app.node_service
+            .answer_groups(EngineGroups(Arc::downgrade(&app)));
         app
     }
 
@@ -1135,7 +1146,7 @@ impl App {
         if *was != "localhost" || now == "localhost" {
             return;
         }
-        crate::node::address(&self.node, config);
+        crate::node::address(&self.node, config, &self.row_groups);
         *self.machine_label.lock().unwrap() = config.node_label(&now);
         *was = now;
     }
@@ -1247,10 +1258,35 @@ impl App {
             self.stop_demo_named(&name);
             self.started.forget(&name);
         }
-        // The group this machine sends on may have moved, and the sender's
-        // declared transport file has to move with it or a controller
-        // routes from an address nothing will ever arrive at.
-        crate::pattern_sender::declare(&self.node(), config, &self.machine_label());
+        // N-29 (ADR 0037): a row just added is offered the first free
+        // group of the site's pool, and keeps it.
+        let mut handed_out = Vec::new();
+        for row in crate::pattern_sender::declared(config, &self.machine_label()) {
+            if self.row_groups.get(&row.name).is_some() {
+                continue;
+            }
+            match self.suggest_groups_with(config, &row.label, 1, &handed_out) {
+                Ok(suggestion) => {
+                    let group = suggestion.groups[0];
+                    handed_out.push(*group.ip());
+                    self.row_groups.set(&row.name, group);
+                    lunalux_log::say!("lunalux-bench: {} was added on {group}.", row.label);
+                }
+                Err(why) => lunalux_log::say!(
+                    "lunalux-bench: {} was added with no free group: {why}",
+                    row.label
+                ),
+            }
+        }
+        // A row's group may have moved, and the sender's declared transport
+        // file has to move with it or a controller routes from an address
+        // nothing will ever arrive at.
+        crate::pattern_sender::declare(
+            &self.node(),
+            config,
+            &self.machine_label(),
+            &self.row_groups,
+        );
     }
 
     /// Hands one change to one of this node's receivers to whoever owns it.
@@ -1321,7 +1357,7 @@ impl App {
                 set.watch = false;
                 set
             })
-            .unwrap_or_else(|| crate::pattern_sender::request(row.index));
+            .unwrap_or_else(crate::pattern_sender::request);
         request.destination = change
             .destination
             .as_ref()
@@ -2062,33 +2098,17 @@ impl App {
                 return Err(why);
             }
         }
-        // UI-05: a group the operator typed is refused when another sender
-        // on this node already advertises it — two generators on one group
-        // and port are one broken stream. The range's own groups are one
-        // per row and cannot clash, so only a typed one is checked.
-        if let Some(destination) = request.destination {
-            let taken = crate::groups::advertised(&self.node);
-            if let Some(other) = crate::groups::in_use(&taken, destination, &row.label) {
-                return Err(format!(
-                    "{destination} is already in use on this machine by {other}. Pick another \
-                     group or port."
-                ));
-            }
-            // N-12: and on the rest of the network — every sender the
-            // Connections list sees on another node, converters included
-            // (the owner: "to prevent us from patching over something
-            // important").
-            let wanted = destination.to_string();
-            if let Some((_, other)) = crate::network::foreign_groups(&self.routing())
-                .into_iter()
-                .find(|(group, _)| *group == wanted)
-            {
-                return Err(format!(
-                    "{destination} is already in use on this network by {other}.\nPick another \
-                     group or port. Machines lists every group in use."
-                ));
-            }
+        // ADR 0037 (N-29): a row's group is its own. A different one — a
+        // group typed on its card — is checked against every sender on the
+        // network and the reserved groups first, and refused naming who
+        // has it unless the operator said to use it anyway (UI-05, N-12).
+        if let Some(check) = self.group_refusal(&row, &request) {
+            return Err(group_refused(&check));
         }
+        let group = request.destination.unwrap_or_else(|| self.row_group(&row));
+        let mut request = request;
+        request.destination = Some(group);
+        request.use_anyway = false;
         let slot = self.demo_slot(&row.name);
         let mut current = slot.lock().unwrap();
         if current.as_ref().is_some_and(|demo| !demo.is_finished()) {
@@ -2108,19 +2128,20 @@ impl App {
         // row stays set to it after a Stop (P-10).
         self.started.remember(&context.row.name, &request);
         self.row_settings.remember(&context.row.name, &request);
+        self.row_groups.set(&context.row.name, group);
         *current = Some(demo::spawn(context, request));
         Ok(())
     }
 
     /// Everything a session of row `row` runs with, as the settings stand.
     fn demo_context(&self, row: crate::pattern_sender::Row) -> demo::DemoContext {
-        let (device, interface, results, send_groups, interface_bindings, ptp) = {
+        let row_group = self.row_group(&row);
+        let (device, interface, results, interface_bindings, ptp) = {
             let settings = self.settings.lock().unwrap();
             (
                 settings.device.clone(),
                 interface_of(&settings.config),
                 settings.results.clone(),
-                settings.config.send.groups.clone(),
                 self.node.interface_names(),
                 settings.config.ptp.enabled,
             )
@@ -2133,7 +2154,7 @@ impl App {
             results,
             receiving: self.receiving.clone(),
             launcher: Arc::clone(&self.launcher),
-            send_groups,
+            row_group,
             arrival_budget: self.demo_arrival_budget,
             node: Arc::clone(&self.node),
             interface_bindings,
@@ -2184,6 +2205,11 @@ impl App {
         let Some(this) = self.sender_row(row) else {
             return Err(format!("This machine has no sender {}.", row + 1));
         };
+        // N-29: a group refused before anything stops, so a refused Apply
+        // leaves the row sending as it was.
+        if let Some(check) = self.group_refusal(&this, &request) {
+            return Err(group_refused(&check));
+        }
         let live = self.demo_sending_named(&this.name);
         // N-31: this row's routes are Apply's to move until the new stream
         // is checked — the follower would otherwise hand the same receivers
@@ -2603,12 +2629,146 @@ impl App {
         Ok(sentence)
     }
 
+    /// Row `row`'s own group (N-29, ADR 0037): chosen when it was added,
+    /// changed only by a Start or Apply that was checked first.
+    pub fn row_group(&self, row: &crate::pattern_sender::Row) -> SocketAddrV4 {
+        self.row_groups
+            .group_of(&self.config(), &row.name, row.index)
+    }
+
+    /// Every sender on this network with its group (N-29): what Groups in
+    /// use lists and what a group is checked against.
+    ///
+    /// This machine's own node is read live, never as the Connections
+    /// view last saw it: a row started a moment ago is already there, and
+    /// it is there with no discovery running at all.
+    pub fn senders_on_network(&self) -> Vec<crate::network::OnNetwork> {
+        let machines = self.machines();
+        let list = machines.as_ref().map(|m| m.machines()).unwrap_or_default();
+        let mut routing = self.routing();
+        // What the view knows that the transport file does not (N-20).
+        let large: Vec<String> = routing
+            .nodes
+            .iter()
+            .filter(|node| node.is_self)
+            .flat_map(|node| node.devices.iter().flat_map(|d| &d.sources))
+            .filter(|source| crate::connections::is_large(source.max_udp))
+            .map(|source| source.id.clone())
+            .collect();
+        routing.nodes.retain(|node| !node.is_self);
+        let machine = self.machine_label();
+        let mut senders: Vec<crate::network::OnNetwork> = crate::groups::advertised(&self.node)
+            .into_iter()
+            .map(|own| crate::network::OnNetwork {
+                group: own.destination,
+                node: machine.clone(),
+                sending: self.own_sender_sending(&own.id),
+                essence: own.essence.to_string(),
+                lunalux: true,
+                large_packets: large.contains(&own.id),
+                sender: own.label,
+            })
+            .collect();
+        senders.extend(crate::network::senders_on_network(&routing, &list));
+        senders
+    }
+
+    /// What the network says about `group` for the sender called `asking`
+    /// (ADR 0037): every other sender on any port of it — LunaLux's and
+    /// every other IS-04 device's, sending or not — and the reserved span
+    /// it falls in.
+    ///
+    /// `asking` is the sender's own label, with or without this machine in
+    /// front: an app on this node — a wall's output, the OBS output — has
+    /// the machine put there by the node service, and is never in its own
+    /// way.
+    pub fn check_group(&self, group: SocketAddrV4, asking: &str) -> GroupCheck {
+        let config = self.config();
+        let asking = crate::connections::called(&self.machine_label(), asking);
+        GroupCheck {
+            group,
+            in_use_by: crate::network::holders_of(&self.senders_on_network(), *group.ip(), &asking),
+            reserved: config
+                .send
+                .reserved_span(*group.ip())
+                .map(|span| span.to_string()),
+        }
+    }
+
+    /// `count` free groups of the site's pool for the sender called
+    /// `asking`, lowest first (ADR 0037): no sender on the network on any
+    /// port of them, not reserved, and not one of this machine's rows'.
+    pub fn suggest_groups(&self, asking: &str, count: usize) -> Result<GroupSuggestion, String> {
+        self.suggest_groups_with(&self.config(), asking, count, &[])
+    }
+
+    /// [`App::suggest_groups`] against `config`, keeping clear of `also` —
+    /// groups handed out a moment ago that nothing advertises yet.
+    fn suggest_groups_with(
+        &self,
+        config: &Config,
+        asking: &str,
+        count: usize,
+        also: &[Ipv4Addr],
+    ) -> Result<GroupSuggestion, String> {
+        let senders = self.senders_on_network();
+        let asking = crate::connections::called(&self.machine_label(), asking);
+        let asking = asking.as_str();
+        let rows: Vec<Ipv4Addr> = config
+            .sender_rows()
+            .iter()
+            .filter_map(|name| self.row_groups.get(name))
+            .map(|group| *group.ip())
+            .collect();
+        let pool = &config.send.groups;
+        let groups: Vec<SocketAddrV4> = pool
+            .groups()
+            .filter(|group| {
+                !also.contains(group)
+                    && !rows.contains(group)
+                    && config.send.reserved_span(*group).is_none()
+                    && crate::network::holders_of(&senders, *group, asking).is_empty()
+            })
+            .take(count)
+            .map(|group| SocketAddrV4::new(group, pool.port))
+            .collect();
+        if groups.len() < count {
+            return Err(format!(
+                "No free group is left in {}.\nWiden it in Settings, or type a group.",
+                pool.describe()
+            ));
+        }
+        Ok(GroupSuggestion {
+            groups,
+            pool: pool.describe(),
+        })
+    }
+
+    /// Why row `row` may not take `request`'s group, or `None` when it may
+    /// (ADR 0037): the check, run only when the group is a change — a row
+    /// is never refused its own group — and passed over when the operator
+    /// said to use it anyway.
+    pub fn group_refusal(
+        &self,
+        row: &crate::pattern_sender::Row,
+        request: &DemoRequest,
+    ) -> Option<GroupCheck> {
+        let wanted = request.destination?;
+        if request.use_anyway || wanted == self.row_group(row) {
+            return None;
+        }
+        let check = self.check_group(wanted, &row.label);
+        (!check.is_free()).then_some(check)
+    }
+
     /// What row `name` is set to (P-10): the request it was last started
     /// or applied with, kept through its Stop and across a restart. `None`
     /// for a row nobody has set.
     pub fn row_settings(&self, name: &str) -> Option<DemoRequest> {
-        let index = self.sender_rows().iter().position(|row| row.name == name)?;
-        DemoRequest::from_page(&self.row_settings.get(name)?, index).ok()
+        if !self.sender_rows().iter().any(|row| row.name == name) {
+            return None;
+        }
+        DemoRequest::from_page(&self.row_settings.get(name)?).ok()
     }
 
     /// Who is receiving row `row` now, by name, as the routing view says
@@ -2807,7 +2967,7 @@ impl App {
             if self.demo_sending_named(&row.name) {
                 continue;
             }
-            let started = DemoRequest::from_page(&page, row.index).and_then(|request| {
+            let started = DemoRequest::from_page(&page).and_then(|request| {
                 self.start_demo_by(
                     row.index,
                     request,
@@ -3435,6 +3595,36 @@ const LARGE_PACKET_MAX_UDP: u32 =
 /// The sentence a machine whose media interface is below a jumbo MTU gives
 /// for not sending large packets (ADR 0035 decision 6), or `None` when it
 /// can. An MTU nobody could read is not refused on.
+/// A refused group as the page says it (N-29): who has it, then what to
+/// do. Short lines — the page offers "Use it anyway" beside it.
+pub(crate) fn group_refused(check: &GroupCheck) -> String {
+    format!(
+        "{}\nPick another group, or use it anyway.",
+        check.sentence()
+    )
+}
+
+/// This engine's answers to the node service's group questions (N-29).
+struct EngineGroups(std::sync::Weak<App>);
+
+impl lunalux_node_service::GroupOracle for EngineGroups {
+    fn suggest(&self, asking: &str, count: usize) -> Result<GroupSuggestion, String> {
+        let app = self.0.upgrade().ok_or("LunaLux is shutting down.")?;
+        app.suggest_groups(asking, count)
+    }
+
+    fn check(&self, group: SocketAddrV4, asking: &str) -> GroupCheck {
+        match self.0.upgrade() {
+            Some(app) => app.check_group(group, asking),
+            None => GroupCheck {
+                group,
+                in_use_by: Vec::new(),
+                reserved: None,
+            },
+        }
+    }
+}
+
 pub(crate) fn large_packets_unavailable(mtu: Option<u32>) -> Option<String> {
     let mtu = mtu?;
     (mtu < lunalux_net::JUMBO_MTU).then(|| {

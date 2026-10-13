@@ -235,7 +235,7 @@ fn settings_json(config: &Config) -> Value {
                 })
                 .collect::<Vec<_>>(),
         },
-        "send": range_json(&config.send.groups, Some(config.send.ttl)),
+        "send": send_json(config),
         "receive": range_json(&config.receive.groups, None),
         "streams": {
             "directory": config.streams.directory.display().to_string(),
@@ -256,10 +256,18 @@ fn node_address(config: &Config) -> String {
     crate::node::host(config)
 }
 
+/// `[send]` for the panel: the site's pool, the reserved groups and the
+/// TTL (ADR 0037).
+fn send_json(config: &Config) -> Value {
+    let mut send = range_json(&config.send.groups, Some(config.send.ttl));
+    send["reserved"] = json!(config.send.reserved_setting());
+    send
+}
+
 fn range_json(range: &MulticastRange, ttl: Option<u32>) -> Value {
     let mut value = json!({
         "first_group": range.first_group.to_string(),
-        "group_count": range.group_count,
+        "last_group": range.last_group.to_string(),
         "port": range.port,
         "describes": range.describe(),
     });
@@ -349,6 +357,11 @@ pub fn parse(body: &Value, current: &Config) -> Result<Config, String> {
     }
     if let Some(send) = body.get("send") {
         read_range(send, "send", &mut config.send.groups)?;
+        // ADR 0037: groups the site keeps for senders that do not announce
+        // themselves. One parser for file and panel.
+        if let Some(reserved) = string_field(send, "reserved")? {
+            config.send.reserved = lunalux_config::parse_reserved_list(&reserved)?;
+        }
         if let Some(ttl) = number_field(send, "ttl", "send TTL")? {
             if !(1..=255).contains(&ttl) {
                 return Err("The send TTL has to be between 1 and 255.".to_string());
@@ -386,14 +399,15 @@ fn read_range(body: &Value, what: &str, range: &mut MulticastRange) -> Result<()
         let parsed = group
             .parse()
             .map_err(|_| format!("The first {what} group, \"{group}\", is not an IPv4 address."))?;
-        range.first_group = parsed;
-    }
-    if let Some(count) = number_field(body, "group_count", &format!("{what} group count"))? {
-        if count < 1 {
-            return Err(format!("The {what} range has to hold at least one group."));
+        if parsed != range.first_group {
+            range.first_group = parsed;
+            range.last_group = lunalux_config::default_last_group(parsed);
         }
-        range.group_count =
-            u32::try_from(count).map_err(|_| format!("{count} is too many {what} groups."))?;
+    }
+    if let Some(group) = string_field(body, "last_group")? {
+        range.last_group = group
+            .parse()
+            .map_err(|_| format!("The last {what} group, \"{group}\", is not an IPv4 address."))?;
     }
     if let Some(port) = port_field(body, &format!("{what} port"))? {
         range.port = port;
@@ -522,8 +536,14 @@ mod tests {
                 "serve": true,
                 "serve_port": 9235,
             },
-            "send": { "first_group": "239.20.20.1", "group_count": 4, "port": 6000, "ttl": 8 },
-            "receive": { "first_group": "239.30.30.1", "group_count": 2, "port": 5006 },
+            "send": {
+                "first_group": "239.20.20.1",
+                "last_group": "239.20.20.40",
+                "port": 6000,
+                "ttl": 8,
+                "reserved": "239.10.10.0/24",
+            },
+            "receive": { "first_group": "239.30.30.1", "port": 5006 },
             "streams": { "directory": "/tmp/streams" },
             "bench": { "port": 9000, "results": "/tmp/elsewhere" },
         });
@@ -541,7 +561,16 @@ mod tests {
             changed.send.groups.first_group,
             Ipv4Addr::new(239, 20, 20, 1)
         );
-        assert_eq!(changed.send.groups.group_count, 4);
+        assert_eq!(
+            changed.send.groups.last_group,
+            Ipv4Addr::new(239, 20, 20, 40)
+        );
+        assert_eq!(changed.send.reserved_setting(), "239.10.10.0-239.10.10.255");
+        // A first group moved alone takes its third octet's pool with it.
+        assert_eq!(
+            changed.receive.groups.last_group,
+            Ipv4Addr::new(239, 30, 30, 254)
+        );
         assert_eq!(changed.send.ttl, 8);
         assert_eq!(changed.receive.groups.port, 5006);
         assert_eq!(changed.bench.port, 9000);
@@ -554,7 +583,7 @@ mod tests {
         assert_eq!(shown["send"]["ttl"], json!(8));
         assert_eq!(
             shown["receive"]["describes"],
-            json!("239.30.30.1–239.30.30.2 port 5006")
+            json!("239.30.30.1–239.30.30.254 port 5006")
         );
     }
 
@@ -621,8 +650,12 @@ mod tests {
             ),
             (json!({ "send": { "ttl": 900 } }), "TTL has to be"),
             (
-                json!({ "receive": { "group_count": 0 } }),
-                "at least one group",
+                json!({ "receive": { "last_group": "nope" } }),
+                "is not an IPv4 address",
+            ),
+            (
+                json!({ "send": { "reserved": "10.1.1.1" } }),
+                "not a multicast group",
             ),
             (json!({ "bench": { "results": "" } }), "name a folder"),
             (json!({ "streams": { "directory": "" } }), "name a folder"),

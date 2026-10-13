@@ -26,9 +26,9 @@
 //! rows` is one comma-separated scalar of row names (ADR 0024) — exactly
 //! the shape `[viewer] slots` had for the receiving side, the count being
 //! how many names are written. Each row sends on its **own multicast
-//! group** — row `n` defaults to group `n` of `send.groups` — so two rows
-//! started with the page's defaults cannot land on one address and
-//! interleave their packets.
+//! group**, chosen when the row is added and kept with it
+//! ([`crate::row_groups`], ADR 0037) — so two rows cannot land on one
+//! address and interleave their packets.
 //!
 //! G-02 compiled the number in at two and deliberately wrote nothing
 //! against it; this is the day it reads the list from `Config` instead.
@@ -87,7 +87,7 @@
 //! and these are declared before they have ever sent a packet. So the SDP
 //! each is registered with is **generated from the same
 //! [`SenderConfig`](lunalux_stream::SenderConfig) the real sender will
-//! use** — that row's configured group, this machine's address, the
+//! use** — that row's own group, this machine's address, the
 //! default geometry — rather than invented here. It is a prediction, and
 //! it is replaced by the stream's own transport file the moment
 //! `lunalux-pattern` writes one ([`crate::demo`] re-registers under the
@@ -107,6 +107,7 @@ use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::format::{Colorimetry, VideoFormat};
 
 use crate::demo::{DemoRequest, PatternRequest};
+use crate::row_groups::RowGroups;
 
 /// What a row's identity is filed under, and the prefix that tells this
 /// machine's pattern rows apart from any other kind of sender a later
@@ -132,8 +133,8 @@ const IDENTITY_FAMILIES: [&str; 3] = ["sender:", "source:", "flow:"];
 /// One of the sources this machine offers, in all three of its names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// Where this row sits in the operator's list, which is the group it
-    /// takes by default and the index the page's API speaks in.
+    /// Where this row sits in the operator's list: the index the page's
+    /// API speaks in.
     pub index: usize,
     /// What the operator called it: `Bars`.
     pub name: String,
@@ -268,17 +269,17 @@ const DEFAULT_RATE: u32 = 60;
 /// controller has already decided where this stream is going, and patching
 /// a box behind its back would be this machine routing on its own account.
 ///
-/// The group is the row's own, matching what the row's registration
-/// promised a controller it would send on.
-pub fn request(index: usize) -> DemoRequest {
+/// No destination: the row's own group, matching what the row's
+/// registration promised a controller it would send on.
+pub fn request() -> DemoRequest {
     DemoRequest {
         pattern: PatternRequest::Bars { level: 100 },
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         rate: DEFAULT_RATE,
         moving: false,
-        group_index: index as u32,
         destination: None,
+        use_anyway: false,
         channel: String::new(),
         watch: false,
         // A controller asked for this machine's pattern, not for an
@@ -291,13 +292,11 @@ pub fn request(index: usize) -> DemoRequest {
     }
 }
 
-/// The group row `index` sends on unless the operator picks another.
-///
-/// One row, one group. Falling back to the first group when the range is
-/// too short is deliberate — it is what the operator configured, and a
-/// row advertising an address outside their own range would be this
-/// machine inventing one.
-pub fn destination(config: &Config, index: usize) -> std::net::SocketAddrV4 {
+/// The group row `index` sent on before N-29: group `index` of this
+/// machine's block, or the block's first when the block was shorter than
+/// the row list. Only what [`crate::row_groups`]'s one-time move gives a
+/// row that has no group yet; a row's group is its own after that.
+pub fn legacy_destination(config: &Config, index: usize) -> std::net::SocketAddrV4 {
     config
         .send
         .groups
@@ -310,8 +309,12 @@ pub fn destination(config: &Config, index: usize) -> std::net::SocketAddrV4 {
 /// `Err` is a configuration this machine could not send at all — no group,
 /// or a geometry `lunalux-stream` declines — which is worth saying rather
 /// than advertising a sender that could never start.
-pub fn registration(config: &Config, node: &Node, row: &Row) -> Result<SenderRegistration, String> {
-    let destination = destination(config, row.index);
+pub fn registration(
+    config: &Config,
+    node: &Node,
+    row: &Row,
+    destination: std::net::SocketAddrV4,
+) -> Result<SenderRegistration, String> {
     let interface = config.interface(None);
     let found = interface
         .as_deref()
@@ -396,7 +399,7 @@ fn row_clock(config: &Config) -> lunalux_timebase::ClockQuality {
 /// pattern sender is still a bench, and every manual path still works.
 /// Reported per row, too — one row with an impossible group must not take
 /// the others off the network with it.
-pub fn declare(node: &Node, config: &Config, machine: &str) {
+pub fn declare(node: &Node, config: &Config, machine: &str, groups: &RowGroups) {
     let rows = declared(config, machine);
 
     // Anything this node is advertising as a pattern row that the operator
@@ -412,7 +415,8 @@ pub fn declare(node: &Node, config: &Config, machine: &str) {
     }
 
     for row in rows {
-        match registration(config, node, &row) {
+        let group = groups.group_of(config, &row.name, row.index);
+        match registration(config, node, &row, group) {
             Ok(registration) => {
                 if let Err(e) = node.register_sender(&registration) {
                     eprintln!("lunalux-bench: cannot offer {}: {e}", row.label);
@@ -463,8 +467,8 @@ mod tests {
         assert_eq!(rows[0].stream, "the-brain · Pattern 1");
         assert_eq!(rows[0].label, "the-brain · Pattern 1", "host first");
         assert_eq!(rows[0].sound_label(), "the-brain · Pattern 1/Audio");
-        let registration =
-            registration(&config, &node(), &rows[0]).expect("the default settings can send");
+        let registration = registration(&config, &node(), &rows[0], legacy_destination(&config, 0))
+            .expect("the default settings can send");
         let parsed = lunalux_sdp::parse(&registration.sdp).expect("a readable transport file");
         assert_eq!(parsed.description.session_name, "the-brain · Pattern 1");
     }
@@ -476,8 +480,8 @@ mod tests {
     fn a_sender_that_is_not_sending_yet_still_says_what_it_will_send() {
         let config = Config::default();
         let rows = declared(&config, "Test Mac");
-        let registration =
-            registration(&config, &node(), &rows[0]).expect("the default settings can send");
+        let registration = registration(&config, &node(), &rows[0], legacy_destination(&config, 0))
+            .expect("the default settings can send");
         assert_eq!(registration.key, "pattern:Pattern 1");
         assert_eq!(registration.label, "Test Mac · Pattern 1");
         assert!(registration.controllable);
@@ -539,7 +543,10 @@ mod tests {
         assert_eq!(rows.len(), 4);
         let registrations: Vec<_> = rows
             .iter()
-            .map(|row| registration(&config, &node, row).expect("the defaults can send"))
+            .map(|row| {
+                registration(&config, &node, row, legacy_destination(&config, row.index))
+                    .expect("the defaults can send")
+            })
             .collect();
 
         let mut keys: Vec<&str> = registrations.iter().map(|r| r.key.as_str()).collect();
@@ -650,26 +657,32 @@ mod tests {
     }
 
     /// A controller's enable starts a stream and patches nothing: where it
-    /// goes is the controller's decision, already made. And it starts on
-    /// the group that row's registration promised, not on the first one.
+    /// goes is the controller's decision, already made. It names no group:
+    /// the row starts on its own, the one its registration promised.
     #[test]
     fn a_controllers_enable_starts_a_stream_on_that_rows_group_and_patches_no_box() {
+        let request = request();
+        assert!(
+            request.channel.is_empty(),
+            "a controller-started pattern must not patch a box behind its back"
+        );
+        assert!(!request.watch);
+        assert_eq!(request.destination, None);
+    }
+
+    /// N-29: a row registers on the group it carries, whatever its place
+    /// in the list.
+    #[test]
+    fn a_row_is_offered_on_its_own_group() {
         let config = Config::default();
-        for row in declared(&config, "Studio Mac") {
-            let request = request(row.index);
-            assert!(
-                request.channel.is_empty(),
-                "a controller-started pattern must not patch a box behind its back"
-            );
-            assert!(!request.watch);
-            assert_eq!(request.group_index, row.index as u32);
-            assert_eq!(
-                config.send.groups.socket(request.group_index),
-                Some(destination(&config, row.index)),
-                "row {} would send somewhere other than where it said it would",
-                row.index
-            );
-        }
+        let rows = declared(&config, "Studio Mac");
+        let own: std::net::SocketAddrV4 = "239.21.155.9:5004".parse().unwrap();
+        let registration = registration(&config, &node(), &rows[1], own).unwrap();
+        assert!(
+            registration.sdp.contains("c=IN IP4 239.21.155.9/"),
+            "{}",
+            registration.sdp
+        );
     }
 
     /// The migration this brief exists to not skip: a machine that has

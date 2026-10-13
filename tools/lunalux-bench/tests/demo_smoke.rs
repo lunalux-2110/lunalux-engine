@@ -486,7 +486,7 @@ fn test_config(device_port: u16, results: &std::path::Path) -> lunalux_config::C
     config.bench.results = results.to_path_buf();
     config.send.groups = lunalux_config::MulticastRange {
         first_group: Ipv4Addr::new(127, 0, 0, 1),
-        group_count: 2,
+        last_group: Ipv4Addr::new(127, 0, 0, 16),
         port: free_port(),
     };
     config
@@ -506,15 +506,15 @@ fn loopback_interface_name() -> String {
 
 fn start_demo_body() -> &'static str {
     r#"{"pattern":"bars","level":100,"width":320,"height":64,"rate":60,
-        "moving":false,"group_index":0,"channel":"SDI 1","watch":false}"#
+        "moving":false,"channel":"SDI 1","watch":false}"#
 }
 
-/// A Start for one named sender row, with that row's own pattern and its
-/// own group — the page's shape since G-02.
-fn start_row_body(row: usize, pattern: &str, group: usize) -> String {
+/// A Start for one named sender row, with that row's own pattern, on its
+/// own group (N-29: a row's group is the row's, so the page names none).
+fn start_row_body(row: usize, pattern: &str) -> String {
     format!(
         r#"{{"sender":{row},"pattern":"{pattern}","level":100,"pitch":0,"scroll":null,
-            "width":320,"height":64,"rate":60,"moving":false,"group_index":{group},
+            "width":320,"height":64,"rate":60,"moving":false,
             "channel":"","watch":false}}"#
     )
 }
@@ -534,7 +534,6 @@ fn start_app_with_rows(
     let results = temp_dir("results");
     let mut config = test_config(device.port, &results);
     config.sender.rows = rows.iter().map(|name| name.to_string()).collect();
-    config.send.groups.group_count = rows.len() as u32;
     lunalux_bench::app::App::new_with_launcher_and_demo_arrival_budget(
         config,
         results.join("config.toml"),
@@ -625,8 +624,8 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", &start_row_body(0, "bars", 0)).unwrap();
-    post(&page, "/api/demo/start", &start_row_body(1, "grid", 1)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(0, "bars")).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(1, "grid")).unwrap();
 
     for row in 0..2 {
         expect_phase(
@@ -728,7 +727,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", &start_row_body(0, "bars", 0)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(0, "bars")).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -748,7 +747,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
         "Stop answered while the generator was still running"
     );
 
-    post(&page, "/api/demo/start", &start_row_body(0, "grid", 0)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(0, "grid")).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -788,7 +787,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
         "the first demo never went live",
     );
 
-    let again = post(&page, "/api/demo/start", &start_row_body(0, "grid", 0)).unwrap();
+    let again = post(&page, "/api/demo/start", &start_row_body(0, "grid")).unwrap();
     assert!(again["error"].is_null(), "{again}");
     assert!(
         again["message"]
@@ -817,7 +816,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
     let nowhere = post(
         &page,
         "/api/demo/start",
-        &start_row_body(lunalux_config::DEFAULT_SENDER_ROWS.len(), "bars", 0),
+        &start_row_body(lunalux_config::DEFAULT_SENDER_ROWS.len(), "bars"),
     )
     .unwrap();
     assert!(
@@ -1351,8 +1350,8 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
     // --- two of them at once, which is the proof G-02 left at two ---------
     // Deliberately not rows 0 and 1: a machine that only ever worked for
     // the first two rows would pass that.
-    post(&page, "/api/demo/start", &start_row_body(2, "grid", 2)).unwrap();
-    post(&page, "/api/demo/start", &start_row_body(3, "bars", 3)).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(2, "grid")).unwrap();
+    post(&page, "/api/demo/start", &start_row_body(3, "bars")).unwrap();
     for row in [2, 3] {
         expect_phase(
             &page,
@@ -1426,7 +1425,7 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
 
     // And a row this machine does not have is refused by name rather than
     // silently becoming row 0.
-    let nowhere = post(&page, "/api/demo/start", &start_row_body(4, "bars", 0)).unwrap();
+    let nowhere = post(&page, "/api/demo/start", &start_row_body(4, "bars")).unwrap();
     assert!(
         nowhere["error"]
             .as_str()

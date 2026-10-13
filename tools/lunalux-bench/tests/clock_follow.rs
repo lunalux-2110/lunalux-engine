@@ -184,7 +184,7 @@ fn start(directory: &Path, ptp: bool) -> (Arc<App>, Arc<Mutex<Launched>>) {
     );
     config.send.groups = lunalux_config::MulticastRange {
         first_group: std::net::Ipv4Addr::new(127, 0, 0, 1),
-        group_count: 2,
+        last_group: std::net::Ipv4Addr::new(127, 0, 0, 2),
         port: lunalux_ports::free_port(),
     };
     let launched = Arc::new(Mutex::new(Launched::default()));
@@ -214,7 +214,7 @@ fn grid_720p() -> DemoRequest {
         height: 720,
         rate: 60,
         moving: false,
-        group_index: 0,
+        use_anyway: false,
         destination: None,
         channel: String::new(),
         watch: false,

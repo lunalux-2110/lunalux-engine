@@ -209,13 +209,34 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     }
     let node = Arc::new(Node::new(node_config, identity));
 
+    // N-29 (ADR 0037): a row carries its own group. On the first start
+    // after the upgrade each row keeps the one it sends on now — the group
+    // typed on its card, or group n of the old block — so no route moves.
+    let groups = crate::row_groups::RowGroups::beside(config_path);
+    let typed = crate::started::StartedRows::settings_beside(config_path);
+    let moved = groups.migrate(config, |name| {
+        crate::demo::DemoRequest::from_page(&typed.get(name)?)
+            .ok()?
+            .destination
+    });
+    if !moved.is_empty() {
+        lunalux_log::say!(
+            "lunalux-bench: each test pattern row now keeps its own group: {}.",
+            moved
+                .iter()
+                .map(|(name, group)| format!("{name} on {group}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
     // The sources it offers, declared before they are sending anything so
     // a controller can route from one in one gesture (M6-07). No
     // destinations of its own (V-06): the windows an operator opens in
     // LunaLux Viewer, the wall's tiles and OBS sources register theirs
     // through the node service.
     let machine_label = config.node_label(&host_for_label);
-    crate::pattern_sender::declare(&node, config, &machine_label);
+    crate::pattern_sender::declare(&node, config, &machine_label, &groups);
     node
 }
 
@@ -276,11 +297,11 @@ fn node_config(config: &Config, port: u16) -> NodeConfig {
 /// Gives a node built before its NMOS link had an address the address it
 /// has now (LX-18) — see [`Node::reconfigure`]. Its sources keep their ids
 /// and take the machine's new name.
-pub(crate) fn address(node: &Node, config: &Config) {
+pub(crate) fn address(node: &Node, config: &Config, groups: &crate::row_groups::RowGroups) {
     let node_config = node_config(config, node.port());
     let machine_label = node_config.label.clone();
     node.reconfigure(node_config);
-    crate::pattern_sender::declare(node, config, &machine_label);
+    crate::pattern_sender::declare(node, config, &machine_label, groups);
 }
 
 /// This machine's node as a registry wants to read it: the same documents

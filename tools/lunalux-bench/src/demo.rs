@@ -56,7 +56,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lunalux_config::MulticastRange;
 use lunalux_nmos::{NmosClient, StreamSource, TcpTransport};
 use lunalux_nmos_node::{Node, SenderRegistration};
 use lunalux_sdp::model::MediaType;
@@ -285,14 +284,14 @@ pub struct DemoRequest {
     pub height: u32,
     pub rate: u32,
     pub moving: bool,
-    /// Which of the settings file's configured send groups to use — an
-    /// index into `send.groups`, the same range the Settings panel shows
-    /// as "Multicast groups we send on". Used only when `destination` is
-    /// `None`.
-    pub group_index: u32,
-    /// Where the operator typed that this row should send, when it is not
-    /// one of the range's groups (UI-05). `Some` wins over `group_index`.
+    /// Where it sends (UI-05, N-29). `None` is the row's own group, kept
+    /// with the row ([`crate::row_groups`]); a group the operator typed is
+    /// checked against the network before the row takes it.
     pub destination: Option<SocketAddrV4>,
+    /// The operator saw who already has `destination` and means it anyway
+    /// (ADR 0037: two senders on one group is legal and deliberate, never
+    /// silent). One Start's answer, never remembered with the row.
+    pub use_anyway: bool,
     /// The box's receiver to patch, e.g. `"SDI 1"` — freeform, the same
     /// way "Point a receiver at a stream" already takes it, because the
     /// bench has no list of the box's receivers to offer as a picker (only
@@ -361,6 +360,7 @@ impl DemoRequest {
     /// sound that is sent apart from it.
     pub fn picture(&self) -> DemoRequest {
         let mut picture = self.clone();
+        picture.use_anyway = false;
         if self.separate_sound().is_some() {
             picture.tone = None;
         }
@@ -374,26 +374,22 @@ impl DemoRequest {
         self != other && self.picture() == other.picture()
     }
 
-    /// A request for row `row`, read from the JSON the Test Pattern Sender
+    /// A request for a row, read from the JSON the Test Pattern Sender
     /// panel's Start sends.
     ///
     /// Also how a restart reads back what a row was started with (N-11,
     /// [`crate::started`]): that file is this shape written down by
     /// [`DemoRequest::to_page`], so there is one reader for both.
-    pub(crate) fn from_page(body: &Value, row: usize) -> Result<Self, String> {
-        Self::from_page_on(body, row, lunalux_config::MulticastRange::default().port)
+    pub(crate) fn from_page(body: &Value) -> Result<Self, String> {
+        Self::from_page_on(body, lunalux_config::MulticastRange::default().port)
     }
 
     /// [`DemoRequest::from_page`], with the port a destination typed as a
     /// bare group takes — the send range's, so a row typed `239.21.155.7`
     /// sends on the same port as every other row on this machine (UI-05).
-    pub(crate) fn from_page_on(
-        body: &Value,
-        row: usize,
-        default_port: u16,
-    ) -> Result<Self, String> {
+    pub(crate) fn from_page_on(body: &Value, default_port: u16) -> Result<Self, String> {
         // UI-05: any group the operator typed. Blank or absent is the row's
-        // own group from the send range, which is what `group_index` says.
+        // own group (N-29).
         let destination = match body.get("destination").and_then(Value::as_str) {
             Some(text) if !text.trim().is_empty() => {
                 Some(crate::groups::parse(text, default_port)?)
@@ -507,14 +503,11 @@ impl DemoRequest {
             height: body.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32,
             rate: body.get("rate").and_then(Value::as_u64).unwrap_or(60) as u32,
             moving: body.get("moving").and_then(Value::as_bool).unwrap_or(false),
-            // Blank means this row's own group — row 1 to group 1, row 2 to
-            // group 2 — never the first one twice, which would be two
-            // generators interleaving their packets into one stream.
-            group_index: body
-                .get("group_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(row as u64) as u32,
             destination,
+            use_anyway: body
+                .get("use_anyway")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             channel,
             watch: body.get("watch").and_then(Value::as_bool).unwrap_or(false),
             large_packets: large_packets_on_page(body),
@@ -532,7 +525,6 @@ impl DemoRequest {
             "height": self.height,
             "rate": self.rate,
             "moving": self.moving,
-            "group_index": self.group_index,
             "destination": self.destination.map(|d| d.to_string()),
             "channel": self.channel,
             "watch": self.watch,
@@ -936,9 +928,9 @@ pub struct DemoContext {
     pub results: ResultsStore,
     pub receiving: Receiving,
     pub launcher: Arc<dyn ProcessLauncher>,
-    /// The groups this machine is configured to send on — the choices a
-    /// `group_index` picks from.
-    pub send_groups: MulticastRange,
+    /// The row's own group (N-29): where a request with no destination
+    /// sends.
+    pub row_group: SocketAddrV4,
     /// How long to wait for the sender to reach the wire before giving up.
     pub arrival_budget: ArrivalBudget,
     /// This machine's NMOS node (ADR 0018): while this demo is sending, its
@@ -1007,20 +999,7 @@ pub fn spawn(context: DemoContext, request: DemoRequest) -> Arc<DemoHandle> {
 }
 
 fn run(context: &DemoContext, request: &DemoRequest, handle: &Arc<DemoHandle>) {
-    let Some(destination) = request
-        .destination
-        .or_else(|| context.send_groups.socket(request.group_index))
-    else {
-        return fail(
-            handle,
-            &format!(
-                "there is no group {} configured to send on",
-                request.group_index + 1
-            ),
-            "Pick a different destination group, or add more groups to \"Multicast groups we \
-             send on\" in Settings.",
-        );
-    };
+    let destination = request.destination.unwrap_or(context.row_group);
     handle.update(|s| s.destination = destination.to_string());
 
     let folder = match context.results.create_run() {
@@ -1595,10 +1574,7 @@ impl RateWatch {
 /// locks or loses lock in between, the real file differs and Apply patches
 /// again with it (see `App::apply_demo`).
 pub(crate) fn predict_sdp(context: &DemoContext, request: &DemoRequest) -> Result<String, String> {
-    let destination = request
-        .destination
-        .or_else(|| context.send_groups.socket(request.group_index))
-        .ok_or_else(|| format!("there is no group {} to send on", request.group_index + 1))?;
+    let destination = request.destination.unwrap_or(context.row_group);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "lunalux-apply-{}-{}",
@@ -1732,10 +1708,7 @@ fn withdraw_sound(context: &DemoContext, handle: &DemoHandle) {
 
 /// Where `request`'s picture goes, or why it has nowhere to go.
 fn destination_of(context: &DemoContext, request: &DemoRequest) -> Result<SocketAddrV4, String> {
-    request
-        .destination
-        .or_else(|| context.send_groups.socket(request.group_index))
-        .ok_or_else(|| format!("there is no group {} to send on", request.group_index + 1))
+    Ok(request.destination.unwrap_or(context.row_group))
 }
 
 /// Starts `request`'s separate sound beside its running picture, and
@@ -2257,8 +2230,8 @@ mod tests {
             height: 720,
             rate: 50,
             moving: true,
-            group_index: 3,
             destination: None,
+            use_anyway: false,
             channel: "SDI 2".into(),
             watch: true,
             large_packets: true,
@@ -2325,7 +2298,7 @@ mod tests {
                     tone,
                     ..base.clone()
                 };
-                let back = DemoRequest::from_page(&request.to_page(), 0).expect("readable");
+                let back = DemoRequest::from_page(&request.to_page()).expect("readable");
                 assert_eq!(back, request);
             }
         }
@@ -2335,7 +2308,7 @@ mod tests {
             ..base
         };
         assert_eq!(
-            DemoRequest::from_page(&quiet.to_page(), 0).expect("readable"),
+            DemoRequest::from_page(&quiet.to_page()).expect("readable"),
             quiet
         );
     }
@@ -2348,8 +2321,8 @@ mod tests {
             height: 1080,
             rate: 60,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: "SDI 1".into(),
             watch: false,
             large_packets: false,
@@ -2376,8 +2349,8 @@ mod tests {
             height: 1080,
             rate: 60,
             moving: true,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: "SDI 1".into(),
             watch: false,
             large_packets: false,
@@ -2412,8 +2385,8 @@ mod tests {
             height: 0,
             rate: 30,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: "SDI 1".into(),
             watch: false,
             large_packets: false,
@@ -2448,8 +2421,8 @@ mod tests {
             height: 720,
             rate: 60,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: String::new(),
             watch: false,
             large_packets: false,
@@ -2521,8 +2494,8 @@ mod tests {
             height: 1080,
             rate: 60,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: String::new(),
             watch: false,
             large_packets: false,
@@ -2575,8 +2548,8 @@ mod tests {
             height: 1080,
             rate: 60,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: String::new(),
             watch: false,
             large_packets: false,
@@ -2614,7 +2587,7 @@ mod tests {
             body.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            DemoRequest::from_page(&body, 0).unwrap().large_packets
+            DemoRequest::from_page(&body).unwrap().large_packets
         };
         assert!(!read(json!({})));
         assert!(read(json!({ "payload_budget": 8000 })));
@@ -2697,8 +2670,8 @@ mod tests {
             height: 1080,
             rate: 60,
             moving: false,
-            group_index: 0,
             destination: None,
+            use_anyway: false,
             channel: String::new(),
             watch: false,
             large_packets: false,
@@ -2842,10 +2815,9 @@ mod tests {
     /// and antiphase means nothing when only one channel sounds at a time.
     #[test]
     fn channel_id_implies_tone_and_drops_antiphase() {
-        let request = DemoRequest::from_page(
-            &page(json!({ "channel_id": true, "antiphase": true, "shape": "embed" })),
-            0,
-        )
+        let request = DemoRequest::from_page(&page(
+            json!({ "channel_id": true, "antiphase": true, "shape": "embed" }),
+        ))
         .unwrap();
         assert_eq!(
             request.tone,
@@ -2857,7 +2829,7 @@ mod tests {
         );
         // Tone off, whatever else the page left ticked underneath it.
         let quiet =
-            DemoRequest::from_page(&page(json!({ "tone": false, "antiphase": true })), 0).unwrap();
+            DemoRequest::from_page(&page(json!({ "tone": false, "antiphase": true }))).unwrap();
         assert_eq!(quiet.tone, None);
     }
 
@@ -2869,7 +2841,6 @@ mod tests {
         for pattern in ["bars", "grid", "gradient", "latency"] {
             let request = DemoRequest::from_page(
                 &json!({ "pattern": pattern, "channel_id": true, "shape": "embed" }),
-                0,
             )
             .unwrap();
             let args = pattern_args(
@@ -2887,7 +2858,6 @@ mod tests {
         }
         let steady = DemoRequest::from_page(
             &json!({ "pattern": "solid", "color": "red", "tone": true, "antiphase": true }),
-            0,
         )
         .unwrap();
         let args = pattern_args(
@@ -2912,7 +2882,6 @@ mod tests {
         let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
         let request = DemoRequest::from_page(
             &json!({ "pattern": "sync-test", "period": 500, "bounce": true }),
-            0,
         )
         .unwrap();
         let args = pattern_args(
@@ -2968,7 +2937,6 @@ mod tests {
         // beeps (the CLI refuses one); the shape is all it may change.
         let embedded = DemoRequest::from_page(
             &json!({ "pattern": "sync-test", "tone": true, "channel_id": true, "shape": "embed" }),
-            0,
         )
         .unwrap();
         let args = pattern_args(
@@ -2998,7 +2966,7 @@ mod tests {
     #[test]
     fn ptp_follows_the_clock_setting() {
         let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
-        let request = DemoRequest::from_page(&page(json!({})), 0).unwrap();
+        let request = DemoRequest::from_page(&page(json!({}))).unwrap();
         let free = pattern_args(
             &request,
             dest,
@@ -3023,7 +2991,7 @@ mod tests {
     fn the_latency_picture_is_in_the_list() {
         let dest: SocketAddrV4 = "239.1.1.1:5004".parse().unwrap();
         let request =
-            DemoRequest::from_page(&json!({ "pattern": "latency", "steps": 30 }), 0).unwrap();
+            DemoRequest::from_page(&json!({ "pattern": "latency", "steps": 30 })).unwrap();
         assert_eq!(request.pattern, PatternRequest::Latency { steps: Some(30) });
         let args = pattern_args(
             &request,
@@ -3059,8 +3027,7 @@ mod tests {
     #[test]
     fn the_row_line_names_the_sound_after_the_picture() {
         let request =
-            DemoRequest::from_page(&page(json!({ "channel_id": true, "shape": "embed" })), 0)
-                .unwrap();
+            DemoRequest::from_page(&page(json!({ "channel_id": true, "shape": "embed" }))).unwrap();
         assert_eq!(
             request.describe(),
             "100% colour bars, 1920x1080@60 + channel ID (SDI embed, 16 ch, 125 µs)"

@@ -263,7 +263,7 @@ fn page_request() -> DemoRequest {
         height: 720,
         rate: 50,
         moving: false,
-        group_index: 0,
+        use_anyway: false,
         destination: None,
         channel: String::new(),
         watch: false,

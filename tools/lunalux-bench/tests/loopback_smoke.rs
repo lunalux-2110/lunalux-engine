@@ -203,7 +203,7 @@ fn test_config(results: &std::path::Path) -> lunalux_config::Config {
     config.bench.results = results.to_path_buf();
     config.send.groups = lunalux_config::MulticastRange {
         first_group: std::net::Ipv4Addr::new(127, 0, 0, 1),
-        group_count: 1,
+        last_group: std::net::Ipv4Addr::new(127, 0, 0, 1),
         port: free_port(),
     };
     config

@@ -178,8 +178,8 @@ mod tests {
             height: 720,
             rate: 50,
             moving: false,
-            group_index: 1,
             destination: None,
+            use_anyway: false,
             channel: "SDI 1".into(),
             watch: true,
             large_packets: false,
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let (name, page) = &rows[0];
         assert_eq!(name, "Bars");
-        let back = DemoRequest::from_page(page, 0).unwrap();
+        let back = DemoRequest::from_page(page).unwrap();
         assert_eq!(
             back,
             DemoRequest {
@@ -240,7 +240,7 @@ mod tests {
         let kept = StartedRows::settings_beside(&config)
             .get("Grid")
             .expect("kept for the next launch");
-        assert_eq!(DemoRequest::from_page(&kept, 0).unwrap(), grid);
+        assert_eq!(DemoRequest::from_page(&kept).unwrap(), grid);
         // Not the restart list: nothing starts from it.
         assert!(StartedRows::beside(&config).rows().is_empty());
     }

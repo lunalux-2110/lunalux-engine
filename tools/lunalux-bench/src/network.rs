@@ -885,27 +885,54 @@ fn ask(machine: &mut Machine, token: &str) {
 
 // ------------------------------------------------------------ groups in use
 
-/// Every multicast destination a sender on this network advertises, by
-/// node — LunaLux's own and every other device's (IS-04) — with the ones
-/// two senders share marked (N-12, UI-05). `machines` says which nodes are
-/// LunaLux engines; a node whose device is called "LunaLux" is one too (an
-/// engine older than N-12 lists no Settings door).
-///
-/// **Shared** means two senders on one group and port that are, or may be,
-/// sending at once — the broken stream. Every engine declares its idle
-/// pattern rows on the same default range, so counting a sender that says
-/// it is off would mark every such group on a bench of three Macs.
-pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
-    struct Row {
-        group: String,
-        node: String,
-        sender: String,
-        essence: String,
-        sending: Option<bool>,
-        lunalux: bool,
-        large_packets: bool,
+/// One sender on the network and where it sends (N-12, N-29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnNetwork {
+    /// Its destination, port and all.
+    pub group: std::net::SocketAddrV4,
+    /// The node it is on, as the network names it.
+    pub node: String,
+    /// Its own label.
+    pub sender: String,
+    pub essence: String,
+    /// Whether it says it is sending; `None` when it cannot say.
+    pub sending: Option<bool>,
+    /// Whether its node is a LunaLux engine.
+    pub lunalux: bool,
+    pub large_packets: bool,
+}
+
+impl OnNetwork {
+    /// What a person calls it: `the-brain · Pattern 1`, `BMD Unit A · SDI 1`.
+    pub fn name(&self) -> String {
+        crate::connections::called(&self.node, &self.sender)
     }
-    let mut rows: Vec<Row> = Vec::new();
+
+    /// The source it belongs to: a sender and its own `/Audio` are one
+    /// source, on one group (ADR 0037 §3), the way a converter's
+    /// `SDI 1/Audio` is `SDI 1`'s.
+    fn source(&self) -> (String, String) {
+        (self.node.clone(), source_of(&self.name()))
+    }
+}
+
+/// `the-brain · Pattern 1/Audio` → `the-brain · pattern 1`.
+fn source_of(name: &str) -> String {
+    name.split('/').next().unwrap_or(name).trim().to_lowercase()
+}
+
+/// Every sender on this network with a destination it said: every node
+/// the Connections list sees — this machine's own (read live), every other
+/// LunaLux engine's, and every other IS-04 device's (the converters) — and
+/// every engine found only on the registry, by its own document. A sender
+/// that is off still has its group: a controller can switch it on at any
+/// moment (P-08).
+///
+/// `machines` says which nodes are LunaLux engines; a node whose device is
+/// called "LunaLux" is one too (an engine older than N-12 lists no
+/// Settings door).
+pub fn senders_on_network(routing: &Routing, machines: &[Machine]) -> Vec<OnNetwork> {
+    let mut found: Vec<OnNetwork> = Vec::new();
     for node in &routing.nodes {
         let lunalux = node.is_self
             || machines
@@ -913,11 +940,11 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
                 .any(|m| m.nmos_name.as_deref() == Some(node.key.as_str()))
             || node.devices.iter().any(|d| d.name == "LunaLux");
         for source in node.devices.iter().flat_map(|d| &d.sources) {
-            let Some(group) = &source.destination else {
+            let Some(group) = source.destination.as_deref().and_then(|g| g.parse().ok()) else {
                 continue;
             };
-            rows.push(Row {
-                group: group.clone(),
+            found.push(OnNetwork {
+                group,
                 node: node.label.clone(),
                 sender: source.name.clone(),
                 essence: source.essence.clone(),
@@ -943,11 +970,11 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
             continue;
         };
         for sender in senders {
-            let Some(group) = sender["destination"].as_str() else {
+            let Some(group) = sender["destination"].as_str().and_then(|g| g.parse().ok()) else {
                 continue;
             };
-            rows.push(Row {
-                group: group.to_string(),
+            found.push(OnNetwork {
+                group,
                 node: machine.label.clone(),
                 sender: sender["name"].as_str().unwrap_or_default().to_string(),
                 essence: sender["essence"].as_str().unwrap_or_default().to_string(),
@@ -957,23 +984,40 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
             });
         }
     }
+    found
+}
+
+/// Every multicast group on the network, by node, with the shared ones
+/// marked (N-12, UI-05), and the site's reserved groups listed as in use
+/// (ADR 0037).
+///
+/// **Shared** means two different senders on one group — any port of it,
+/// sending or not (ADR 0037 §4, N-29). A group is one source: a sender's
+/// own sound beside it is not a second. Bench day 3: prawnstar and
+/// the-brain both on `239.21.10.1` and `.2`, and nothing was red, because
+/// a sender that said it was off did not count. Now every sender has a
+/// group of its own, chosen and checked, so two on one is always worth a
+/// red line — even while one is off, because a controller can switch it
+/// on.
+pub fn groups_in_use(
+    senders: Vec<OnNetwork>,
+    reserved: &[lunalux_config::GroupSpan],
+) -> Vec<Value> {
+    let mut rows = senders;
     rows.sort_by(|a, b| {
-        group_order(&a.group)
-            .cmp(&group_order(&b.group))
+        (u32::from(*a.group.ip()), a.group.port())
+            .cmp(&(u32::from(*b.group.ip()), b.group.port()))
             .then(a.node.cmp(&b.node))
             .then(a.sender.cmp(&b.sender))
     });
-    rows.iter()
+    let mut listed: Vec<Value> = rows
+        .iter()
         .map(|row| {
-            let live = |r: &Row| r.sending != Some(false);
-            let shared = live(row)
-                && rows
-                    .iter()
-                    .filter(|other| other.group == row.group && live(other))
-                    .count()
-                    > 1;
+            let shared = rows
+                .iter()
+                .any(|other| other.group.ip() == row.group.ip() && other.source() != row.source());
             json!({
-                "group": row.group,
+                "group": row.group.to_string(),
                 "node": row.node,
                 "sender": row.sender,
                 "essence": row.essence,
@@ -981,42 +1025,45 @@ pub fn groups_in_use(routing: &Routing, machines: &[Machine]) -> Vec<Value> {
                 "lunalux": row.lunalux,
                 // N-20: a large-packet sender, marked in Groups in use.
                 "large_packets": row.large_packets,
-                "shared": shared,
+                "shared": shared || reserved.iter().any(|span| span.contains(*row.group.ip())),
             })
         })
-        .collect()
+        .collect();
+    // ADR 0037: what the site keeps for senders that do not advertise.
+    for span in reserved {
+        let shared = rows.iter().any(|row| span.contains(*row.group.ip()));
+        listed.push(json!({
+            "group": span.to_string(),
+            "node": "Reserved",
+            "sender": "Settings → Sending",
+            "essence": "",
+            "sending": null,
+            "lunalux": true,
+            "large_packets": false,
+            "reserved": true,
+            "shared": shared,
+        }));
+    }
+    listed
 }
 
-/// Sorts `239.21.10.2:5004` numerically, not as text.
-fn group_order(group: &str) -> (u32, u16) {
-    let (ip, port) = group.rsplit_once(':').unwrap_or((group, "0"));
-    let ip: std::net::Ipv4Addr = ip.parse().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-    (u32::from(ip), port.parse().unwrap_or(0))
-}
-
-/// The groups other senders on the network already use — what a pattern
-/// row checks a typed group against, beside this node's own (UI-05).
-/// `(group:port, "<sender> on <node>")`, this machine's own node left out,
-/// and a sender that says it is off left out too: it is not on the wire,
-/// and another engine's idle rows sit on the same default range.
-pub fn foreign_groups(routing: &Routing) -> Vec<(String, String)> {
-    routing
-        .nodes
+/// The other sources already on `group` — any port of it — for the sender
+/// called `asking` (ADR 0037, N-29): each named once (a picture and its
+/// `/Audio` are one source), `asking`'s own left out.
+pub fn holders_of(senders: &[OnNetwork], group: std::net::Ipv4Addr, asking: &str) -> Vec<String> {
+    let mine = source_of(asking);
+    let mut names: Vec<String> = senders
         .iter()
-        .filter(|node| !node.is_self)
-        .flat_map(|node| {
-            node.devices
-                .iter()
-                .flat_map(|d| &d.sources)
-                .filter(|source| source.sending != Some(false))
-                .filter_map(move |source| {
-                    Some((
-                        source.destination.clone()?,
-                        crate::connections::called(&node.label, &source.name),
-                    ))
-                })
+        .filter(|sender| *sender.group.ip() == group)
+        .filter(|sender| source_of(&sender.name()) != mine && source_of(&sender.sender) != mine)
+        .map(|sender| {
+            let name = sender.name();
+            name.split('/').next().unwrap_or(&name).trim().to_string()
         })
-        .collect()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -1239,11 +1286,15 @@ mod tests {
     /// The owner: "the lunalux network view must show ALL multicast source
     /// groups by node, all in one place … to prevent us from patching over
     /// something important." Converters' IS-04 senders included, LunaLux
-    /// nodes told apart, a group two senders share marked.
+    /// nodes told apart, a group two senders share marked — and since N-29
+    /// (ADR 0037 §4) marked whether or not they are sending: bench day 3's
+    /// two machines on the same two groups showed nothing red.
     #[test]
     fn groups_in_use_lists_every_senders_group_by_node_and_marks_the_shared_ones() {
         let mut idle = source("Pattern 2", Some("239.21.10.2:5004"));
         idle.sending = Some(false);
+        // A row's own sound beside it on its group is one source, not two.
+        let sound = source("prawnstar · Pattern 1/Audio", Some("239.21.10.1:5006"));
         // An engine older than N-12 lists no Settings door; its device's
         // name still says it is LunaLux.
         let mut older = node(
@@ -1260,7 +1311,11 @@ mod tests {
                     "prawnstar",
                     "prawnstar",
                     true,
-                    vec![source("Pattern 1", Some("239.21.10.1:5004")), idle],
+                    vec![
+                        source("prawnstar · Pattern 1", Some("239.21.10.1:5004")),
+                        sound,
+                        idle,
+                    ],
                 ),
                 node(
                     "lab-brat",
@@ -1273,7 +1328,9 @@ mod tests {
                     "BMD Converter",
                     false,
                     vec![
-                        source("SDI 1", Some("239.21.10.1:5004")),
+                        // Another port of prawnstar's Pattern 1 group: the
+                        // same group, so the same clash.
+                        source("SDI 1", Some("239.21.10.1:5010")),
                         source("SDI 2", None),
                     ],
                 ),
@@ -1291,7 +1348,8 @@ mod tests {
             problem: None,
             checked_at_unix_ms: 0,
         }];
-        let rows = groups_in_use(&routing, &machines);
+        let reserved = lunalux_config::parse_reserved_list("239.21.99.0/24, 239.30.0.1").unwrap();
+        let rows = groups_in_use(senders_on_network(&routing, &machines), &reserved);
         let summary: Vec<(String, String, bool, bool)> = rows
             .iter()
             .map(|r| {
@@ -1306,37 +1364,61 @@ mod tests {
         assert_eq!(
             summary,
             vec![
+                ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
+                ("239.21.10.1:5006".into(), "prawnstar".into(), true, true),
                 (
-                    "239.21.10.1:5004".into(),
+                    "239.21.10.1:5010".into(),
                     "BMD Converter".into(),
                     false,
                     true
                 ),
-                ("239.21.10.1:5004".into(), "prawnstar".into(), true, true),
-                // Two idle rows on one default group are not a clash.
-                ("239.21.10.2:5004".into(), "prawnstar".into(), true, false),
-                ("239.21.10.2:5004".into(), "the-brain".into(), true, false),
+                // Two machines' rows on one group: red, even while off.
+                ("239.21.10.2:5004".into(), "prawnstar".into(), true, true),
+                ("239.21.10.2:5004".into(), "the-brain".into(), true, true),
                 ("239.21.10.3:5004".into(), "the-brain".into(), true, false),
-                ("239.21.99.1:5004".into(), "lab-brat".into(), true, false),
+                // On a reserved group: the site said something else is there.
+                ("239.21.99.1:5004".into(), "lab-brat".into(), true, true),
+                (
+                    "239.21.99.0-239.21.99.255".into(),
+                    "Reserved".into(),
+                    true,
+                    true
+                ),
+                ("239.30.0.1".into(), "Reserved".into(), true, false),
+            ]
+        );
+
+        // Who has a group, for the sender asking: any port of it, its own
+        // source left out.
+        let senders = senders_on_network(&routing, &machines);
+        assert_eq!(
+            holders_of(
+                &senders,
+                "239.21.10.1".parse().unwrap(),
+                "prawnstar · Pattern 1"
+            ),
+            vec!["BMD Converter · SDI 1".to_string()]
+        );
+        assert_eq!(
+            holders_of(
+                &senders,
+                "239.21.10.1".parse().unwrap(),
+                "prawnstar · Pattern 3"
+            ),
+            vec![
+                "BMD Converter · SDI 1".to_string(),
+                "prawnstar · Pattern 1".to_string(),
             ]
         );
         assert_eq!(
-            foreign_groups(&routing),
-            vec![
-                (
-                    "239.21.10.3:5004".to_string(),
-                    "the-brain · Pattern 3".to_string()
-                ),
-                (
-                    "239.21.99.1:5004".to_string(),
-                    "lab-brat · Wall out".to_string()
-                ),
-                (
-                    "239.21.10.1:5004".to_string(),
-                    "BMD Converter · SDI 1".to_string()
-                ),
-            ],
-            "this machine's own, and an idle row, are not another sender's group in use"
+            holders_of(
+                &senders,
+                "239.21.10.3".parse().unwrap(),
+                "prawnstar · Pattern 3"
+            ),
+            vec!["the-brain · Pattern 3".to_string()],
+            "another machine's row of the same name is another source"
         );
+        assert!(holders_of(&senders, "239.21.10.9".parse().unwrap(), "x").is_empty());
     }
 }
