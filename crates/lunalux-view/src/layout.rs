@@ -424,7 +424,12 @@ impl Layout {
             .filter(|(_, tile)| tile.difference)
             .nth(k / 2)?
             .0;
-        Some((tile, Some(if k.is_multiple_of(2) { Side::A } else { Side::B })))
+        let side = if k.is_multiple_of(2) {
+            Side::A
+        } else {
+            Side::B
+        };
+        Some((tile, Some(side)))
     }
 
     /// Whether a stream can be put in place `place`: a tile that is not a
