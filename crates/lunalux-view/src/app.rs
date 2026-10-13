@@ -1735,9 +1735,12 @@ impl Viewer {
         let umd_lines = wall.as_ref().map_or(crate::labels::UmdLines::ALL, |wall| {
             wall.chrome.state.umd_lines()
         });
-        // MV-11: the tile being heard, whose UMD carries the speaker mark
-        // on the window and on the wire.
-        let heard = wall.as_ref().and_then(|wall| wall.chrome.state.monitored());
+        // MV-31: the tiles in the wall's mix, whose UMDs carry the speaker
+        // mark on the window and on the wire.
+        let mixed = wall
+            .as_ref()
+            .map(|wall| wall.chrome.state.mixed())
+            .unwrap_or_default();
         if *show_overlay {
             draw_overlay(&context, sources, &shown, now);
         }
@@ -1787,7 +1790,7 @@ impl Viewer {
                     umd_lines,
                     meters,
                     difference_gain,
-                    heard: heard.as_deref(),
+                    mixed: &mixed,
                     sounds: state.as_deref(),
                 },
             );
@@ -1977,7 +1980,7 @@ impl Viewer {
                     &subtracted,
                     composition,
                     umd_lines,
-                    heard.as_deref(),
+                    &mixed,
                 );
                 render.send(ToRender::WallWords {
                     raster,
@@ -3604,13 +3607,19 @@ fn draw_tiles(
         // MV-11: the tile's sound, metered, top-right — with the debug
         // block, and whether or not it has a picture.
         if let Some(sound) = chrome.sounds.and_then(|state| state.sound(tile.key())) {
-            crate::chrome::draw_sound_meter(ctx, index, rect, &sound.levels());
+            crate::chrome::draw_sound_meter(
+                ctx,
+                index,
+                rect,
+                &sound.levels(),
+                chrome.mixed.get(tile.key()).copied().unwrap_or(0),
+            );
         }
 
-        // MV-11: the tile being heard keeps its speaker mark with the
-        // words switched off — which tile is on the sound output is not a
+        // MV-11: a tile being heard keeps its speaker mark with the words
+        // switched off — which tiles are on the sound output is not a
         // thing an operator turns off with the labels.
-        let heard = chrome.heard == Some(tile.key());
+        let heard = chrome.mixed.contains_key(tile.key());
         if !chrome.labels && !heard {
             continue;
         }
@@ -3768,7 +3777,7 @@ fn wall_words(
     differences: &[crate::difference::DifferenceDisplay],
     composition: &Composition,
     umd_lines: crate::labels::UmdLines,
-    heard: Option<&str>,
+    mixed: &std::collections::BTreeMap<String, u64>,
 ) -> (Vec<egui::ClippedPrimitive>, egui::TexturesDelta) {
     use crate::viewstats::SignalState;
     let (width, height) = raster;
@@ -3809,9 +3818,10 @@ fn wall_words(
                 crate::labels::paint_no_signal(&painter, cell, style);
             }
             // MV-11: the speaker mark goes on the wire too — the output's
-            // sound is this tile's, and a monitor downstream should say so.
+            // sound is this tile's (MV-31: among others), and a monitor
+            // downstream should say so.
             let umd = crate::labels::Umd::of(tile.label(), stream.map(|(stream, _)| stream.spec()))
-                .heard(tile.difference().is_none() && heard == Some(tile.key()));
+                .heard(tile.difference().is_none() && mixed.contains_key(tile.key()));
             crate::labels::paint_umd(&painter, cell, &umd, style, umd_lines);
         }
     }
@@ -3830,9 +3840,10 @@ struct TileChrome<'a> {
     umd_lines: crate::labels::UmdLines,
     /// Each tile's recent counters, when the debug block is on.
     meters: Option<&'a crate::chrome::TileMeters>,
-    /// MV-11: the key of the tile being heard, whose UMD carries the
-    /// speaker mark.
-    heard: Option<&'a str>,
+    /// MV-31: the tiles in the wall's mix, by key, with their mixed
+    /// channels — whose UMDs carry the speaker mark, and whose meters mark
+    /// those channels.
+    mixed: &'a std::collections::BTreeMap<String, u64>,
     /// MV-11: where each tile's sound is found for its meter, when the
     /// debug block is on.
     sounds: Option<&'a crate::chrome::ChromeState>,

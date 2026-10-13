@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use lunalux_view::app::WindowHandle;
+use lunalux_view::audio::Speakers;
 use lunalux_view::chrome::{
     ChromeState, MenuItem, MenuKind, WallMenu, MONITOR_CHOICE, MONITOR_NONE,
 };
@@ -56,7 +57,7 @@ use lunalux_view::resend::WallSink;
 use crate::resend::{ReSendOptions, Resend};
 use crate::resend20::{ReSend20, ReSend20Options};
 use crate::resend30::{ReSend30, ReSend30Options};
-use crate::saved::{Rate, Unknown, WallLock, WallSettings, WallStore};
+use crate::saved::{mix_json, pair_alone, Mix, Rate, Unknown, WallLock, WallSettings, WallStore};
 use crate::tiles;
 
 /// How often the control thread looks at the window's switches when
@@ -285,6 +286,7 @@ impl Control {
             resend: None,
             resend20: None,
             resend30: None,
+            speakers: None,
             problems: BTreeMap::new(),
             retired: Vec::new(),
             patcher: None,
@@ -446,6 +448,9 @@ struct Controller {
     resend20: Option<ReSend20>,
     /// MV-11: the sound output.
     resend30: Option<ReSend30>,
+    /// MV-31: the machine's sound device, playing the mix — open while
+    /// anything is heard.
+    speakers: Option<Speakers>,
     /// Why an output that should be on is not, by field.
     problems: BTreeMap<&'static str, String>,
     retired: Vec<Retired>,
@@ -628,21 +633,27 @@ impl Controller {
                 self.open_page();
                 Ok(())
             }
-            // MV-11: a click on a tile, or its number: hear it — or, on
-            // the tile already heard, hear nothing.
+            // MV-11, MV-31: a click on a tile, or its number: hear its pair
+            // alone — or, when that is what is heard already, nothing.
             id if id.starts_with(MONITOR_CHOICE) => {
                 let key = &id[MONITOR_CHOICE.len()..];
-                let next = match self.settings.sound.as_deref() == Some(key) {
-                    true => Value::Null,
-                    false => json!(key),
+                let alone = pair_alone(key, self.settings.pair, self.channels_of(key));
+                let next = match self.settings.mix == alone {
+                    true => Mix::new(),
+                    false => alone,
                 };
-                self.apply(&json!({ "sound": next }))
+                self.apply(&json!({ "mix": mix_json(&next) }))
             }
-            MONITOR_NONE => self.apply(&json!({ "sound": null })),
-            "pair" => {
-                let pairs = self.heard_pairs().max(1);
-                self.apply(&json!({ "pair": (self.settings.pair + 1) % pairs }))
-            }
+            MONITOR_NONE => self.apply(&json!({ "mix": {} })),
+            // The next pair of the one tile heard.
+            "pair" => match self.lone_tile() {
+                Some((key, pair, pairs)) => {
+                    let next = (pair + 1) % pairs.max(1);
+                    let alone = pair_alone(&key, next, self.channels_of(&key));
+                    self.apply(&json!({ "pair": next, "mix": mix_json(&alone) }))
+                }
+                None => Ok(()),
+            },
             "resend30" => {
                 let on = self.resend30.is_none();
                 self.apply(&json!({ "resend30": { "enabled": on } }))
@@ -710,24 +721,25 @@ impl Controller {
                 kind,
             });
         }
-        // MV-11: what is heard, and the sound output. The line silences
-        // the heard tile; choosing one is a click on it or its number.
-        let heard = self.heard_label();
+        // MV-11, MV-31: what is heard, and the sound output. The line
+        // silences the mix; a click on a tile or its number hears that
+        // tile's pair alone; the page's matrix mixes.
+        let heard = self.heard_tiles();
         items.push(MenuItem {
             id: MONITOR_NONE.to_string(),
-            label: match &heard {
-                Some(label) => format!("Sound: {label}"),
-                None => "Sound".to_string(),
+            label: match heard.as_slice() {
+                [] => "Sound".to_string(),
+                [one] => format!("Sound: {one}"),
+                many => format!("Sound: {} tiles", many.len()),
             },
-            detail: Some(match heard {
-                Some(_) => "Click here for none, or a tile to hear it".to_string(),
-                None => "Click a tile, or press its number, to hear it".to_string(),
+            detail: Some(match heard.is_empty() {
+                false => "Click here for none, or a tile to hear it alone".to_string(),
+                true => "Click a tile, or press its number, to hear it".to_string(),
             }),
-            kind: MenuKind::Toggle(self.settings.sound.is_some()),
+            kind: MenuKind::Toggle(!self.settings.mix.is_empty()),
         });
-        let pairs = self.heard_pairs();
-        if pairs > 1 {
-            let first = self.settings.pair % pairs * 2 + 1;
+        if let Some((_, pair, pairs)) = self.lone_tile().filter(|(_, _, pairs)| *pairs > 1) {
+            let first = pair * 2 + 1;
             items.push(MenuItem {
                 id: "pair".to_string(),
                 label: format!("Channels {first}–{}", first + 1),
@@ -783,6 +795,22 @@ impl Controller {
         {
             let file = self.save_layout_text(&text)?;
             patch["layout"] = json!(file);
+        }
+
+        // MV-11's `sound`: one tile's pair alone, decided here where the
+        // tile's channels are known (a lone last channel in both ears, a
+        // pair past the last wrapping round).
+        if let Some(key) = patch.get("sound").and_then(Value::as_str) {
+            let key = key.trim().to_string();
+            let pair = patch
+                .get("pair")
+                .and_then(Value::as_u64)
+                .map_or(self.settings.pair, |pair| pair.min(31) as u32);
+            let alone = pair_alone(&key, pair, self.channels_of(&key));
+            if let Some(fields) = patch.as_object_mut() {
+                fields.remove("sound");
+                fields.insert("mix".into(), mix_json(&alone));
+            }
         }
 
         let mut next = self.settings.clone();
@@ -890,7 +918,7 @@ impl Controller {
             || (changed.iter().any(|f| f == "resend20") && self.settings.resend30.enabled);
         if sound_moves {
             self.restart_sound();
-        } else if changed.iter().any(|f| f == "sound" || f == "pair") {
+        } else if changed.iter().any(|f| f == "mix") {
             self.hear();
         }
 
@@ -1195,37 +1223,56 @@ impl Controller {
 
     // ------------------------------------------------------------ sound
 
-    /// Put what is heard into effect (MV-11): the chosen tile on the
-    /// speakers at its pair and into the sound output, every other tile
-    /// silent, and the speaker mark on the chosen one.
-    fn hear(&self) {
-        let mut ears = self.ears.lock().unwrap_or_else(|p| p.into_inner());
-        ears.heard = self.settings.sound.clone();
-        ears.pair = self.settings.pair;
-        ears.tap = self.resend30.as_ref().map(|sound| Arc::clone(sound.tap()));
-        if let Some(sound) = &self.resend30 {
-            sound.set_pair(self.settings.pair);
+    /// Put what is heard into effect (MV-11, MV-31): the mix's tiles
+    /// summed on the speakers and into the sound output, every other tile
+    /// silent, and the speaker mark on each one heard. The speakers open
+    /// while anything is in the mix and close when nothing is.
+    fn hear(&mut self) {
+        match self.settings.mix.is_empty() {
+            true => self.speakers = None,
+            false if self.speakers.is_none() => self.speakers = Some(Speakers::start(48_000)),
+            false => {}
         }
+        let mut ears = self.ears.lock().unwrap_or_else(|p| p.into_inner());
+        ears.mix = self.settings.mix.clone();
+        ears.outlets = self
+            .speakers
+            .iter()
+            .map(|speakers| Arc::clone(speakers.mix()))
+            .chain(self.resend30.iter().map(|sound| Arc::clone(sound.mix())))
+            .collect();
         tiles::listen(&self.chrome, &ears);
     }
 
-    /// The heard tile's name, as its UMD says it, when it is in the
-    /// layout.
-    fn heard_label(&self) -> Option<String> {
-        let key = self.settings.sound.as_deref()?;
-        let layout = self.wall.layout();
-        layout
-            .index_of(key)
-            .map(|index| layout.tiles()[index].label().to_string())
+    /// The names of the tiles in the mix that are in the layout, as their
+    /// UMDs say them, in layout order.
+    fn heard_tiles(&self) -> Vec<String> {
+        self.wall
+            .layout()
+            .tiles()
+            .iter()
+            .filter(|tile| self.settings.mix.contains_key(tile.key()))
+            .map(|tile| tile.label().to_string())
+            .collect()
     }
 
-    /// How many pairs the heard tile's sound has, when it has one.
-    fn heard_pairs(&self) -> u32 {
-        self.settings
-            .sound
-            .as_deref()
-            .and_then(|key| self.chrome.sound(key))
-            .map_or(0, |sound| u32::from(sound.essence_channels()).div_ceil(2))
+    /// How many channels tile `key`'s sound has, while it has one.
+    fn channels_of(&self, key: &str) -> Option<u16> {
+        self.chrome.sound(key).map(|sound| sound.essence_channels())
+    }
+
+    /// When one tile is heard and it has a sound: its key, the pair its
+    /// first mixed channel is in, and how many pairs it has — what the
+    /// menu's *Channels* line steps through.
+    fn lone_tile(&self) -> Option<(String, u32, u32)> {
+        let mut tiles = self.settings.mix.iter();
+        let (key, sides) = tiles.next()?;
+        if tiles.next().is_some() {
+            return None;
+        }
+        let pairs = u32::from(self.channels_of(key)?).div_ceil(2);
+        let first = u32::from(*sides.keys().next()?);
+        Some((key.clone(), (first - 1) / 2 % pairs.max(1), pairs))
     }
 
     fn start_sound(&mut self) -> Result<(), String> {
@@ -1282,7 +1329,7 @@ impl Controller {
             None if self.problems.contains_key(SOUND) => "failed",
             None => "off",
         };
-        let tap = self.resend30.as_ref().map(ReSend30::tap_stats);
+        let tap = self.resend30.as_ref().map(ReSend30::mix_stats);
         json!({
             "state": state,
             "problem": self.problems.get(SOUND),
@@ -1291,7 +1338,7 @@ impl Controller {
             "clock": self.resend30.as_ref().map(|s| s.clock().to_string()),
             "packets_sent": self.resend30.as_ref().map(|s| s.stats().packets_queued),
             "paired_with_resend20": self.resend30.as_ref().map(ReSend30::paired),
-            "carrying": self.heard_label(),
+            "carrying": Some(self.heard_tiles().join(", ")).filter(|words| !words.is_empty()),
             "buffered_ms": tap.map(|t| (t.buffered_ms * 10.0).round() / 10.0),
             "gaps": tap.map(|t| t.gaps),
             "refused_rate": tap.and_then(|t| t.refused_rate),
@@ -1337,6 +1384,9 @@ impl Controller {
 
     fn describe(&self) -> Value {
         let tiles = self.board.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // MV-31: what is heard as of this change, not the board's last
+        // publication a moment ago.
+        let mixed = self.chrome.mixed();
         let differs: Vec<String> = match &self.saved {
             Some(saved) => {
                 let (running, on_disk) = (self.settings.to_json(), saved.on_disk.to_json());
@@ -1402,9 +1452,14 @@ impl Controller {
                     "packets": tile.sound_packets,
                     "lost": tile.sound_lost,
                 })),
-                "heard": tile.heard,
+                "heard": mixed.contains_key(&tile.key),
             })).collect::<Vec<_>>(),
             "layout_text": self.wall.layout().to_text(),
+            // MV-31: the speakers the mix plays on, or why there are none.
+            "speakers": self.speakers.as_ref().map(|speakers| {
+                let out = speakers.stats();
+                json!({ "device": out.device, "problem": out.problem, "gaps": out.reprimes })
+            }),
             "outputs": {
                 "resend": self.output_status(Which::Resend),
                 "resend20": self.output_status(Which::Resend20),

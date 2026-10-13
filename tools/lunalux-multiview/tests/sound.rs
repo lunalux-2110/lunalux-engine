@@ -15,6 +15,10 @@
 //!    picture's session (the same `o=`), which is what audio-follow reads;
 //! 6. a clean quit takes every tile's sound receiver off the node.
 //!
+//! MV-31: the wall's sound is a mix — two tiles' sounds summed, each side
+//! halved so the sum cannot clip, on a standard (stereo) sound output; and
+//! `sound`, the quick way, back to one tile's pair alone at unity.
+//!
 //! What no test here can do is listen: the speakers, and a converter's SDI
 //! output, are the owner's (SESSION-NOTES).
 
@@ -49,15 +53,36 @@ const TILE: &str = "A tile of the LunaLux multiviewer";
 const LEFT: i32 = 4096;
 const RIGHT: i32 = -2048;
 
-struct Steady;
+/// A stereo sound holding two values, left and right.
+struct Steady(i32, i32);
 
 impl AudioSource for Steady {
     fn fill(&mut self, _at: u64, samples: &mut [i32]) {
         for frame in samples.chunks_exact_mut(2) {
-            frame[0] = LEFT;
-            frame[1] = RIGHT;
+            frame[0] = self.0;
+            frame[1] = self.1;
         }
     }
+}
+
+/// A real 2110-30 sender of [`Steady`] on loopback, and its description.
+fn steady(
+    engine: &mut Engine,
+    name: &str,
+    left: i32,
+    right: i32,
+) -> (lunalux_stream::Sender, String) {
+    let config = SenderConfig::audio_only(AudioConfig::new(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        free_ports(4),
+    )))
+    .expect("a sendable essence")
+    .with_name(name);
+    let sender = engine
+        .add_sender_with_audio(config, Box::new(Steady(left, right)))
+        .expect("the sound starts");
+    let sdp = sender.sdp();
+    (sender, sdp)
 }
 
 /// A host: a node, the registration service, and enough HTTP to reach them.
@@ -201,6 +226,27 @@ fn page(port: u16) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 
+/// A change to the wall, sent as the page sends it; the wall as it then is.
+fn change(port: u16, patch: &Value) -> Value {
+    let body = patch.to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the page answers");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "PATCH /api/v1/wall HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").expect("an HTTP answer");
+    assert!(head.starts_with("HTTP/1.1 200"), "{patch} refused: {raw}");
+    serde_json::from_str(body).expect("the wall, as JSON")
+}
+
 /// Where the null codec's dylib was built for this run.
 fn codec_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("a test executable path");
@@ -290,19 +336,9 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
     let (sdp20, sdp30) = (scratch.join("wall20.sdp"), scratch.join("wall30.sdp"));
 
     // The sound a controller will route: a real 2110-30 sender.
-    let sound_port = free_ports(4);
-    let config = SenderConfig::audio_only(AudioConfig::new(SocketAddrV4::new(
-        Ipv4Addr::LOCALHOST,
-        sound_port,
-    )))
-    .expect("a sendable essence")
-    .with_name("mv11-sound");
     let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
     let mut sending = Engine::new(Arc::clone(&timebase));
-    let sender = sending
-        .add_sender_with_audio(config, Box::new(Steady))
-        .expect("the sound starts");
-    let routed = sender.sdp();
+    let (sender, routed) = steady(&mut sending, "mv11-sound", LEFT, RIGHT);
 
     let out30 = free_ports(4);
     let page_port = free_port();
@@ -470,5 +506,179 @@ fn a_routed_sound_is_heard_and_leaves_on_the_sound_output_beside_the_picture() {
         "the sound output is still on the node"
     );
     drop(sender);
+    std::fs::remove_dir_all(scratch).ok();
+}
+
+/// Whether a stereo packet holding only `left` and `right` has arrived.
+fn carries(
+    listener: &lunalux_stream::AudioReceiver,
+    samples: &mut [i32],
+    left: i32,
+    right: i32,
+) -> bool {
+    while let Some(frame) = listener.audio().try_recv() {
+        let n = frame.samples();
+        if n > samples.len() || frame.unpack_into(&mut samples[..n]).is_err() {
+            continue;
+        }
+        if samples[..n]
+            .chunks_exact(2)
+            .all(|f| f[0] == left && f[1] == right)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// MV-31, the machine half of the acceptance: two tiles' sounds summed to
+/// stereo on the sound output, no clipping, and the quick way back to one.
+#[test]
+fn two_tiles_sounds_are_summed_on_the_sound_output() {
+    let hosted = Hosted::start();
+    let scratch = std::env::temp_dir().join(format!("lunalux-mv31-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let sdp30 = scratch.join("wall30.sdp");
+
+    // Two sounds, as quiet as the first test's for the same reason.
+    let timebase: Arc<dyn TimeBase> = Arc::new(SystemTimeBase::new());
+    let mut sending = Engine::new(Arc::clone(&timebase));
+    let (one, one_sdp) = steady(&mut sending, "mv31-one", 4096, -2048);
+    let (two, two_sdp) = steady(&mut sending, "mv31-two", 2048, 1024);
+
+    let out30 = free_ports(4);
+    let page_port = free_port();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lunalux-multiview"))
+        .args(["--layout", "2x2", "--resend30"])
+        .args(["--resend30-dest", &format!("127.0.0.1:{out30}")])
+        .args(["--resend30-sdp", &sdp30.display().to_string()])
+        .args(["--codec-dir", &codec_dir().display().to_string()])
+        .args(["--node-service-port", &hosted.port.to_string()])
+        .args(["--page-port", &page_port.to_string()])
+        .args(["--duration", "120"])
+        .env(
+            "LUNALUX_CONFIG",
+            "/tmp/lunalux-tests-deliberately-absent-settings.toml",
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the multiviewer binary runs");
+    let stderr = child.stderr.take().expect("piped");
+    let (tx, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut running = Running(child);
+    let mut transcript = Vec::new();
+    let skip = |transcript: &[String]| {
+        eprintln!("SKIPPED: this machine cannot open a wall window: {transcript:?}");
+    };
+
+    if !until(
+        "four sound receivers on the node",
+        &mut running,
+        &said,
+        &mut transcript,
+        || hosted.sounds().len() == 4,
+    ) {
+        return skip(&transcript);
+    }
+    for (tile, sdp) in [("Tile 1", &one_sdp), ("Tile 2", &two_sdp)] {
+        let receiver = hosted
+            .sounds()
+            .into_iter()
+            .find(|r| r["label"] == format!("{MACHINE} · Multiview 1 · {tile}/Audio"))
+            .expect("the tile's sound receiver");
+        hosted.route(receiver["id"].as_str().unwrap(), sdp);
+    }
+    let both_have_sound = || {
+        page(page_port).is_some_and(|wall| {
+            wall["tiles"][0]["sound"]["channels"] == 2
+                && wall["tiles"][1]["sound"]["channels"] == 2
+                && wall["outputs"]["resend30"]["state"] == "sending"
+        })
+    };
+    if !until(
+        "both tiles' sounds",
+        &mut running,
+        &said,
+        &mut transcript,
+        both_have_sound,
+    ) {
+        return skip(&transcript);
+    }
+    let wall = page(page_port).unwrap();
+    assert!(
+        wall["wall"]["mix"].as_object().unwrap().is_empty(),
+        "nothing heard yet"
+    );
+
+    // The matrix: both tiles' pairs, left and right.
+    let mix = json!({ "1": { "1": "L", "2": "R" }, "2": { "1": "L", "2": "R" } });
+    let wall = change(page_port, &json!({ "mix": mix }));
+    assert_eq!(wall["wall"]["mix"], mix);
+    assert_eq!(wall["tiles"][0]["heard"], true, "the speaker mark on both");
+    assert_eq!(wall["tiles"][1]["heard"], true);
+    assert_eq!(wall["tiles"][2]["heard"], false);
+
+    let out = std::fs::read_to_string(&sdp30).expect("--resend30-sdp was written");
+    assert!(out.contains("L24/48000/2"), "stereo: {out}");
+    let parsed = lunalux_sdp::parse(&out).expect("the sound output's SDP parses");
+    let mut receiving = Engine::new(timebase);
+    let listener = receiving
+        .add_audio_receiver(
+            AudioReceiverConfig::from_stream_description(&parsed.description)
+                .expect("the sound output is receivable"),
+        )
+        .expect("a receiver for the sound output");
+    let mut samples = vec![0i32; 2 * 480];
+    // Each side halved and summed: (4096 + 2048) / 2 and (−2048 + 1024) / 2.
+    if !until(
+        "the two tiles summed on the sound output",
+        &mut running,
+        &said,
+        &mut transcript,
+        || carries(&listener, &mut samples, 3072, -512),
+    ) {
+        return skip(&transcript);
+    }
+
+    // The quick way — a click, a number key, `sound` — is one tile's pair
+    // alone, heard at unity again.
+    let wall = change(page_port, &json!({ "sound": "2" }));
+    assert_eq!(wall["wall"]["mix"], json!({ "2": { "1": "L", "2": "R" } }));
+    assert_eq!(wall["tiles"][0]["heard"], false);
+    if !until(
+        "tile 2 alone on the sound output",
+        &mut running,
+        &said,
+        &mut transcript,
+        || carries(&listener, &mut samples, 2048, 1024),
+    ) {
+        return skip(&transcript);
+    }
+
+    // SAFETY: a signal to a child this test started and still owns.
+    unsafe { libc::kill(running.0.id() as libc::pid_t, libc::SIGTERM) };
+    let asked = Instant::now();
+    let status = loop {
+        if let Some(status) = running.0.try_wait().expect("waitable") {
+            break status;
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "no exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drain(&said, &mut transcript);
+    if transcript.iter().any(|line| line.contains(NO_DISPLAY)) {
+        return skip(&transcript);
+    }
+    assert!(status.success(), "{status}: {transcript:?}");
+    drop((one, two));
     std::fs::remove_dir_all(scratch).ok();
 }

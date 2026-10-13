@@ -515,20 +515,21 @@ struct Cli {
     // ---------------------------------------------------------------
     // MV-11: the wall's sound.
     // ---------------------------------------------------------------
-    /// Hear this tile — its sound on the speakers and on the sound output
-    /// — by key: `--sound 1`, `--sound pgm`. A click on a tile, or its
-    /// number, chooses while the wall is up.
+    /// Hear this tile's pair alone — on the speakers and on the sound
+    /// output — by key: `--sound 1`, `--sound pgm`. A click on a tile, or
+    /// its number, does the same while the wall is up; the page's matrix
+    /// mixes any number of tiles' channels.
     #[arg(long, value_name = "KEY")]
     sound: Option<String>,
 
-    /// Which pair of the heard tile's channels the speakers and a standard
-    /// sound output carry: 0 is 1–2, 1 is 3–4.
+    /// Which pair of a tile's channels hearing it alone picks: 0 is 1–2,
+    /// 1 is 3–4.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..32))]
     pair: Option<u32>,
 
-    /// Also send the heard tile's sound as its own ST 2110-30 flow, cut
-    /// from the uncompressed wall's session so Bench's audio-follow routes
-    /// the two together.
+    /// Also send the wall's sound (the mix, in stereo) as its own
+    /// ST 2110-30 flow, cut from the uncompressed wall's session so
+    /// Bench's audio-follow routes the two together.
     #[arg(long)]
     resend30: bool,
 
@@ -804,9 +805,8 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
     // thread from here on, and put into effect on the tiles' sounds by the
     // patch thread as they open.
     let ears: tiles::Ears = Arc::new(std::sync::Mutex::new(tiles::Listening {
-        heard: wall_settings.sound.clone(),
-        pair: wall_settings.pair,
-        tap: None,
+        mix: wall_settings.mix.clone(),
+        outlets: Vec::new(),
     }));
     let node = (!cli.no_nmos).then(|| {
         tiles::Node::attach(
@@ -993,11 +993,11 @@ fn run(cli: Cli, typed: &[String]) -> Result<(), String> {
 }
 
 /// What the sound output did (MV-11): packets on the wire, and what its
-/// tap filled with silence or dropped — the honest count of a sound
-/// carried between two clocks.
+/// mix filled with silence or dropped — the honest count of sounds
+/// carried between clocks.
 fn report_resend30(sound: &resend30::ReSend30) {
     let stats = sound.stats();
-    let tap = sound.tap_stats();
+    let tap = sound.mix_stats();
     lunalux_log::say!(
         "lunalux-multiview: sound — {} packets to {} ({}), {} gaps ({} samples of silence), {} \
          samples dropped to keep up{}",

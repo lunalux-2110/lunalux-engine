@@ -134,9 +134,11 @@ pub struct ChromeState {
     /// whose sound is heard — on for a tool that monitors its tiles, which
     /// then hears the choice through [`WallMenu::choose`].
     monitoring: AtomicBool,
-    /// MV-11: the tile whose sound is heard, by key — the one whose UMD
-    /// carries the speaker mark. Written by the tool, which decides.
-    monitored: Mutex<Option<String>>,
+    /// MV-31: the tiles whose sound is in the wall's mix, by key, each
+    /// with which of its channels are (bit 0 is channel 1) — the tiles
+    /// whose UMDs carry the speaker mark, and the channels whose meters are
+    /// marked. Written by the tool, which decides.
+    mixed: Mutex<BTreeMap<String, u64>>,
     /// MV-11: each tile's sound, by key, for its meter.
     sounds: Mutex<BTreeMap<String, Arc<crate::audio::AudioMonitor>>>,
     /// V-07: where the window is and how big, as it last reported.
@@ -178,7 +180,7 @@ impl ChromeState {
             difference_gain: AtomicU32::new(DEFAULT_DIFFERENCE_GAIN),
             difference_psnr: AtomicBool::new(true),
             monitoring: AtomicBool::new(false),
-            monitored: Mutex::new(None),
+            mixed: Mutex::new(BTreeMap::new()),
             sounds: Mutex::new(BTreeMap::new()),
             place: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -194,17 +196,19 @@ impl ChromeState {
         self.monitoring.load(Ordering::Relaxed)
     }
 
-    /// MV-11: the tile whose sound is heard, by key, or none.
-    pub fn monitored(&self) -> Option<String> {
-        self.monitored
+    /// MV-31: the tiles in the wall's mix, by key, with which of each
+    /// one's channels are mixed (bit 0 is channel 1). Empty when nothing
+    /// is heard.
+    pub fn mixed(&self) -> BTreeMap<String, u64> {
+        self.mixed
             .lock()
-            .map(|slot| slot.clone())
+            .map(|mixed| mixed.clone())
             .unwrap_or_default()
     }
 
-    pub fn set_monitored(&self, key: Option<String>) {
-        if let Ok(mut slot) = self.monitored.lock() {
-            *slot = key;
+    pub fn set_mixed(&self, mixed: BTreeMap<String, u64>) {
+        if let Ok(mut slot) = self.mixed.lock() {
+            *slot = mixed;
         }
     }
 
@@ -1284,19 +1288,24 @@ pub(crate) fn meter_colour(level: f32) -> egui::Color32 {
 
 /// A tile's sound meter (MV-11): one thin bar per channel, top-right of
 /// the tile, in the debug block's style. `levels` are each channel's peak
-/// over the last tenth of a second, 1.0 full scale.
+/// over the last tenth of a second, 1.0 full scale. A channel in the
+/// wall's mix (`mixed`, bit 0 for channel 1) has a white mark under its
+/// bar (MV-31).
 pub(crate) fn draw_sound_meter(
     ctx: &egui::Context,
     index: usize,
     rect: egui::Rect,
     levels: &[f32],
+    mixed: u64,
 ) {
     if levels.is_empty() {
         return;
     }
     const BAR: f32 = 4.0;
     const GAP: f32 = 1.0;
+    const MARK: f32 = 3.0;
     let height = (rect.height() * 0.25).clamp(24.0, 80.0);
+    let marks = if mixed != 0 { MARK + GAP } else { 0.0 };
     let width = levels.len() as f32 * (BAR + GAP) - GAP;
     egui::Area::new(egui::Id::new(("tile-sound-meter", index)))
         .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))
@@ -1308,8 +1317,10 @@ pub(crate) fn draw_sound_meter(
                 .inner_margin(egui::Margin::same(3))
                 .corner_radius(3.0)
                 .show(ui, |ui| {
-                    let (area, _) =
-                        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+                    let (area, _) = ui.allocate_exact_size(
+                        egui::vec2(width, height + marks),
+                        egui::Sense::hover(),
+                    );
                     let painter = ui.painter();
                     for (channel, level) in levels.iter().enumerate() {
                         let x = area.min.x + channel as f32 * (BAR + GAP);
@@ -1329,9 +1340,24 @@ pub(crate) fn draw_sound_meter(
                                 meter_colour(*level),
                             );
                         }
+                        if channel_mixed(mixed, channel) {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(x, track.max.y + GAP),
+                                    egui::vec2(BAR, MARK),
+                                ),
+                                0.0,
+                                egui::Color32::WHITE,
+                            );
+                        }
                     }
                 });
         });
+}
+
+/// Whether channel `channel` (from 0) is set in a mixed-channels mask.
+pub(crate) fn channel_mixed(mask: u64, channel: usize) -> bool {
+    channel < 64 && mask & (1 << channel) != 0
 }
 
 /// The debug block's lines for one tile. Pure, so the words are testable

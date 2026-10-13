@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::Patcher;
-use lunalux_view::audio::SoundTap;
+use lunalux_view::audio::{MixFeed, Side, SoundMix};
 use lunalux_view::chrome::ChromeState;
 use lunalux_view::layout::{Composition, Layout};
 use lunalux_view::source::{self, RunningSource, SdpInput, Sound, SourceSpec};
@@ -57,36 +57,110 @@ const APP: &str = "lunalux-multiview";
 /// sample formats, as Viewer's and the OBS source's audio receivers do.
 const AUDIO_MEDIA_TYPES: [&str; 2] = ["audio/L24", "audio/L16"];
 
-/// What is heard (MV-11): decided by the control thread — the operator's
-/// click, key, menu or page — and put into effect by whichever thread next
-/// touches the tiles' sounds ([`listen`]).
+/// The wall's mix (MV-31): by tile key, which of its channels — counted
+/// from 1 — are summed into the wall's sound, and to which side. A tile
+/// is in it only while one of its channels is. Saved as the wall's `mix`.
+pub type Mix = BTreeMap<String, BTreeMap<u16, Side>>;
+
+/// What is heard (MV-11, MV-31): decided by the control thread — the
+/// operator's matrix, click, key, menu or page — and put into effect by
+/// whichever thread next touches the tiles' sounds ([`listen`]).
 #[derive(Debug, Default)]
 pub struct Listening {
-    /// The tile whose sound is on the speakers and the sound output, by
-    /// key.
-    pub heard: Option<String>,
-    /// Which pair of it the speakers play, 0 for 1–2.
-    pub pair: u32,
-    /// Where the sound output takes the heard sound from, while there is a
-    /// sound output.
-    pub tap: Option<Arc<SoundTap>>,
+    /// Which tiles' channels are summed, and to which side.
+    pub mix: Mix,
+    /// Where the sum goes: the speakers' mix, and the sound output's while
+    /// there is one.
+    pub outlets: Vec<Arc<SoundMix>>,
 }
 
 /// [`Listening`], shared by the control thread and the tiles' patch
 /// thread.
 pub type Ears = Arc<Mutex<Listening>>;
 
-/// Put `listening` into effect on every tile's sound: the heard one on the
-/// speakers at its pair and into the sound output's tap, every other one
-/// received, metered and silent; and the speaker mark on the heard tile.
-pub fn listen(chrome: &ChromeState, listening: &Listening) {
-    chrome.set_monitored(listening.heard.clone());
-    for (key, monitor) in chrome.sounds() {
-        let heard = listening.heard.as_deref() == Some(key.as_str());
-        monitor.set_pair(listening.pair);
-        monitor.set_audible(heard);
-        monitor.set_tap(if heard { listening.tap.clone() } else { None });
+/// How loud each channel of each sound is in the wall's sum (MV-31): by
+/// tile key, each channel's gain into the left and the right.
+///
+/// The headroom rule: a side summing `n` channels gives each `1/n`, so
+/// however loud the sources the sum reaches full scale at most — never
+/// clips — and one stereo pair alone is heard at unity. Counted over the
+/// channels each sound really has: a ticked channel a tile's sound does
+/// not carry (or a tile with no sound) takes no share.
+pub fn gains(mix: &Mix, channels: &BTreeMap<String, u16>) -> BTreeMap<String, Vec<(f32, f32)>> {
+    let present = |key: &str| {
+        let have = channels.get(key).copied().unwrap_or(0);
+        mix.get(key)
+            .into_iter()
+            .flatten()
+            .filter(move |(channel, _)| **channel >= 1 && **channel <= have)
+    };
+    let (mut left, mut right) = (0u32, 0u32);
+    for key in mix.keys() {
+        for (_, side) in present(key) {
+            left += u32::from(side.left());
+            right += u32::from(side.right());
+        }
     }
+    let share = |n: u32| if n == 0 { 0.0 } else { 1.0 / n as f32 };
+    let (left, right) = (share(left), share(right));
+    mix.keys()
+        .filter_map(|key| {
+            let mut gains = vec![(0.0, 0.0); usize::from(channels.get(key).copied()?)];
+            let mut any = false;
+            for (channel, side) in present(key) {
+                gains[usize::from(*channel) - 1] = (
+                    if side.left() { left } else { 0.0 },
+                    if side.right() { right } else { 0.0 },
+                );
+                any = true;
+            }
+            any.then(|| (key.clone(), gains))
+        })
+        .collect()
+}
+
+/// Put `listening` into effect on every tile's sound: each tile in the mix
+/// mixed into the outlets at its gains, every other one received, metered
+/// and silent; and the speaker mark on each tile heard, with its meter's
+/// mixed channels marked.
+///
+/// No tile's sound holds the sound device itself any more: the speakers
+/// are the wall's ([`lunalux_view::audio::Speakers`]), and play the sum.
+pub fn listen(chrome: &ChromeState, listening: &Listening) {
+    let sounds = chrome.sounds();
+    let channels = sounds
+        .iter()
+        .map(|(key, sound)| (key.clone(), sound.essence_channels()))
+        .collect();
+    let gains = gains(&listening.mix, &channels);
+    let mut mixed = BTreeMap::new();
+    // A lane per sound, in key order: stable while the set of sounds is,
+    // and a wall has no more sounds than a mix has lanes.
+    for (lane, (key, monitor)) in sounds.iter().enumerate() {
+        monitor.set_audible(false);
+        let feed = gains
+            .get(key)
+            .filter(|_| !listening.outlets.is_empty() && lane < SoundMix::LANES);
+        match feed {
+            Some(gains) => {
+                mixed.insert(
+                    key.clone(),
+                    gains
+                        .iter()
+                        .enumerate()
+                        .filter(|(channel, (l, r))| *channel < 64 && (*l > 0.0 || *r > 0.0))
+                        .fold(0u64, |mask, (channel, _)| mask | 1 << channel),
+                );
+                monitor.set_mix(Some(MixFeed {
+                    lane,
+                    gains: gains.clone(),
+                    mixes: listening.outlets.clone(),
+                }));
+            }
+            None => monitor.set_mix(None),
+        }
+    }
+    chrome.set_mixed(mixed);
 }
 
 /// What is in one tile, and which door it came through.
@@ -325,8 +399,6 @@ pub struct TileStatus {
     pub sound_channels: u16,
     pub sound_packets: u64,
     pub sound_lost: u64,
-    /// MV-11: whether it is the tile being heard.
-    pub heard: bool,
 }
 
 /// Every tile's [`TileStatus`], published by the patch thread for anyone
@@ -393,7 +465,7 @@ impl Node {
         let stop = Arc::new(AtomicBool::new(false));
         let (patcher_tx, patcher_rx) = mpsc::channel::<Patcher>();
         let (changes_tx, changes_rx) = mpsc::channel::<Change>();
-        publish(&board, &wall, &filled, None, &BTreeMap::new(), None);
+        publish(&board, &wall, &filled, None, &BTreeMap::new());
         let thread = {
             let client = Arc::clone(&client);
             let stop = Arc::clone(&stop);
@@ -845,7 +917,6 @@ fn publish(
     filled: &[Option<Tenant>],
     counters: Option<&[Option<Counters>]>,
     sounds: &BTreeMap<String, Sound>,
-    heard: Option<&str>,
 ) {
     let statuses = wall
         .layout()
@@ -876,7 +947,6 @@ fn publish(
                 sound_lost: sounds
                     .get(tile.key())
                     .map_or(0, |sound| sound.monitor().snapshot().session.packets_lost),
-                heard: heard == Some(tile.key()),
             }
         })
         .collect();
@@ -927,14 +997,12 @@ fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
         });
         client.receiver_counters(&tiles.wall.audio_key(tile.key()), sound);
     }
-    let heard = tiles.chrome.monitored();
     publish(
         &tiles.board,
         &tiles.wall,
         &tiles.filled,
         Some(&all),
         &tiles.sounds,
-        heard.as_deref(),
     );
 }
 
@@ -1072,6 +1140,65 @@ pub fn say_streams(sources: &source::RunningSources) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MV-31's headroom: each side gives `1/n` to the `n` channels summed
+    /// into it, so two stereo tiles are each heard at half and one alone at
+    /// unity; a channel in both ears counts on both; a ticked channel the
+    /// sound does not carry, and a tile with no sound, take no share.
+    #[test]
+    fn each_side_shares_full_scale_between_what_is_summed_into_it() {
+        let sides = |pairs: &[(u16, Side)]| pairs.iter().copied().collect::<BTreeMap<_, _>>();
+        let mix: Mix = BTreeMap::from([
+            ("a".to_string(), sides(&[(1, Side::Left), (2, Side::Right)])),
+            (
+                "b".to_string(),
+                sides(&[(3, Side::Left), (4, Side::Right), (9, Side::Left)]),
+            ),
+            ("c".to_string(), sides(&[(1, Side::Both)])),
+            ("gone".to_string(), sides(&[(1, Side::Both)])),
+        ]);
+        let channels = BTreeMap::from([
+            ("a".to_string(), 2),
+            ("b".to_string(), 4),
+            ("c".to_string(), 1),
+        ]);
+        let all = gains(&mix, &channels);
+        // Left: a1, b3, c1 — three. Right: a2, b4, c1 — three.
+        let third = 1.0 / 3.0;
+        assert_eq!(all["a"], [(third, 0.0), (0.0, third)]);
+        assert_eq!(
+            all["b"],
+            [(0.0, 0.0), (0.0, 0.0), (third, 0.0), (0.0, third)]
+        );
+        assert_eq!(all["c"], [(third, third)]);
+        assert!(!all.contains_key("gone"), "no sound, no share");
+        for side in [0, 1] {
+            let sum: f32 = all
+                .values()
+                .flatten()
+                .map(|g| if side == 0 { g.0 } else { g.1 })
+                .sum();
+            assert!((sum - 1.0).abs() < 1e-6, "never past full scale: {sum}");
+        }
+
+        let alone = gains(
+            &BTreeMap::from([("a".to_string(), sides(&[(1, Side::Left), (2, Side::Right)]))]),
+            &channels,
+        );
+        assert_eq!(
+            alone["a"],
+            [(1.0, 0.0), (0.0, 1.0)],
+            "one pair alone is unity"
+        );
+        let nothing_there = gains(
+            &BTreeMap::from([("a".to_string(), sides(&[(5, Side::Left)]))]),
+            &channels,
+        );
+        assert!(
+            nothing_there.is_empty(),
+            "a channel the sound lacks is not mixed"
+        );
+    }
 
     /// **A routed tile names the wall's interface** — the coupling RX-01
     /// depends on, and the one that would fail silently.

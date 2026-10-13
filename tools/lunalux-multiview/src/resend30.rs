@@ -1,12 +1,13 @@
 //! The wall's sound, leaving as its own ST 2110-30 sender (MV-11).
 //!
 //! The owner, at the bench on 2026-09-26: *"Multiview output also has no
-//! sound."* This is it: whichever tile is being heard — the one with the
-//! speaker mark — is carried on from its receive session to here, and sent.
+//! sound."* This is it: what is heard — since MV-31, the wall's mix, every
+//! tile with the speaker mark summed to stereo — is carried on from the
+//! tiles' receive sessions to here, and sent.
 //!
 //! ```text
-//!   tile's sound ─▶ its pump ─┬─▶ the speakers (when it is heard)
-//!                             └─▶ SoundTap ─▶ this sender ─▶ 2110-30
+//!   tiles' sounds ─▶ their pumps ─┬─▶ the speakers' mix ─▶ the speakers
+//!                                 └─▶ this output's mix ─▶ this sender ─▶ 2110-30
 //! ```
 //!
 //! # Its own sender, paired by session
@@ -25,9 +26,10 @@
 //! # The two shapes
 //!
 //! The OBS output's, by the same names ([`Shape`]): standard (two channels,
-//! 1 ms — the heard pair) for any 2110 receiver, and SDI embed (sixteen
-//! channels at 125 µs — the heard tile's channels where they came from) for
-//! a Blackmagic converter, which embeds nothing else.
+//! 1 ms) for any 2110 receiver, and SDI embed (sixteen channels at 125 µs)
+//! for a Blackmagic converter, which embeds nothing else. Both carry the
+//! mix: a multiviewer's sound is a TV's, stereo (the owner, MV-31), so an
+//! SDI embed has it on channels 1–2 and silence above.
 //!
 //! # Stopped means stopped
 //!
@@ -42,7 +44,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lunalux_stream::{AudioConfig, AudioSource, Engine, Sender, SenderConfig, SenderStatsSnapshot};
-use lunalux_view::audio::{Carve, SoundTap, SoundTapStats};
+use lunalux_view::audio::{SoundMix, SoundMixStats};
 use st2110_core::audio::{AudioFormat, SampleFormat};
 
 use crate::saved::Shape;
@@ -73,7 +75,7 @@ pub struct ReSend30Options {
 
 /// The running sound output.
 pub struct ReSend30 {
-    tap: Arc<SoundTap>,
+    mix: Arc<SoundMix>,
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Owns the engine and whichever session is running, and starts or
@@ -91,12 +93,40 @@ pub struct ReSend30 {
     paired: bool,
 }
 
-/// The sender's samples: whatever the tap holds.
-struct TapSource(Arc<SoundTap>);
+/// The sender's samples: the mix, on the first two of its channels.
+struct MixSource {
+    mix: Arc<SoundMix>,
+    channels: usize,
+    full_scale: i32,
+    /// The mix's stereo, before it is put on the wire's channels.
+    scratch: Vec<f32>,
+}
 
-impl AudioSource for TapSource {
+impl MixSource {
+    fn new(mix: &Arc<SoundMix>, format: AudioFormat) -> Self {
+        Self {
+            mix: Arc::clone(mix),
+            channels: usize::from(format.channels),
+            full_scale: format.sample.full_scale(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Another source of the same mix, for a session started again.
+    fn fresh(&self) -> Box<Self> {
+        Box::new(Self {
+            mix: Arc::clone(&self.mix),
+            channels: self.channels,
+            full_scale: self.full_scale,
+            scratch: Vec::new(),
+        })
+    }
+}
+
+impl AudioSource for MixSource {
     fn fill(&mut self, _at: u64, samples: &mut [i32]) {
-        self.0.take(samples);
+        self.mix
+            .take_into(samples, self.channels, self.full_scale, &mut self.scratch);
     }
 }
 
@@ -113,19 +143,12 @@ impl ReSend30 {
         let mut engine = Engine::new(timebase);
         let format = AudioFormat::new(SampleFormat::L24, 48_000, options.shape.channels())
             .map_err(|e| format!("the wall's sound format: {e}"))?;
-        let tap = SoundTap::new(
-            format.sample_rate,
-            format.channels,
-            format.sample.full_scale(),
-            match options.shape {
-                Shape::Standard => Carve::Pair(0),
-                Shape::SdiEmbed => Carve::Straight,
-            },
-        );
+        let mix = SoundMix::new(format.sample_rate);
+        let source = MixSource::new(&mix, format);
         let config = sender_config(options, format)?;
         let paired = options.picture_sdp.is_some();
         let sender = engine
-            .add_sender_with_audio(config.clone(), Box::new(TapSource(Arc::clone(&tap))))
+            .add_sender_with_audio(config.clone(), source.fresh())
             .map_err(|e| format!("the wall's sound sender would not start: {e}"))?;
         let sdp = sender.sdp();
         let enabled = Arc::new(AtomicBool::new(options.start_enabled));
@@ -139,15 +162,11 @@ impl ReSend30 {
 
         let stop = Arc::new(AtomicBool::new(false));
         let runner = {
-            let (enabled, stop, stats, tap) = (
-                Arc::clone(&enabled),
-                Arc::clone(&stop),
-                Arc::clone(&stats),
-                Arc::clone(&tap),
-            );
+            let (enabled, stop, stats) =
+                (Arc::clone(&enabled), Arc::clone(&stop), Arc::clone(&stats));
             std::thread::Builder::new()
                 .name("lunalux-multiview-resend30".into())
-                .spawn(move || follow(engine, sender, config, tap, &enabled, &stop, &stats))
+                .spawn(move || follow(engine, sender, config, source, &enabled, &stop, &stats))
                 .map_err(|e| format!("the sound output's thread: {e}"))?
         };
 
@@ -157,8 +176,8 @@ impl ReSend30 {
                 crate::nmos_sender::Advert {
                     key: &options.key,
                     label: &options.label,
-                    description: "The sound of the tile being heard on the LunaLux multiviewer \
-                                  on this machine, as an ST 2110-30 flow",
+                    description: "The sound of the tiles being heard on the LunaLux multiviewer \
+                                  on this machine, summed to stereo, as an ST 2110-30 flow",
                     sdp: &sdp,
                     interface: options.interface.as_deref(),
                     node_service_port: options.node_service_port,
@@ -173,7 +192,7 @@ impl ReSend30 {
         });
 
         lunalux_log::say!(
-            "lunalux-multiview: sending the heard tile's sound to {} ({}), {clock}{}",
+            "lunalux-multiview: sending the wall's sound to {} ({}), {clock}{}",
             options.destination,
             shape_words(options.shape),
             if paired {
@@ -184,7 +203,7 @@ impl ReSend30 {
         );
 
         Ok(Self {
-            tap,
+            mix,
             enabled,
             stop,
             runner: Some(runner),
@@ -198,17 +217,9 @@ impl ReSend30 {
         })
     }
 
-    /// Where the heard tile's sound goes: its pump offers into this.
-    pub fn tap(&self) -> &Arc<SoundTap> {
-        &self.tap
-    }
-
-    /// Carry this pair of the heard sound (a standard output), from the
-    /// next packet. An SDI embed carries every channel and ignores it.
-    pub fn set_pair(&self, pair: u32) {
-        if self.shape == Shape::Standard {
-            self.tap.set_carve(Carve::Pair(pair));
-        }
+    /// What this output sends: the heard tiles' pumps feed it.
+    pub fn mix(&self) -> &Arc<SoundMix> {
+        &self.mix
     }
 
     pub fn sdp(&self) -> String {
@@ -241,8 +252,8 @@ impl ReSend30 {
         self.stats.lock().map(|s| *s).unwrap_or_default()
     }
 
-    pub fn tap_stats(&self) -> SoundTapStats {
-        self.tap.stats()
+    pub fn mix_stats(&self) -> SoundMixStats {
+        self.mix.stats()
     }
 
     pub fn nmos(&self) -> Option<String> {
@@ -279,7 +290,7 @@ fn follow(
     mut engine: Engine,
     mut sender: Option<Sender>,
     config: SenderConfig,
-    tap: Arc<SoundTap>,
+    source: MixSource,
     enabled: &AtomicBool,
     stop: &AtomicBool,
     stats: &Mutex<SenderStatsSnapshot>,
@@ -288,9 +299,7 @@ fn follow(
         let wanted = enabled.load(Ordering::Relaxed);
         match (&sender, wanted) {
             (None, true) => {
-                match engine
-                    .add_sender_with_audio(config.clone(), Box::new(TapSource(Arc::clone(&tap))))
-                {
+                match engine.add_sender_with_audio(config.clone(), source.fresh()) {
                     Ok(started) => sender = Some(started),
                     Err(e) => {
                         lunalux_log::say!(
@@ -361,8 +370,8 @@ fn session_id(sdp: &str) -> Option<u32> {
 /// A shape in the log's words.
 fn shape_words(shape: Shape) -> &'static str {
     match shape {
-        Shape::Standard => "standard: 2 channels, 1 ms — the heard pair",
-        Shape::SdiEmbed => "SDI embed: 16 channels, 125 µs — the heard tile's channels in place",
+        Shape::Standard => "standard: 2 channels, 1 ms — the wall's stereo",
+        Shape::SdiEmbed => "SDI embed: 16 channels, 125 µs — the wall's stereo on 1–2",
     }
 }
 
