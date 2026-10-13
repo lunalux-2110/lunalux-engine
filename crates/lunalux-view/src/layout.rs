@@ -1245,14 +1245,19 @@ mod tests {
     /// made one, keeping its key and name.
     #[test]
     fn a_difference_tile_is_written_read_back_and_switched() {
-        let layout = Layout::parse("tile 0 0 0.5 1 a
+        let layout = Layout::parse(
+            "tile 0 0 0.5 1 a
 diff 0.5 0 0.5 1 d Difference
-")
-            .expect("well-formed");
+",
+        )
+        .expect("well-formed");
         let back = Layout::parse(&layout.to_text()).expect("reads back");
         assert_eq!(back, layout);
-        let bare = Layout::parse("diff 0 0 1 1 d
-").expect("a layout of one difference");
+        let bare = Layout::parse(
+            "diff 0 0 1 1 d
+",
+        )
+        .expect("a layout of one difference");
         assert_eq!(bare.tiles()[0].label(), "d");
 
         let mut quad = Layout::preset("2x2").expect("a preset");

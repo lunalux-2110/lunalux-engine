@@ -3701,7 +3701,10 @@ fn difference_lines(
         DifferenceState::Missing { a: true, b: true } if !a_routed && !b_routed => {
             lines.push("Nothing is routed to A or B.".to_string());
         }
-        DifferenceState::Missing { a: missing_a, b: missing_b } => {
+        DifferenceState::Missing {
+            a: missing_a,
+            b: missing_b,
+        } => {
             if missing_a {
                 lines.push(missing(&a, a_routed));
             }
@@ -3715,7 +3718,9 @@ fn difference_lines(
                 "No RTP timestamp or frame strip in common in the last {} frames.",
                 crate::difference::HELD
             ));
-            lines.push("Route two streams of one sender, or two senders on one PTP clock.".to_string());
+            lines.push(
+                "Route two streams of one sender, or two senders on one PTP clock.".to_string(),
+            );
         }
         DifferenceState::Sizes {
             a: (aw, ah),

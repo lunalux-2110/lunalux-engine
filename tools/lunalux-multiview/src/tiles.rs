@@ -37,7 +37,7 @@ use lunalux_node_service::{Build, Client, Counters};
 use lunalux_view::app::Patcher;
 use lunalux_view::audio::SoundTap;
 use lunalux_view::chrome::ChromeState;
-use lunalux_view::layout::{Composition, Layout};
+use lunalux_view::layout::{Composition, Layout, Side};
 use lunalux_view::source::{self, RunningSource, SdpInput, Sound, SourceSpec};
 
 /// How often the patch thread asks the node service what it has been told.
@@ -249,6 +249,69 @@ impl Wall {
         format!("{}/audio", self.node_key(key))
     }
 
+    /// Every place a controller can route a picture to, in order (MV-32):
+    /// each tile that is not a difference tile, then each difference
+    /// tile's A and B.
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.layout.place_count()).filter(|&place| self.layout.takes_stream(place))
+    }
+
+    /// The place a command line's `--tile` names (MV-32): a tile's key,
+    /// or a difference tile's key with `/a` or `/b` after it.
+    pub fn place_named(&self, name: &str) -> Result<usize, String> {
+        let layout = &self.layout;
+        let (key, side) = match name.rsplit_once('/') {
+            Some((key, side)) if Side::from_key(side).is_some() => (key, Side::from_key(side)),
+            _ => (name, None),
+        };
+        let index = layout.index_of(key).ok_or_else(|| {
+            format!(
+                "this layout has no tile called `{key}`. It has: {}",
+                self.tile_keys().join(", ")
+            )
+        })?;
+        match (layout.tiles()[index].is_difference(), side) {
+            (false, None) => Ok(index),
+            (true, Some(side)) => Ok(layout.side_place(index, side).unwrap_or(index)),
+            (true, None) => Err(format!(
+                "tile `{key}` shows a difference and takes no stream of its own; give its \
+                 inputs theirs: `{key}/a` and `{key}/b`"
+            )),
+            (false, Some(_)) => Err(format!(
+                "tile `{key}` is not a difference tile, so it has no A or B; give it a stream \
+                 as `{key}`"
+            )),
+        }
+    }
+
+    /// The tile key and side of place `place`: what it is known by across
+    /// a change of layout.
+    fn place_id(&self, place: usize) -> Option<(String, Option<Side>)> {
+        let (tile, side) = self.layout.place(place)?;
+        Some((self.layout.tiles()[tile].key().to_string(), side))
+    }
+
+    /// Place `place`'s picture receiver's key on the machine's node: a
+    /// tile's own, or a difference tile's with `/a` or `/b` after it.
+    fn place_key(&self, place: usize) -> Option<String> {
+        let (key, side) = self.place_id(place)?;
+        Some(match side {
+            None => self.node_key(&key),
+            Some(side) => format!("{}/{}", self.node_key(&key), side.key()),
+        })
+    }
+
+    /// What place `place` is called: a tile's label, or a difference
+    /// tile's with ` · A` or ` · B` after it.
+    fn place_label(&self, place: usize) -> Option<String> {
+        let (tile, side) = self.layout.place(place)?;
+        let label = self.layout.tiles()[tile].label();
+        Some(match side {
+            None => label.to_string(),
+            Some(side) => format!("{label} · {}", side.letter()),
+        })
+    }
+
     /// What a tile's picture receiver says it is (MV-11: one sentence per
     /// tile). Bench's audio-follow pairs a picture receiver with its sound
     /// by the channel's name — the description up to any `/` — so each
@@ -266,7 +329,8 @@ impl Wall {
     /// Turn "what is in each tile" into the sources to start and the
     /// composition that says where each one draws.
     ///
-    /// `filled` is one entry per tile, in layout order. An empty tile
+    /// `filled` is one entry per place ([`Layout::place`]): per tile, in
+    /// layout order, then each difference tile's A and B. An empty tile
     /// contributes no source at all — which is the honest thing, because a
     /// tile nothing has been routed to should cost no receive capacity,
     /// not receive from nowhere.
@@ -275,14 +339,14 @@ impl Wall {
         filled: &[Option<Tenant>],
     ) -> Result<(Vec<SourceSpec>, Composition), String> {
         let mut specs = Vec::new();
-        let mut tile_of_stream = Vec::new();
-        for (index, tenant) in filled.iter().enumerate() {
+        let mut place_of_stream = Vec::new();
+        for (place, tenant) in filled.iter().enumerate() {
             if let Some(tenant) = tenant {
                 specs.push(tenant.spec.clone());
-                tile_of_stream.push(index);
+                place_of_stream.push(place);
             }
         }
-        let composition = Composition::new((*self.layout).clone(), tile_of_stream)?;
+        let composition = Composition::new((*self.layout).clone(), place_of_stream)?;
         Ok((specs, composition))
     }
 
@@ -317,9 +381,9 @@ pub struct TileStatus {
     pub packets: u64,
     pub lost: u64,
     pub damaged: u64,
-    /// For a difference tile (MV-12), the keys of the two tiles it shows
-    /// `a − b` of. Such a tile is not on the network and takes no route.
-    pub difference: Option<(String, String)>,
+    /// For a difference tile (MV-32), what is in its A and B — each a
+    /// receiver of its own. The fields above are empty for one.
+    pub difference: Option<[Input; 2]>,
     /// MV-11: its sound's channels — none when it has no sound — and its
     /// packets received and lost.
     pub sound_channels: u16,
@@ -327,6 +391,17 @@ pub struct TileStatus {
     pub sound_lost: u64,
     /// MV-11: whether it is the tile being heard.
     pub heard: bool,
+}
+
+/// What is in one input of a difference tile (MV-32).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Input {
+    pub source: Option<String>,
+    pub address: Option<String>,
+    pub routed: bool,
+    pub packets: u64,
+    pub lost: u64,
+    pub damaged: u64,
 }
 
 /// Every tile's [`TileStatus`], published by the patch thread for anyone
@@ -485,22 +560,27 @@ impl Drop for Node {
 /// is how a renamed tile's new label reaches a controller: same key, same
 /// NMOS resource, new label.
 ///
-/// Not a difference tile (MV-12): nothing can be routed to one, so it is
-/// not a receiver. Its picture is two other tiles', which are.
+/// A difference tile (MV-32) is two receivers, its A and B —
+/// `Multiview 1 · Difference · A` — and has no sound.
 fn register(client: &Client, wall: &Wall, media_types: &[String]) {
     let accepted: Vec<&str> = media_types.iter().map(String::as_str).collect();
-    for tile in wall.layout().tiles() {
-        if tile.difference().is_some() {
+    for place in wall.places() {
+        let (Some(key), Some(label)) = (wall.place_key(place), wall.place_label(place)) else {
             continue;
-        }
-        let description = wall.description(tile.label());
+        };
         client.register_receiver_accepting(
-            &wall.node_key(tile.key()),
-            &wall.node_label(tile.label()),
-            &description,
+            &key,
+            &wall.node_label(&label),
+            &wall.description(&label),
             wall.iface.as_deref(),
             &accepted,
         );
+    }
+    for tile in wall.layout().tiles() {
+        if tile.is_difference() {
+            continue;
+        }
+        let description = wall.description(tile.label());
         // MV-11: its sound, beside it — `<tile>/Audio`, the converter's own
         // spelling, so Bench's audio-follow routes a converter's sound
         // with its picture.
@@ -592,18 +672,18 @@ fn patch_loop(
 
         let wall = &tiles.wall;
         let filled = &mut tiles.filled;
-        for (index, tile) in wall.layout().tiles().iter().enumerate() {
-            if tile.difference().is_some() {
+        for index in wall.places().collect::<Vec<_>>() {
+            let (Some(node_key), Some(label)) = (wall.place_key(index), wall.place_label(index))
+            else {
                 continue;
-            }
-            let node_key = wall.node_key(tile.key());
+            };
             let Some(change) = client.take_change(&node_key) else {
                 continue;
             };
             match (change.receiving, change.sdp) {
                 (true, Some(sdp)) => {
                     let spec = wall.spec_for_sdp(
-                        format!("routed to {}", tile.key()),
+                        format!("routed to {}", node_key),
                         sdp,
                         change.sender_name,
                     );
@@ -612,7 +692,7 @@ fn patch_loop(
                     let tenant = Tenant::of(spec, true);
                     lunalux_log::say!(
                         "lunalux-multiview: tile {} ← {}{}",
-                        tile.label(),
+                        label,
                         tenant.source,
                         tenant
                             .address
@@ -631,7 +711,7 @@ fn patch_loop(
                     lunalux_log::say!(
                         "lunalux-multiview: tile {} was activated with transport parameters but no \
                          SDP, so there is nothing to decode; the tile stays as it was",
-                        tile.label()
+                        label
                     );
                     client.receiver_closed(&node_key);
                 }
@@ -644,14 +724,14 @@ fn patch_loop(
                     match filled[index].as_ref().map(|tenant| tenant.routed) {
                         Some(true) => {
                             filled[index] = None;
-                            lunalux_log::say!("lunalux-multiview: tile {} cleared", tile.label());
+                            lunalux_log::say!("lunalux-multiview: tile {} cleared", label);
                             client.receiver_closed(&node_key);
                             changed = true;
                         }
                         Some(false) => lunalux_log::say!(
                             "lunalux-multiview: tile {} was deactivated over NMOS, but what is in \
                              it was put there by hand, so it stays; route a stream here to replace it",
-                            tile.label()
+                            label
                         ),
                         None => client.receiver_closed(&node_key),
                     }
@@ -684,7 +764,7 @@ fn patch_loop(
 /// MV-11: what controllers have asked of each tile's sound receiver.
 fn take_sound_routes(tiles: &mut Tiles, client: &Client) {
     for tile in tiles.wall.layout().tiles() {
-        if tile.difference().is_some() {
+        if tile.is_difference() {
             continue;
         }
         let key = tiles.wall.audio_key(tile.key());
@@ -719,7 +799,7 @@ fn take_sound_routes(tiles: &mut Tiles, client: &Client) {
 fn reconcile_sounds(tiles: &mut Tiles, patcher: &Patcher) {
     let mut wanted: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
     for (index, tile) in tiles.wall.layout().tiles().iter().enumerate() {
-        if tile.difference().is_some() {
+        if tile.is_difference() {
             continue;
         }
         let picture = tiles
@@ -802,23 +882,31 @@ fn reconcile_sounds(tiles: &mut Tiles, patcher: &Patcher) {
 /// route is kept by the node, so going from a 3x3 to a 2x2 and back
 /// brings tiles 5 to 9 back routed, which is what an operator trying
 /// layouts on a live wall expects. New tiles arrive empty.
+///
+/// MV-32: a difference tile's A and B are kept by its key and side. A
+/// tile that changed kind — made a difference tile, or a picture tile
+/// again — has new receivers: the old ones leave the network like a tile
+/// that went.
 fn relayout(tiles: &mut Tiles, client: &Client, wall: Wall) {
     let old = std::mem::replace(&mut tiles.wall, wall);
-    let mut filled = vec![None; tiles.wall.layout().len()];
-    for (index, tile) in old.layout().tiles().iter().enumerate() {
-        // A tile that is now a difference tile (MV-12) takes no stream and
-        // is no receiver: it leaves the network like a tile that went.
-        let to = tiles
-            .wall
-            .layout()
-            .index_of(tile.key())
-            .filter(|&to| tiles.wall.layout().tiles()[to].difference().is_none());
+    let new = &tiles.wall;
+    let mut filled = vec![None; new.layout().place_count()];
+    for place in old.places() {
+        let Some(id) = old.place_id(place) else {
+            continue;
+        };
+        let to = new
+            .places()
+            .find(|&to| new.place_id(to).as_ref() == Some(&id));
         match to {
-            Some(to) => filled[to] = tiles.filled.get_mut(index).and_then(Option::take),
-            None if tile.difference().is_some() => {}
+            Some(to) => filled[to] = tiles.filled.get_mut(place).and_then(Option::take),
             None => {
-                client.leave(&old.node_key(tile.key()));
-                client.leave(&old.audio_key(tile.key()));
+                if let Some(key) = old.place_key(place) {
+                    client.leave(&key);
+                }
+                if id.1.is_none() {
+                    client.leave(&old.audio_key(&id.0));
+                }
             }
         }
     }
@@ -855,6 +943,20 @@ fn publish(
         .map(|(index, tile)| {
             let tenant = filled.get(index).and_then(Option::as_ref);
             let meter = counters.and_then(|c| c.get(index).copied().flatten());
+            // MV-32: what is in a difference tile's A and B.
+            let input = |side: Side| {
+                let place = wall.layout().side_place(index, side)?;
+                let tenant = filled.get(place).and_then(Option::as_ref);
+                let meter = counters.and_then(|c| c.get(place).copied().flatten());
+                Some(Input {
+                    source: tenant.map(|tenant| tenant.source.clone()),
+                    address: tenant.and_then(|tenant| tenant.address.clone()),
+                    routed: tenant.is_some_and(|tenant| tenant.routed),
+                    packets: meter.map_or(0, |m| m.packets),
+                    lost: meter.map_or(0, |m| m.packets_lost),
+                    damaged: meter.map_or(0, |m| m.frames_damaged),
+                })
+            };
             TileStatus {
                 key: tile.key().to_string(),
                 label: tile.label().to_string(),
@@ -864,9 +966,7 @@ fn publish(
                 packets: meter.map_or(0, |m| m.packets),
                 lost: meter.map_or(0, |m| m.packets_lost),
                 damaged: meter.map_or(0, |m| m.frames_damaged),
-                difference: tile
-                    .difference()
-                    .map(|(a, b)| (a.to_string(), b.to_string())),
+                difference: input(Side::A).zip(input(Side::B)).map(|(a, b)| [a, b]),
                 sound_channels: sounds
                     .get(tile.key())
                     .map_or(0, |sound| sound.monitor().essence_channels()),
@@ -896,21 +996,33 @@ fn publish(
 /// no stream, and says so, rather than borrowing its neighbour's.
 fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
     let showing = patcher.showing();
-    let mut all = Vec::with_capacity(tiles.filled.len());
-    for (tile, tenant) in tiles.wall.layout().tiles().iter().zip(&tiles.filled) {
-        if tile.difference().is_some() {
-            all.push(None);
+    // One per place, as `filled` is (MV-32): a difference tile's own is
+    // always empty, and its A and B are counted like tiles.
+    let mut all = vec![None; tiles.filled.len()];
+    for place in tiles.wall.places() {
+        let Some(key) = tiles.wall.place_key(place) else {
+            continue;
+        };
+        let counters = tiles
+            .filled
+            .get(place)
+            .and_then(Option::as_ref)
+            .and_then(|tenant| {
+                showing
+                    .streams()
+                    .iter()
+                    .find(|stream| stream.spec() == &tenant.spec)
+                    .map(|stream| counters(stream))
+            });
+        client.receiver_counters(&key, counters);
+        if let Some(slot) = all.get_mut(place) {
+            *slot = counters;
+        }
+    }
+    for tile in tiles.wall.layout().tiles() {
+        if tile.is_difference() {
             continue;
         }
-        let counters = tenant.as_ref().and_then(|tenant| {
-            showing
-                .streams()
-                .iter()
-                .find(|stream| stream.spec() == &tenant.spec)
-                .map(|stream| counters(stream))
-        });
-        client.receiver_counters(&tiles.wall.node_key(tile.key()), counters);
-        all.push(counters);
         // MV-11: its sound's, for N-14's audio report — packets for
         // frames, the meter's unit for a sound.
         let sound = tiles.sounds.get(tile.key()).map(|sound| {

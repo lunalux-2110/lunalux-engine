@@ -1292,11 +1292,14 @@ impl WindowState {
             view.stats.record_redraw(now);
             view.pacer.update(&sessions[index].rate);
             view.gpu_pacer.update(&sessions[index].rate);
-            let differenced = self.composition.place_of_stream(index).is_some_and(|place| {
-                self.differences
-                    .iter()
-                    .any(|difference| difference.reads(place))
-            });
+            let differenced = self
+                .composition
+                .place_of_stream(index)
+                .is_some_and(|place| {
+                    self.differences
+                        .iter()
+                        .any(|difference| difference.reads(place))
+                });
             if let Some(rtp) =
                 self.advance_picture(index, stream, view, now, sources.audio(), differenced)
             {
