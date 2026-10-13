@@ -496,6 +496,25 @@ impl Connections {
 
     /// What the network calls one sender, by its IS-04 id — see
     /// [`sender_name`].
+    /// The sender sending to `destination` (`group:port`), as its id and
+    /// its name (TOOL-09). How a LunaLux route is told apart: its patch
+    /// names no `sender_id` (IS-05 allows `null`, and ours sends it), so
+    /// the group is what the receiver and its sender share.
+    pub fn sender_sending_to(&self, destination: &str) -> Option<(String, String)> {
+        let routing = self
+            .shared
+            .routing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routing.nodes.iter().find_map(|node| {
+            node.devices
+                .iter()
+                .flat_map(|device| &device.sources)
+                .find(|source| source.destination.as_deref() == Some(destination))
+                .map(|source| (source.id.clone(), called(&node.label, &source.name)))
+        })
+    }
+
     /// A receiver's name as the page shows it, `node · input` (TOOL-09:
     /// the stream an Events line about a patch is about).
     pub fn receiver_name(&self, id: &str) -> Option<String> {

@@ -138,6 +138,12 @@ struct Seen {
     fps: Option<f64>,
     /// The cause said on a "No picture" still waiting for its return.
     open: Option<Option<String>>,
+    /// When it was last looked at, and how long it had been listening.
+    at: Option<Instant>,
+    listening: Option<Duration>,
+    /// When its picture went black in a session that has since been
+    /// replaced — a new description, a re-route — and has not shown again.
+    carried: Option<Instant>,
 }
 
 /// Compares each [`Look`] with the last.
@@ -331,19 +337,35 @@ impl Watcher {
                         picture,
                         packets_lost: report.packets_lost,
                         fps: clean_fps(report, &picture),
-                        open: None,
+                        at: Some(look.now),
+                        listening: report.listening,
+                        ..Seen::default()
                     },
                 );
                 continue;
             };
-            if picture.dropouts < seen.picture.dropouts || report.packets_lost < seen.packets_lost {
-                // A new session under the same receiver: counting starts
-                // again (the route change says what happened).
+            let rejoined = matches!(
+                (report.listening, seen.listening),
+                (Some(now), Some(was)) if now < was
+            );
+            if rejoined
+                || picture.dropouts < seen.picture.dropouts
+                || report.packets_lost < seen.packets_lost
+            {
+                // A new session under the same receiver: a new description
+                // or a re-route. Counting starts again; a picture that was
+                // black in the old one is still black until the new one
+                // shows, and that is one dropout, not none.
+                let black_since = seen
+                    .picture
+                    .black_now
+                    .zip(seen.at)
+                    .and_then(|(black, at)| at.checked_sub(black));
                 seen = Seen {
-                    picture: Picture::default(),
-                    packets_lost: 0,
                     fps: seen.fps,
-                    open: None,
+                    open: seen.open,
+                    carried: seen.carried.or(black_since),
+                    ..Seen::default()
                 };
             }
             let ended = |p: &Picture| p.dropouts - u64::from(p.black_now.is_some());
@@ -358,6 +380,49 @@ impl Watcher {
                     .map(|n| format!(" (about {n} frame{})", if n == 1 { "" } else { "s" }))
                     .unwrap_or_default()
             };
+            if let Some(began) = seen.carried {
+                // Back when the new session shows a picture: from the old
+                // one going black to the new one joining, near enough — its
+                // first frame follows its join by a frame or two.
+                let showing = picture.black_now.is_none()
+                    && report
+                        .last_frame_age
+                        .is_some_and(|age| age < Duration::from_millis(500));
+                if showing {
+                    let back = report
+                        .listening
+                        .and_then(|l| look.now.checked_sub(l))
+                        .unwrap_or(look.now)
+                        .max(began);
+                    let ms = millis(back.saturating_duration_since(began));
+                    let detail = format!("Black for about {}{}.", seconds(ms), frames(ms));
+                    let (what, cause) = match seen.open.take() {
+                        Some(cause) => ("Picture back", cause),
+                        None => ("Dropout", self.cause(key, report, not_drawn, lost)),
+                    };
+                    noted.push(Noted {
+                        what,
+                        stream: label.clone(),
+                        cause,
+                        detail,
+                    });
+                    seen.carried = None;
+                } else if seen.open.is_none()
+                    && look.now.saturating_duration_since(began) >= SAY_ONGOING_AFTER
+                {
+                    let cause = self.cause(key, report, not_drawn, lost);
+                    noted.push(Noted {
+                        what: "No picture",
+                        stream: label.clone(),
+                        cause: cause.clone(),
+                        detail: format!(
+                            "Black for {} so far.",
+                            seconds(millis(look.now.saturating_duration_since(began)))
+                        ),
+                    });
+                    seen.open = Some(cause);
+                }
+            }
             if new_ended > 0 {
                 match seen.open.take() {
                     Some(cause) => noted.push(Noted {
@@ -402,6 +467,8 @@ impl Watcher {
             }
             seen.picture = picture;
             seen.packets_lost = report.packets_lost;
+            seen.at = Some(look.now);
+            seen.listening = report.listening;
             kept.insert(key.clone(), seen);
         }
         self.pictures = kept;
@@ -451,13 +518,17 @@ impl Watcher {
             return Some(format!("Two senders on its group: {first} and {other}."));
         }
         let receiver = self.receivers.get(key);
+        // Its sender stopping comes first: restarting it hands its
+        // receivers a new description, which is the consequence.
         for (_, recent) in self.recent.iter().rev() {
-            match recent {
-                Recent::SenderStopped(id, label)
-                    if id.is_some() && receiver.is_some_and(|r| &r.sender == id) =>
-                {
+            if let Recent::SenderStopped(id, label) = recent {
+                if id.is_some() && receiver.is_some_and(|r| &r.sender == id) {
                     return Some(format!("Its sender, {label}, stopped on this machine."));
                 }
+            }
+        }
+        for (_, recent) in self.recent.iter().rev() {
+            match recent {
                 Recent::Routed(k) if k == key => return Some("It was re-routed.".to_string()),
                 Recent::Described(k) if k == key => {
                     return Some("Its sender changed its description.".to_string())
@@ -734,6 +805,58 @@ mod tests {
         );
         assert!(bench
             .look(on(), vec![report(picture(1, 1_000, None), 60.0, 0)])
+            .is_empty());
+    }
+
+    /// TOOL-09's bench run: a pattern row stopped for a second and started
+    /// again hands its tile a new description first, so the tile's session
+    /// is replaced while its picture is black. Still one dropout, about as
+    /// long as it was, and its cause is the sender stopping.
+    #[test]
+    fn a_dropout_across_a_new_session_is_still_one_dropout() {
+        let mut bench = Bench::new();
+        let on = || vec![tile(true, Some("Pattern 1"))];
+        let sender = |transmitting| Sender {
+            key: "pattern:1".into(),
+            id: Some("Pattern 1".into()),
+            label: "the-brain · Pattern 1".into(),
+            transmitting,
+            destination: Some(GROUP.into()),
+        };
+        let at = |r: ReceiverReport, listening: u64| ReceiverReport {
+            listening: Some(Duration::from_millis(listening)),
+            ..r
+        };
+        bench.look_with(
+            on(),
+            vec![at(report(picture(0, 0, None), 30.0, 0), 30_000)],
+            vec![sender(true)],
+            None,
+        );
+        let black = at(report(picture(1, 0, Some(400)), 20.0, 0), 31_000);
+        bench.look_with(on(), vec![black], vec![sender(false)], None);
+        let mut described = tile(true, Some("Pattern 1"));
+        described.description = Some(fingerprint("restarted"));
+        let fresh = at(report(picture(0, 0, None), 30.0, 0), 300);
+        let back = bench.look_with(
+            vec![described.clone()],
+            vec![fresh],
+            vec![sender(true)],
+            None,
+        );
+        let whats: Vec<_> = back.iter().map(|n| n.what).collect();
+        assert_eq!(
+            whats,
+            vec!["Sender started", "Description changed", "Dropout"]
+        );
+        assert_eq!(back[2].detail, "Black for about 1.1 s (about 33 frames).");
+        assert_eq!(
+            back[2].cause.as_deref(),
+            Some("Its sender, the-brain · Pattern 1, stopped on this machine.")
+        );
+        let after = at(report(picture(0, 0, None), 30.0, 0), 1_300);
+        assert!(bench
+            .look_with(vec![described], vec![after], vec![sender(true)], None)
             .is_empty());
     }
 

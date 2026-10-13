@@ -693,20 +693,33 @@ impl App {
         let receivers = node
             .receiver_states()
             .into_iter()
-            .map(|r| events::Receiver {
-                sender_name: r
-                    .sender_name
+            .map(|r| {
+                // Our own patches name no sender (`sender_id: null`), so
+                // the sender is found by the group it sends to.
+                let by_group = r
+                    .destination
+                    .as_ref()
+                    .and_then(|d| connections.as_ref()?.sender_sending_to(&group(d)));
+                let sender = r
+                    .sender_id
                     .clone()
-                    .or_else(|| {
-                        let id = r.sender_id.as_deref()?;
-                        connections.as_ref()?.sender_name(id)
-                    })
-                    .or_else(|| r.destination.as_ref().map(group)),
-                description: r.sdp.as_deref().map(events::fingerprint),
-                key: r.key,
-                label: r.label,
-                receiving: r.receiving,
-                sender: r.sender_id,
+                    .or_else(|| by_group.as_ref().map(|(id, _)| id.clone()));
+                events::Receiver {
+                    sender_name: r
+                        .sender_name
+                        .clone()
+                        .or_else(|| {
+                            let id = r.sender_id.as_deref()?;
+                            connections.as_ref()?.sender_name(id)
+                        })
+                        .or_else(|| by_group.map(|(_, name)| name))
+                        .or_else(|| r.destination.as_ref().map(group)),
+                    description: r.sdp.as_deref().map(events::fingerprint),
+                    key: r.key,
+                    label: r.label,
+                    receiving: r.receiving,
+                    sender,
+                }
             })
             .collect();
         let ids: HashMap<String, String> = node
