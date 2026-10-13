@@ -864,10 +864,22 @@ mod macos {
             mtm,
             app_title(),
             &[
-                item(mtm, &format!("Hide {}", app_title()), sel!(hide:), "h", None),
+                item(
+                    mtm,
+                    &format!("Hide {}", app_title()),
+                    sel!(hide:),
+                    "h",
+                    None,
+                ),
                 separator(),
                 item(mtm, "Quit LunaLux…", sel!(quitEngine:), "", me),
-                item(mtm, &format!("Quit {}", app_title()), sel!(terminate:), "q", None),
+                item(
+                    mtm,
+                    &format!("Quit {}", app_title()),
+                    sel!(terminate:),
+                    "q",
+                    None,
+                ),
             ],
         ));
         menu.addItem(&submenu(

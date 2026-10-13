@@ -137,6 +137,12 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     // on this machine, said in a sentence, and listed as blocking.
     let before = get(&page, "/api/v1/settings");
     assert_eq!(before["settings"]["interface"], json!(NOT_A_NIC));
+    // R-41 (R-45): the folder this build writes to, beside the one the file
+    // names — the same here, where the file names a plain folder.
+    assert_eq!(
+        before["settings"]["bench"]["results_effective"],
+        json!(results.to_string_lossy())
+    );
     let complaint = before["problems"]
         .as_array()
         .unwrap()

@@ -272,6 +272,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         "/api/v1/demo" => Ok(demo_json(app)),
         "/api/v1/demo/start" => start_demo(app, &body, &asker(&request)),
         "/api/v1/demo/stop" => stop_demo(app, &body),
+        "/api/v1/demo/set" => set_demo(app, &body),
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
         "/api/v1/nodes/forget" => forget_node(app, &body),
@@ -825,6 +826,11 @@ fn settings_json(app: &Arc<App>) -> Value {
     // from. `None` renders as `null`, which the picker's JS treats as
     // nothing to show.
     described["settings"]["node"]["restart_note"] = json!(app.nmos_restart_note());
+    // R-41 (R-45): the folder this build really writes to, which an
+    // installed build reads differently from a file that names a checkout.
+    // Shown under the field, never written back into the file.
+    described["settings"]["bench"]["results_effective"] =
+        json!(app.config().results_dir(None).to_string_lossy());
     // Which source these values came from, said rather than left to be
     // assumed (R-03). It rides on the settings answer because that is the
     // panel it labels, and because it is derived from the same settings.
@@ -1108,6 +1114,20 @@ fn start_demo(app: &Arc<App>, body: &str, by: &str) -> Result<Value, String> {
     // format is a new stream, and its routes are put back (UI-04).
     let message = app.apply_demo_by(row, request, by)?;
     Ok(json!({ "ok": true, "message": message }))
+}
+
+/// What an idle row is set to, kept without starting it (R-41, UI-05): the
+/// card as the operator left it, its typed destination among it, so the
+/// row shows the same after a reload and a restart. Nothing is sent and
+/// nothing is checked against the network — that is Start's, which checks
+/// a destination that is not yet the row's own.
+fn set_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
+    let row = sender_row(app, &body)?;
+    let request = DemoRequest::from_page_on(&body, app.config().send.groups.port)?;
+    app.set_demo(row, request)?;
+    Ok(json!({ "ok": true }))
 }
 
 /// Who is asking, as a row's start is logged (N-22): the page and the API

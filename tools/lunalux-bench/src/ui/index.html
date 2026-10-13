@@ -1421,6 +1421,9 @@ Only LunaLux receivers on a jumbo network can take them.</p>
           <label for="set-results">Results folder</label>
           <input id="set-results" type="text" placeholder="/path/to/results">
           <span class="hint">Run evidence. Nothing here is ever deleted or overwritten.</span>
+          <!-- R-41 (R-45): where this build really writes. An installed build
+               does not write into a checkout's folder the file may name. -->
+          <span class="hint" id="set-results-effective"></span>
         </div>
         <div class="field">
           <label for="set-rows">Test pattern senders</label>
@@ -3706,6 +3709,12 @@ function buildDemoCard(sender, defaults) {
     card._groupTyped = true;
     showGroupRefused(card, null);
   };
+  // R-41 (UI-05): an idle row keeps the group typed for it — and the rest
+  // of its card — across a reload and a restart. Once per change (Enter or
+  // leaving the box), never per key. A sending row changes by Apply.
+  $f(card, 'demo-group').onchange = () => {
+    if (!card._live) setDemo(card);
+  };
   // The operator's own name on this machine's own page: the machine in
   // front of it (ADR 0024's `<machine>.<row>`) is for somebody reading a
   // flat list of every machine's sources, which this is not.
@@ -3846,6 +3855,11 @@ function renderDemoSender(card, sender, clockSetting) {
     // so it never overwrites what the operator is typing.
     card._filledFrom = null;
     fillDemoCard(card, sender.settings);
+    // R-41 (UI-05): and the destination it was set to, typed or started.
+    if (sender.settings.destination) {
+      $f(card, 'demo-group').value = sender.settings.destination;
+      card._groupTyped = true;
+    }
   }
   // A sound-only Apply changes the running request without a new session
   // (P-10), so the baseline follows the request itself.
@@ -4049,6 +4063,15 @@ async function startDemo(card, useAnyway) {
   }
 }
 
+// R-41 (UI-05): what an idle row is set to, kept without starting it.
+async function setDemo(card) {
+  // A refusal (a group that is not one) is said by postJSON's toast.
+  await postJSON('api/v1/demo/set', Object.assign(
+    { sender: Number(card.dataset.row) },
+    demoRequestFromCard(card),
+  ));
+}
+
 async function stopDemo(card) {
   const button = $f(card, 'demo-stop');
   button.disabled = true;
@@ -4084,6 +4107,9 @@ function renderSettings(data) {
   fillNmosLinkPicker(data.interfaces, data.settings.node);
 
   $('set-results').value = data.settings.bench.results;
+  $('set-results-effective').textContent = data.settings.bench.results_effective
+    ? 'This build writes to ' + data.settings.bench.results_effective + '.'
+    : '';
   $('set-rows').value = data.settings.sender.rows;
   // What the rest of the network will read. Naming rows is how the owner
   // gets "multiple test patterns from a generator" (ADR 0024), and the

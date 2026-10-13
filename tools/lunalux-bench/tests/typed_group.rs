@@ -283,3 +283,38 @@ fn a_new_row_is_offered_a_free_group_and_the_node_service_names_who_has_one() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// R-41 (UI-05): a group typed on a row that is not sending is kept — the
+/// page's change sends what the card is set to — and a restart (a fresh
+/// engine on the same settings) shows it again. Keeping it starts nothing,
+/// and the row still advertises its own group until it is started there.
+/// (A sending row refuses: Apply changes it. Not driven here — with no
+/// network interface a test row fails just after it starts.)
+#[test]
+fn an_idle_rows_typed_group_is_kept_across_a_restart() {
+    let dir = scratch("idle-typed");
+    let (app, launched) = start(&dir);
+    let row = app.sender_rows()[0].clone();
+    let own = app.row_group(&row);
+    app.set_demo(0, bars_to("239.21.155.1:5004"))
+        .expect("an idle row's settings are kept");
+    assert!(
+        launched.lock().unwrap().is_empty(),
+        "keeping it started nothing"
+    );
+    assert_eq!(
+        app.row_group(&row),
+        own,
+        "the row's own group moves only at Start"
+    );
+    drop(app);
+
+    let (again, launched) = start(&dir);
+    let kept = again
+        .row_settings(&row.name)
+        .expect("still set after a restart");
+    assert_eq!(kept.destination, Some("239.21.155.1:5004".parse().unwrap()));
+    assert!(launched.lock().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

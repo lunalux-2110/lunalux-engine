@@ -2215,13 +2215,9 @@ impl Config {
             ));
         }
 
-        if self.viewer.slots.is_empty() {
-            problems.push(Problem::advisory(
-                "viewer.slots",
-                "This machine offers no viewer slots, so nothing on the network can route video \
-                 to it. Name at least one slot to make this machine a destination.",
-            ));
-        }
+        // R-41: no advisory for `[viewer] slots`. Since V-06 they are read
+        // once, for the move into LunaLux Viewer's own windows; an empty
+        // list says nothing about whether this machine is a destination.
 
         if self.sender.rows.is_empty() {
             problems.push(Problem::advisory(

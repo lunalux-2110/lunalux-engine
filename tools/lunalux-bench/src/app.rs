@@ -2868,6 +2868,31 @@ impl App {
         (!check.is_free()).then_some(check)
     }
 
+    /// Row `row` is set to `request` without starting it (R-41, UI-05): an
+    /// idle row keeps what the operator typed — its destination above all —
+    /// across a reload and a restart. A sending row is changed by Apply,
+    /// which restarts it; this refuses rather than let what the row is set
+    /// to disagree with what it is sending.
+    pub fn set_demo(&self, row: usize, request: DemoRequest) -> Result<(), String> {
+        let row = self
+            .sender_row(row)
+            .ok_or_else(|| "This machine has no such Test Pattern Sender row.".to_string())?;
+        let slot = self.demo_slot(&row.name);
+        if slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|demo| !demo.is_finished())
+        {
+            return Err(format!(
+                "{} is sending. Apply changes what it sends.",
+                row.name
+            ));
+        }
+        self.row_settings.remember(&row.name, &request);
+        Ok(())
+    }
+
     /// What row `name` is set to (P-10): the request it was last started
     /// or applied with, kept through its Stop and across a restart. `None`
     /// for a row nobody has set.

@@ -1083,20 +1083,21 @@ fn the_slots_are_whatever_the_operator_named_in_whatever_order() {
     );
 }
 
-/// A send-only machine offering nothing is a real answer, not a syntax
-/// error — but it is worth telling the operator, because "nothing can
-/// route to me" is otherwise discovered from the other end.
+/// An empty slot list is a real answer, not a syntax error — and since
+/// V-06 it is nothing to tell the operator about either: slots are read
+/// once, for the move into LunaLux Viewer's windows, so "no slots" says
+/// nothing about whether this machine is a destination (R-41).
 #[test]
-fn a_machine_may_declare_no_slots_at_all_and_is_told_what_that_means() {
+fn a_machine_may_declare_no_slots_at_all_and_is_not_told_off_for_it() {
     let (config, _) = Config::from_toml("[viewer]\nslots = \"\"\n").unwrap();
     assert!(config.viewer_slots().is_empty());
-    let problem = config
-        .problems(&[])
-        .into_iter()
-        .find(|p| p.setting == "viewer.slots")
-        .expect("a machine nothing can route to should say so");
-    assert!(!problem.blocking, "it is a choice, not a fault");
-    assert!(problem.message.contains("route video to it"), "{problem:?}");
+    assert!(
+        !config
+            .problems(&[])
+            .iter()
+            .any(|p| p.setting == "viewer.slots"),
+        "no advisory about viewer slots"
+    );
 }
 
 #[test]
