@@ -39,6 +39,7 @@ pub fn counters(stream: &RunningSource) -> lunalux_node_service::Counters {
             frames_damaged: coded.frames_damaged,
             raster_mismatch: None,
             two_senders: coded.two_senders,
+            picture: Some(picture(stream)),
         },
         None => {
             let stats = stream.stats();
@@ -50,8 +51,20 @@ pub fn counters(stream: &RunningSource) -> lunalux_node_service::Counters {
                 frames_damaged: stats.frames_damaged,
                 raster_mismatch: stats.raster_mismatch,
                 two_senders: stats.two_senders,
+                picture: Some(picture(stream)),
             }
         }
+    }
+}
+
+/// TOOL-09: the screen's dropouts, as the render thread counted them.
+fn picture(stream: &RunningSource) -> lunalux_node_service::Picture {
+    let count = stream.picture().snapshot(std::time::Instant::now());
+    lunalux_node_service::Picture {
+        dropouts: count.dropouts,
+        not_drawn: count.not_drawn,
+        black_ms: count.black_ms,
+        black_now: count.black_now,
     }
 }
 
@@ -69,6 +82,14 @@ fn counters_json(stream: &RunningSource) -> Value {
         "two_senders": c
             .two_senders
             .map(|(first, other)| json!([first.to_string(), other.to_string()])),
+
+        // TOOL-09: what the screen did with them.
+        "picture": c.picture.map(|p| json!({
+            "dropouts": p.dropouts,
+            "not_drawn": p.not_drawn,
+            "black_ms": p.black_ms,
+            "black_now_ms": p.black_now.map(|d| d.as_millis() as u64),
+        })),
     })
 }
 

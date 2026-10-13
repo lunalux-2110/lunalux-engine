@@ -1105,6 +1105,7 @@ fn report_tiles(tiles: &Tiles, client: &Client, patcher: &Patcher) {
                 frames_damaged: 0,
                 raster_mismatch: None,
                 two_senders: None,
+                picture: None,
             }
         });
         client.receiver_counters(&tiles.wall.audio_key(tile.key()), sound);
@@ -1131,6 +1132,7 @@ fn counters(stream: &RunningSource) -> Counters {
             frames_damaged: coded.frames_damaged,
             raster_mismatch: None,
             two_senders: coded.two_senders,
+            picture: Some(picture(stream)),
         },
         None => {
             let stats = stream.stats();
@@ -1142,8 +1144,20 @@ fn counters(stream: &RunningSource) -> Counters {
                 frames_damaged: stats.frames_damaged,
                 raster_mismatch: stats.raster_mismatch,
                 two_senders: stats.two_senders,
+                picture: Some(picture(stream)),
             }
         }
+    }
+}
+
+/// TOOL-09: the screen's dropouts, as the render thread counted them.
+fn picture(stream: &RunningSource) -> lunalux_node_service::Picture {
+    let count = stream.picture().snapshot(std::time::Instant::now());
+    lunalux_node_service::Picture {
+        dropouts: count.dropouts,
+        not_drawn: count.not_drawn,
+        black_ms: count.black_ms,
+        black_now: count.black_now,
     }
 }
 

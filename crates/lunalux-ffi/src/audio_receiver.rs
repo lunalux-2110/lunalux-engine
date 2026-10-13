@@ -649,6 +649,7 @@ impl LlAudioReceiver {
             frames_damaged: gaps_filled,
             raster_mismatch: None,
             two_senders: None,
+            picture: None,
         }
     }
 }

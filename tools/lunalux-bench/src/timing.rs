@@ -125,7 +125,18 @@ struct Found {
     kind: Kind,
     bytes: u64,
     modified: u64,
+    /// The header's tool, machine and start, for a run log.
+    header: Option<HeaderFacts>,
+    /// The run's own name (TOOL-09): its folder's `README.md` title.
+    title: Option<String>,
+}
+
+/// What a run log's first line says about whose it is.
+#[derive(Default)]
+struct HeaderFacts {
     tool: Option<String>,
+    host: Option<String>,
+    at: Option<String>,
 }
 
 impl Found {
@@ -143,7 +154,10 @@ impl Found {
             "kind": match self.kind { Kind::Jsonl => "jsonl", Kind::Text => "budget" },
             "bytes": self.bytes,
             "modified_ms": self.modified,
-            "tool": self.tool,
+            "tool": self.header.as_ref().and_then(|h| h.tool.clone()),
+            "host": self.header.as_ref().and_then(|h| h.host.clone()),
+            "at": self.header.as_ref().and_then(|h| h.at.clone()),
+            "title": self.title,
         })
     }
 }
@@ -187,27 +201,50 @@ fn walk(root: &Path, dir: &Path, depth: usize, found: &mut Vec<Found>) {
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_millis() as u64);
-        let tool = (kind == Kind::Jsonl).then(|| header_tool(&path)).flatten();
+        let header = (kind == Kind::Jsonl).then(|| header_facts(&path)).flatten();
+        let title = path.parent().and_then(readme_title);
         found.push(Found {
             id,
             kind,
             bytes: meta.len(),
             modified,
-            tool,
+            header,
+            title,
         });
     }
 }
 
-/// The `tool` a run log's header names: `multiview`, `pattern`, `bench`…
-fn header_tool(path: &Path) -> Option<String> {
+/// What a run log's header says: the `tool` (`multiview`, `pattern`,
+/// `bench`…), the machine's host name and when the log opened.
+fn header_facts(path: &Path) -> Option<HeaderFacts> {
     let file = fs::File::open(path).ok()?;
     let mut head = Vec::new();
     file.take(64 * 1024).read_to_end(&mut head).ok()?;
     let first = head.split(|b| *b == b'\n').next()?;
     let header: Value = serde_json::from_slice(first).ok()?;
-    (header.get("kind")? == "header")
-        .then(|| header.get("tool")?.as_str().map(str::to_string))
-        .flatten()
+    if header.get("kind")? != "header" {
+        return None;
+    }
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    Some(HeaderFacts {
+        tool: text(header.get("tool")),
+        host: text(header.pointer("/machine/hostname")),
+        at: text(header.get("at")),
+    })
+}
+
+/// A run folder's own name for itself: the first `# ` heading of its
+/// `README.md`, as the scripts that make run folders write it (TOOL-09:
+/// "the row names are nonsense like lat-02 … raw raw").
+fn readme_title(folder: &Path) -> Option<String> {
+    let file = fs::File::open(folder.join("README.md")).ok()?;
+    let mut head = Vec::new();
+    file.take(4096).read_to_end(&mut head).ok()?;
+    String::from_utf8_lossy(&head)
+        .lines()
+        .find_map(|line| line.strip_prefix("# "))
+        .map(|title| title.trim().to_string())
+        .filter(|title| !title.is_empty())
 }
 
 /// A query string's value, percent-decoded: a log's id has slashes and
@@ -272,7 +309,8 @@ mod tests {
         fs::create_dir_all(root.join("lat-02/174941 raw-pyrowave")).unwrap();
         fs::write(
             root.join("logs/multiview/multiview-2026-10-01.jsonl"),
-            "{\"kind\":\"header\",\"tool\":\"multiview\"}\n{\"kind\":\"closed\"}\n",
+            "{\"kind\":\"header\",\"at\":\"2026-10-01T21:00:00.000Z\",\"tool\":\"multiview\",\
+             \"machine\":{\"hostname\":\"lab-brat.local\"}}\n{\"kind\":\"closed\"}\n",
         )
         .unwrap();
         fs::write(
@@ -282,6 +320,11 @@ mod tests {
         .unwrap();
         fs::write(root.join("bench-20261001-120000/notes.md"), BUDGET).unwrap();
         fs::write(root.join("lat-02/174941 raw-pyrowave/report.txt"), BUDGET).unwrap();
+        fs::write(
+            root.join("lat-02/174941 raw-pyrowave/README.md"),
+            "\n# LAT-02 — PyroWave in, raw out through OBS (20261001-174941)\n\nPattern on …\n",
+        )
+        .unwrap();
 
         let listed = logs(&root);
         let ids: Vec<&str> = listed["logs"]
@@ -302,6 +345,20 @@ mod tests {
         assert_eq!(wall["tool"], "multiview");
         assert_eq!(wall["name"], "multiview-2026-10-01.jsonl");
         assert_eq!(wall["folder"], "logs/multiview");
+        // TOOL-09: what a run is called, from the run itself.
+        assert_eq!(wall["host"], "lab-brat.local");
+        assert_eq!(wall["at"], "2026-10-01T21:00:00.000Z");
+        assert!(wall["title"].is_null());
+        let budget = listed["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["kind"] == "budget")
+            .unwrap();
+        assert_eq!(
+            budget["title"],
+            "LAT-02 — PyroWave in, raw out through OBS (20261001-174941)"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

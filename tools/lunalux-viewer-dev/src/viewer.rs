@@ -1068,6 +1068,7 @@ impl Control {
                     frames_damaged: 0,
                     raster_mismatch: None,
                     two_senders: None,
+                    picture: None,
                 });
             client.receiver_counters(&audio_key(&id), audio);
         }

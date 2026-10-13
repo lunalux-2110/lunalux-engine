@@ -83,7 +83,8 @@ pub use groups::{GroupCheck, GroupOracle, GroupSuggestion};
 pub use http::{Fault, Reply};
 pub use ptp::{PtpSettings, PtpStatus, PtpSupervisor};
 pub use report::{
-    raster_mismatch_reason, two_senders_reason, Counters, Meter, ReceiverReport, NOTHING_ARRIVING,
+    raster_mismatch_reason, two_senders_reason, Counters, Meter, Picture, ReceiverReport,
+    NOTHING_ARRIVING,
 };
 pub use service::{
     AttachmentSummary, Service, ServiceResponse, DEFAULT_LEASE, DEFAULT_MAX_WAIT,

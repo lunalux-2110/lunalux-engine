@@ -1,0 +1,18 @@
+lunalux-bench: other machines' Settings open this one at http://10.0.0.100:7930/ with the site token
+LunaLux Bench
+  settings  /Users/engineer/Desktop/Project 2110/worktrees/TOOL-09/fixtures/validation/tool09-events-20261013-062341/config.toml
+  device    not set yet — name one in Settings
+  interface en5
+  results   /Users/engineer/Desktop/Project 2110/worktrees/TOOL-09/fixtures/validation/tool09-events-20261013-062341/results
+  ptp       off — streams will declare localmac
+  nmos node 10.0.0.100:7931 — advertised as "prawnstar TOOL-09 scratch"
+
+  open http://127.0.0.1:7930
+
+No device control address is set — sending, receiving, and loopback all still work.
+lunalux-bench: prawnstar TOOL-09 scratch · Pattern 1 is starting, asked for by the Settings page or the API, from 127.0.0.1.
+lunalux-bench: prawnstar TOOL-09 scratch · Pattern 1 stopped by the operator; it stays stopped across a restart.
+lunalux-bench: prawnstar TOOL-09 scratch · Pattern 1 is starting, asked for by the Settings page or the API, from 127.0.0.1.
+lunalux-bench: prawnstar TOOL-09 scratch · Pattern 1 stopped by the operator; it stays stopped across a restart.
+lunalux-bench: prawnstar TOOL-09 scratch · Pattern 2 stopped by the operator; it stays stopped across a restart.
+lunalux-bench: SIGTERM — leaving the NMOS registry and stopping the clock, then quitting

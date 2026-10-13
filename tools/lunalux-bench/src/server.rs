@@ -312,6 +312,10 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
             let answer = app.node_service().respond("GET", &service, None);
             return respond_json(request, answer.status, &answer.body);
         }
+        // TOOL-09: what happened on this machine, newest first — System →
+        // Events reads this machine's and, through `/machines/<key>/`,
+        // every other's.
+        "/api/v1/events" => Ok(events_json(app, &query)),
         // TOOL-06, and the first route under ADR 0033's documented
         // automation prefix: the same document the node service serves,
         // so the page, a controller and a script all read one thing.
@@ -1490,8 +1494,32 @@ fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
             Err(reason) => event.field("made", false).message(reason.clone()).emit(),
         }
     }
+    note_patch(
+        app,
+        &receiver,
+        "Patched from here",
+        "Patch refused",
+        &outcome,
+    );
     let message = outcome?;
     Ok(json!({ "ok": true, "message": message }))
+}
+
+/// TOOL-09: a route this page made or broke, on whatever device, is an
+/// event on this machine — the device may be a converter with no Events
+/// of its own. Refused ones too, with the reason as the cause.
+fn note_patch(
+    app: &Arc<App>,
+    receiver: &str,
+    made: &str,
+    refused: &str,
+    outcome: &Result<String, String>,
+) {
+    let stream = app.receiver_name(receiver).unwrap_or_default();
+    match outcome {
+        Ok(message) => lunalux_log::happened(made, stream, None, message.clone()),
+        Err(reason) => lunalux_log::happened(refused, stream, Some(reason.clone()), ""),
+    };
 }
 
 /// Switches a receiver off.
@@ -1507,6 +1535,13 @@ fn unpatch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("No input was named.")?;
     let outcome = app.unpatch_connection(node, receiver);
+    note_patch(
+        app,
+        receiver,
+        "Unpatched from here",
+        "Unpatch refused",
+        &outcome,
+    );
     if lunalux_log::is_on() {
         let event = lunalux_log::event("unpatch")
             .about(receiver)
@@ -1720,6 +1755,22 @@ fn counters_of(value: &Value) -> Option<lunalux_node_service::Counters> {
             let address = |n: usize| pair.get(n)?.as_str()?.parse().ok();
             Some((address(0)?, address(1)?))
         }),
+        // TOOL-09: the window's dropouts, as its screen counted them.
+        picture: object
+            .get("picture")
+            .filter(|p| p.is_object())
+            .map(|picture| {
+                let count = |field: &str| picture.get(field).and_then(Value::as_u64).unwrap_or(0);
+                lunalux_node_service::Picture {
+                    dropouts: count("dropouts"),
+                    not_drawn: count("not_drawn"),
+                    black_ms: count("black_ms"),
+                    black_now: picture
+                        .get("black_now_ms")
+                        .and_then(Value::as_u64)
+                        .map(std::time::Duration::from_millis),
+                }
+            }),
     })
 }
 
@@ -1899,6 +1950,33 @@ fn history_detail_json(app: &Arc<App>, query: &str) -> Value {
 /// One value out of a query string. Only the two shapes this UI sends
 /// (`limit=20`, `id=bench-…`) — no percent-decoding, because a run id is
 /// alphanumeric and a limit is a number.
+/// `/api/v1/events?after=<seq>&limit=<n>`: this machine's events newer
+/// than `after`, newest first, and whose they are.
+fn events_json(app: &Arc<App>, query: &str) -> Value {
+    let after = query_value(query, "after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let limit = query_value(query, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, lunalux_log::KEPT);
+    // `newest` lets a reader that asked for "after 900" from an engine
+    // that has since restarted (and is at 12) see it should start again.
+    let newest = lunalux_log::recent(0, 1).first().map_or(0, |h| h.seq);
+    json!({
+        "machine": app.machine_label(),
+        "newest": newest,
+        "events": lunalux_log::recent(after, limit).iter().map(|h| json!({
+            "seq": h.seq,
+            "at_unix_ms": h.at_unix_ms,
+            "what": h.what,
+            "stream": h.stream,
+            "cause": h.cause,
+            "detail": h.detail,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
