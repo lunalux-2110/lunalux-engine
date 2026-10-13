@@ -2110,9 +2110,10 @@ impl App {
         if let Some(check) = self.group_refusal(&row, &request) {
             return Err(group_refused(&check));
         }
+        // What runs and what is remembered is what was asked: blank is "the
+        // row's own group", which the generator's context carries.
         let group = request.destination.unwrap_or_else(|| self.row_group(&row));
         let mut request = request;
-        request.destination = Some(group);
         request.use_anyway = false;
         let slot = self.demo_slot(&row.name);
         let mut current = slot.lock().unwrap();

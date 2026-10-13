@@ -1448,8 +1448,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
           </div>
           <div class="field" style="margin-top:8px;">
             <label for="set-send-reserved">Reserved groups</label>
-            <input id="set-send-reserved" type="text" spellcheck="false"
-              placeholder="239.10.10.0/24, 239.30.1.1-239.30.1.9">
+            <input id="set-send-reserved" type="text" spellcheck="false">
           </div>
           <div class="field" style="margin-top:8px;">
             <label for="set-send-ttl">TTL</label>
@@ -1459,6 +1458,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
           <p class="hint">A new sender is offered the first free group here.<br>
             Any group can be typed on the sender instead.<br>
             Reserved: groups of senders that do not show up in NMOS. Never offered.<br>
+            Comma-separated: one group, a range (first-last) or a block (/24).<br>
             Keep the pool the same on every machine.</p>
         </fieldset>
         <fieldset>

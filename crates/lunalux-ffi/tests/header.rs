@@ -388,6 +388,11 @@ fn the_surface_is_the_documented_one() {
         "lunalux_log_close",
         "lunalux_log_stages",
         "lunalux_log_wanted",
+        // N-29 (ADR 0037): the OBS output's destination box asks the
+        // engine for a free group and who has a typed one. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_group_suggest",
+        "lunalux_group_check",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()
