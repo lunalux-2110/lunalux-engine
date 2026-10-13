@@ -1,7 +1,7 @@
 //! MV-11: a tile's sound, received on the wall's engine beside its
 //! pictures — here with no picture at all, the case a sound routed before
-//! its picture is — metered, and carried on to a tap the way the wall's
-//! sound output takes it.
+//! its picture is — metered, and (MV-31) mixed into the wall's sound the
+//! way the sound output takes it.
 //!
 //! A real ST 2110-30 sender on loopback, a real receive session, and the
 //! pump the speakers use; the sound is never made audible, so nothing here
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lunalux_stream::{AudioConfig, AudioSource, Engine, SenderConfig};
 use lunalux_timebase::{SystemTimeBase, TimeBase};
-use lunalux_view::audio::{Carve, SoundTap};
+use lunalux_view::audio::{MixFeed, SoundMix};
 
 /// L24's full scale.
 const FULL: i32 = 1 << 23;
@@ -32,7 +32,7 @@ impl AudioSource for Steady {
 }
 
 #[test]
-fn a_sound_with_no_picture_is_received_metered_and_tapped() {
+fn a_sound_with_no_picture_is_received_metered_and_mixed() {
     let port = lunalux_ports::free_ports(4);
     let config = SenderConfig::audio_only(AudioConfig::new(SocketAddrV4::new(
         Ipv4Addr::LOCALHOST,
@@ -55,37 +55,44 @@ fn a_sound_with_no_picture_is_received_metered_and_tapped() {
     assert!(!sound.monitor().audible(), "not on the speakers");
     assert_eq!(sound.monitor().essence_channels(), 2);
 
-    let tap = SoundTap::new(48_000, 2, FULL, Carve::Straight);
-    sound.monitor().set_tap(Some(Arc::clone(&tap)));
-    assert!(sound.monitor().tapped());
+    // Its pair alone, at unity, in lane 5 of a mix.
+    let mix = SoundMix::new(48_000);
+    sound.monitor().set_mix(Some(MixFeed {
+        lane: 5,
+        gains: vec![(1.0, 0.0), (0.0, 1.0)],
+        mixes: vec![Arc::clone(&mix)],
+    }));
+    assert!(sound.monitor().mixed());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let levels = sound.monitor().levels();
         let metered = levels.len() == 2 && (levels[0] - 0.5).abs() < 1e-3;
-        if metered && tap.stats().buffered_ms >= 10.0 {
+        if metered && mix.stats().buffered_ms >= 10.0 {
             assert!((levels[1] - 0.25).abs() < 1e-3, "{levels:?}");
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no sound within 5 s: levels {levels:?}, tap {:?}",
-            tap.stats()
+            "no sound within 5 s: levels {levels:?}, mix {:?}",
+            mix.stats()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
 
     let mut out = vec![0i32; 2 * 48];
-    assert_eq!(tap.take(&mut out), out.len());
+    mix.take_into(&mut out, 2, FULL, &mut Vec::new());
     for frame in out.chunks_exact(2) {
         assert_eq!(frame, [FULL / 2, -FULL / 4], "carried as it was sent");
     }
 
-    // Dropping the sound stops its sessions and its pump; the tap hears no
-    // more.
+    // Taken out of the mix, it is still received and metered; and dropping
+    // the sound stops its sessions and its pump. The mix hears no more.
+    sound.monitor().set_mix(None);
+    assert!(!sound.monitor().mixed());
     drop(sound);
-    let before = tap.stats().buffered_ms;
+    let before = mix.stats().buffered_ms;
     std::thread::sleep(Duration::from_millis(100));
-    assert!(tap.stats().buffered_ms <= before);
+    assert!(mix.stats().buffered_ms <= before);
     drop(sender);
 }

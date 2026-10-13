@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use lunalux_view::audio::Side;
 use lunalux_view::chrome::WindowPlace;
 use lunalux_view::labels::UmdLines;
 use serde_json::{json, Map, Value};
@@ -214,6 +215,38 @@ pub struct SoundOutput {
     pub label: String,
 }
 
+pub use crate::tiles::Mix;
+
+/// The most channels a tile's sound can put in the mix.
+pub const MIX_CHANNELS: u16 = 64;
+
+/// One tile's pair alone (MV-31): the mix a click on a tile, its number
+/// key, or the menu's *Channels* makes — pair 0 being channels 1–2, left
+/// and right. Knowing the sound's `channels`, a pair past its last wraps
+/// round (MV-11's rule) and a lone last channel is heard in both ears; not
+/// knowing them, it is the pair as asked.
+pub fn pair_alone(key: &str, pair: u32, channels: Option<u16>) -> Mix {
+    let mut sides = BTreeMap::new();
+    match channels.filter(|&channels| channels > 0) {
+        Some(channels) => {
+            let pairs = u32::from(channels).div_ceil(2);
+            let first = (pair % pairs * 2) as u16;
+            if first + 1 < channels {
+                sides.insert(first + 1, Side::Left);
+                sides.insert(first + 2, Side::Right);
+            } else {
+                sides.insert(first + 1, Side::Both);
+            }
+        }
+        None => {
+            let first = (pair.min(u32::from(MIX_CHANNELS) / 2 - 1) * 2) as u16;
+            sides.insert(first + 1, Side::Left);
+            sides.insert(first + 2, Side::Right);
+        }
+    }
+    BTreeMap::from([(key.to_string(), sides)])
+}
+
 /// Everything a wall is, as it is saved and served.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallSettings {
@@ -240,12 +273,14 @@ pub struct WallSettings {
     pub page_port: u16,
     pub resend: Output,
     pub resend20: Output,
-    /// MV-11: the tile whose sound is heard — on the speakers and on the
-    /// sound output — by key, or none. Kept when a layout without the tile
-    /// is chosen, like its name, so switching back brings it back.
-    pub sound: Option<String>,
-    /// MV-11: which pair of that sound's channels the speakers and a
-    /// standard sound output carry: 0 is 1–2, as Viewer's `pair` is.
+    /// MV-31: what is heard — on the speakers and on the sound output —
+    /// summed to stereo. Kept when a layout without a tile is chosen, like
+    /// its name, so switching back brings it back. `"sound": key` is
+    /// still the way to hear one tile's pair alone (MV-11's), and `null`
+    /// empties it.
+    pub mix: Mix,
+    /// MV-11: which pair of a tile's channels hearing it alone picks: 0 is
+    /// 1–2, as Viewer's `pair` is.
     pub pair: u32,
     pub resend30: SoundOutput,
     /// V-07: where the wall's window was and how big, so it opens there
@@ -309,7 +344,7 @@ impl WallSettings {
                 labels: true,
                 large_packets: false,
             },
-            sound: None,
+            mix: Mix::new(),
             pair: 0,
             // A group of its own per wall, clear of every wall's pictures
             // (which count up in 239.20.2.x), so wall 2's sound never lands
@@ -392,7 +427,7 @@ impl WallSettings {
             "page_port": self.page_port,
             "resend": output_json(&self.resend, true),
             "resend20": output_json(&self.resend20, false),
-            "sound": self.sound,
+            "mix": mix_json(&self.mix),
             "pair": self.pair,
             "resend30": {
                 "enabled": self.resend30.enabled,
@@ -449,6 +484,9 @@ impl WallSettings {
         };
         let before = self.clone();
         let mut next = self.clone();
+        // MV-11's `sound`, read once every other field is — a `pair` in
+        // the same change is the pair it means.
+        let mut alone = None;
         for (key, value) in patch {
             match key.as_str() {
                 // Carried by the file for a reader; not settable.
@@ -466,7 +504,8 @@ impl WallSettings {
                 "page_port" => next.page_port = port(value, "page_port")?,
                 "resend" => apply_output(&mut next.resend, value, "resend", unknown)?,
                 "resend20" => apply_output(&mut next.resend20, value, "resend20", unknown)?,
-                "sound" => next.sound = optional_text(value, "sound")?,
+                "sound" => alone = Some(optional_text(value, "sound")?),
+                "mix" => next.mix = mix(value)?,
                 "pair" => next.pair = pair(value)?,
                 "resend30" => apply_sound_output(&mut next.resend30, value, unknown)?,
                 "window" => next.window = window(value)?,
@@ -479,6 +518,12 @@ impl WallSettings {
                     }
                 }
             }
+        }
+        if let Some(alone) = alone {
+            next.mix = match alone {
+                Some(key) => pair_alone(&key, next.pair, None),
+                None => Mix::new(),
+            };
         }
         if next.resend.enabled
             && next.resend20.enabled
@@ -519,7 +564,7 @@ pub enum Unknown {
 }
 
 /// The top-level fields, in the order the page shows them.
-const FIELDS: [&str; 18] = [
+const FIELDS: [&str; 19] = [
     "name",
     "layout",
     "tile_names",
@@ -533,6 +578,7 @@ const FIELDS: [&str; 18] = [
     "page_port",
     "resend",
     "resend20",
+    "mix",
     "sound",
     "pair",
     "resend30",
@@ -647,6 +693,57 @@ fn shape(value: &Value) -> Result<Shape, String> {
                 .to_string(),
         ),
     }
+}
+
+/// The mix as the file has it: `{"pgm": {"1": "L", "2": "R"}}`.
+pub fn mix_json(mix: &Mix) -> Value {
+    Value::Object(
+        mix.iter()
+            .map(|(key, sides)| {
+                let sides = sides
+                    .iter()
+                    .map(|(channel, side)| (channel.to_string(), json!(side.as_str())))
+                    .collect::<Map<_, _>>();
+                (key.clone(), Value::Object(sides))
+            })
+            .collect(),
+    )
+}
+
+/// A whole mix, each tile's channels each to `L`, `R` or `LR`. A tile with
+/// no channels is not in it.
+fn mix(value: &Value) -> Result<Mix, String> {
+    const SHAPE: &str = "`mix` is an object of tile key to an object of channel (from 1) to \
+                         \"L\", \"R\" or \"LR\", e.g. {\"pgm\": {\"1\": \"L\", \"2\": \"R\"}}";
+    let Some(tiles) = value.as_object() else {
+        return Err(SHAPE.to_string());
+    };
+    let mut mix = Mix::new();
+    for (key, channels) in tiles {
+        let Some(channels) = channels.as_object() else {
+            return Err(SHAPE.to_string());
+        };
+        let mut sides = BTreeMap::new();
+        for (channel, side) in channels {
+            let number = channel
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|n| (1..=MIX_CHANNELS).contains(n))
+                .ok_or_else(|| {
+                    format!("`mix.{key}.{channel}`: a channel is 1 to {MIX_CHANNELS}")
+                })?;
+            let side = side
+                .as_str()
+                .and_then(Side::parse)
+                .ok_or_else(|| format!("`mix.{key}.{channel}` is \"L\", \"R\" or \"LR\""))?;
+            sides.insert(number, side);
+        }
+        if !sides.is_empty() && !key.trim().is_empty() {
+            mix.insert(key.trim().to_string(), sides);
+        }
+    }
+    Ok(mix)
 }
 
 /// A pair of a sound's channels: 0 for 1–2, as Viewer counts them.
@@ -1283,7 +1380,7 @@ mod tests {
     #[test]
     fn a_new_wall_hears_nothing_and_its_sound_has_a_group_of_its_own() {
         let (one, two) = (WallSettings::new(Some("1")), WallSettings::new(Some("2")));
-        assert_eq!((one.sound.as_deref(), one.pair), (None, 0));
+        assert_eq!((one.mix.len(), one.pair), (0, 0));
         assert!(!one.resend30.enabled);
         assert_eq!(one.resend30.shape, Shape::Standard);
         assert_eq!(one.resend30_label(), "Multiview 1 · PGM sound");
@@ -1296,8 +1393,9 @@ mod tests {
         }
     }
 
-    /// MV-11: the heard tile, its pair and the sound output are saved with
-    /// the wall and read back as they were.
+    /// MV-11's `sound` still hears one tile's pair alone — MV-31 writes
+    /// it down as the mix it is — and the mix, its pair and the sound
+    /// output are saved with the wall and read back as they were.
     #[test]
     fn what_is_heard_and_the_sound_output_read_back_as_saved() {
         let store = scratch("mv11-sound");
@@ -1312,19 +1410,72 @@ mod tests {
                 Unknown::Refuse,
             )
             .expect("a good change");
-        assert_eq!(changed, vec!["sound", "pair", "resend30"]);
+        assert_eq!(changed, vec!["mix", "pair", "resend30"]);
+        assert_eq!(
+            wall.to_json()["mix"],
+            json!({ "pgm": { "3": "L", "4": "R" } }),
+            "pair 1 is channels 3–4, whichever order the fields came in"
+        );
         store.save(&wall).expect("saved");
         let back = store.load("1").expect("reads").expect("there");
         assert_eq!(back, wall);
-        assert_eq!(back.sound.as_deref(), Some("pgm"));
         assert_eq!(back.resend30.shape, Shape::SdiEmbed);
         assert_eq!(back.resend30.shape.channels(), 16);
 
         // Nothing heard is `null`, as Viewer's `sound` is.
         wall.apply(&json!({ "sound": null }), Unknown::Refuse)
             .unwrap();
-        assert_eq!(wall.sound, None);
+        assert!(wall.mix.is_empty());
         let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
+    }
+
+    /// MV-31: two tiles' channels, each to a side, saved and read back; a
+    /// tile with nothing ticked is not in the mix.
+    #[test]
+    fn a_mix_of_two_tiles_reads_back_as_saved() {
+        let store = scratch("mv31-mix");
+        let mut wall = WallSettings::new(Some("1"));
+        let mix = json!({
+            "cam1": { "1": "L", "2": "R" },
+            "cam2": { "3": "LR" },
+            "cam3": {},
+        });
+        assert_eq!(
+            wall.apply(&json!({ "mix": mix }), Unknown::Refuse).unwrap(),
+            vec!["mix"]
+        );
+        assert_eq!(wall.mix.len(), 2);
+        assert_eq!(wall.mix["cam2"], BTreeMap::from([(3, Side::Both)]));
+        store.save(&wall).expect("saved");
+        assert_eq!(store.load("1").unwrap().unwrap(), wall);
+        let _ = std::fs::remove_dir_all(store.dir().parent().unwrap());
+    }
+
+    /// MV-11's walls were saved with `sound` and `pair`; they open hearing
+    /// what they heard.
+    #[test]
+    fn a_wall_saved_hearing_one_tile_opens_with_it_in_the_mix() {
+        let wall = WallSettings::from_json("1", &json!({ "sound": "pgm", "pair": 2 })).unwrap();
+        assert_eq!(wall.mix, pair_alone("pgm", 2, None));
+        assert_eq!(wall.mix["pgm"].keys().copied().collect::<Vec<_>>(), [5, 6]);
+    }
+
+    /// MV-31: one tile's pair alone, knowing its channels — wrapping round
+    /// past the last pair, a lone channel in both ears.
+    #[test]
+    fn a_tiles_pair_alone_follows_its_channels() {
+        let sides = |pair, channels| {
+            pair_alone("t", pair, channels)["t"]
+                .iter()
+                .map(|(c, s)| (*c, *s))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sides(0, Some(16)), [(1, Side::Left), (2, Side::Right)]);
+        assert_eq!(sides(7, Some(16)), [(15, Side::Left), (16, Side::Right)]);
+        assert_eq!(sides(8, Some(16)), [(1, Side::Left), (2, Side::Right)]);
+        assert_eq!(sides(0, Some(1)), [(1, Side::Both)]);
+        assert_eq!(sides(1, Some(3)), [(3, Side::Both)]);
+        assert_eq!(sides(40, None), [(63, Side::Left), (64, Side::Right)]);
     }
 
     /// MV-11: a shape, a pair and a sound output setting that are not
@@ -1335,6 +1486,9 @@ mod tests {
         for (patch, says) in [
             (json!({ "resend30": { "shape": "surround" } }), "sdi-embed"),
             (json!({ "pair": 40 }), "`pair`"),
+            (json!({ "mix": { "pgm": { "17": "C" } } }), "`mix.pgm.17`"),
+            (json!({ "mix": { "pgm": { "0": "L" } } }), "1 to 64"),
+            (json!({ "mix": ["pgm"] }), "`mix` is an object"),
             (
                 json!({ "resend30": { "size": "1920x1080" } }),
                 "resend30.size",
