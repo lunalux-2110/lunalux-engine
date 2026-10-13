@@ -496,6 +496,19 @@ impl Connections {
 
     /// What the network calls one sender, by its IS-04 id — see
     /// [`sender_name`].
+    /// A receiver's name as the page shows it, `node · input` (TOOL-09:
+    /// the stream an Events line about a patch is about).
+    pub fn receiver_name(&self, id: &str) -> Option<String> {
+        name_of_receiver(
+            &self
+                .shared
+                .routing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            id,
+        )
+    }
+
     pub fn sender_name(&self, id: &str) -> Option<String> {
         sender_name(
             &self

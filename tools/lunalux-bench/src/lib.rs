@@ -52,6 +52,7 @@ pub mod connections;
 pub mod counters;
 pub mod demo;
 pub mod discovery;
+mod events;
 pub mod follow;
 // UI-05: a stream's destination as the operator types it, and whether
 // another sender on this node already uses it.

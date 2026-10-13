@@ -652,6 +652,105 @@ impl App {
         *self.connections.lock().unwrap() = Some(connections);
         *self.discovery.lock().unwrap() = Some(directory);
         self.spawn_follow();
+        self.spawn_events();
+    }
+
+    /// TOOL-09: once every [`crate::events::LOOK_EVERY`], what changed on
+    /// this machine — a dropout and its cause, a sender started or
+    /// stopped, a route made or broken, PTP, a busy CPU — recorded with
+    /// [`lunalux_log::happened`]: always, whether or not the run log is
+    /// on, for System → Events. See [`crate::events`].
+    fn spawn_events(self: &Arc<Self>) {
+        let app = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("bench-events".into())
+            .spawn(move || {
+                let mut watcher = crate::events::Watcher::default();
+                loop {
+                    let Some(app) = app.upgrade() else {
+                        return;
+                    };
+                    let look = app.events_look();
+                    drop(app);
+                    for noted in watcher.look(look) {
+                        lunalux_log::happened(noted.what, noted.stream, noted.cause, noted.detail);
+                    }
+                    std::thread::sleep(crate::events::LOOK_EVERY);
+                }
+            });
+        if let Err(e) = spawned {
+            lunalux_log::say!("lunalux-bench: System → Events will stay empty: {e}");
+        }
+    }
+
+    /// One look of [`App::spawn_events`]'s.
+    fn events_look(&self) -> crate::events::Look {
+        use crate::events;
+        let node = self.node();
+        let service = self.node_service();
+        let connections = self.connections().ok();
+        let group = |d: &(String, u16)| format!("{}:{}", d.0, d.1);
+        let receivers = node
+            .receiver_states()
+            .into_iter()
+            .map(|r| events::Receiver {
+                sender_name: r
+                    .sender_name
+                    .clone()
+                    .or_else(|| {
+                        let id = r.sender_id.as_deref()?;
+                        connections.as_ref()?.sender_name(id)
+                    })
+                    .or_else(|| r.destination.as_ref().map(group)),
+                description: r.sdp.as_deref().map(events::fingerprint),
+                key: r.key,
+                label: r.label,
+                receiving: r.receiving,
+                sender: r.sender_id,
+            })
+            .collect();
+        let ids: HashMap<String, String> = node
+            .sender_keys()
+            .into_iter()
+            .map(|(key, id)| (key, id.to_string()))
+            .collect();
+        let senders = node
+            .sender_states()
+            .into_iter()
+            .map(|s| events::Sender {
+                id: ids.get(&s.key).cloned(),
+                destination: s.destination.as_ref().map(group),
+                key: s.key,
+                label: s.label,
+                transmitting: s.transmitting,
+            })
+            .collect();
+        let ptp = service.ptp().status();
+        let ptp = ptp.running.then(|| events::Ptp {
+            state: ptp.state.to_string(),
+            steps: ptp.steps,
+            offset_now_ns: ptp.offset_now_ns,
+        });
+        let utilization = service.utilization();
+        let cpu = utilization
+            .as_ref()
+            .and_then(|u| u["cpu"]["fraction"].as_f64());
+        let busiest = utilization.as_ref().and_then(|u| {
+            u["processes"]
+                .as_array()?
+                .iter()
+                .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["cpu_percent"].as_f64()?)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+        });
+        events::Look {
+            now: Instant::now(),
+            receivers,
+            reports: service.receiver_reports(),
+            senders,
+            ptp,
+            cpu,
+            busiest,
+        }
     }
 
     /// A route follows its sender (N-31): every [`crate::follow::LOOK_EVERY`]
@@ -1210,6 +1309,11 @@ impl App {
     /// The controller, or a sentence saying why there is not one. Not
     /// having looked for devices yet is a state a page can reach by being
     /// quick, so it gets an answer rather than a panic.
+    /// A receiver's name on the Connections page, `node · input`.
+    pub(crate) fn receiver_name(&self, id: &str) -> Option<String> {
+        self.connections().ok()?.receiver_name(id)
+    }
+
     fn connections(&self) -> Result<Arc<Connections>, String> {
         self.connections
             .lock()
