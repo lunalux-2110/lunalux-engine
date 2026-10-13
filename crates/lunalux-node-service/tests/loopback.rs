@@ -1990,6 +1990,7 @@ fn a_new_sender_is_offered_a_group_and_a_taken_one_is_named() {
                     Vec::new()
                 },
                 reserved: None,
+                unchecked: None,
             }
         }
     }

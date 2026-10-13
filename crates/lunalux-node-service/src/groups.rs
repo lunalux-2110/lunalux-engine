@@ -45,19 +45,29 @@ pub struct GroupCheck {
     /// The reserved span it falls in, as the settings spell it, when it
     /// does.
     pub reserved: Option<String>,
+    /// Why the network could not be asked yet, when it could not — an
+    /// engine that has only just started and has not found the rest of
+    /// the network. Not free: a check that has not looked must not read
+    /// as one that looked and found nothing (N-29's first network run put
+    /// a stream on the-brain's group that way).
+    pub unchecked: Option<String>,
 }
 
 impl GroupCheck {
-    /// Nothing else has it and the site has not kept it.
+    /// Nothing else has it, the site has not kept it, and the network
+    /// was read.
     pub fn is_free(&self) -> bool {
-        self.in_use_by.is_empty() && self.reserved.is_none()
+        self.in_use_by.is_empty() && self.reserved.is_none() && self.unchecked.is_none()
     }
 
     /// One short line for a person: who has it, or that it is free.
     pub fn sentence(&self) -> String {
         let group = self.group.ip();
         match (self.in_use_by.as_slice(), &self.reserved) {
-            ([], None) => format!("{group} is free."),
+            ([], None) => match &self.unchecked {
+                Some(why) => format!("{group} was not checked: {why}"),
+                None => format!("{group} is free."),
+            },
             ([], Some(span)) => format!("{group} is reserved in Settings ({span})."),
             ([one], _) => format!("{group} is in use by {one}."),
             ([first, rest @ ..], _) => {
@@ -93,6 +103,7 @@ pub fn check_json(check: &GroupCheck) -> Value {
         "free": check.is_free(),
         "in_use_by": check.in_use_by,
         "reserved": check.reserved,
+        "unchecked": check.unchecked,
         "sentence": check.sentence(),
     })
 }
@@ -107,6 +118,7 @@ pub fn check_from_json(body: &Value) -> Option<GroupCheck> {
             .filter_map(|name| name.as_str().map(str::to_string))
             .collect(),
         reserved: body["reserved"].as_str().map(str::to_string),
+        unchecked: body["unchecked"].as_str().map(str::to_string),
     })
 }
 
@@ -180,6 +192,7 @@ mod tests {
             group: "239.21.12.1:5004".parse().unwrap(),
             in_use_by: in_use_by.iter().map(|s| s.to_string()).collect(),
             reserved: reserved.map(str::to_string),
+            unchecked: None,
         }
     }
 
@@ -199,6 +212,15 @@ mod tests {
             "239.21.12.1 is reserved in Settings (239.21.12.0-239.21.12.255)."
         );
         assert!(!check(&[], Some("x")).is_free());
+        let unread = GroupCheck {
+            unchecked: Some("the network is still being read.".into()),
+            ..check(&[], None)
+        };
+        assert!(!unread.is_free());
+        assert_eq!(
+            unread.sentence(),
+            "239.21.12.1 was not checked: the network is still being read."
+        );
     }
 
     #[test]

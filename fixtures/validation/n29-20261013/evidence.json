@@ -1,0 +1,263 @@
+{
+  "the_brain_pattern_1": "239.21.12.1:5021",
+  "too_early": {
+    "free": false,
+    "group": "239.21.12.1:5021",
+    "in_use_by": [],
+    "reserved": null,
+    "sentence": "239.21.12.1 was not checked: the network is still being read.\nTry again in a few seconds.",
+    "unchecked": "the network is still being read.\nTry again in a few seconds."
+  },
+  "too_early_at_s": 0.5,
+  "groups_in_use": [
+    {
+      "essence": "video",
+      "group": "239.10.10.1:5004",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_A",
+      "sender": "SDI 1",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.10.10.2:5005",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_A",
+      "sender": "SDI 2",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.10.10.3:5006",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_A",
+      "sender": "SDI 3",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.10.10.4:5011",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.01",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.10.10.5:5012",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.02",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.10.10.6:5013",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.03",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.21.10.1:5004",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "N-29 check",
+      "sender": "N-29 check · Pattern 1",
+      "sending": false,
+      "shared": true
+    },
+    {
+      "essence": "video",
+      "group": "239.21.10.1:5004",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "prawnstar",
+      "sender": "prawnstar · Pattern 1",
+      "sending": false,
+      "shared": true
+    },
+    {
+      "essence": "video",
+      "group": "239.21.10.2:5004",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "N-29 check",
+      "sender": "N-29 check · Pattern 2",
+      "sending": false,
+      "shared": true
+    },
+    {
+      "essence": "video",
+      "group": "239.21.10.2:5004",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "prawnstar",
+      "sender": "prawnstar · Pattern 2",
+      "sending": false,
+      "shared": true
+    },
+    {
+      "essence": "video",
+      "group": "239.21.12.1:5021",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "the-brain",
+      "sender": "the-brain · Pattern 1",
+      "sending": true,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.21.12.2:5021",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "the-brain",
+      "sender": "the-brain · Pattern 2",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.21.30.1:5031",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "lab-brat",
+      "sender": "lab-brat · Pattern 1",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "video",
+      "group": "239.21.30.2:5031",
+      "large_packets": false,
+      "lunalux": true,
+      "node": "lab-brat",
+      "sender": "lab-brat · Pattern 2",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "audio",
+      "group": "239.255.128.21:16384",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.01/Audio",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "audio",
+      "group": "239.255.131.21:16390",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.02/Audio",
+      "sending": false,
+      "shared": false
+    },
+    {
+      "essence": "audio",
+      "group": "239.255.134.21:16396",
+      "large_packets": false,
+      "lunalux": false,
+      "node": "BMD_Unit_B",
+      "sender": "UnitB.03/Audio",
+      "sending": false,
+      "shared": false
+    }
+  ],
+  "red": [
+    "239.21.10.1",
+    "239.21.10.2"
+  ],
+  "save": {
+    "message": "Saved to /var/folders/kt/qk3mqs3n1_9b2gh6hd89cz700000gn/T/n29-0owcgdy3/config.toml. No control address is set for a video device. Not needed to send, receive, or loop a stream back to yourself — only to drive a third-party converter over its NMOS control API.",
+    "ok": true
+  },
+  "rows": [
+    [
+      "Pattern 1",
+      "239.21.10.1:5004"
+    ],
+    [
+      "Pattern 2",
+      "239.21.10.2:5004"
+    ],
+    [
+      "Pattern 3",
+      "239.21.10.3:5004"
+    ]
+  ],
+  "offered": [
+    "239.21.10.4:5004",
+    "239.21.10.5:5004",
+    "239.21.10.6:5004",
+    "239.21.10.7:5004"
+  ],
+  "typed": {
+    "free": false,
+    "group": "239.21.12.1:5021",
+    "in_use_by": [
+      "the-brain · Pattern 1"
+    ],
+    "reserved": null,
+    "sentence": "239.21.12.1 is in use by the-brain · Pattern 1.",
+    "unchecked": null
+  },
+  "discovery": {
+    "supported": true,
+    "running": true,
+    "message": null,
+    "nodes": [
+      "N-29 check",
+      "BMD_Unit_A",
+      "BMD_Unit_B",
+      "lab-brat",
+      "prawnstar",
+      "the-brain"
+    ]
+  },
+  "converter_check": {
+    "free": false,
+    "group": "239.10.10.1:5004",
+    "in_use_by": [
+      "BMD_Unit_A · SDI 1"
+    ],
+    "reserved": null,
+    "sentence": "239.10.10.1 is in use by BMD_Unit_A · SDI 1.",
+    "unchecked": null
+  },
+  "seconds": 31.2,
+  "bench_log": [
+    "lunalux-bench: each test pattern row now keeps its own group: Pattern 1 on 239.21.10.1:5004, Pattern 2 on 239.21.10.2:5004.",
+    "lunalux-bench: other machines' Settings may open this one at http://10.0.0.100:7890/ once a site token is set",
+    "LunaLux Bench",
+    "  settings  /var/folders/kt/qk3mqs3n1_9b2gh6hd89cz700000gn/T/n29-0owcgdy3/config.toml",
+    "  device    not set yet — name one in Settings",
+    "  interface en5",
+    "  results   /var/folders/kt/qk3mqs3n1_9b2gh6hd89cz700000gn/T/n29-0owcgdy3/results",
+    "  ptp       off — streams will declare localmac",
+    "  nmos node 10.0.0.100:7891 — advertised as \"N-29 check\"",
+    "",
+    "  open http://127.0.0.1:7890",
+    "",
+    "No device control address is set — sending, receiving, and loopback all still work.",
+    "lunalux-bench: N-29 check · Pattern 3 was added on 239.21.10.3:5004.",
+    "lunalux-bench: SIGTERM — leaving the NMOS registry and stopping the clock, then quitting"
+  ]
+}

@@ -245,6 +245,7 @@ impl lunalux_node_service::GroupOracle for FakeNetwork {
             group,
             in_use_by: self.holders(*group.ip()),
             reserved: None,
+            unchecked: None,
         }
     }
 }

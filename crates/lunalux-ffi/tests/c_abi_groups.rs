@@ -38,6 +38,7 @@ impl GroupOracle for Network {
                 Vec::new()
             },
             reserved: None,
+            unchecked: None,
         }
     }
 }

@@ -183,6 +183,10 @@ pub struct App {
     /// The senders whose routes a pattern row's Apply is moving itself, by
     /// node key (N-31): [`crate::follow`] leaves them alone meanwhile.
     held: Arc<crate::follow::Held>,
+    /// When this engine started (N-29): discovery needs a while to find
+    /// the rest of the network, and a group checked before then is not
+    /// checked.
+    born: Instant,
     /// This machine's NMOS node (ADR 0018) — one per machine, hosted here.
     ///
     /// Bench *hosts* it and nothing more: the node is
@@ -459,6 +463,7 @@ impl App {
             loopback_arrival_budget,
             ptp_lock_wait: Mutex::new(demo::PTP_LOCK_WAIT),
             held: Arc::default(),
+            born: Instant::now(),
         });
         // ADR 0035 decision 4: every receiver registered on this machine's
         // node advertises the same cap, read fresh (never cached here) so
@@ -2692,7 +2697,23 @@ impl App {
                 .send
                 .reserved_span(*group.ip())
                 .map(|span| span.to_string()),
+            unchecked: self.network_unread(),
         }
+    }
+
+    /// Why the network cannot be checked yet, or `None` (N-29): discovery
+    /// is looking but has found nobody, and this engine started less than
+    /// [`NETWORK_READ_WITHIN`] ago — it takes about that long to find the
+    /// rest of the bench. A check then would read "free" without having
+    /// looked; N-29's first network run started a row on the-brain's group
+    /// exactly so. A machine with discovery off (manual paths, no NMOS
+    /// link) is not held up: its own senders and the reserved groups are
+    /// all there is to check, and they are checked.
+    fn network_unread(&self) -> Option<String> {
+        let routing = self.routing();
+        let found_someone = routing.nodes.iter().any(|node| !node.is_self);
+        (routing.running && !found_someone && self.born.elapsed() < NETWORK_READ_WITHIN)
+            .then(|| "the network is still being read.\nTry again in a few seconds.".to_string())
     }
 
     /// `count` free groups of the site's pool for the sender called
@@ -3592,6 +3613,12 @@ struct RouteBack {
 const LARGE_PACKET_MAX_UDP: u32 =
     (lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET + st2110_core::rtp::FIXED_HEADER_LEN + 8) as u32;
 
+/// How long discovery is given to find the rest of the network before a
+/// machine that has found nobody is taken to be alone (N-29). Measured on
+/// the bench: a fresh engine on prawnstar found the converters, lab-brat
+/// and the-brain at 26–31 s.
+const NETWORK_READ_WITHIN: Duration = Duration::from_secs(45);
+
 /// A refused group as the page says it (N-29): who has it, then what to
 /// do. Short lines — the page offers "Use it anyway" beside it.
 pub(crate) fn group_refused(check: &GroupCheck) -> String {
@@ -3617,6 +3644,7 @@ impl lunalux_node_service::GroupOracle for EngineGroups {
                 group,
                 in_use_by: Vec::new(),
                 reserved: None,
+                unchecked: Some("LunaLux is shutting down.".to_string()),
             },
         }
     }

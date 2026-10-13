@@ -21,7 +21,8 @@ use crate::error::{clear_error, set_error, LL_ERR_CONFIG, LL_ERR_NULL_ARG, LL_ER
 use crate::guard;
 
 /// [`lunalux_group_check`]: somebody on the network already has the group,
-/// or the site reserved it. The sentence names who. Not an error: two
+/// the site reserved it, or the engine has not read the network yet (it
+/// has only just started). The sentence says which, and names who. Not an error: two
 /// senders on one group is legal and deliberate (ADR 0037) — the host asks
 /// the operator whether they mean it.
 pub const LL_GROUP_TAKEN: i32 = 2;
@@ -83,7 +84,8 @@ pub unsafe extern "C" fn lunalux_group_suggest(
 /// beside it is the same source.
 ///
 /// Returns [`LL_OK`] when the group is free, [`LL_GROUP_TAKEN`] when
-/// somebody has it or the site reserved it, [`LL_ERR_CONFIG`] when `group`
+/// somebody has it, the site reserved it or the network could not be read
+/// yet, [`LL_ERR_CONFIG`] when `group`
 /// is not a group and port, and [`LL_ERR_OPEN`] when it could not be
 /// asked (LunaLux is not running here). Each writes one short sentence for
 /// a person into `sentence` — `239.21.12.1 is in use by the-brain ·
