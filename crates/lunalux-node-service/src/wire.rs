@@ -98,6 +98,18 @@ pub const DETACH: &str = "detach";
 /// reads this route.
 pub const PTP: &str = "ptp";
 
+/// `POST` — free groups for a new sender (ADR 0037, N-29). `{for, count}`
+/// in, `{groups: ["239.21.10.3:5004", …], pool}` out; a 400 with the
+/// sentence when the pool is used up. No token: a question about the
+/// network, not about anything an attachment owns ([`PTP`]'s reasoning).
+/// See [`crate::groups`].
+pub const GROUP_SUGGEST: &str = "group-suggest";
+
+/// `POST` — what the network says about one group. `{group, for}` in,
+/// `{group, free, in_use_by: [names], reserved, sentence}` out. No token,
+/// for [`GROUP_SUGGEST`]'s reason.
+pub const GROUP_CHECK: &str = "group-check";
+
 /// Whether `path` belongs to this service at all, so a host can route to it
 /// without knowing its routes.
 pub fn owns(path: &str) -> bool {

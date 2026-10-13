@@ -1959,3 +1959,75 @@ fn raw_post(port: u16, route: &str, body: Value) -> (u16, Value) {
         .expect("status");
     (status, serde_json::from_str(json).unwrap_or(Value::Null))
 }
+
+/// ADR 0037 (N-29): an app asks the machine for a sender's group and for
+/// who has a group, over the real door, with no lease — and the host's
+/// network view answers. Without one, it says the network was not checked
+/// rather than inventing a group.
+#[test]
+fn a_new_sender_is_offered_a_group_and_a_taken_one_is_named() {
+    use lunalux_node_service::{groups, GroupCheck, GroupOracle, GroupSuggestion};
+    use std::net::SocketAddrV4;
+
+    struct TheBrainHasOne;
+    impl GroupOracle for TheBrainHasOne {
+        fn suggest(&self, for_sender: &str, count: usize) -> Result<GroupSuggestion, String> {
+            assert_eq!(for_sender, "prawnstar · Pattern 3");
+            Ok(GroupSuggestion {
+                groups: (0..count as u8)
+                    .map(|n| SocketAddrV4::new([239, 21, 10, 3 + n].into(), 5004))
+                    .collect(),
+                pool: "239.21.10.1–239.21.10.254 port 5004".into(),
+            })
+        }
+        fn check(&self, group: SocketAddrV4, _for_sender: &str) -> GroupCheck {
+            let taken = group.ip().octets() == [239, 21, 12, 1];
+            GroupCheck {
+                group,
+                in_use_by: if taken {
+                    vec!["the-brain · Pattern 1".into()]
+                } else {
+                    Vec::new()
+                },
+                reserved: None,
+            }
+        }
+    }
+
+    let blind = Hosted::start();
+    let why = groups::suggest(blind.port, "x", 1).unwrap_err();
+    assert!(why.contains("cannot see the network"), "{why}");
+
+    let hosted = Hosted::with_service(|node| {
+        let service = Service::new(node);
+        service.answer_groups(TheBrainHasOne);
+        service
+    });
+    let offered = groups::suggest(hosted.port, "prawnstar · Pattern 3", 2).unwrap();
+    assert_eq!(
+        offered.groups,
+        vec![
+            "239.21.10.3:5004".parse().unwrap(),
+            "239.21.10.4:5004".parse().unwrap()
+        ]
+    );
+    let taken = groups::check(
+        hosted.port,
+        "239.21.12.1:5021".parse().unwrap(),
+        "prawnstar · Pattern 3",
+    )
+    .unwrap();
+    assert!(!taken.is_free());
+    assert_eq!(
+        taken.sentence(),
+        "239.21.12.1 is in use by the-brain · Pattern 1."
+    );
+
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let nobody = groups::check(closed, "239.21.10.3:5004".parse().unwrap(), "x").unwrap_err();
+    assert!(nobody.contains("not running"), "{nobody}");
+}

@@ -84,6 +84,18 @@ impl ServiceResponse {
         }
     }
 
+    /// No host has said how to read the network, so a group cannot be
+    /// suggested or checked.
+    fn no_network_view() -> Self {
+        Self {
+            status: 503,
+            body: wire::error_json(
+                "This machine's host cannot see the network, so no group was checked.",
+                false,
+            ),
+        }
+    }
+
     /// A token that is unknown or has run out. Not an error to show a
     /// person: the client attaches again and re-registers, which is the
     /// whole of its error handling.
@@ -136,6 +148,15 @@ struct MaxUdpCap(Box<MaxUdpProvider>);
 impl std::fmt::Debug for MaxUdpCap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MaxUdpCap(..)")
+    }
+}
+
+/// [`Service::answer_groups`]'s host, boxed so the service can hold it.
+struct Groups(Box<dyn crate::groups::GroupOracle>);
+
+impl std::fmt::Debug for Groups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Groups(..)")
     }
 }
 
@@ -250,6 +271,9 @@ pub struct Service {
     /// every `register_receiver`. Absent, a receiver advertises nothing —
     /// the standard default — exactly as it did before this existed.
     max_udp_cap: Mutex<Option<MaxUdpCap>>,
+    /// The host's network view, asked for a sender's group (ADR 0037).
+    /// Absent, both group routes answer 503.
+    groups: Mutex<Option<Groups>>,
     inner: Mutex<Inner>,
     /// Signalled whenever a parked long poll might have something to
     /// collect — a change arrived, or its attachment went away.
@@ -271,6 +295,7 @@ impl Service {
             reports: Mutex::new(HashMap::new()),
             sender_names: Mutex::new(None),
             max_udp_cap: Mutex::new(None),
+            groups: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             changed: Condvar::new(),
             lease: DEFAULT_LEASE,
@@ -354,6 +379,46 @@ impl Service {
         if let Ok(mut slot) = self.max_udp_cap.lock() {
             *slot = Some(MaxUdpCap(Box::new(cap)));
         }
+    }
+
+    /// Who answers "which group for this new sender?" and "who has this
+    /// group?" (ADR 0037, N-29): the host, which holds the network view.
+    /// The service only carries the questions; see [`crate::groups`].
+    pub fn answer_groups(&self, oracle: impl crate::groups::GroupOracle + 'static) {
+        if let Ok(mut slot) = self.groups.lock() {
+            *slot = Some(Groups(Box::new(oracle)));
+        }
+    }
+
+    fn group_suggest(&self, body: &Value) -> ServiceResponse {
+        let for_sender = wire::optional_text(body, "for").unwrap_or_default();
+        let count = body
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 16) as usize;
+        let slot = self.groups.lock().ok();
+        let Some(Groups(oracle)) = slot.as_ref().and_then(|slot| slot.as_ref()) else {
+            return ServiceResponse::no_network_view();
+        };
+        match oracle.suggest(&for_sender, count) {
+            Ok(suggestion) => ServiceResponse::ok(crate::groups::suggestion_json(&suggestion)),
+            Err(why) => ServiceResponse::refused(why),
+        }
+    }
+
+    fn group_check(&self, body: &Value) -> ServiceResponse {
+        let for_sender = wire::optional_text(body, "for").unwrap_or_default();
+        let Some(group) = wire::optional_text(body, "group")
+            .and_then(|group| group.trim().parse::<std::net::SocketAddrV4>().ok())
+        else {
+            return ServiceResponse::refused("say which group, with its port (`group`)");
+        };
+        let slot = self.groups.lock().ok();
+        let Some(Groups(oracle)) = slot.as_ref().and_then(|slot| slot.as_ref()) else {
+            return ServiceResponse::no_network_view();
+        };
+        ServiceResponse::ok(crate::groups::check_json(&oracle.check(group, &for_sender)))
     }
 
     /// What [`Service::set_max_udp_provider`]'s host says right now, or
@@ -495,6 +560,8 @@ impl Service {
             wire::PTP,
             wire::PTP_SCAN,
             wire::UTILIZATION,
+            wire::GROUP_SUGGEST,
+            wire::GROUP_CHECK,
         ]
         .contains(&route);
         if !known {
@@ -513,6 +580,8 @@ impl Service {
             ("POST", wire::SENDER_TRANSMITTING) => self.sender_transmitting(&parsed),
             ("POST", wire::RECEIVER_REPORT) => self.file_receiver_reports(&parsed),
             ("POST", wire::DETACH) => self.detach(&parsed),
+            ("POST", wire::GROUP_SUGGEST) => self.group_suggest(&parsed),
+            ("POST", wire::GROUP_CHECK) => self.group_check(&parsed),
             ("GET", wire::CHANGES) => self.changes(query),
             ("GET", wire::RESOURCES) => self.resources(query),
             // No token: this reports the *host's* clock rather than
