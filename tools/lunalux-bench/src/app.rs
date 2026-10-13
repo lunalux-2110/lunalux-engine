@@ -3592,9 +3592,6 @@ struct RouteBack {
 const LARGE_PACKET_MAX_UDP: u32 =
     (lunalux_stream::LARGE_PACKET_PAYLOAD_BUDGET + st2110_core::rtp::FIXED_HEADER_LEN + 8) as u32;
 
-/// The sentence a machine whose media interface is below a jumbo MTU gives
-/// for not sending large packets (ADR 0035 decision 6), or `None` when it
-/// can. An MTU nobody could read is not refused on.
 /// A refused group as the page says it (N-29): who has it, then what to
 /// do. Short lines — the page offers "Use it anyway" beside it.
 pub(crate) fn group_refused(check: &GroupCheck) -> String {
@@ -3625,6 +3622,9 @@ impl lunalux_node_service::GroupOracle for EngineGroups {
     }
 }
 
+/// The sentence a machine whose media interface is below a jumbo MTU gives
+/// for not sending large packets (ADR 0035 decision 6), or `None` when it
+/// can. An MTU nobody could read is not refused on.
 pub(crate) fn large_packets_unavailable(mtu: Option<u32>) -> Option<String> {
     let mtu = mtu?;
     (mtu < lunalux_net::JUMBO_MTU).then(|| {
