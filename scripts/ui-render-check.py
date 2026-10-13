@@ -1588,10 +1588,10 @@ info: [lunalux] Latency total on this machine: 4.39 frames, first packet in to f
 """
 
 
-def timing_log(id, text, kind="budget", tool=None):
+def timing_log(id, text, kind="budget", tool=None, title=None):
     folder, _, name = id.rpartition("/")
     return {"id": id, "name": name, "folder": folder, "kind": kind, "bytes": len(text),
-            "modified_ms": 1790900000000, "tool": tool, "text": text}
+            "modified_ms": 1790900000000, "tool": tool, "title": title, "text": text}
 
 
 def timing_run_log():
@@ -1673,8 +1673,10 @@ TIMING_OBS_AND_WALL = {"root": "/Users/engineer/Library/Application Support/Luna
 
 
 TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
-    timing_log("lat-02-20261001-174941-raw-pyrowave/obs.log", LAT02_BEFORE),
-    timing_log("lat-02-20261001-175403-raw-pyrowave/obs.log", LAT02_AFTER),
+    timing_log("lat-02-20261001-174941-raw-pyrowave/obs.log", LAT02_BEFORE,
+               title="LAT-02 — PyroWave in, raw out through OBS (20261001-174941)"),
+    timing_log("lat-02-20261001-175403-raw-pyrowave/obs.log", LAT02_AFTER,
+               title="LAT-02 — PyroWave in, raw out through OBS (20261001-175403) — after"),
     timing_log("logs/multiview/multiview-2026-10-01T21-00-00Z.jsonl", timing_run_log(),
                kind="jsonl", tool="multiview"),
 ]}
@@ -2593,8 +2595,9 @@ def check(results, tokens):
             fail(s, "no budget table was drawn")
         else:
             head = table[0]
-            if head[1:] != ["174941-raw-pyrowave/obs.log", "175403-raw-pyrowave/obs.log"] and \
-               head[1:] != ["174941-raw-pyrowave", "175403-raw-pyrowave"]:
+            # TOOL-09: by what each run says it was — what they share in the
+            # title once, each row by what differs — not by its file name.
+            if head[1:] != ["1 Oct 17:49", "after · 1 Oct 17:54"]:
                 fail(s, f"the runs are labelled {head[1:]!r}, not by what tells them apart")
             want = {"1 first packet → in OBS": ["1.91", "1.88"],
                     "2 in OBS → on the canvas": ["1.88", "0.00"],
@@ -2610,6 +2613,14 @@ def check(results, tokens):
                             "(the mid-run 3.08 is not the run's budget)")
         if r["charts"] != ["timing-budget"]:
             fail(s, f"charts drawn: {r['charts']!r}, not the one budget chart")
+        budget = {d["chart"]: d for d in r["drawn"]}.get("budget") or {}
+        if budget.get("title") != ("How long each frame waited through OBS, by stage — "
+                                   "PyroWave in, raw out through OBS"):
+            fail(s, f"the budget's title is {budget.get('title')!r}: not the question it answers")
+        if budget.get("axis") != "frames of delay per stage (1 frame = 16.67 ms)":
+            fail(s, f"the budget's axis reads {budget.get('axis')!r}")
+        if "One bar per run" not in (budget.get("how") or ""):
+            fail(s, "the budget has no 'how to read this'")
         for canvas in r["canvases"]:
             if not canvas["png"].startswith("data:image/png;base64"):
                 fail(s, f"{canvas['id']} does not export as PNG: {canvas['png']!r}")
@@ -2652,6 +2663,25 @@ def check(results, tokens):
         want = ["timing-stage", "timing-late", "timing-lost", "timing-drift"]
         if r["charts"] != want:
             fail(s, f"charts drawn: {r['charts']!r}, not {want!r}")
+        # TOOL-09: each chart a question, its axes in words, its stages in
+        # words, and how to read it on hover.
+        drawn = {d["chart"]: d for d in r["drawn"]}
+        for key, title, axis in [
+                ("stage", "How long each frame spent in each stage", "milliseconds per frame"),
+                ("late", "How many packets left late, each second", "late packets per second"),
+                ("lost", "How many packets were lost, each second", "lost packets per second"),
+                ("drift", "How far each stream's clock runs from this machine's",
+                 "parts per million (ppm)")]:
+            d = drawn.get(key, {})
+            if d.get("title") != title or d.get("axis") != axis or not d.get("how"):
+                fail(s, f"the {key} chart reads {d.get('title')!r} / {d.get('axis')!r}")
+            if d.get("time") != "seconds from each log's start":
+                fail(s, f"the {key} chart's time axis reads {d.get('time')!r}")
+        legend = [l["name"] for l in drawn.get("stage", {}).get("lines", [])]
+        for words in ["SDI 1: first packet → whole frame", "SDI 1: copy to the GPU",
+                      "GPU: drawing the tiles", "Pattern 1: sending"]:
+            if words not in legend:
+                fail(s, f"no {words!r} in the stage legend: {legend!r}")
         widths = {c["width"] for c in r["canvases"]}
         if len(widths) != 1:
             fail(s, f"the line charts are different widths ({widths}): their time axes do not line up")
@@ -2684,8 +2714,12 @@ def check(results, tokens):
             fail(s, "no stage chart was drawn")
         else:
             lines = {l["name"]: l for l in stage["lines"]}
-            obs = [l for n, l in lines.items() if n.startswith("obs · ")]
-            wall = [l for n, l in lines.items() if n.startswith("multiview · ")]
+            obs = [l for n, l in lines.items() if n.startswith("OBS · ")]
+            wall = [l for n, l in lines.items() if n.startswith("Wall · ")]
+            if "Wall · coded: decoding" not in lines or "OBS · LunaLux Output: in the sender's queue" not in lines:
+                fail(s, f"the legend does not say its stages in words: {sorted(lines)!r}")
+            if stage.get("time") != "seconds, by the clock, from the first log's start":
+                fail(s, f"by the clock, the time axis reads {stage.get('time')!r}")
             if len(obs) != 7 or len(wall) != 8:
                 fail(s, f"{len(obs)} OBS and {len(wall)} wall lines on the chart, not 7 and 8: "
                         f"{sorted(lines)!r}")
