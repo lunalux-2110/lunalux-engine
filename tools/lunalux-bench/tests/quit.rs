@@ -111,7 +111,7 @@ fn sigterm_is_a_clean_quit_not_a_kill() {
     std::fs::write(&settings, config.to_toml()).unwrap();
 
     let port = free_port();
-    let mut engine = Command::new(env!("CARGO_BIN_EXE_lunalux-bench"))
+    let mut engine = Command::new(env!("CARGO_BIN_EXE_lunalux"))
         .arg("--config")
         .arg(&settings)
         .arg("--port")

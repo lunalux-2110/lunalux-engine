@@ -71,7 +71,7 @@ struct Engine {
 
 fn launch(settings: &Path) -> Engine {
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_lunalux-bench"))
+    let child = Command::new(env!("CARGO_BIN_EXE_lunalux"))
         .arg("--config")
         .arg(settings)
         .arg("--port")
