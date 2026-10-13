@@ -11,10 +11,11 @@ the picture: 26 equal cells, a white guard cell at each end, and 24 bits of
 the counter between them, most significant first.
 
 This reads the strip in the left half of the snapshot (the raw tile) and
-the right half (the compressed tile) — in the top five eighths of the wall
-since MV-12 put their difference beneath them — and prints both counters and their
+the right half (the compressed tile) and prints both counters and their
 difference: how many frames the compressed tile was behind the raw one at
-the moment of the snapshot.
+the moment of the snapshot. Snapshots from MV-12 to MV-32 had the pair's
+difference beneath them, in the bottom three eighths; since MV-32 the pair
+is the wall's full height, each picture letterboxed.
 
 It is the machine's reading, and it is one instant. The acceptance is a
 person reading the numerals and the bar over a look (LAT-01's brief); this
@@ -162,13 +163,14 @@ def decode_row(row, x0, x1):
     return value
 
 
-def read_tile(rows, x0, x1, bottom=None):
+def read_tile(rows, x0, x1, bottom=None, top=0):
     """The counter in the tile spanning columns [x0, x1): the value three
     adjacent rows agree on, searched from the bottom up (the strip is near
-    the bottom; the numerals and ruler above it never make a strip).
-    `bottom` stops the search above that row."""
+    the bottom of the picture). Rows [top, bottom) only: the picture, so
+    neither the UMD beneath it nor the numerals of a picture searched from
+    below its own strip are read as one."""
     height = len(rows) if bottom is None else bottom
-    for y in range(height - 2, 1, -1):
+    for y in range(height - 2, max(top, 1), -1):
         value = decode_row(rows[y], x0, x1)
         if value is None:
             continue
@@ -184,11 +186,19 @@ def main():
     path = sys.argv[1]
     width, height, rows = read_png(path)
     half = width // 2
-    # Since MV-12 the pair is the top five eighths of the wall, with their
-    # difference centred beneath; a snapshot from before is the pair alone.
-    pair = height * 5 // 8
-    raw, raw_row = read_tile(rows, 0, half, pair)
-    coded, coded_row = read_tile(rows, half, width, pair)
+    # Each tile's picture is 16:9, letterboxed in a half-width tile: since
+    # MV-32 the wall's full height; from MV-12 to MV-32 the top five
+    # eighths, with their difference beneath. Searched in that order, and
+    # then the whole height (LAT-01's first snapshots).
+    picture = (half * 9) // 16
+    raw = coded = None
+    for tile_h in (height, height * 5 // 8):
+        top = max((tile_h - picture) // 2, 0)
+        bottom = min(top + picture, tile_h)
+        raw, raw_row = read_tile(rows, 0, half, bottom, top)
+        coded, coded_row = read_tile(rows, half, width, bottom, top)
+        if raw is not None and coded is not None:
+            break
     if raw is None or coded is None:
         raw, raw_row = read_tile(rows, 0, half)
         coded, coded_row = read_tile(rows, half, width)
