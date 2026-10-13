@@ -3715,12 +3715,9 @@ fn difference_lines(
         DifferenceState::Unmatched => {
             lines.push(format!("{a} and {b} share no frame."));
             lines.push(format!(
-                "No RTP timestamp or frame strip in common in the last {} frames.",
+                "None of the last {} frames of one is a frame of the other.",
                 crate::difference::HELD
             ));
-            lines.push(
-                "Route two streams of one sender, or two senders on one PTP clock.".to_string(),
-            );
         }
         DifferenceState::Sizes {
             a: (aw, ah),
@@ -3749,9 +3746,16 @@ fn draw_difference_readout(
         Some(psnr) => line.push_str(&format!("  PSNR Y {psnr:.1} dB")),
         None => {}
     }
-    if shown.state == crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Strip)
-    {
-        line.push_str("  by frame strip");
+    // How the two frames were found to be one: said unless by timestamp,
+    // the ordinary case.
+    match shown.state {
+        crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Strip) => {
+            line.push_str("  by frame strip")
+        }
+        crate::difference::DifferenceState::Live(crate::difference::MatchedBy::Picture) => {
+            line.push_str("  by picture")
+        }
+        _ => {}
     }
     egui::Area::new(egui::Id::new(("tile-difference", index)))
         .fixed_pos(egui::pos2(rect.max.x - 4.0, rect.min.y + 4.0))

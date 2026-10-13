@@ -26,11 +26,21 @@
 //!   the two streams' timestamps do not agree (with `--ptp` the coded
 //!   sender counts from 0, LAT-01's notes) and when a loaded sender has
 //!   slipped one stream against the other (MV-12's first run); or
-//! - **by RTP timestamp** for any other source: two streams of one
-//!   camera stamped on one clock carry the same timestamp for the same
-//!   instant — one sender's twin streams (`lunalux-pattern --codec`, the
-//!   wall's own two outputs), or two senders on one PTP clock fed the
-//!   same frames on the same grid.
+//! - **by RTP timestamp** when the two carry the same one: one sender's
+//!   twin streams (`lunalux-pattern --codec`) stamp a frame alike; or
+//! - **by picture** (MV-32) for two senders fed by one source. Their
+//!   timestamps never agree, even on one PTP clock: each sender's grid
+//!   starts at its own first frame, so the same picture is stamped a
+//!   fraction of a frame apart. Each held frame's thumbnail — the mean
+//!   luma of a 32x18 grid, read on the GPU and read back — is compared,
+//!   and the pair whose thumbnails agree best is the same frame. On a
+//!   moving picture the neighbouring frames differ by the motion, which
+//!   a codec's error, averaged over a cell, does not come near.
+//!
+//! A timestamp match is checked against the pictures when both have
+//! thumbnails, and loses to a better picture match: a sender that slipped
+//! one stream against the other (MV-12's first run) stamps frames two
+//! apart alike.
 //!
 //! [`pair`] is that choice on plain values.
 //!
@@ -84,6 +94,10 @@ pub const HELD: usize = 6;
 /// second".
 pub const PSNR_WINDOW: Duration = Duration::from_secs(1);
 
+/// How often a live difference tile writes its PSNR in the run's log
+/// (MV-32), so a run's figure can be read after it as well as seen.
+pub const REPORT_EVERY: Duration = Duration::from_secs(10);
+
 /// The largest 10-bit code: a PSNR's peak, as the codec acceptance takes it.
 const PEAK: f64 = 1023.0;
 
@@ -93,6 +107,16 @@ const SSE_CHUNK: u32 = 1024;
 /// Must match `@workgroup_size(64)` on `difference`.
 const WORKGROUP: u32 = 64;
 
+/// A thumbnail's cells: must match `THUMB_COLUMNS * THUMB_ROWS` in the
+/// shader.
+const THUMB_CELLS: usize = 32 * 18;
+
+/// How much worse than the best a pair of thumbnails may be and still
+/// count as as good — summed over the cells, so one code of 1023 a cell
+/// on average. Below anything a frame of motion moves, and above the
+/// rounding of two codings of one picture.
+const THUMB_SLACK: u64 = THUMB_CELLS as u64;
+
 /// How a pair of frames was found to be the same frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchedBy {
@@ -100,6 +124,8 @@ pub enum MatchedBy {
     Timestamp,
     /// Both carry the same LAT-01 frame strip.
     Strip,
+    /// Their thumbnails agree best (MV-32).
+    Picture,
 }
 
 /// What a difference tile shows, as the render thread judged it this pass.
@@ -129,8 +155,41 @@ pub struct DifferenceDisplay {
     pub psnr: Option<f64>,
 }
 
+/// A difference tile's verdict in words, for the run's log.
+pub(crate) fn describe(shown: &DifferenceDisplay) -> String {
+    match shown.state {
+        DifferenceState::Live(by) => format!(
+            "live, matched by {}, {}",
+            match by {
+                MatchedBy::Timestamp => "RTP timestamp",
+                MatchedBy::Strip => "frame strip",
+                MatchedBy::Picture => "picture",
+            },
+            match shown.psnr {
+                Some(psnr) if psnr.is_infinite() => "PSNR Y ∞ (identical)".to_string(),
+                Some(psnr) => format!("PSNR Y {psnr:.1} dB"),
+                None => "no PSNR yet".to_string(),
+            }
+        ),
+        DifferenceState::Missing { a, b } => format!(
+            "NO SIGNAL — {} no signal",
+            match (a, b) {
+                (true, true) => "A and B have",
+                (true, false) => "A has",
+                _ => "B has",
+            }
+        ),
+        DifferenceState::Unmatched => {
+            format!("NO SIGNAL — A and B share no frame in the last {HELD}")
+        }
+        DifferenceState::Sizes { a, b } => {
+            format!("NO SIGNAL — A is {}x{}, B is {}x{}", a.0, a.1, b.0, b.1)
+        }
+    }
+}
+
 /// What a held frame is known by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrameKey {
     /// Order of arrival on its side: larger is newer.
     pub seq: u64,
@@ -138,10 +197,22 @@ pub(crate) struct FrameKey {
     /// LAT-01's counter, once it has been read back; `None` before, and
     /// for a frame with no strip.
     pub strip: Option<u32>,
+    /// Its thumbnail (MV-32), once it has been read back.
+    pub thumb: Option<Arc<[u32]>>,
+}
+
+/// How far apart two thumbnails are: the sum over their cells of the
+/// difference in mean luma.
+fn distance(a: &[u32], b: &[u32]) -> u64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum()
 }
 
 /// The newest pair of frames, one held of each side, that are the same
-/// frame: by strip when both sides carry one, else by RTP timestamp.
+/// frame: by strip when both sides carry one, else by RTP timestamp, else
+/// by picture.
 ///
 /// **The strip wins when there is one**, because it is the frame's own
 /// content and a timestamp is only where the sender put it. MV-12's first
@@ -149,6 +220,12 @@ pub(crate) struct FrameKey {
 /// on one stream and not the other, and from then on equal timestamps were
 /// frames two apart. While either side has no strip read yet, nothing is
 /// paired by strip, and a side whose frames carry none is paired by RTP.
+///
+/// **A timestamp is checked by the pictures** (MV-32) when the frames
+/// have thumbnails: an RTP match whose thumbnails are further apart than
+/// the best pair's, by more than [`THUMB_SLACK`], loses to that pair. With
+/// no RTP match at all, the best pair by picture is the match — two
+/// senders fed by one source.
 ///
 /// "Newest" is the pair whose two arrivals are latest together, so a pair
 /// found by one side's newest frame and the other's oldest loses to one
@@ -171,7 +248,22 @@ pub(crate) fn pair(a: &[FrameKey], b: &[FrameKey]) -> Option<(usize, usize, Matc
         return newest(&|x, y| x.strip.is_some() && x.strip == y.strip)
             .map(|(i, j)| (i, j, MatchedBy::Strip));
     }
-    newest(&|x, y| x.rtp == y.rtp).map(|(i, j)| (i, j, MatchedBy::Timestamp))
+    let apart =
+        |x: &FrameKey, y: &FrameKey| Some(distance(x.thumb.as_deref()?, y.thumb.as_deref()?));
+    let closest = a
+        .iter()
+        .flat_map(|x| b.iter().filter_map(move |y| apart(x, y)))
+        .min();
+    let near = |x: &FrameKey, y: &FrameKey| {
+        closest.is_some_and(|best| apart(x, y).is_some_and(|d| d <= best + THUMB_SLACK))
+    };
+    let by_rtp = newest(&|x, y| {
+        x.rtp == y.rtp && (closest.is_none() || apart(x, y).is_none() || near(x, y))
+    });
+    if let Some((i, j)) = by_rtp {
+        return Some((i, j, MatchedBy::Timestamp));
+    }
+    newest(&near).map(|(i, j)| (i, j, MatchedBy::Picture))
 }
 
 /// Luma PSNR of `sse` over `samples`, peak 1023: `None` for no samples,
@@ -299,6 +391,8 @@ pub(crate) struct DifferencePass {
     difference_layout: wgpu::BindGroupLayout,
     strip: wgpu::ComputePipeline,
     strip_layout: wgpu::BindGroupLayout,
+    /// MV-32: a held frame's thumbnail, on the strip's bindings.
+    thumbnail: wgpu::ComputePipeline,
 }
 
 fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -360,11 +454,17 @@ impl DifferencePass {
         });
         let strip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("strip bindings"),
-            entries: &[uniform(5), storage(6, true), storage(7, false)],
+            entries: &[
+                uniform(5),
+                storage(6, true),
+                storage(7, false),
+                storage(8, false),
+            ],
         });
         Self {
             difference: pipeline("difference", &difference_layout),
             strip: pipeline("strip", &strip_layout),
+            thumbnail: pipeline("thumbnail", &strip_layout),
             difference_layout,
             strip_layout,
         }
@@ -375,9 +475,11 @@ impl DifferencePass {
 struct Held {
     buffer: wgpu::Buffer,
     key: Option<FrameKey>,
-    /// The strip reader's bindings for this frame's buffer.
+    /// The strip reader's bindings for this frame's buffer, and the
+    /// thumbnail's.
     strip_bind: wgpu::BindGroup,
     strip: Option<Readback>,
+    thumb: Option<Readback>,
 }
 
 /// One side of a difference: its last [`HELD`] frames.
@@ -391,6 +493,9 @@ struct Side {
     /// The strip reader's output, one aligned slot per held frame.
     strip_out: Option<wgpu::Buffer>,
     strip_stride: u64,
+    /// The thumbnails, one aligned slot per held frame (MV-32).
+    thumb_out: Option<wgpu::Buffer>,
+    thumb_stride: u64,
 }
 
 impl Side {
@@ -402,6 +507,8 @@ impl Side {
             seq: 0,
             strip_out: None,
             strip_stride: 0,
+            thumb_out: None,
+            thumb_stride: 0,
         }
     }
 
@@ -410,6 +517,7 @@ impl Side {
         for held in &mut self.held {
             held.key = None;
             held.strip = None;
+            held.thumb = None;
         }
     }
 
@@ -417,7 +525,7 @@ impl Side {
         self.held
             .iter()
             .enumerate()
-            .filter_map(|(i, held)| Some((i, held.key?)))
+            .filter_map(|(i, held)| Some((i, held.key.clone()?)))
             .collect()
     }
 
@@ -437,6 +545,13 @@ impl Side {
         let strip_out = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("difference strip counters"),
             size: align * HELD as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let thumb_stride = (THUMB_CELLS as u64 * 4).next_multiple_of(align);
+        let thumb_out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("difference thumbnails"),
+            size: thumb_stride * HELD as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -484,6 +599,14 @@ impl Side {
                                 size: NonZeroU64::new(4),
                             }),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &thumb_out,
+                                offset: thumb_stride * slot as u64,
+                                size: NonZeroU64::new(THUMB_CELLS as u64 * 4),
+                            }),
+                        },
                     ],
                 });
                 Held {
@@ -491,11 +614,14 @@ impl Side {
                     key: None,
                     strip_bind,
                     strip: None,
+                    thumb: None,
                 }
             })
             .collect();
         self.strip_out = Some(strip_out);
         self.strip_stride = align;
+        self.thumb_out = Some(thumb_out);
+        self.thumb_stride = thumb_stride;
         self.geometry = Some((width, height));
         self.next = 0;
     }
@@ -517,7 +643,8 @@ impl Side {
         let slot = self.next;
         self.next = (self.next + 1) % HELD;
         self.seq += 1;
-        let Some(strip_out) = self.strip_out.as_ref() else {
+        let (Some(strip_out), Some(thumb_out)) = (self.strip_out.as_ref(), self.thumb_out.as_ref())
+        else {
             return;
         };
         let held = &mut self.held[slot];
@@ -533,6 +660,8 @@ impl Side {
             compute.set_pipeline(&pass.strip);
             compute.set_bind_group(0, &held.strip_bind, &[]);
             compute.dispatch_workgroups(1, 1, 1);
+            compute.set_pipeline(&pass.thumbnail);
+            compute.dispatch_workgroups((THUMB_CELLS as u32).div_ceil(WORKGROUP), 1, 1);
         }
         let mut strip = Readback::record(
             device,
@@ -541,14 +670,24 @@ impl Side {
             self.strip_stride * slot as u64,
             4,
         );
+        let mut thumb = Readback::record(
+            device,
+            &mut encoder,
+            thumb_out,
+            self.thumb_stride * slot as u64,
+            THUMB_CELLS as u64 * 4,
+        );
         queue.submit([encoder.finish()]);
         strip.map();
+        thumb.map();
         held.key = Some(FrameKey {
             seq: self.seq,
             rtp,
             strip: None,
+            thumb: None,
         });
         held.strip = Some(strip);
+        held.thumb = Some(thumb);
     }
 
     /// Take in every strip that has come back.
@@ -564,6 +703,22 @@ impl Side {
                 .map(|value| value & 0x00FF_FFFF);
             if let Some(key) = held.key.as_mut() {
                 key.strip = value;
+            }
+        }
+        // MV-32: and every thumbnail.
+        for held in &mut self.held {
+            let Some(back) = held.thumb.as_ref().and_then(Readback::take) else {
+                continue;
+            };
+            held.thumb = None;
+            let cells: Option<Arc<[u32]>> = back.map(|bytes| {
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                    .collect()
+            });
+            if let Some(key) = held.key.as_mut() {
+                key.thumb = cells.filter(|cells| cells.len() == THUMB_CELLS);
             }
         }
     }
@@ -595,6 +750,8 @@ pub(crate) struct DifferenceTile {
     sse_back: Option<(Readback, u64)>,
     psnr: PsnrMeter,
     state: DifferenceState,
+    /// What the log was last told, and when (MV-32).
+    reported: Option<(DifferenceState, Instant)>,
 }
 
 impl DifferenceTile {
@@ -632,7 +789,27 @@ impl DifferenceTile {
             sse_back: None,
             psnr: PsnrMeter::default(),
             state: DifferenceState::Missing { a: true, b: true },
+            reported: None,
         }
+    }
+
+    /// A line for the run's log (MV-32): when the verdict changes, and
+    /// every [`REPORT_EVERY`] while the difference is up — never more
+    /// often, so the render thread says little.
+    pub(crate) fn report(&mut self, shown: &DifferenceDisplay, now: Instant) -> Option<String> {
+        let due = match self.reported {
+            None => true,
+            Some((state, _)) if state != shown.state => true,
+            Some((DifferenceState::Live(_), at)) => {
+                now.saturating_duration_since(at) >= REPORT_EVERY
+            }
+            Some(_) => false,
+        };
+        if !due {
+            return None;
+        }
+        self.reported = Some((shown.state, now));
+        Some(describe(shown))
     }
 
     /// The places it subtracts, `(a, b)`.
@@ -760,12 +937,13 @@ impl DifferenceTile {
         psnr: bool,
     ) -> bool {
         let (held_a, held_b) = (self.sides[0].keys(), self.sides[1].keys());
-        let keys =
-            |held: &[(usize, FrameKey)]| held.iter().map(|&(_, key)| key).collect::<Vec<_>>();
+        let keys = |held: &[(usize, FrameKey)]| {
+            held.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>()
+        };
         let Some((i, j, _)) = pair(&keys(&held_a), &keys(&held_b)) else {
             return false;
         };
-        let ((slot_a, key_a), (slot_b, key_b)) = (held_a[i], held_b[j]);
+        let ((slot_a, key_a), (slot_b, key_b)) = (held_a[i].clone(), held_b[j].clone());
         let Some((width, height)) = self.sides[0].geometry else {
             return false;
         };
@@ -906,7 +1084,53 @@ mod tests {
     use super::*;
 
     fn key(seq: u64, rtp: u32, strip: Option<u32>) -> FrameKey {
-        FrameKey { seq, rtp, strip }
+        FrameKey {
+            seq,
+            rtp,
+            strip,
+            thumb: None,
+        }
+    }
+
+    fn thumbed(seq: u64, rtp: u32, level: u32) -> FrameKey {
+        FrameKey {
+            thumb: Some(vec![level; THUMB_CELLS].into()),
+            ..key(seq, rtp, None)
+        }
+    }
+
+    /// MV-32: no timestamp in common, so the pictures say: the pair is
+    /// the one whose thumbnails agree, wherever it is in the two.
+    #[test]
+    fn with_no_shared_timestamp_the_picture_matches() {
+        let a = [
+            thumbed(1, 100, 300),
+            thumbed(2, 200, 400),
+            thumbed(3, 300, 500),
+        ];
+        let b = [thumbed(1, 7, 200), thumbed(2, 8, 300), thumbed(3, 9, 400)];
+        assert_eq!(pair(&a, &b), Some((1, 2, MatchedBy::Picture)));
+        // A still picture: every pair alike, and the newest wins.
+        let still = |seq: u64, clock: u32| thumbed(seq, seq as u32 * 1500 + clock, 300);
+        assert_eq!(
+            pair(&[still(1, 0), still(2, 0)], &[still(1, 7), still(2, 7)]),
+            Some((1, 1, MatchedBy::Picture))
+        );
+        // Thumbnails not back yet: nothing to go on.
+        assert_eq!(pair(&[key(1, 1, None)], &[key(1, 2, None)]), None);
+    }
+
+    /// MV-32: a timestamp match is believed when the pictures agree with
+    /// it, and not when another pair's agree better — a slipped sender.
+    #[test]
+    fn a_timestamp_match_is_checked_by_the_picture() {
+        // Same timestamp, same picture (a code apart on average): RTP.
+        let a = [thumbed(1, 100, 300), thumbed(2, 200, 400)];
+        let b = [thumbed(1, 200, 401), thumbed(2, 300, 500)];
+        assert_eq!(pair(&a, &b), Some((1, 0, MatchedBy::Timestamp)));
+        // Same timestamp, a different picture; another pair agrees.
+        let b = [thumbed(1, 100, 400), thumbed(2, 200, 500)];
+        assert_eq!(pair(&a, &b), Some((1, 0, MatchedBy::Picture)));
     }
 
     /// LAT-01's case: the coded side is a frame behind, so the newest of
@@ -1143,7 +1367,8 @@ mod tests {
             .collect();
         assert_eq!(strips, vec![Some(40), Some(41)]);
 
-        // A frame with no strip reads as none, and pairs with nothing.
+        // A frame with no strip reads as none. With no timestamp in
+        // common either, it is paired by its picture (MV-32).
         let mut plain = DifferenceTile::new(2, 0, 1);
         let black = uploaded(
             &gpu,
@@ -1159,8 +1384,75 @@ mod tests {
         plain.hold(&gpu.device, &gpu.queue, &pass, 0, &black, 1);
         plain.hold(&gpu.device, &gpu.queue, &pass, 1, &black, 2);
         let shown = settle(&gpu, &pass, &mut plain, 1);
-        assert_eq!(shown.state, DifferenceState::Unmatched);
-        assert!(!plain.live);
+        assert_eq!(shown.state, DifferenceState::Live(MatchedBy::Picture));
+        assert_eq!(shown.psnr, Some(f64::INFINITY));
+        assert!(plain.sides[0].keys()[0].1.strip.is_none());
+    }
+
+    /// MV-32: two senders fed by one source. Their clocks share nothing,
+    /// B is a frame behind and coded (a little noise), and the picture
+    /// moves: each frame is paired with its own, not its neighbour.
+    #[test]
+    fn frames_of_two_senders_are_paired_by_their_picture() {
+        let Ok(gpu) = crate::gpu::GpuContext::headless() else {
+            eprintln!("SKIPPED: no GPU adapter");
+            return;
+        };
+        let (width, height) = (320u32, 180u32);
+        // A bright bar that moves 20 pixels a frame; `noise` adds a
+        // coding error of a code or two, in a pattern.
+        let moving = |n: u32, noise: bool| {
+            frame(width, height, move |p, row| {
+                let luma = |x: u32| {
+                    let bar = (n * 20) % width;
+                    let base = if (bar..bar + 40).contains(&x) {
+                        800
+                    } else {
+                        200
+                    };
+                    (base + if noise { (x + row) % 3 } else { 0 }) as u16
+                };
+                PixelGroup {
+                    cb: 512,
+                    y0: luma(2 * p),
+                    cr: 512,
+                    y1: luma(2 * p + 1),
+                }
+            })
+        };
+        let pass = DifferencePass::new(&gpu.device);
+        let mut tile = DifferenceTile::new(2, 0, 1);
+        for n in 3..9u32 {
+            let a = uploaded(&gpu, width, height, &moving(n, false));
+            tile.hold(&gpu.device, &gpu.queue, &pass, 0, &a, 1_000_000 + n * 1500);
+        }
+        for n in 2..8u32 {
+            let b = uploaded(&gpu, width, height, &moving(n, true));
+            tile.hold(&gpu.device, &gpu.queue, &pass, 1, &b, 7 + n * 1500);
+        }
+        let shown = settle(&gpu, &pass, &mut tile, 1);
+        assert_eq!(shown.state, DifferenceState::Live(MatchedBy::Picture));
+        // Frame 7 of each — A's second newest, B's newest — so the error
+        // is the noise alone: 0, 1 or 2 codes, nowhere near a moved bar.
+        let psnr = shown.psnr.expect("measured");
+        assert!(psnr > 50.0, "paired with a neighbour: {psnr} dB");
+        let (a, b) = (tile.sides[0].keys(), tile.sides[1].keys());
+        let (i, j, _) = pair(
+            &a.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(),
+            &b.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(),
+        )
+        .expect("a pair");
+        assert_eq!(
+            (a[i].1.rtp, b[j].1.rtp),
+            (1_000_000 + 7 * 1500, 7 + 7 * 1500)
+        );
+
+        // The thumbnail is each cell's mean luma: a cell wholly in the bar
+        // of frame 3 (x 60..100) reads 800.
+        let thumb = a[0].1.thumb.clone().expect("read back");
+        assert_eq!(thumb.len(), THUMB_CELLS);
+        assert_eq!(thumb[7], 800, "cell 7 is x 70..80");
+        assert_eq!(thumb[0], 200);
     }
 
     /// MV-23's rule for a tile of two sources: live only while both are,
@@ -1221,6 +1513,41 @@ mod tests {
         // Four codes out on every sample: 12 dB less.
         let four = psnr_of(1600, 100).expect("a figure");
         assert!((one - four - 12.041).abs() < 0.001, "{four}");
+    }
+
+    /// MV-32: the log hears of a change at once, and of a live tile's
+    /// PSNR every ten seconds, and nothing in between.
+    #[test]
+    fn the_log_hears_of_changes_and_a_live_psnr_now_and_then() {
+        let mut tile = DifferenceTile::new(2, 3, 4);
+        let at = Instant::now();
+        let shown = |state, psnr| DifferenceDisplay {
+            tile: 2,
+            state,
+            psnr,
+        };
+        let missing = shown(DifferenceState::Missing { a: false, b: true }, None);
+        assert_eq!(
+            tile.report(&missing, at).as_deref(),
+            Some("NO SIGNAL — B has no signal")
+        );
+        assert_eq!(
+            tile.report(&missing, at + REPORT_EVERY * 3),
+            None,
+            "unchanged"
+        );
+        let live = shown(DifferenceState::Live(MatchedBy::Timestamp), Some(36.94));
+        let then = at + Duration::from_secs(1);
+        assert_eq!(
+            tile.report(&live, then).as_deref(),
+            Some("live, matched by RTP timestamp, PSNR Y 36.9 dB")
+        );
+        assert_eq!(tile.report(&live, then + Duration::from_secs(9)), None);
+        assert!(tile.report(&live, then + REPORT_EVERY).is_some());
+        let unmatched = shown(DifferenceState::Unmatched, None);
+        assert!(tile
+            .report(&unmatched, then + REPORT_EVERY)
+            .is_some_and(|line| line.contains("share no frame")));
     }
 
     #[test]

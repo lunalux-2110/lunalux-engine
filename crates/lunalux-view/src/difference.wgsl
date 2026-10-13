@@ -210,3 +210,44 @@ fn strip() {
     }
     counter[0] = value | FOUND;
 }
+
+// ---------------------------------------------------------------------
+// MV-32: a frame's thumbnail — the mean luma of each cell of a 32x18 grid
+// — for matching two streams' frames by their picture when neither a
+// strip nor an RTP timestamp says which are the same: two senders fed by
+// one source never stamp a frame alike, because each sender's grid starts
+// at its own first frame. Each cell is sampled 16x16, so a 4K frame costs
+// what a 1080p one does.
+
+const THUMB_COLUMNS: u32 = 32u;
+const THUMB_ROWS: u32 = 18u;
+const THUMB_SAMPLES: u32 = 16u;
+
+@group(0) @binding(8) var<storage, read_write> thumb: array<u32>;
+
+@compute @workgroup_size(64)
+fn thumbnail(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cell = gid.x;
+    if cell >= THUMB_COLUMNS * THUMB_ROWS {
+        return;
+    }
+    let width = strip_params.width;
+    let height = strip_params.height;
+    let cx = cell % THUMB_COLUMNS;
+    let cy = cell / THUMB_COLUMNS;
+    let x0 = cx * width / THUMB_COLUMNS;
+    let x1 = (cx + 1u) * width / THUMB_COLUMNS;
+    let y0 = cy * height / THUMB_ROWS;
+    let y1 = (cy + 1u) * height / THUMB_ROWS;
+    let sx = max((x1 - x0) / THUMB_SAMPLES, 1u);
+    let sy = max((y1 - y0) / THUMB_SAMPLES, 1u);
+    var sum = 0u;
+    var count = 0u;
+    for (var y = y0; y < y1; y = y + sy) {
+        for (var x = x0; x < x1; x = x + sx) {
+            sum = sum + luma_at(x, y);
+            count = count + 1u;
+        }
+    }
+    thumb[cell] = select(0u, sum / count, count > 0u);
+}

@@ -1484,6 +1484,14 @@ impl WindowState {
                 psnr,
                 now,
             );
+            if let Some(line) = difference.report(&shown, now) {
+                let label = composition
+                    .layout()
+                    .tiles()
+                    .get(difference.tile)
+                    .map_or("", |tile| tile.label());
+                lunalux_log::say!("lunalux-view: difference tile {label}: {line}");
+            }
             if std::mem::take(&mut difference.resized) {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 for resend in resends.iter_mut() {
