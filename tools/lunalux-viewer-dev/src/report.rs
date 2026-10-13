@@ -23,7 +23,7 @@ const REPORT_EVERY: Duration = Duration::from_millis(500);
 /// server that answers from memory: a second is already a sick server.
 const PATIENCE: Duration = Duration::from_secs(1);
 
-/// One stream's running totals, spelled as LunaLux's `/api/watch/report`
+/// One stream's running totals, spelled as LunaLux's `/api/v1/watch/report`
 /// reads them: the node service's `Counters`, field for field.
 ///
 /// A compressed stream's own counters where it has them — its frame count
@@ -113,7 +113,7 @@ pub fn spawn_watch_reporter(port: u16, streams: Vec<Arc<RunningSource>>) {
             let _ = request(
                 port,
                 "POST",
-                "/api/watch/report",
+                "/api/v1/watch/report",
                 &json!({ "reports": reports }).to_string(),
             );
             std::thread::sleep(REPORT_EVERY);

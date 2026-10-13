@@ -9,7 +9,7 @@
 //!
 //! - **The Dock acts on it.** A click brings the window forward; ⌘Q quits
 //!   Settings. Quitting Settings never stops the engine — patterns keep
-//!   sending — because the engine is another process: `LunaLux Bench.app`
+//!   sending — because the engine is another process: `LunaLux.app`
 //!   (`app_macos.rs`), the menu-bar item "LunaLux", whose own Quit is the
 //!   one that stops everything (ADR 0033: the engine is "LunaLux" on
 //!   screen, Settings is its page).
@@ -78,11 +78,11 @@ mod macos {
 
     /// The engine this window shows, by bundle identifier, for when it is
     /// not beside this app (`scripts/lib-build.sh`).
-    const ENGINE_BUNDLE_ID: &str = "org.lunalux.bench";
+    const ENGINE_BUNDLE_ID: &str = "org.lunalux.engine";
     /// Its bundle's name beside this one: the dev install
     /// (~/Applications/LunaLux) and the .pkg (/Applications) both put the
     /// two apps in one folder, so a dev Settings starts the dev engine.
-    const ENGINE_BUNDLE: &str = "LunaLux Bench.app";
+    const ENGINE_BUNDLE: &str = "LunaLux.app";
     /// How long a starting engine may take to serve its page. Its first
     /// launch after an install includes macOS's own first look at it.
     const START_PATIENCE: Duration = Duration::from_secs(25);
@@ -726,7 +726,7 @@ mod macos {
 
     /// What the window says for a page titled `page`: the page's own title
     /// when it has one, "LunaLux Settings" when it does not. An engine
-    /// from before R-51 still titles its page "LunaLux Bench — <machine>".
+    /// from before R-51 still titles its page "LunaLux — <machine>".
     fn window_title(page: &str) -> String {
         let page = page.trim();
         if page.is_empty() {

@@ -145,8 +145,8 @@ pollster = "1"
 serde_json = "1"
 tiny_http = "0.12"
 
-# lunalux-bench-app (R-02): the macOS menu-bar wrapper that makes
-# `lunalux-bench` double-clickable — declared here but only ever pulled in
+# LunaLux.app's executable (R-02, R-41): the macOS menu-bar wrapper that makes
+# the engine double-clickable — declared here but only ever pulled in
 # on macOS (`[target.'cfg(target_os = "macos")'.dependencies]` in
 # tools/lunalux-bench/Cargo.toml), so Linux CI never builds them. MIT OR
 # Apache-2.0, and not new to this tree: winit's own macOS backend already

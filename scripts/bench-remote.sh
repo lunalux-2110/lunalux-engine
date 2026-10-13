@@ -9,8 +9,8 @@
 #
 #   bash scripts/bench-remote.sh enroll   <host>   # once, right after ssh-copy-id
 #   bash scripts/bench-remote.sh probe    <host>
-#   bash scripts/bench-remote.sh api      <host> GET  /api/status
-#   bash scripts/bench-remote.sh api      <host> POST /api/stop [< body.json]
+#   bash scripts/bench-remote.sh api      <host> GET  /api/v1/status
+#   bash scripts/bench-remote.sh api      <host> POST /api/v1/run/stop [< body.json]
 #   bash scripts/bench-remote.sh run-tool <host> pattern|probe <args…>
 #   bash scripts/bench-remote.sh stop     <host>
 #   bash scripts/bench-remote.sh reap     <host>   # kill orphaned viewers left by a re-patch
@@ -43,7 +43,7 @@ enroll)
     "${SSH[@]}" probe
     ;;
 probe)   "${SSH[@]}" probe ;;
-api)     METHOD="${3:?GET|POST}"; APIPATH="${4:?/api/...}"
+api)     METHOD="${3:?GET|POST}"; APIPATH="${4:?/api/v1/...}"
          "${SSH[@]}" "api $METHOD $APIPATH" ;;
 run-tool) shift 2; "${SSH[@]}" "run-tool $*" ;;
 stop)    "${SSH[@]}" stop ;;

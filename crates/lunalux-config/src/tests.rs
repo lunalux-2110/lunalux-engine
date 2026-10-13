@@ -1414,7 +1414,7 @@ fn a_host_name_loses_its_domain_and_an_address_is_not_a_name() {
 fn a_build_tree_is_target_debug_or_release_and_nothing_else() {
     for dev in [
         "/Users/me/Desktop/Project 2110/lunalux-engine/target/debug/lunalux-multiview",
-        "/Users/me/src/lunalux-engine/target/release/lunalux-bench",
+        "/Users/me/src/lunalux-engine/target/release/lunalux",
         "/Users/me/src/lunalux-engine/target/debug/deps/lunalux_config-0123abcd",
         "/home/me/lunalux-engine/target/aarch64-apple-darwin/release/lunalux-pattern",
     ] {
@@ -1422,12 +1422,12 @@ fn a_build_tree_is_target_debug_or_release_and_nothing_else() {
     }
     for installed in [
         "/Users/me/Applications/LunaLux/LunaLux Multiview.app/Contents/MacOS/lunalux-multiview",
-        "/Users/me/Applications/LunaLux/bin/lunalux-bench",
-        "/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        "/home/me/.local/bin/lunalux-bench",
+        "/Users/me/Applications/LunaLux/bin/lunalux",
+        "/Applications/LunaLux.app/Contents/MacOS/lunalux",
+        "/home/me/.local/bin/lunalux",
         "/usr/bin/lunalux-multiview",
         // A folder merely called `release` is not a build tree.
-        "/Users/me/Downloads/release/bin/lunalux-bench",
+        "/Users/me/Downloads/release/bin/lunalux",
     ] {
         assert!(!super::in_build_tree(Path::new(installed)), "{installed}");
     }

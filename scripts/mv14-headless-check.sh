@@ -15,7 +15,7 @@
 #     summary.txt        the verdict, and how long each step took from boot
 #     service.txt        lunalux-headless status, systemctl show
 #     journal.txt        the service's log since boot (if this account may read it)
-#     status.json        the engine's /api/status
+#     status.json        the engine's /api/v1/status
 #     engine.json        the engine's /api/v1/engine
 #     wall-<port>.json   each wall's /api/v1/wall
 #     wall-<port>.png    each wall's picture
@@ -61,7 +61,7 @@ BOOT=$(date -d "$(uptime -s)" +%s)
 journalctl -b -u "$UNIT" -o short-iso --no-pager >"$DIR/journal.txt" 2>&1
 
 URL=$("$BENCH" --check 2>/dev/null || echo "http://127.0.0.1:7810")
-get "$URL/api/status" >"$DIR/status.json" || echo '{}' >"$DIR/status.json"
+get "$URL/api/v1/status" >"$DIR/status.json" || echo '{}' >"$DIR/status.json"
 get "$URL/api/v1/engine" >"$DIR/engine.json" || echo '{}' >"$DIR/engine.json"
 
 active_at=$(systemctl show "$UNIT" -p ActiveEnterTimestamp --value)

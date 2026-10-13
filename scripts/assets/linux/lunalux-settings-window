@@ -51,9 +51,9 @@ except (ImportError, ValueError):
 
 
 def status():
-    """The engine's /api/status, or None when nothing answers."""
+    """The engine's /api/v1/status, or None when nothing answers."""
     try:
-        with urllib.request.urlopen(URL + "/api/status", timeout=1) as answer:
+        with urllib.request.urlopen(URL + "/api/v1/status", timeout=1) as answer:
             return json.load(answer)
     except (OSError, ValueError):
         return None
@@ -248,7 +248,7 @@ class Settings(Gtk.Application):
         # sees a clean exit and does not restart it; it starts again at the
         # next login, or from this launcher.
         try:
-            urllib.request.urlopen(URL + "/api/shutdown", timeout=2).read()
+            urllib.request.urlopen(URL + "/api/v1/shutdown", timeout=2).read()
         except OSError:
             pass
         self.quit()

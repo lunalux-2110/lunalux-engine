@@ -294,7 +294,7 @@ cat "$OUT/11-region-verdict.txt" | sed 's/^/    /'
 [ $REGION_RC -eq 0 ] && pass "the published error is sub-microsecond too" \
                      || fail "the published error is not sub-microsecond"
 
-curl -s --max-time 8 "http://127.0.0.1:$PORT/api/shutdown" > /dev/null 2>&1
+curl -s --max-time 8 "http://127.0.0.1:$PORT/api/v1/shutdown" > /dev/null 2>&1
 for _ in $(seq 1 50); do kill -0 "$BENCH_PID" 2>/dev/null || break; sleep 0.1; done
 kill "$BENCH_PID" 2>/dev/null; wait "$BENCH_PID" 2>/dev/null; BENCH_PID=
 

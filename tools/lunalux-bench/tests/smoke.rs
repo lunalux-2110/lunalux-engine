@@ -51,13 +51,16 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
     let page = serve_for_test(&app);
 
     // The page's own first three requests.
-    let catalog = get(&page, "/api/catalog").unwrap();
+    let catalog = get(&page, "/api/v1/catalog").unwrap();
     let tests = catalog["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 7, "the catalog lists every test");
     assert!(tests.iter().any(|t| t["id"] == "format-loss"));
 
     let index = get_text(&page, "/").unwrap();
-    assert!(index.contains("LunaLux Bench"), "the page is served");
+    assert!(
+        index.contains("<title>LunaLux Settings</title>"),
+        "the page is served"
+    );
     let headers = get_headers(&page, "/").unwrap();
     assert!(
         headers
@@ -67,8 +70,25 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
          server behind it is gone (R-02): {headers}"
     );
 
+    // R-41: every page route is under /api/v1/. The 0.3 path answers the
+    // same for one release, and says it is deprecated and where it went.
+    let current = get_headers(&page, "/api/v1/catalog").unwrap();
+    assert!(
+        !current.to_ascii_lowercase().contains("deprecation"),
+        "{current}"
+    );
+    let old = get_headers(&page, "/api/catalog").unwrap();
+    let old_lower = old.to_ascii_lowercase();
+    assert!(old.starts_with("HTTP/1.1 200"), "{old}");
+    assert!(old_lower.contains("deprecation: true"), "{old}");
+    assert!(
+        old_lower.contains("link: </api/v1/catalog>; rel=\"successor-version\""),
+        "{old}"
+    );
+    assert_eq!(get(&page, "/api/catalog"), Some(catalog.clone()));
+
     app.refresh_status();
-    let status = get(&page, "/api/status").unwrap();
+    let status = get(&page, "/api/v1/status").unwrap();
     assert_eq!(status["device_reachable"], Value::Bool(true));
     // The running build, not the crate version — see lunalux_bench::VERSION.
     assert_eq!(status["version"], lunalux_bench::VERSION);
@@ -79,14 +99,14 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
     // Run a short format loss check, exactly as the button does.
     let started = post(
         &page,
-        "/api/run/start",
+        "/api/v1/run/start",
         r#"{"test":"format-loss","channel":"SDI 1","seconds":4}"#,
     )
     .unwrap();
     assert_eq!(started["ok"], Value::Bool(true));
 
     let run = wait_until(Duration::from_secs(60), || {
-        let run = get(&page, "/api/run")?;
+        let run = get(&page, "/api/v1/run")?;
         run["finished"].as_bool().unwrap_or(false).then_some(run)
     })
     .expect("the run never finished");
@@ -136,7 +156,7 @@ fn the_whole_tool_runs_a_test_and_writes_its_evidence() {
     );
 
     // And it comes back in the history the page lists.
-    let history = get(&page, "/api/history?limit=10").unwrap();
+    let history = get(&page, "/api/v1/history?limit=10").unwrap();
     let first = &history["runs"][0];
     assert_eq!(first["test_name"], "Format loss check");
     assert_eq!(first["outcome"], "clean");

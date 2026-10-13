@@ -351,7 +351,7 @@ struct NmosOpts {
     /// still works by hand; nothing can route from it in Connections.
     #[arg(long)]
     no_nmos: bool,
-    /// The port of this machine's node service: LunaLux Bench's page port,
+    /// The port of this machine's node service: LunaLux's page port,
     /// not the NMOS node's (ADR 0022). Defaults to the settings file's
     /// `[bench] port`.
     #[arg(long, value_name = "PORT")]
@@ -494,7 +494,7 @@ fn destination(
 #[derive(Args, Clone)]
 struct PtpOpts {
     /// Send on this machine's PTP clock. Requires PTP to be switched on
-    /// in LunaLux Bench's Settings; the interface and domain are that
+    /// in LunaLux Settings; the interface and domain are that
     /// service's settings, not this tool's.
     #[arg(long)]
     ptp: bool,
@@ -889,7 +889,7 @@ impl SendOpts {
 fn run(mut command: Command, config_path: Option<&Path>) -> Result<ExitCode, String> {
     let mut timing = StartupTiming::begin();
     // Read, never written: a CLI tool should not leave a settings file
-    // behind as a side effect of sending one test pattern. LunaLux Bench,
+    // behind as a side effect of sending one test pattern. LunaLux,
     // the operator-facing app, is what creates it on first run.
     let settings = Config::open(config_path).map_err(|e| e.to_string())?;
     for warning in &settings.warnings {

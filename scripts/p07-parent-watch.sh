@@ -10,7 +10,7 @@
 # machine, so the run costs the bench network nothing. It takes about
 # twenty seconds, inside the project's 45 s cap (CLAUDE.md).
 #
-# Writes `/api/ps` and `pgrep` before and after, plus how long each child
+# Writes `/api/v1/ps` and `pgrep` before and after, plus how long each child
 # took to follow Bench down, under the evidence folder below.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -57,10 +57,10 @@ BENCH=$!
 echo "bench pid $BENCH"
 
 for _ in $(seq 1 100); do
-    curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null && break
+    curl -fsS "http://127.0.0.1:$PORT/api/v1/status" -o /dev/null 2>/dev/null && break
     pause 0.2
 done
-curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null || {
+curl -fsS "http://127.0.0.1:$PORT/api/v1/status" -o /dev/null 2>/dev/null || {
     echo "p07: the page never answered on $PORT" >&2
     exit 1
 }
@@ -68,7 +68,7 @@ curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null || {
 # The Test Pattern Sender panel, with its "watch" box ticked: one
 # `lunalux-pattern` and one `viewer-dev`, both spawned through Bench's own
 # launcher, which is what puts `--watch-parent <bench pid>` on them.
-curl -fsS -X POST "http://127.0.0.1:$PORT/api/demo/start" \
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/demo/start" \
     -d '{"pattern":"bars","channel":"","group_index":0,
          "width":640,"height":360,"rate":25,"watch":true}' \
     > "$OUT/demo-start.json" 2>&1
@@ -81,8 +81,8 @@ for _ in $(seq 1 100); do
     pause 0.2
 done
 
-curl -fsS "http://127.0.0.1:$PORT/api/demo" > "$OUT/demo-state.json" 2>&1
-curl -fsS "http://127.0.0.1:$PORT/api/ps" > "$OUT/ps-before.json" 2>&1
+curl -fsS "http://127.0.0.1:$PORT/api/v1/demo" > "$OUT/demo-state.json" 2>&1
+curl -fsS "http://127.0.0.1:$PORT/api/v1/ps" > "$OUT/ps-before.json" 2>&1
 pgrep -fl 'target/release/(viewer-dev|lunalux-pattern|lunalux-bench)' \
     > "$OUT/pgrep-before.txt" 2>&1
 echo "--- before ---"; cat "$OUT/pgrep-before.txt"

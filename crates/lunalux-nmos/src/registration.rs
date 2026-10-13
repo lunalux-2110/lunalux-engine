@@ -810,7 +810,7 @@ impl Shared {
 /// How the registrar asks its host what to register.
 ///
 /// Called on the registrar's own thread, every tick, so it must be cheap
-/// and must not block: for LunaLux Bench it is a handful of reads off the
+/// and must not block: for LunaLux it is a handful of reads off the
 /// node's lock. Returning the *current* set every time — rather than being
 /// handed changes as they happen — is what makes a resource appearing or
 /// disappearing (an OBS source arriving, ADR 0022) reach the registry

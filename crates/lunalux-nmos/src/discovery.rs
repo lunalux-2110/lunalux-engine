@@ -68,7 +68,7 @@
 //! the browse to one interface index, and that is a *kernel* index, not a
 //! name: an adapter that comes back as a different index is a browse
 //! pointing at nothing. Resolving the name happens once at startup, and
-//! restarting LunaLux Bench is what moves it — see R-26's renumbering
+//! restarting LunaLux is what moves it — see R-26's renumbering
 //! finding and R-30's SESSION-NOTES.) **The announcement
 //! that used to be dropped is the one arriving in the same second as the
 //! interface.** A new instance is resolved inline, and a resolve that
@@ -966,7 +966,7 @@ fn apply_browse_event(
 /// seconds is a small window to be wrong in. But it means **the published
 /// list is not self-correcting across a browse restart**, and a consumer
 /// must age out entries it can no longer reach rather than trusting
-/// presence in this list as proof of life. LunaLux Bench does exactly
+/// presence in this list as proof of life. LunaLux does exactly
 /// that — it probes, marks a node gone quiet, and forgets it after
 /// `MISSING_FORGET_AFTER` — and anything else hosting this crate
 /// (`goals/app-family.md` invariant 1) needs its own equivalent.

@@ -1500,7 +1500,7 @@ void lunalux_string_free(char *text);
 
 /**
  * Which engine this is: the `git describe` string of the build a host
- * linked — the same form LunaLux Bench reports on `/api/status`, e.g.
+ * linked — the same form LunaLux reports on `/api/v1/status`, e.g.
  * `v0.3.0-144-gd6fddb4` — so a host can show both and a person can see
  * whether they agree.
  *
@@ -1881,7 +1881,7 @@ void lunalux_node_change_release(LlNodeChange *change);
 char *lunalux_node_presence(const LlNode *node, int32_t *attached);
 
 /**
- * Which build hosts this machine's node — LunaLux Bench today — as its
+ * Which build hosts this machine's node — LunaLux today — as its
  * attach reply said it (OBS-12), and which loopback port it is on.
  *
  * Returns an owned string to free with `lunalux_string_free`, or null

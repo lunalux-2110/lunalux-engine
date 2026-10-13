@@ -298,7 +298,7 @@ fn patching_a_missing_sdp_file_is_refused_in_one_sentence() {
 
     let answer = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         r#"{"channel":"SDI 1","sdp_path":"/nonexistent/pattern.sdp","on":true}"#,
     )
     .unwrap();
@@ -322,7 +322,7 @@ fn patching_an_sdp_file_that_does_not_parse_is_refused_in_one_sentence() {
 
     let answer = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &format!(
             r#"{{"channel":"SDI 1","sdp_path":"{}","on":true}}"#,
             sdp_path.display()
@@ -355,7 +355,7 @@ fn patching_a_destination_nothing_is_sending_to_is_refused_by_name() {
     // Nothing is sending to 127.0.0.1:<port> — the sender never started.
     let answer = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &format!(
             r#"{{"channel":"SDI 1","sdp_path":"{}","on":true}}"#,
             sdp_path.display()
@@ -411,7 +411,7 @@ fn a_successful_patch_says_what_the_receiver_resolved_to() {
 
     let answer = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &format!(
             r#"{{"channel":"SDI 1","sdp_path":"{}","on":true}}"#,
             sdp_path.display()
@@ -447,7 +447,7 @@ fn disconnecting_confirms_the_device_stopped_receiving() {
 
     let patched = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &format!(
             r#"{{"channel":"SDI 1","sdp_path":"{}","on":true}}"#,
             sdp_path.display()
@@ -456,7 +456,12 @@ fn disconnecting_confirms_the_device_stopped_receiving() {
     .unwrap();
     assert_eq!(patched["ok"], Value::Bool(true), "{patched}");
 
-    let answer = post(&page, "/api/receiver", r#"{"channel":"SDI 1","on":false}"#).unwrap();
+    let answer = post(
+        &page,
+        "/api/v1/receiver",
+        r#"{"channel":"SDI 1","on":false}"#,
+    )
+    .unwrap();
     assert_eq!(answer["ok"], Value::Bool(true), "{answer}");
     let message = answer["message"].as_str().expect("no confirmation message");
     assert!(
@@ -500,7 +505,7 @@ fn a_pasted_blackmagic_sdp_is_described_before_anything_is_patched() {
 
     let answer = post(
         &page,
-        "/api/sdp/describe",
+        "/api/v1/sdp/describe",
         &json_body(&[("sdp", BLACKMAGIC_SDP)]),
     )
     .unwrap();
@@ -531,7 +536,7 @@ fn a_malformed_paste_is_refused_with_a_sentence_naming_the_problem() {
 
     let answer = post(
         &page,
-        "/api/sdp/describe",
+        "/api/v1/sdp/describe",
         &json_body(&[("sdp", "Hi — here's the stream you asked for. Cheers, Sam")]),
     )
     .unwrap();
@@ -555,7 +560,7 @@ fn a_valid_but_audio_only_paste_is_refused_by_saying_it_is_audio() {
 
     let answer = post(
         &page,
-        "/api/sdp/describe",
+        "/api/v1/sdp/describe",
         &json_body(&[("sdp", AUDIO_ONLY_SDP)]),
     )
     .unwrap();
@@ -569,7 +574,7 @@ fn a_valid_but_audio_only_paste_is_refused_by_saying_it_is_audio() {
     // told anything.
     let patched = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &json_body(&[("channel", "SDI 1"), ("sdp", AUDIO_ONLY_SDP)]),
     )
     .unwrap();
@@ -605,7 +610,7 @@ fn a_pasted_sdp_can_be_patched_without_ever_writing_a_file() {
 
     let answer = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &json_body(&[("channel", "SDI 1"), ("sdp", &sdp)]),
     )
     .unwrap();
@@ -633,13 +638,13 @@ fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
     let sdp = sdp_for("127.0.0.1", port);
 
     // Nothing saved yet, and the panel says where they would go.
-    let listed = get(&page, "/api/streams").unwrap();
+    let listed = get(&page, "/api/v1/streams").unwrap();
     assert_eq!(listed["streams"].as_array().unwrap().len(), 0);
     assert!(!listed["directory"].as_str().unwrap_or_default().is_empty());
 
     let saved = post(
         &page,
-        "/api/streams/save",
+        "/api/v1/streams/save",
         &json_body(&[("name", "Camera 1"), ("sdp", &sdp)]),
     )
     .unwrap();
@@ -651,7 +656,7 @@ fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
 
     // It comes back with what LunaLux understands it to be, not just a
     // name — a name alone is not enough to pick from a list.
-    let listed = get(&page, "/api/streams").unwrap();
+    let listed = get(&page, "/api/v1/streams").unwrap();
     let streams = listed["streams"].as_array().unwrap();
     assert_eq!(streams.len(), 1);
     assert_eq!(streams[0]["name"], "Camera 1");
@@ -666,7 +671,7 @@ fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
 
     let patched = post(
         &page,
-        "/api/receiver",
+        "/api/v1/receiver",
         &json_body(&[("channel", "SDI 1"), ("stream", "Camera 1")]),
     )
     .unwrap();
@@ -675,12 +680,12 @@ fn a_stream_saved_by_name_comes_back_described_and_can_be_patched_by_name() {
     // Forgetting it takes it out of the list.
     let forgotten = post(
         &page,
-        "/api/streams/forget",
+        "/api/v1/streams/forget",
         &json_body(&[("name", "Camera 1")]),
     )
     .unwrap();
     assert_eq!(forgotten["ok"], Value::Bool(true), "{forgotten}");
-    let listed = get(&page, "/api/streams").unwrap();
+    let listed = get(&page, "/api/v1/streams").unwrap();
     assert_eq!(listed["streams"].as_array().unwrap().len(), 0);
 
     sending.store(false, Ordering::Relaxed);
@@ -699,13 +704,13 @@ fn text_that_is_not_a_stream_is_never_saved_under_a_name() {
 
     let refused = post(
         &page,
-        "/api/streams/save",
+        "/api/v1/streams/save",
         &json_body(&[("name", "Camera 1"), ("sdp", "not an SDP")]),
     )
     .unwrap();
     assert!(refused["error"].is_string(), "{refused}");
     assert_eq!(
-        get(&page, "/api/streams").unwrap()["streams"]
+        get(&page, "/api/v1/streams").unwrap()["streams"]
             .as_array()
             .unwrap()
             .len(),
@@ -725,7 +730,7 @@ fn the_bench_says_it_is_working_from_manual_settings() {
     let app = start_app(&device);
     let page = serve_for_test(&app);
 
-    let settings = get(&page, "/api/settings").unwrap();
+    let settings = get(&page, "/api/v1/settings").unwrap();
     assert_eq!(settings["mode"]["name"], "Manual");
     let explanation = settings["mode"]["explanation"]
         .as_str()

@@ -108,18 +108,28 @@ pub fn local_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-/// The engine's `/api/status`, or `None` when nothing answers as one.
+/// One page route, at `/api/v1/<rest>`, or at `/api/<rest>` when the
+/// engine is from before 0.4 and says 404 to the first (R-41).
+pub fn get_api(base: &str, rest: &str, patience: Duration) -> Result<Answer, String> {
+    let answer = get(&format!("{base}/api/v1/{rest}"), patience)?;
+    if answer.status != 404 {
+        return Ok(answer);
+    }
+    get(&format!("{base}/api/{rest}"), patience)
+}
+
+/// The engine's `/api/v1/status`, or `None` when nothing answers as one.
 pub fn status(base: &str) -> Option<Value> {
-    let answer = get(&format!("{base}/api/status"), PATIENCE).ok()?;
+    let answer = get_api(base, "status", PATIENCE).ok()?;
     (answer.status == 200)
         .then(|| serde_json::from_slice(&answer.body).ok())
         .flatten()
 }
 
-/// Asks the engine to quit the way it quits itself (`/api/shutdown`: off
-/// the registry, clock down, everything it hosts stopped). Best effort.
+/// Asks the engine to quit the way it quits itself (`/api/v1/shutdown`:
+/// off the registry, clock down, everything it hosts stopped). Best effort.
 pub fn shut_down(base: &str) {
-    let _ = get(&format!("{base}/api/shutdown"), PATIENCE);
+    let _ = get_api(base, "shutdown", PATIENCE);
 }
 
 /// "A, B and C".
@@ -132,7 +142,7 @@ fn listed(names: &[String]) -> String {
 }
 
 /// What "Quit LunaLux" asks before it stops anything, from the engine's
-/// `/api/status`: `None` when nothing is on air (quit without asking).
+/// `/api/v1/status`: `None` when nothing is on air (quit without asking).
 ///
 /// Short sentences, one to a line — the operator reads it in a dialog.
 pub fn quit_question(status: &Value) -> Option<String> {

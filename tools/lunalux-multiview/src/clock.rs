@@ -1,7 +1,7 @@
 //! The clock the wall's outputs run on: this machine's PTP clock when it
 //! has one, free-running when it does not (MV-10's "PTP follows Bench").
 //!
-//! PTP is a machine service (ADR 0030): the node service LunaLux Bench
+//! PTP is a machine service (ADR 0030): the node service LunaLux
 //! hosts keeps the one follower and publishes its clock in shared memory,
 //! and every sender on the machine reads that. So a wall has no PTP
 //! setting of its own — switching PTP on in LunaLux's Settings is what

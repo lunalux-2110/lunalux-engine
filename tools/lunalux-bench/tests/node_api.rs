@@ -75,7 +75,7 @@ impl Hosted {
         node.register_sender(&SenderRegistration {
             key: "demo".into(),
             label: "LunaLux Demo — 100% colour bars, 1920x1080@60".into(),
-            description: "LunaLux Bench pattern sender on 239.21.10.1:5004".into(),
+            description: "LunaLux pattern sender on 239.21.10.1:5004".into(),
             sdp: SDP.to_string(),
             interface_bindings: Vec::new(),
             controllable: false,
@@ -164,7 +164,7 @@ fn the_client_finds_our_node_answering_and_lists_the_sender_it_advertises() {
     );
     assert_eq!(
         sender.description,
-        "LunaLux Bench pattern sender on 239.21.10.1:5004"
+        "LunaLux pattern sender on 239.21.10.1:5004"
     );
     assert_eq!(
         sender.display_name(),

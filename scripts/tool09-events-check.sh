@@ -30,7 +30,7 @@ ROW='{"sender": 0, "pattern": "bars", "width": 1280, "height": 720, "rate": 30, 
 source scripts/lib-gate-lock.sh
 cleanup() {
     for row in 0 1; do
-        curl -s -X POST "$BENCH/api/demo/stop" -d "{\"sender\": $row}" > /dev/null 2>&1
+        curl -s -X POST "$BENCH/api/v1/demo/stop" -d "{\"sender\": $row}" > /dev/null 2>&1
     done
     for pid in $PIDS; do kill "$pid" 2>/dev/null; done
     wait 2>/dev/null
@@ -74,10 +74,10 @@ trap cleanup EXIT INT TERM HUP
 
 target/release/lunalux-bench --config "$OUT/config.toml" > "$OUT/bench.txt" 2>&1 &
 PIDS="$PIDS $!"
-for _ in $(seq 1 40); do curl -s "$BENCH/api/connections" > /dev/null && break; sleep 0.25; done
+for _ in $(seq 1 40); do curl -s "$BENCH/api/v1/connections" > /dev/null && break; sleep 0.25; done
 
 # The sender first (agent-workflow: a receiver starts after its sender).
-curl -s -X POST "$BENCH/api/demo/start" -H 'Content-Type: application/json' -d "$ROW"; echo
+curl -s -X POST "$BENCH/api/v1/demo/start" -H 'Content-Type: application/json' -d "$ROW"; echo
 sleep 2
 target/release/lunalux-multiview --config "$OUT/config.toml" --node-service-port 7930 --name T09 \
     --layout 2x2 --labels on --duration 30 > "$OUT/wall.txt" 2>&1 &
@@ -85,7 +85,7 @@ PIDS="$PIDS $!"
 
 # Route the tile to the row through the scratch Bench, as the page does.
 for _ in $(seq 1 30); do
-    curl -s "$BENCH/api/connections" > "$OUT/connections.json"
+    curl -s "$BENCH/api/v1/connections" > "$OUT/connections.json"
     python3 - "$OUT/connections.json" > "$OUT/route.json" <<'PY' && break
 import json, sys
 view = json.load(open(sys.argv[1]))
@@ -110,13 +110,13 @@ PY
     sleep 1
 done
 [ -s "$OUT/route.json" ] || { echo "the scratch Connections never showed the row and the tile"; exit 1; }
-curl -s -X POST "$BENCH/api/connections/patch" -H 'Content-Type: application/json' -d @"$OUT/route.json"; echo
+curl -s -X POST "$BENCH/api/v1/connections/patch" -H 'Content-Type: application/json' -d @"$OUT/route.json"; echo
 
 sleep 6
 echo "==> stopping the source for ${STOPPED} s"
-curl -s -X POST "$BENCH/api/demo/stop" -d '{"sender": 0}'; echo
+curl -s -X POST "$BENCH/api/v1/demo/stop" -d '{"sender": 0}'; echo
 sleep "$STOPPED"
-curl -s -X POST "$BENCH/api/demo/start" -H 'Content-Type: application/json' -d "$ROW"; echo
+curl -s -X POST "$BENCH/api/v1/demo/start" -H 'Content-Type: application/json' -d "$ROW"; echo
 sleep 8
 
 curl -s "$BENCH/api/v1/events" | python3 -m json.tool > "$OUT/events.json"

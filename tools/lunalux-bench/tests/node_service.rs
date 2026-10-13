@@ -386,7 +386,7 @@ fn a_parked_long_poll_does_not_stall_the_page() {
     // The client's poller is now parked on the service's changes route for
     // fifteen seconds. Ask the page for something in the meantime.
     let started = Instant::now();
-    let (status, body) = get(&page, "/api/status");
+    let (status, body) = get(&page, "/api/v1/status");
     let spent = started.elapsed();
     assert_eq!(status, 200);
     assert!(body.contains("headline"), "{body}");
@@ -414,7 +414,7 @@ fn the_service_answers_under_its_versioned_prefix_and_nowhere_else() {
     assert_eq!(status, 404);
 
     // And the page's own routes are untouched by any of it.
-    let (status, _) = get(&page, "/api/catalog");
+    let (status, _) = get(&page, "/api/v1/catalog");
     assert_eq!(status, 200);
     std::fs::remove_dir_all(dir).ok();
 }

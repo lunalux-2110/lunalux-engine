@@ -556,7 +556,7 @@ impl ProcessLauncher for SystemProcessLauncher {
             }
         }
         let path = ensure_binary(binary, &|line: String| {
-            lunalux_log::say!("lunalux-bench: {line}");
+            lunalux_log::say!("lunalux: {line}");
         })?;
         // An installed app opens through Launch Services, exactly as its
         // Dock icon would: a running one comes forward, and it is nobody's
@@ -718,7 +718,7 @@ mod tests {
     }
 
     /// MV-14: a headless engine has no display on purpose, and says that —
-    /// never "open LunaLux Bench from the app grid" on a machine with none.
+    /// never "open LunaLux from the app grid" on a machine with none.
     #[test]
     fn a_headless_engine_says_it_is_headless_rather_than_outside_its_desktop() {
         let why = no_display_in(None, None, true).expect("no display, by role");
@@ -838,8 +838,7 @@ mod tests {
         // Bench.app was dragged, together with Viewer.app, out of
         // /Applications to somewhere else — current_exe() is the only way
         // to discover that, never a hardcoded absolute path.
-        let bench_exe =
-            PathBuf::from("/Volumes/External/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app");
+        let bench_exe = PathBuf::from("/Volumes/External/LunaLux.app/Contents/MacOS/lunalux");
         let expected =
             PathBuf::from("/Volumes/External/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev");
         let exists = |p: &Path| p == expected;
@@ -851,13 +850,12 @@ mod tests {
 
     #[test]
     fn a_cli_tool_is_found_in_the_dev_bin_beside_a_moved_bench() {
-        // The dev-update layout: ~/Applications/LunaLux/LunaLux Bench.app
+        // The dev-update layout: ~/Applications/LunaLux/LunaLux.app
         // and ~/Applications/LunaLux/bin/lunalux-pattern. Bench must find
         // the pattern sender there, not only in /usr/local/bin — the bug
         // the owner hit on shrimpbrat after a dev install (no .pkg).
-        let bench_exe = PathBuf::from(
-            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        );
+        let bench_exe =
+            PathBuf::from("/Users/me/Applications/LunaLux/LunaLux.app/Contents/MacOS/lunalux");
         let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
         let exists = |p: &Path| p == expected;
         assert_eq!(
@@ -870,9 +868,8 @@ mod tests {
     fn a_cli_tool_falls_back_to_usr_local_bin_when_nothing_is_beside_bench() {
         // A real .pkg install: no bin/ sibling next to Bench, so the system
         // path is used exactly as it always was.
-        let bench_exe = PathBuf::from(
-            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        );
+        let bench_exe =
+            PathBuf::from("/Users/me/Applications/LunaLux/LunaLux.app/Contents/MacOS/lunalux");
         let pkg = PathBuf::from("/usr/local/bin/lunalux-pattern");
         let exists = |p: &Path| p == pkg;
         assert_eq!(
@@ -888,7 +885,7 @@ mod tests {
         // pattern sits next to it as bin/lunalux-pattern. Bench must find
         // it — the lab-brat bug where a LaunchAgent Bench could not launch
         // its own sender because it only looked in /usr/local/bin.
-        let bench_exe = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-bench");
+        let bench_exe = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux");
         let expected = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
         let exists = |p: &Path| p == expected;
         assert_eq!(
@@ -905,7 +902,7 @@ mod tests {
         // Under the dev name `viewer-dev`, Bench on the-brain found no
         // viewer at all. That script and this lookup have to agree, and
         // this test is the half of the agreement that can be run.
-        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux-bench");
+        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux");
         let expected = PathBuf::from("/home/me/.local/bin/lunalux-viewer-dev");
         let exists = |p: &Path| p == expected;
         assert_eq!(
@@ -919,9 +916,8 @@ mod tests {
         // The skew that broke the owner's test: BOTH exist, and the copy
         // beside a dev-update Bench is the one that matches its --log flag.
         // The stale /usr/local/bin pkg copy must not win.
-        let bench_exe = PathBuf::from(
-            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        );
+        let bench_exe =
+            PathBuf::from("/Users/me/Applications/LunaLux/LunaLux.app/Contents/MacOS/lunalux");
         let sibling = PathBuf::from("/Users/me/Applications/LunaLux/bin/lunalux-pattern");
         let stale = PathBuf::from("/usr/local/bin/lunalux-pattern");
         let exists = |p: &Path| p == sibling || p == stale;
@@ -936,9 +932,8 @@ mod tests {
     fn a_version_matched_viewer_sibling_beats_a_stale_applications_copy() {
         // Same skew, the AppBundle arm: a dev Bench must not launch a stale
         // /Applications viewer over its own matched one.
-        let bench_exe = PathBuf::from(
-            "/Users/me/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        );
+        let bench_exe =
+            PathBuf::from("/Users/me/Applications/LunaLux/LunaLux.app/Contents/MacOS/lunalux");
         let sibling = PathBuf::from(
             "/Users/me/Applications/LunaLux/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev",
         );
@@ -955,7 +950,7 @@ mod tests {
     fn a_bare_dev_binary_is_never_mistaken_for_a_bundle() {
         // `cargo run`'s own output path has no Contents/MacOS around it —
         // current_exe() must not invent a sibling app from it.
-        let exe = PathBuf::from("/Users/dev/lunalux-engine/target/release/lunalux-bench-app");
+        let exe = PathBuf::from("/Users/dev/lunalux-engine/target/release/lunalux-app");
         assert_eq!(bundle_container_dir(&exe), None);
     }
 
@@ -1013,7 +1008,7 @@ mod tests {
         // The systemd user service runs /usr/bin/lunalux-bench, so the
         // sibling rule already finds these; the system path is the same
         // place and dedup collapses them.
-        let bench_exe = PathBuf::from("/usr/bin/lunalux-bench");
+        let bench_exe = PathBuf::from("/usr/bin/lunalux");
         for (binary, expected) in [
             (Binary::Viewer, "/usr/bin/lunalux-viewer-dev"),
             (Binary::Pattern, "/usr/bin/lunalux-pattern"),
@@ -1036,7 +1031,7 @@ mod tests {
     fn a_dev_bench_on_a_deb_box_takes_its_own_viewer_not_the_packaged_one() {
         // dev-installs-are-not-operator-installs, on Linux: both exist,
         // and the ~/.local/bin Bench must launch the ~/.local/bin viewer.
-        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux-bench");
+        let bench_exe = PathBuf::from("/home/me/.local/bin/lunalux");
         let sibling = PathBuf::from("/home/me/.local/bin/lunalux-viewer-dev");
         let packaged = PathBuf::from("/usr/bin/lunalux-viewer-dev");
         let exists = |p: &Path| p == sibling || p == packaged;
@@ -1078,7 +1073,7 @@ mod dev_pairing_tests {
     fn a_bench_run_from_a_workspace_prefers_its_own_viewer_over_the_installed_one() {
         // Both exist; the dev bench must take the dev viewer, or a flag the
         // workspace pair share is refused by an older installed binary.
-        let dev_bench = PathBuf::from("/w/target/release/lunalux-bench");
+        let dev_bench = PathBuf::from("/w/target/release/lunalux");
         let found = locate(
             Layout::Pkg,
             Binary::Viewer,
@@ -1090,8 +1085,7 @@ mod dev_pairing_tests {
             "dev pairs with dev"
         );
         // And an installed bench still takes the installed viewer first.
-        let installed =
-            PathBuf::from("/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app");
+        let installed = PathBuf::from("/Applications/LunaLux.app/Contents/MacOS/lunalux");
         let found = locate(
             Layout::Pkg,
             Binary::Viewer,

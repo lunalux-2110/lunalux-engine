@@ -76,7 +76,7 @@ done
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
     ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
     echo \$! > bench.pid
-    for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/connections > /dev/null && break; sleep 0.25; done
+    for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/v1/connections > /dev/null && break; sleep 0.25; done
     ~/$SCRATCH/src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
         --layout 2x2 --labels on --duration 50 > wall.txt 2>&1" &
 WALL=$!
@@ -96,7 +96,7 @@ PIDS="$PIDS $!"
 
 # Route the wall's output to the window through the scratch Bench.
 for _ in $(seq 1 30); do
-    ssh -n the-brain "curl -s 127.0.0.1:7930/api/connections" > "$OUT/connections-before.json"
+    ssh -n the-brain "curl -s 127.0.0.1:7930/api/v1/connections" > "$OUT/connections-before.json"
     python3 - "$OUT/connections-before.json" "$HERE" > "$OUT/route.txt" <<'PY' && break
 import json, sys
 view = json.load(open(sys.argv[1]))
@@ -124,7 +124,7 @@ body=$(python3 -c 'import json, sys; print(json.dumps(dict(zip(
     ["from_node", "sender", "to_node", "receiver"], sys.argv[1:]), follow_audio=False)))' \
     "$from" "$sender" "$to" "$receiver")
 mark "route"
-ssh -n the-brain "curl -s -X POST 127.0.0.1:7930/api/connections/patch -H 'Content-Type: application/json' \
+ssh -n the-brain "curl -s -X POST 127.0.0.1:7930/api/v1/connections/patch -H 'Content-Type: application/json' \
     -d '$body'" > "$OUT/patch.json"
 cat "$OUT/patch.json"; echo
 
@@ -138,8 +138,8 @@ ssh -n the-brain "curl -s -X PATCH $WALL_API -H 'Content-Type: application/json'
     -d '{\"resend20\": {\"large_packets\": false}}'" > "$OUT/large-off.json"
 sleep 10
 mark "end"
-curl -s 127.0.0.1:7930/api/connections > /dev/null 2>&1
-ssh -n the-brain "curl -s 127.0.0.1:7930/api/connections" > "$OUT/connections-after.json"
+curl -s 127.0.0.1:7930/api/v1/connections > /dev/null 2>&1
+ssh -n the-brain "curl -s 127.0.0.1:7930/api/v1/connections" > "$OUT/connections-after.json"
 
 wait "$WALL"
 scp -q "the-brain:$SCRATCH/bench.txt" "the-brain:$SCRATCH/wall.txt" "$OUT/" 2>/dev/null

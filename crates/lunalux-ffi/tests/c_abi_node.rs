@@ -714,7 +714,7 @@ fn a_sender_registers_and_a_controller_starts_it_through_the_c_abi() {
 #[test]
 fn a_host_can_say_which_engine_and_which_bench() {
     let engine = text(lunalux_version());
-    // A `git describe` string, as Bench's `/api/status` says it — or, in a
+    // A `git describe` string, as Bench's `/api/v1/status` says it — or, in a
     // tree with no git (a source tarball, or `scripts/linux-gate.sh`, which
     // does not copy `.git`), the crate version `lunalux-log` falls back to.
     assert!(

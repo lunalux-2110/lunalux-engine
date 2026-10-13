@@ -106,7 +106,7 @@ struct Cli {
     #[arg(long)]
     sdp: Vec<PathBuf>,
 
-    /// Names of streams saved on this machine (LunaLux Bench's "Save this
+    /// Names of streams saved on this machine (LunaLux's "Save this
     /// stream", or a `.sdp` dropped into the streams folder by hand).
     /// Repeat for several, and mix freely with `--sdp`. `--list-streams`
     /// shows what there is.
@@ -220,7 +220,7 @@ struct Cli {
 
     /// Whose destination this window is — shown on the no-signal card so a
     /// black window can introduce itself ("lab-brat · Viewer 1").
-    /// Set by LunaLux Bench when a controller routes to one of this
+    /// Set by LunaLux when a controller routes to one of this
     /// machine's receivers; a hand-started viewer has no need of it.
     #[arg(long)]
     identity: Option<String>,
@@ -402,7 +402,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     // Read, never written: `viewer-dev` is a developer's tool and should
-    // not leave a settings file behind. LunaLux Bench creates it.
+    // not leave a settings file behind. LunaLux creates it.
     let settings = Config::open(cli.config.as_deref()).map_err(|e| e.to_string())?;
     for warning in &settings.warnings {
         lunalux_log::say!("viewer-dev: {} — {warning}", settings.path.display());
@@ -756,8 +756,8 @@ fn resolve_from_device(
         let message = "No device control address is set, so there is nothing to auto-pick a \
                         source from. Pass --synthetic for a loopback test picture, or --sdp/\
                         --addr to join a stream directly — neither needs a device. To have \
-                        LunaLux Viewer find a device's stream on its own, open LunaLux Bench \
-                        and set its control address in Settings."
+                        LunaLux Viewer find a device's stream on its own, open LunaLux Settings \
+                        and set its control address under System."
             .to_string();
         if bundle_launch {
             dialog::explain("LunaLux Viewer has no source yet", &message);
@@ -775,7 +775,7 @@ fn resolve_from_device(
         AutoSource::NothingLive => {
             let message = format!(
                 "{} answers, but nothing is transmitting right now. Start a source and try \
-                 again, or open LunaLux Bench to check the device.",
+                 again, or open LunaLux Settings to check the device.",
                 device.endpoint()
             );
             if bundle_launch {

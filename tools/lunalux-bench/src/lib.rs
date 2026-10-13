@@ -1,4 +1,4 @@
-//! LunaLux Bench — the local web app that runs the hardware bench.
+//! LunaLux — the local web app that runs the hardware bench.
 //!
 //! Goal doc: `../lunalux-meta/goals/lunalux-bench.md`. It exists because
 //! terminal scripts turned out to be a poor interface for hardware work:
@@ -92,7 +92,7 @@ pub mod watch;
 /// The exact build this binary came from (`build.rs`: `git describe --tags
 /// --always --dirty`, falling back to the crate version with no `.git`).
 ///
-/// Shown on the page and in `/api/status` so an operator can tell a stale
+/// Shown on the page and in `/api/v1/status` so an operator can tell a stale
 /// process apart from the one they meant to start — the gap M4-10 fell
 /// into, where a four-day-old bench silently answered for a build nobody
 /// running it knew was old. `lunalux-bench-app` also compares this against

@@ -14,8 +14,8 @@ How it works, and why it needs nothing but a Chrome:
 
 - It builds a standalone copy of `tools/lunalux-bench/src/ui/index.html`
   with a small fake server in front of it: `fetch` is replaced, before the
-  page's own script runs, by one that answers `/api/connections` from a
-  fixture and acts on `/api/connections/patch` and `/unpatch` the way a
+  page's own script runs, by one that answers `/api/v1/connections` from a
+  fixture and acts on `/api/v1/connections/patch` and `/unpatch` the way a
   real converter does — including one that refuses.
 - A driver script appended to the page walks the scenarios below in the
   page's own JavaScript: it picks sources and presses buttons the way an
@@ -61,7 +61,7 @@ And the panel's layout (UI-06), each in a window of its own size — 1440 and
 - each list scrolls on its own: scrolling the destinations moves neither
   the sources nor the page.
 
-And the Test Pattern Sender (UI-04), from `/api/demo` fixtures:
+And the Test Pattern Sender (UI-04), from `/api/v1/demo` fixtures:
 
 - every picture in the list has the one audio block; the sync test's Tone
   is ticked and locked (its beeps are its sound), every other picture's is
@@ -279,7 +279,7 @@ def fixture_unrouting():
 
 
 def this_machine_status(sending=None, receiving=None):
-    """`/api/status` on prawnstar with no converter set: one pattern
+    """`/api/v1/status` on prawnstar with no converter set: one pattern
     sending, one Viewer window receiving."""
     return {
         "version": "v0.4.0-12-gabc", "machine": "prawnstar", "headless": False,
@@ -391,11 +391,11 @@ def fixture_broken():
 
 
 def fixture_senders(states, refusing=(), no_input=()):
-    """N-21: the bench converter's own senders, as `/api/connections` lists
+    """N-21: the bench converter's own senders, as `/api/v1/connections` lists
     them. `states` is (name, essence, sending, received_by) per sender; a
     name in `refusing` answers Turn on with the device's refusal. N-27: a
     name in `no_input` is on with nothing coming in on its input — IS-05
-    on, IS-04 not transmitting — which `/api/connections` says as
+    on, IS-04 not transmitting — which `/api/v1/connections` says as
     `signal_in: false`; it still describes its stream, as Unit B's audio
     does."""
     state = fixture()
@@ -566,8 +566,8 @@ window.fetch = async function (url, options) {
     }
     return null;
   };
-  if (path === '/api/connections' && state) return reply(JSON.parse(JSON.stringify(state)));
-  if (path === '/api/connections/patch' && method === 'POST') {
+  if (path === '/api/v1/connections' && state) return reply(JSON.parse(JSON.stringify(state)));
+  if (path === '/api/v1/connections/patch' && method === 'POST') {
     window.__FAKE.lastPatch = body;
     const row = find(body.to_node, body.receiver);
     if (!row) return reply({error: 'No such receiver.'});
@@ -577,7 +577,7 @@ window.fetch = async function (url, options) {
                         listening_to: '239.20.20.1:5004'});
     return reply({message: `Patched ${row.name}.`});
   }
-  if (path === '/api/connections/unpatch' && method === 'POST') {
+  if (path === '/api/v1/connections/unpatch' && method === 'POST') {
     const row = find(body.node, body.receiver);
     if (!row) return reply({error: 'No such receiver.'});
     if (row.wedged) return reply({error: `${row.name} refused the change (400).`});
@@ -620,8 +620,8 @@ window.fetch = async function (url, options) {
     }
     return reply({ok: true, message: `Turned on ${turned} senders on ${device.name}.`});
   }
-  if (path === '/api/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
-  if (path === '/api/demo/start' && method === 'POST') {
+  if (path === '/api/v1/demo') return reply(window.__FAKE.demo || {senders: [], groups: []});
+  if (path === '/api/v1/demo/start' && method === 'POST') {
     window.__FAKE.started = body;
     window.__FAKE.posts = (window.__FAKE.posts || 0) + 1;
     // N-29: as the server refuses a group someone else has.
@@ -637,8 +637,8 @@ window.fetch = async function (url, options) {
     return reply({ok: true, message: 'Pattern 1 is starting.'});
   }
   // V-06: the Viewer card — Viewer's own page, and Open Viewer.
-  if (path === '/api/viewer') return reply({page: 'http://127.0.0.1:7900/'});
-  if (path === '/api/viewer/open' && method === 'POST') {
+  if (path === '/api/v1/viewer') return reply({page: 'http://127.0.0.1:7900/'});
+  if (path === '/api/v1/viewer/open' && method === 'POST') {
     window.__FAKE.viewerOpened = (window.__FAKE.viewerOpened || 0) + 1;
     return reply({ok: true, message: 'Opening LunaLux Viewer.'});
   }
@@ -658,11 +658,11 @@ window.fetch = async function (url, options) {
   // UI-08: this machine's clock, as the node service reports it.
   if (path === '/api/v1/ptp') return reply(window.__FAKE.ptp || {});
   // TOOL-05: the Timing page's list, and one log's text.
-  if (path === '/api/timing') {
+  if (path === '/api/v1/timing') {
     const t = window.__FAKE.timing || {root: '/results', logs: []};
     return reply({root: t.root, logs: t.logs.map(({text, ...log}) => log)});
   }
-  if (path === '/api/timing/log') {
+  if (path === '/api/v1/timing/log') {
     const id = decodeURIComponent((String(url).match(/[?&]id=([^&]*)/) || [])[1] || '');
     const log = ((window.__FAKE.timing || {}).logs || []).find((l) => l.id === id);
     if (!log) return reply({error: `There is no log ${id}.`}, 404);
@@ -1273,7 +1273,7 @@ DRIVER = r"""
       continue;
     }
     if (scenario.panel === 'processes') {
-      // N-19: the Processes panel, drawn from one `/api/ps` answer.
+      // N-19: the Processes panel, drawn from one `/api/v1/ps` answer.
       try {
         const was = location.hash;
         location.hash = '#system';
@@ -1392,7 +1392,7 @@ DRIVER = r"""
       continue;
     }
     if (scenario.panel === 'this-machine') {
-      // UI-09: the status bar, drawn from one `/api/status` answer.
+      // UI-09: the status bar, drawn from one `/api/v1/status` answer.
       try {
         renderStatus(JSON.parse(JSON.stringify(scenario.status)));
         const el = (id) => document.getElementById(id);
@@ -1450,7 +1450,7 @@ DRIVER = r"""
     }
     try {
       window.__FAKE.state = JSON.parse(JSON.stringify(scenario.fixture));
-      // What /api/status said about this machine (R-40's BPF line).
+      // What /api/v1/status said about this machine (R-40's BPF line).
       STATUS = scenario.status || null;
       PATCH_FROM = null;
       patchFromMissing = 0;
@@ -1545,7 +1545,7 @@ GB = 1_000_000_000
 
 
 def ps_lunalux_itself():
-    """`/api/ps` on prawnstar, 2026-09-29: the engine and its Settings
+    """`/api/v1/ps` on prawnstar, 2026-09-29: the engine and its Settings
     window, both launchd's children, which the owner could not tell from
     orphans (N-19)."""
     row = lambda pid, name, part: {
@@ -1626,7 +1626,7 @@ def utilization_reported():
     return doc
 
 
-# R-40: what /api/status says on a Mac whose boot daemon predates
+# R-40: what /api/v1/status says on a Mac whose boot daemon predates
 # provisioning (server.rs's bpf_json). R-46: no terminal command in it —
 # the fix is the page's "Set up capture…" button.
 BPF_WARNING = ("Only 4 BPF capture devices are usable on this machine. Receivers past that "
@@ -1642,7 +1642,7 @@ BPF_NEEDS_LOGIN = ("Capture is set up, but this login does not have it yet. "
 
 
 def demo_on_base(advertised=None):
-    """`/api/demo` on a machine whose pool starts at the owner's
+    """`/api/v1/demo` on a machine whose pool starts at the owner's
     per-machine convention, 239.21.155.1. `advertised` is where the row
     says it sends when that is not the pool's first group (UI-05); the
     list offers free groups of the pool (N-29)."""
@@ -1655,7 +1655,7 @@ def demo_on_base(advertised=None):
 def demo(default_shape="embed", live=False, request=None, not_sending=None,
          priority_warning=None, large_packets_unavailable=None, receivers=None,
          stopped=False, settings=None):
-    """`/api/demo`: one pattern row on a machine whose clock setting is PTP.
+    """`/api/v1/demo`: one pattern row on a machine whose clock setting is PTP.
     `default_shape` is what the server says when a converter is configured
     (embed) or not (standard); `live` puts a stream on the row, started
     with `request` (the page's shape) and, with `not_sending`, running but
@@ -2802,7 +2802,7 @@ def check(results, tokens):
         fail("sender-shape-hint", "an idle row does not say which clock it will declare")
 
     # R-40: too few BPF devices is one amber line, on this Mac's row, and
-    # only when /api/status says so.
+    # only when /api/v1/status says so.
     s = "too-few-bpf-devices"
     if s in ran:
         warnings = results[s].get("warnings", [])
@@ -2842,7 +2842,7 @@ def check(results, tokens):
         if name in ran and any("sudo" in w["text"] for w in results[name].get("warnings", [])):
             fail(name, "a capture warning tells the operator to run a terminal command")
     if "nothing-chosen" in ran and results["nothing-chosen"].get("warnings"):
-        fail("nothing-chosen", "a BPF line with nothing in /api/status to say")
+        fail("nothing-chosen", "a BPF line with nothing in /api/v1/status to say")
 
     # Nothing chosen: a free row's only action is a disabled Patch, not in
     # go-green; a busy row's is red Unpatch.

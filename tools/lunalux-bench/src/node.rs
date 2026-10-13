@@ -187,7 +187,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     let migrated = crate::pattern_sender::migrate_identity(&mut identity);
     if migrated > 0 {
         lunalux_log::say!(
-            "lunalux-bench: this machine's test pattern senders are now named rows; {migrated} \
+            "lunalux: this machine's test pattern senders are now named rows; {migrated} \
              saved identities were carried over, so controllers keep the routes they have."
         );
     }
@@ -196,14 +196,14 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     // for the same reason as the line above: before the node reads an id.
     match crate::viewer_app::migrate_slots(config, config_path, &mut identity) {
         Ok(moved) if !moved.is_empty() => lunalux_log::say!(
-            "lunalux-bench: this machine's viewer slots ({}) are now LunaLux Viewer windows. \
+            "lunalux: this machine's viewer slots ({}) are now LunaLux Viewer windows. \
              Their NMOS identities and routes were carried over; open and rename them in \
              LunaLux Viewer.",
             moved.join(", ")
         ),
         Ok(_) => {}
         Err(problem) => lunalux_log::say!(
-            "lunalux-bench: this machine's viewer slots could not be moved into LunaLux Viewer \
+            "lunalux: this machine's viewer slots could not be moved into LunaLux Viewer \
              yet: {problem}. The next start tries again."
         ),
     }
@@ -221,7 +221,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     });
     if !moved.is_empty() {
         lunalux_log::say!(
-            "lunalux-bench: each test pattern row now keeps its own group: {}.",
+            "lunalux: each test pattern row now keeps its own group: {}.",
             moved
                 .iter()
                 .map(|(name, group)| format!("{name} on {group}"))

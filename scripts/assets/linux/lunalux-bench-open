@@ -18,7 +18,7 @@
 # held the port, accepted routes and could open no viewer. This launcher
 # runs on the desktop, so it has the display: it hands it to the user
 # manager, and a Bench that says it has none (`has_display` in
-# /api/status) is asked to stop and started again by the service, where
+# /api/v1/status) is asked to stop and started again by the service, where
 # it can open windows.
 set -u
 
@@ -108,20 +108,20 @@ wait_for_page || not_answering
 # MV-14: an engine run headless (`lunalux-headless on`) has no display on
 # purpose, and its walls are running from it. It is never replaced: the
 # page opens on it as it is.
-status="$(get /api/status)"
+status="$(get /api/v1/status)"
 if [[ "$status" == *'"headless":true'* ]]; then
     :
 elif [ "${#display_vars[@]}" -gt 0 ] && [[ "$status" == *'"has_display":false'* ]]; then
     # A Bench that cannot open a window, and this launcher is on a desktop
     # that can: replace it with the service's.
-    get /api/shutdown >/dev/null
+    get /api/v1/shutdown >/dev/null
     deadline=$((SECONDS + 5))
     while answers && [ "$SECONDS" -lt "$deadline" ]; do
         sleep 0.25
     done
     systemctl --user restart "$UNIT" 2>/dev/null
     wait_for_page || not_answering
-    if [[ "$(get /api/status)" == *'"has_display":false'* ]]; then
+    if [[ "$(get /api/v1/status)" == *'"has_display":false'* ]]; then
         tell "LunaLux is running, but it has no display to open viewers on.
 
 See how it was started:

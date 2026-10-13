@@ -14,7 +14,7 @@ pub enum ClockError {
     /// state of a machine nobody has turned it on for.
     #[error(
         "this machine's PTP service is not running (no clock at {}) — turn PTP on in \
-         LunaLux Bench's Settings",
+         LunaLux Settings",
         path.display()
     )]
     NotRunning {

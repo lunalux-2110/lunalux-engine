@@ -52,7 +52,7 @@ impl RowGroups {
                     .collect(),
                 Err(e) => {
                     eprintln!(
-                        "lunalux-bench: {} is not readable ({e}); each pattern row takes the \
+                        "lunalux: {} is not readable ({e}); each pattern row takes the \
                          group it had before N-29 again.",
                         path.display()
                     );
@@ -128,7 +128,7 @@ impl RowGroups {
             std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &self.path));
         if let Err(e) = written {
             eprintln!(
-                "lunalux-bench: could not write {} ({e}); a pattern row's group may not survive \
+                "lunalux: could not write {} ({e}); a pattern row's group may not survive \
                  a restart.",
                 self.path.display()
             );

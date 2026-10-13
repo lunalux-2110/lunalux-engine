@@ -100,7 +100,7 @@ PY
 
 "$BENCH" --config "$CONFIG" > "$OUT/bench.log" 2>&1 &
 PIDS="$PIDS $!"
-for _ in $(seq 1 40); do curl -s "$API/api/connections" > /dev/null && break; sleep 0.25; done
+for _ in $(seq 1 40); do curl -s "$API/api/v1/connections" > /dev/null && break; sleep 0.25; done
 
 echo "=== the sender: a wall re-sending itself as PyroWave to 127.0.0.1:$RESEND_PORT"
 "$WALL" --config "$CONFIG" --synthetic 2 --layout 2x2 --no-nmos \

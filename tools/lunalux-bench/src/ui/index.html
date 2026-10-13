@@ -713,7 +713,7 @@
   <div class="where" id="build"></div>
   <!-- R-22: a test keeps measuring even while another tab is open, so
        leaving Tests must never hide that it is still running. -->
-  <a href="#tests" class="run-indicator hidden" id="run-indicator">Test running…</a>
+  <a href="#bench" class="run-indicator hidden" id="run-indicator">Test running…</a>
   <!-- P-03: nonzero here means "something LunaLux-spawned is still using
        this machine" — visible from every section, not only Settings,
        which is where the full list with carrier detail lives. -->
@@ -771,7 +771,10 @@
     <a href="#viewer" data-section="viewer">Viewer</a>
     <a href="#sender" data-section="sender">Test Pattern Sender</a>
     <a href="#ptp" data-section="ptp">PTP clock</a>
-    <a href="#tests" data-section="tests">Tests</a>
+    <!-- R-41 (ADR 0033 "The words"): Bench is the tests — the loopback
+         check, the soaks, their history — a tab of LunaLux Settings, no
+         longer the app's name. -->
+    <a href="#bench" data-section="bench">Bench</a>
     <a href="#timing" data-section="timing">Timing</a>
     <a href="#utilization" data-section="utilization">Utilization</a>
     <!-- UI-09: System, not Settings — the window is LunaLux Settings, so
@@ -914,7 +917,7 @@
         <label for="receiver-sdp">SDP</label>
         <textarea id="receiver-sdp" spellcheck="false"></textarea>
         <span class="hint">The SDP text itself. A <a href="#sender">pattern row</a> and the
-          <a href="#tests">Loopback check</a> each show theirs.</span>
+          <a href="#bench">Loopback check</a> each show theirs.</span>
       </div>
 
       <div class="understood hidden" id="sdp-understood"></div>
@@ -1262,7 +1265,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   </section>
   </section>
 
-  <section id="section-tests" class="page">
+  <section id="section-bench" class="page">
   <section id="run-section" class="hidden">
     <h2>Test in progress</h2>
     <div class="panel">
@@ -1543,7 +1546,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
           </p>
           <div class="row">
             <button id="log-reveal">Show in Finder</button>
-            <a id="log-download" href="api/logging/download" download>Download the latest log</a>
+            <a id="log-download" href="api/v1/logging/download" download>Download the latest log</a>
           </div>
           <p class="result hidden" id="log-result"></p>
         </fieldset>
@@ -1559,7 +1562,7 @@ Only LunaLux receivers on a jumbo network can take them.</p>
   </section>
 
   <!-- P-03: "one place that lists every LunaLux process alive on this
-       machine" — read from the machine's own process table (`/api/ps`),
+       machine" — read from the machine's own process table (`/api/v1/ps`),
        not from what this running Bench remembers starting, so a process
        from an old session or a script run by hand shows up here too. -->
   <section id="ps-section">
@@ -1656,11 +1659,11 @@ const $ = (id) => document.getElementById(id);
 // against the whole document regardless of which `.page` is showing, or a
 // patch made from NMOS would not show up on Viewer until that tab was
 // reopened.
-const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'tests', 'timing', 'utilization', 'system'];
+const SECTIONS = ['machines', 'nmos', 'viewer', 'sender', 'ptp', 'bench', 'timing', 'utilization', 'system'];
 const DEFAULT_SECTION = 'nmos';
 // UI-09: Settings became System; a link or a bookmark to the old name
 // still lands there.
-const SECTION_ALIASES = {settings: 'system'};
+const SECTION_ALIASES = {settings: 'system', tests: 'bench'};
 function currentSection() {
   const asked = location.hash.replace(/^#/, '');
   const name = SECTION_ALIASES[asked] || asked;
@@ -1782,7 +1785,7 @@ async function heartbeat() {
   try {
     // no-store: this must reach the server, never a cache — the same
     // reason the server itself sends Cache-Control on the page shell.
-    const response = await fetch('api/status', { cache: 'no-store' });
+    const response = await fetch('api/v1/status', { cache: 'no-store' });
     if (!response.ok) throw new Error(`status ${response.status}`);
     heartbeatMisses = 0;
     $('dead-overlay').classList.add('hidden');
@@ -2552,7 +2555,7 @@ function drawDestination(node, destination) {
       take.disabled = true;
       try {
         showConnectionsBusy(`Patching ${destination.name}…`);
-        const answer = await postJSON('api/connections/patch', {
+        const answer = await postJSON('api/v1/connections/patch', {
           from_node: PATCH_FROM.node, sender: PATCH_FROM.id,
           to_node: node.key, receiver: destination.id,
           // UI-06: a pictures-only page leaves the audio where it is.
@@ -2583,7 +2586,7 @@ function drawDestination(node, destination) {
       stop.disabled = true;
       try {
         showConnectionsBusy(`Unpatching ${destination.name}…`);
-        const answer = await postJSON('api/connections/unpatch',
+        const answer = await postJSON('api/v1/connections/unpatch',
           {node: node.key, receiver: destination.id});
         showConnectionsResult(answer);
         await settleConnections();
@@ -2630,7 +2633,7 @@ function carrying(destination, choice) {
 
 // Read the routing back after an action, a few times, briefly.
 //
-// UI-03: `/api/connections/patch` returns once the *box* has confirmed
+// UI-03: `/api/v1/connections/patch` returns once the *box* has confirmed
 // the change, but the panel's own picture is rebuilt by a background
 // thread that walks every node — `refresh_now` asks for that walk, it does
 // not wait for it. One refresh straight after the POST therefore reads the
@@ -2641,7 +2644,7 @@ function carrying(destination, choice) {
 async function settleConnections() {
   for (const wait of [0, 300, 700, 1500]) {
     if (wait) await new Promise((done) => setTimeout(done, wait));
-    const data = await getJSON('api/connections');
+    const data = await getJSON('api/v1/connections');
     if (changed('connections', data)) {
       renderConnections(data);
       return;
@@ -2698,7 +2701,7 @@ function showConnectionsResult(answer) {
 }
 
 async function refreshConnections() {
-  const data = await getJSON('api/connections');
+  const data = await getJSON('api/v1/connections');
   if (changed('connections', data)) renderConnections(data);
 }
 
@@ -2813,7 +2816,7 @@ function renderStatus(status) {
     button.textContent = channel.transmitting ? 'Stop sending' : 'Start sending';
     button.onclick = async () => {
       button.disabled = true;
-      await postJSON('api/channel', {channel: channel.name, on: !channel.transmitting});
+      await postJSON('api/v1/channel', {channel: channel.name, on: !channel.transmitting});
       refreshStatus();
     };
     row.appendChild(button);
@@ -2833,12 +2836,12 @@ function renderStatus(status) {
 
 // The Viewer card (V-06): Viewer's page, where its windows are made,
 // named and removed, and a button that opens the app as its icon would.
-// Viewer's default page, for an engine that cannot say (`/api/viewer`).
+// Viewer's default page, for an engine that cannot say (`/api/v1/viewer`).
 const VIEWER_PAGE = 'http://127.0.0.1:7815/';
 async function refreshViewerCard() {
   let page = VIEWER_PAGE;
   try {
-    const data = await getJSON('api/viewer');
+    const data = await getJSON('api/v1/viewer');
     if (data && data.page) page = data.page;
   } catch (_) {
     // Keeps the default.
@@ -2850,7 +2853,7 @@ $('viewer-open').onclick = async () => {
   const button = $('viewer-open');
   button.disabled = true;
   try {
-    const answer = await postJSON('api/viewer/open', {});
+    const answer = await postJSON('api/v1/viewer/open', {});
     // postJSON has already said a refusal.
     if (!answer.error) toast(answer.message || 'Opening LunaLux Viewer.');
   } finally {
@@ -2899,7 +2902,7 @@ function renderWatchSection() {
         ? `Stop watching (${elapsed})` : (WATCH_PHASE_WORDS[watch.phase] || watch.phase) + '…';
       stop.onclick = async () => {
         stop.disabled = true;
-        await postJSON('api/watch/stop', {channel: channel.name});
+        await postJSON('api/v1/watch/stop', {channel: channel.name});
         refreshWatch();
       };
       row.appendChild(stop);
@@ -2908,7 +2911,7 @@ function renderWatchSection() {
       start.textContent = 'Watch';
       start.onclick = async () => {
         start.disabled = true;
-        await postJSON('api/watch/start', {channel: channel.name});
+        await postJSON('api/v1/watch/start', {channel: channel.name});
         refreshWatch();
       };
       row.appendChild(start);
@@ -3023,7 +3026,7 @@ function renderCatalog(catalog) {
     start.textContent = 'Run this test';
     start.onclick = async () => {
       start.disabled = true;
-      await postJSON('api/run/start', {
+      await postJSON('api/v1/run/start', {
         test: test.id,
         channel: channelPicker ? channelPicker.value : null,
         format: formatPicker ? formatPicker.value : null,
@@ -3078,13 +3081,13 @@ function renderRun(run) {
   if (run.phase === 'needs-you' && run.waiting && !run.waiting.self_verifying) {
     const go = document.createElement('button');
     go.className = 'primary'; go.textContent = 'I have done that — continue';
-    go.onclick = () => postJSON('api/run/continue').then(refreshRun);
+    go.onclick = () => postJSON('api/v1/run/continue').then(refreshRun);
     buttons.appendChild(go);
   }
   if (!run.finished) {
     const stop = document.createElement('button');
     stop.textContent = 'Stop';
-    stop.onclick = () => postJSON('api/run/stop').then(refreshRun);
+    stop.onclick = () => postJSON('api/v1/run/stop').then(refreshRun);
     buttons.appendChild(stop);
   }
   for (const folder of run.folders || []) {
@@ -3182,7 +3185,7 @@ function drawSpark(svg, values) {
 }
 
 async function renderHistory() {
-  const history = await getJSON('api/history?limit=25');
+  const history = await getJSON('api/v1/history?limit=25');
   $('history-root').textContent = 'Saved under ' + history.root;
   const list = $('history');
   list.innerHTML = '';
@@ -3210,7 +3213,7 @@ async function renderHistory() {
 }
 
 async function showDetail(id, item) {
-  const detail = await getJSON('api/history/detail?id=' + encodeURIComponent(id));
+  const detail = await getJSON('api/v1/history/detail?id=' + encodeURIComponent(id));
   const existing = item.nextElementSibling;
   if (existing && existing.classList.contains('detail-row')) { existing.remove(); return; }
   const row = document.createElement('li');
@@ -3293,7 +3296,7 @@ function drawGoneNode(node) {
   forget.textContent = 'Forget this device';
   forget.onclick = async () => {
     forget.disabled = true;
-    await postJSON('api/nodes/forget', {name: node.name});
+    await postJSON('api/v1/nodes/forget', {name: node.name});
     refreshStatus();
   };
   row.appendChild(forget);
@@ -3323,7 +3326,7 @@ function escapeHtml(text) {
 }
 
 async function refreshStatus() {
-  const data = await getJSON('api/status');
+  const data = await getJSON('api/v1/status');
   // LX-07: the tab says which machine this is — three machines' pages
   // open side by side are otherwise three tabs called the same. R-51: and
   // LunaLux Settings' window title is this, "LunaLux Settings — the-brain".
@@ -3342,14 +3345,14 @@ async function refreshStatus() {
   if (changed('status', data, ['checked_at'])) renderStatus(data);
 }
 async function refreshRun() {
-  const run = await getJSON('api/run');
+  const run = await getJSON('api/v1/run');
   if (!changed('run', run)) return;
   const wasRunning = RUN && !RUN.finished;
   renderRun(run);
   if (wasRunning && run && run.finished) renderHistory();
 }
 async function refreshWatch() {
-  const watch = await getJSON('api/watch');
+  const watch = await getJSON('api/v1/watch');
   if (!changed('watch', watch)) return;
   WATCH = {};
   for (const channel of (watch && watch.channels) || []) WATCH[channel.channel] = channel;
@@ -3398,7 +3401,7 @@ async function saveShownSdp(prefix) {
 // of its own — every sender card has its own SDP to keep (G-02).
 async function saveSdpText(name, sdp) {
   if (!name) { toast('Give the stream a name to save it under.'); return; }
-  const answer = await postJSON('api/streams/save', {name, sdp});
+  const answer = await postJSON('api/v1/streams/save', {name, sdp});
   if (answer && !answer.error) toast(answer.message || 'Saved.');
   refreshStreams();
 }
@@ -3409,7 +3412,7 @@ $('run-sdp-save').onclick = () => saveShownSdp('run');
 // ------------------------------------------------------------ pasted SDP
 // The text is parsed as it is typed and the result is drawn under the box,
 // because an operator pastes an SDP precisely *because* they do not know
-// what is in it. Nothing here touches a device: /api/sdp/describe parses
+// what is in it. Nothing here touches a device: /api/v1/sdp/describe parses
 // and nothing else, so it is safe to call on every keystroke.
 let describeTimer = null;
 
@@ -3472,7 +3475,7 @@ async function describeSdp() {
     $('sdp-understood').classList.add('hidden');
     return;
   }
-  const response = await fetch('api/sdp/describe', {
+  const response = await fetch('api/v1/sdp/describe', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({sdp: text}),
@@ -3538,7 +3541,7 @@ $('stream-use').onclick = () => {
 $('stream-forget').onclick = async () => {
   const stream = chosenStream();
   if (!stream) { toast('Pick a saved stream first.'); return; }
-  const answer = await postJSON('api/streams/forget', {name: stream.name});
+  const answer = await postJSON('api/v1/streams/forget', {name: stream.name});
   showReceiverResult(answer);
   refreshStreams();
 };
@@ -3548,7 +3551,7 @@ $('stream-save').onclick = async () => {
   const sdp = $('receiver-sdp').value;
   if (!sdp.trim()) { toast('Paste an SDP before saving it.'); return; }
   if (!name) { toast('Give the stream a name to save it under.'); return; }
-  const answer = await postJSON('api/streams/save', {name, sdp});
+  const answer = await postJSON('api/v1/streams/save', {name, sdp});
   showReceiverResult(answer);
   await refreshStreams();
   await refreshSettings();
@@ -3565,7 +3568,7 @@ $('receiver-watch-here').onclick = async () => {
     const sdp = $('receiver-sdp').value.trim();
     if (!sdp) { toast('Paste an SDP first.'); return; }
     const name = $('stream-name').value.trim();
-    const answer = await postJSON('api/watch/start', name ? {sdp, name} : {sdp});
+    const answer = await postJSON('api/v1/watch/start', name ? {sdp, name} : {sdp});
     if (answer.error) { toast(answer.error); return; }
     refreshWatch();
     toast('Opening a viewer window…');
@@ -3585,19 +3588,19 @@ $('receiver-patch').onclick = async () => {
   }
   const request = sdp.trim() ? {channel, sdp, on: true}
                              : {channel, sdp_path: sdpPath, on: true};
-  const answer = await postJSON('api/receiver', request);
+  const answer = await postJSON('api/v1/receiver', request);
   showReceiverResult(answer);
   refreshStatus();
 };
 $('receiver-disconnect').onclick = async () => {
   const channel = $('receiver-channel').value.trim();
   if (!channel) { toast('Name a channel first.'); return; }
-  const answer = await postJSON('api/receiver', {channel, on: false});
+  const answer = await postJSON('api/v1/receiver', {channel, on: false});
   showReceiverResult(answer);
   refreshStatus();
 };
 
-async function refreshStreams() { renderStreams(await getJSON('api/streams')); }
+async function refreshStreams() { renderStreams(await getJSON('api/v1/streams')); }
 
 // ------------------------------------------------- the test pattern senders
 // One card per sender row this machine offers, built once from the
@@ -3938,7 +3941,7 @@ function demoStatus(state, live) {
 }
 
 async function refreshDemo() {
-  const data = await getJSON('api/demo');
+  const data = await getJSON('api/v1/demo');
   if (changed('demo', data)) renderDemo(data);
 }
 
@@ -4026,7 +4029,7 @@ async function startDemo(card, useAnyway) {
   card._posting = true;
   updateApplyOffer(card);
   try {
-    const answer = await postJSON('api/demo/start', Object.assign(
+    const answer = await postJSON('api/v1/demo/start', Object.assign(
       // Which of this machine's senders this card is. Everything else is
       // that sender's own settings.
       { sender: Number(card.dataset.row) },
@@ -4052,7 +4055,7 @@ async function stopDemo(card) {
   // Stop answers once this row's generator is actually gone, which is why
   // it can take a moment: a Start that landed while the old one was still
   // winding down would put two senders on one group.
-  await postJSON('api/demo/stop', { sender: Number(card.dataset.row) });
+  await postJSON('api/v1/demo/stop', { sender: Number(card.dataset.row) });
   await refreshDemo();
   button.disabled = false;
 }
@@ -4749,7 +4752,7 @@ function renderUtilization(data) {
 // P-03: everything LunaLux is running on this machine, as the machine's
 // own process table sees it — not this page's memory of what it opened.
 async function refreshPs() {
-  const data = await getJSON('api/ps');
+  const data = await getJSON('api/v1/ps');
   if (changed('ps', data)) renderPs(data);
 }
 
@@ -4837,7 +4840,7 @@ async function stopProcess(p, button) {
   if (!confirm('Stop ' + p.name + ' (pid ' + p.pid + ')?\n\nIt is asked to stop first, and killed if it will not.')) return;
   button.disabled = true;
   button.textContent = 'Stopping…';
-  const answer = await postJSON('api/ps/stop', {pid: p.pid});
+  const answer = await postJSON('api/v1/ps/stop', {pid: p.pid});
   if (answer && answer.message) toast(answer.message);
   await refreshPs();
 }
@@ -4864,7 +4867,7 @@ function captureSetupButton(bpf) {
       b.textContent = 'Waiting for your password\u2026';
     }
     try {
-      const answer = await postJSON('/api/capture/setup');
+      const answer = await postJSON('/api/v1/capture/setup');
       if (answer && answer.message) toast(answer.message);
     } catch (e) {
       toast('LunaLux did not answer. Try again.');
@@ -4960,7 +4963,7 @@ function fillNmosLinkPicker(interfaces, node) {
 // picker's *options* are rebuilt; whatever is selected (saved or not yet)
 // is kept, and no other field is touched.
 async function refreshInterfaceList(force) {
-  const data = await getJSON('api/settings');
+  const data = await getJSON('api/v1/settings');
   if (!force && JSON.stringify(data.interfaces) === interfacesShown) return;
   fillInterfacePicker(data.interfaces, $('set-interface').value);
   // The NMOS link is drawn from the same list, so it has to move with it —
@@ -5099,14 +5102,14 @@ function showLogResult(answer) {
   return true;
 }
 
-async function refreshLogging() { renderLogging(await getJSON('api/logging')); }
+async function refreshLogging() { renderLogging(await getJSON('api/v1/logging')); }
 
 $('log-enabled').onchange = async () => {
   const box = $('log-enabled');
   const wanted = box.checked;
   box.disabled = true;
   try {
-    const answer = await postJSON('api/logging/set', {on: wanted});
+    const answer = await postJSON('api/v1/logging/set', {on: wanted});
     if (showLogResult(answer)) renderLogging(answer);
     else box.checked = !wanted;
   } finally {
@@ -5115,7 +5118,7 @@ $('log-enabled').onchange = async () => {
 };
 
 $('log-reveal').onclick = async () => {
-  showLogResult(await postJSON('api/logging/reveal', {}));
+  showLogResult(await postJSON('api/v1/logging/reveal', {}));
 };
 
 // -------------------------------------------------------------- PTP clock
@@ -5473,7 +5476,7 @@ function fillPtpInterfacePicker(interfaces, ptp) {
   }
 }
 
-// The settings half comes from `/api/settings`, the same document the
+// The settings half comes from `/api/v1/settings`, the same document the
 // Settings page reads: one place decides what this machine is, and the
 // clock is one of its settings rather than a second kind of state.
 function renderPtpSettings(data) {
@@ -5501,7 +5504,7 @@ function showPtpResult(answer) {
 }
 
 // One route for both the switch and the two fields: they are `[ptp]`
-// settings, and `/api/settings/save` is what validates a setting, writes
+// settings, and `/api/v1/settings/save` is what validates a setting, writes
 // it down and re-arms the service from it (PTP-03). A second route would
 // be a second place for the clock to be configured from.
 async function applyPtp(changes) {
@@ -5510,7 +5513,7 @@ async function applyPtp(changes) {
   button.disabled = true;
   toggle.disabled = true;
   try {
-    const answer = await postJSON('api/settings/save', {ptp: changes});
+    const answer = await postJSON('api/v1/settings/save', {ptp: changes});
     showPtpResult(answer);
     // The trend belongs to the service, which starts a new follower on a
     // NIC or domain change and so starts a new history with it — nothing
@@ -5664,7 +5667,7 @@ function renderPtpScan(report) {
 }
 
 async function refreshSettings() {
-  const data = await getJSON('api/settings');
+  const data = await getJSON('api/v1/settings');
   renderSettings(data);
   // The clock's own fields come from the same document, and only when the
   // operator has not started editing them: a poll that overwrote a
@@ -5677,7 +5680,7 @@ $('settings-save').onclick = async () => {
   const button = $('settings-save');
   button.disabled = true;
   try {
-    const answer = await postJSON('api/settings/save', settingsFromForm());
+    const answer = await postJSON('api/v1/settings/save', settingsFromForm());
     showSettingsResult(answer);
     await refreshSettings();
     refreshStatus();
@@ -5707,7 +5710,7 @@ $('settings-section').addEventListener('change', markSettingsDirty);
 
   await refreshStatus();
   await refreshConnections();
-  renderCatalog(await getJSON('api/catalog'));
+  renderCatalog(await getJSON('api/v1/catalog'));
   await refreshRun();
   await refreshWatch();
   await refreshViewerCard();
@@ -5815,7 +5818,7 @@ const TIMING_TOOLS = {multiview: 'Wall', obs: 'OBS', bench: 'LunaLux', pattern: 
 
 async function refreshTiming() {
   try {
-    const answer = await getJSON('api/timing');
+    const answer = await getJSON('api/v1/timing');
     TIMING.logs = answer.logs || [];
     TIMING.root = answer.root || '';
   } catch (e) {
@@ -5859,7 +5862,7 @@ function renderTimingList() {
 }
 
 async function loadTimingLog(log) {
-  const response = await fetch('api/timing/log?id=' + encodeURIComponent(log.id));
+  const response = await fetch('api/v1/timing/log?id=' + encodeURIComponent(log.id));
   if (!response.ok) {
     let why = `Cannot read ${log.name}.`;
     try { why = (await response.json()).error || why; } catch (e) {}

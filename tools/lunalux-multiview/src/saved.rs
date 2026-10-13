@@ -20,7 +20,7 @@
 //!   the schema wants a collection of documents, store documents. A
 //!   machine has any number of walls (ADR 0033 §1), and the file's format
 //!   has no arrays by design.
-//! - **Nobody else writes these.** LunaLux Bench rewrites `config.toml`
+//! - **Nobody else writes these.** LunaLux rewrites `config.toml`
 //!   whole from what it loaded at start, so a wall saving into it would
 //!   have its settings put back by the next Settings save in Bench. One
 //!   wall writes one file, and nothing else touches it.

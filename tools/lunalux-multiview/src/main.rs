@@ -318,7 +318,7 @@ struct Cli {
 
     /// Port the machine's node registration service answers on.
     ///
-    /// That is **LunaLux Bench's page port**, not the NMOS node's: ADR
+    /// That is **LunaLux's page port**, not the NMOS node's: ADR
     /// 0022 put the registration service on the host's existing loopback
     /// server, and Bench is the host today. Defaults to the settings
     /// file's `[bench] port`, which is where the OBS source looks too.

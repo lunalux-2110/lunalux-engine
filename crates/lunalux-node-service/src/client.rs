@@ -68,10 +68,10 @@ enum Absence {
     NotYet,
     /// Nothing is listening on the port: Bench is not running.
     NothingListening,
-    /// A LunaLux Bench answered, and it has no node service — a release
+    /// A LunaLux answered, and it has no node service — a release
     /// from before N-03. Carries the version it reported, when it did.
     OldBench(Option<String>),
-    /// Something answered that is not a LunaLux Bench at all.
+    /// Something answered that is not a LunaLux at all.
     NotBench,
     /// The node service answered and would not take this app.
     Refused(String),
@@ -604,23 +604,23 @@ impl Client {
             let port = self.port;
             let why = match &state.absence {
                 Absence::NotYet => {
-                    "Looking for this machine's node.\nLunaLux Bench hosts it.".to_string()
+                    "Looking for this machine's node.\nLunaLux hosts it.".to_string()
                 }
                 Absence::NothingListening => {
-                    "LunaLux Bench is not running.\nIt hosts this machine's node.".to_string()
+                    "LunaLux is not running.\nIt hosts this machine's node.".to_string()
                 }
                 Absence::OldBench(Some(version)) => format!(
-                    "LunaLux Bench {version} is running.\n\
+                    "LunaLux {version} is running.\n\
                      It is too old to host this machine's node.\n\
-                     Update Bench."
+                     Update LunaLux."
                 ),
-                Absence::OldBench(None) => "A LunaLux Bench is running.\n\
+                Absence::OldBench(None) => "An older LunaLux is running.\n\
                      It is too old to host this machine's node.\n\
-                     Update Bench."
+                     Update LunaLux."
                     .to_string(),
                 Absence::NotBench => format!(
                     "Another program is using port {port}.\n\
-                     That is LunaLux Bench's port in this machine's settings."
+                     That is LunaLux's port in this machine's settings."
                 ),
                 Absence::Refused(message) => {
                     format!("This machine's node refused this app.\n{message}")
@@ -884,21 +884,19 @@ fn absence_of(fault: &Fault) -> Absence {
     }
 }
 
-/// Whether what holds the port is a LunaLux Bench, and which release.
+/// Whether what holds the port is a LunaLux, and which release.
 ///
-/// `GET /api/status` is the one route every Bench has served since R-02,
-/// and it carries the running build's version. `Ok(None)` is a Bench that
-/// did not say its version; `Err` is something that is not a Bench.
+/// `GET /api/v1/status` carries the running build's version; an engine
+/// from before 0.4 (R-41) serves it only at `/api/status`, the one route
+/// every one has served since R-02, so that is asked when the first is not
+/// there. `Ok(None)` is an engine that did not say its version; `Err` is
+/// something that is not one.
 fn bench_version(port: u16) -> Result<Option<String>, ()> {
-    let reply = http::request(
-        port,
-        "GET",
-        "/api/status",
-        None,
-        Duration::from_secs(2),
-        |_| {},
-    )
-    .map_err(|_| ())?;
+    let ask = |path: &str| http::request(port, "GET", path, None, Duration::from_secs(2), |_| {});
+    let reply = match ask("/api/v1/status") {
+        Ok(reply) if reply.is_success() => reply,
+        _ => ask("/api/status").map_err(|_| ())?,
+    };
     if !reply.is_success() || !reply.body.is_object() {
         return Err(());
     }

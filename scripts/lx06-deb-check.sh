@@ -216,7 +216,7 @@ for _ in $(seq 1 45); do
     sleep 1
 done
 python3 -m json.tool "$OUT/2-ptp.json" 2>/dev/null | grep -E '"(enabled|running|interface|domain|mechanism|timestamp_note|state|locked|offset_ns)"' | sed 's/^/   /'
-ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/catalog" > "$OUT/2-catalog.json"
+ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/v1/catalog" > "$OUT/2-catalog.json"
 # What Bench's own DNS-SD browse found: the catalog's device names.
 python3 - "$OUT/2-catalog.json" > "$OUT/2-dnssd-devices.txt" 2>&1 <<'PY'
 import json, sys
@@ -294,7 +294,7 @@ def address(iface):
                           text=True).stdout.split()[3].split("/")[0]
 
 def node(iface):
-    status = get("http://127.0.0.1:7810/api/status", 3)
+    status = get("http://127.0.0.1:7810/api/v1/status", 3)
     port = next(n["port"] for n in status["nodes"]["found"] if n.get("is_self"))
     return f"http://{address(iface)}:{port}"
 

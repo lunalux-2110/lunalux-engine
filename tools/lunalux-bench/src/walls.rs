@@ -188,7 +188,7 @@ pub fn keep_up(
             let mut started: HashMap<String, Instant> = HashMap::new();
             let mut children: Vec<(String, Box<dyn LaunchedProcess>)> = Vec::new();
             lunalux_log::say!(
-                "lunalux-bench: headless — starting this machine's walls from {}",
+                "lunalux: headless — starting this machine's walls from {}",
                 dir.display()
             );
             loop {
@@ -198,7 +198,7 @@ pub fn keep_up(
                     ProcessState::Running => true,
                     ProcessState::Exited { code } => {
                         lunalux_log::say!(
-                            "lunalux-bench: wall {id} stopped ({})",
+                            "lunalux: wall {id} stopped ({})",
                             code.map_or("by a signal".to_string(), |c| format!("exit {c}"))
                         );
                         false
@@ -214,20 +214,18 @@ pub fn keep_up(
                     let say: LineSink = {
                         let id = id.clone();
                         Arc::new(move |line: String| {
-                            lunalux_log::say!("lunalux-bench: wall {id}: {line}");
+                            lunalux_log::say!("lunalux: wall {id}: {line}");
                         })
                     };
                     let args = wall_args(&id, &config_path, node_service_port);
                     match launcher.spawn(Binary::Multiview, &args, Arc::clone(&say), say) {
                         Ok(child) => {
-                            lunalux_log::say!(
-                                "lunalux-bench: started wall {id} ({name}), headless"
-                            );
+                            lunalux_log::say!("lunalux: started wall {id} ({name}), headless");
                             children.push((id.clone(), child));
                         }
                         Err(problem) => {
                             lunalux_log::say!(
-                                "lunalux-bench: could not start wall {id} ({name}): {problem}"
+                                "lunalux: could not start wall {id} ({name}): {problem}"
                             );
                         }
                     }

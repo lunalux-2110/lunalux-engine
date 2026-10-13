@@ -9,7 +9,7 @@
 //! The **client** half — the controller side: list a device's senders, read
 //! and change whether they are transmitting, fetch what they are sending;
 //! list a device's receivers and patch one onto a stream. It was written
-//! for LunaLux Bench (M2-08) and LunaLux Pattern's hardware demo (M4-05)
+//! for LunaLux (M2-08) and LunaLux Pattern's hardware demo (M4-05)
 //! and lives here rather than in a tool on purpose: it is exactly the
 //! client half of M6's scope, so M6 inherits a client already proven
 //! against real hardware instead of starting cold.

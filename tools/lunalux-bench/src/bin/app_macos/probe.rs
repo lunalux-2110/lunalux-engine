@@ -30,15 +30,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 pub enum PortState {
     /// Nothing was listening — free to bind and serve here.
     Free,
-    /// A LunaLux Bench of this exact build is already serving here.
+    /// A LunaLux of this exact build is already serving here.
     RunningSameBuild,
-    /// A LunaLux Bench is already serving here, but a different build —
+    /// A LunaLux is already serving here, but a different build —
     /// the M4-10 case this whole module exists to catch: silently sharing
     /// a port with a build days old would leave one of the two answering
     /// for the operator's tests without them knowing which. Carries the
     /// other build's own version string, for the message shown about it.
     RunningOtherBuild(String),
-    /// Something is listening, but it did not answer like LunaLux Bench —
+    /// Something is listening, but it did not answer like LunaLux —
     /// not ours to share or replace.
     OccupiedByOther,
 }
@@ -66,7 +66,7 @@ pub fn look(port: u16, my_version: &str) -> PortState {
 }
 
 /// Finds a free port near `preferred`, for when the configured one turns
-/// out to be held by something that is not a LunaLux Bench at all.
+/// out to be held by something that is not a LunaLux at all.
 ///
 /// Tries a small run of ports right after the preferred one first, so a
 /// machine that always ends up one port over stays predictable across
@@ -84,17 +84,27 @@ pub fn pick_free_port(preferred: u16) -> u16 {
         .unwrap_or(preferred)
 }
 
-/// A bare-bones `GET /api/status` over loopback, tolerant of anything that
-/// isn't a well-formed LunaLux Bench answer. No HTTP client dependency for
+/// A bare-bones `GET /api/v1/status` over loopback, tolerant of anything
+/// that isn't a well-formed LunaLux answer. No HTTP client dependency for
 /// this: it is one fixed request to a fixed local API this same crate
 /// owns, and `serve()` does not distinguish methods either.
+///
+/// An engine from before 0.4 (R-41) serves the page's routes only at
+/// `/api/…`, so that is asked second: the build on the port may be the
+/// older one this launch is about to offer to replace.
 fn fetch_version(port: u16) -> Option<String> {
+    ["/api/v1/status", "/api/status"]
+        .into_iter()
+        .find_map(|path| fetch_version_at(port, path))
+}
+
+fn fetch_version_at(port: u16, path: &str) -> Option<String> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).ok()?;
     stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok()?;
     stream
-        .write_all(b"GET /api/status HTTP/1.0\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET {path} HTTP/1.0\r\nConnection: close\r\n\r\n").as_bytes())
         .ok()?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer).ok()?;
@@ -108,7 +118,7 @@ mod tests {
     use super::*;
     use lunalux_ports::free_port;
 
-    /// A stub that answers `/api/status` the shape `server.rs` does, with
+    /// A stub that answers `/api/v1/status` the shape `server.rs` does, with
     /// whatever version string the test wants — enough to drive `look`
     /// without a real `App`.
     fn spawn_stub_status(version: &str) -> u16 {
@@ -133,7 +143,7 @@ mod tests {
     }
 
     /// A listener that accepts and immediately closes, the shape of some
-    /// unrelated localhost service that is not LunaLux Bench.
+    /// unrelated localhost service that is not LunaLux.
     fn spawn_stub_garbage() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -147,7 +147,7 @@ mod tests {
             "log-directory",
             "log-reveal",
             "log-download",
-            "api/logging/download",
+            "api/v1/logging/download",
         ] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
@@ -199,7 +199,7 @@ mod tests {
     fn the_machines_clock_has_a_page_of_its_own() {
         assert!(PAGE.contains("<a href=\"#ptp\" data-section=\"ptp\">"));
         assert!(
-            PAGE.contains("'sender', 'ptp', 'tests'"),
+            PAGE.contains("'sender', 'ptp', 'bench'"),
             "the nav order moved"
         );
         assert!(PAGE.contains("<section id=\"section-ptp\" class=\"page\">"));
@@ -563,7 +563,7 @@ mod tests {
         // Removable by the operator, so a box that has genuinely left the
         // bench can be dismissed rather than nagging forever.
         assert!(
-            PAGE.contains("api/nodes/forget") && PAGE.contains("Forget this device"),
+            PAGE.contains("api/v1/nodes/forget") && PAGE.contains("Forget this device"),
             "a row that cannot be dismissed nags forever"
         );
         // And it is absent, not empty, on a bench where nothing has gone:
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn every_process_row_can_be_stopped_by_the_operator_who_is_looking_at_it() {
         assert!(
-            PAGE.contains("api/ps/stop"),
+            PAGE.contains("api/v1/ps/stop"),
             "the page cannot stop anything"
         );
         assert!(
@@ -650,7 +650,7 @@ mod tests {
         // The box itself, and the readout it fills in.
         assert!(PAGE.contains("<textarea id=\"receiver-sdp\""));
         assert!(PAGE.contains("sdp-understood"));
-        assert!(PAGE.contains("api/sdp/describe"));
+        assert!(PAGE.contains("api/v1/sdp/describe"));
         // Every field the readout is required to show.
         for field in ["Group", "Port", "Format", "Rate", "Clock"] {
             assert!(
@@ -672,7 +672,11 @@ mod tests {
         for control in ["stream-saved", "stream-use", "stream-forget", "stream-save"] {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
-        for route in ["api/streams", "api/streams/save", "api/streams/forget"] {
+        for route in [
+            "api/v1/streams",
+            "api/v1/streams/save",
+            "api/v1/streams/forget",
+        ] {
             assert!(PAGE.contains(route), "the page never calls {route}");
         }
     }
@@ -841,9 +845,9 @@ mod tests {
             assert!(PAGE.contains(control), "the page has no {control} control");
         }
         for route in [
-            "api/connections",
-            "api/connections/patch",
-            "api/connections/unpatch",
+            "api/v1/connections",
+            "api/v1/connections/patch",
+            "api/v1/connections/unpatch",
             // N-21: a source row's switch, and a device's Turn all on.
             "api/v1/connections/switch",
             "api/v1/connections/switch-all",
@@ -917,9 +921,9 @@ mod tests {
         // works through N-12's proxy — and saving what it draws.
         assert!(PAGE.contains("<a href=\"#timing\" data-section=\"timing\">Timing</a>"));
         assert!(PAGE.contains("<section id=\"section-timing\" class=\"page\">"));
-        assert!(PAGE.contains("'tests', 'timing',"));
-        assert!(PAGE.contains("getJSON('api/timing')"));
-        assert!(PAGE.contains("fetch('api/timing/log?id=' + encodeURIComponent(log.id))"));
+        assert!(PAGE.contains("'bench', 'timing',"));
+        assert!(PAGE.contains("getJSON('api/v1/timing')"));
+        assert!(PAGE.contains("fetch('api/v1/timing/log?id=' + encodeURIComponent(log.id))"));
         assert!(PAGE.contains("canvas.toBlob("));
         assert!(PAGE.contains("'Save PNG'"));
         // Plain canvas, no packages: the page is one file with nothing to
@@ -992,11 +996,11 @@ mod tests {
             "the per-row button does not reuse the panel's existing refusal vocabulary"
         );
         assert!(
-            body.contains("api/connections/patch") && body.contains("to_node: node.key"),
+            body.contains("api/v1/connections/patch") && body.contains("to_node: node.key"),
             "the per-row button is not wired to patch this destination"
         );
         // Unpatch is unchanged: still per-destination, still its own button.
-        assert!(body.contains("api/connections/unpatch"));
+        assert!(body.contains("api/v1/connections/unpatch"));
     }
 
     /// R-34: the selected source survives a patch — this is what turns
@@ -1264,7 +1268,7 @@ mod tests {
 
     /// UI-03: the page must not believe an action it has only *sent*.
     ///
-    /// `/api/connections/patch` returns when the box has confirmed the
+    /// `/api/v1/connections/patch` returns when the box has confirmed the
     /// change, but the panel's picture is rebuilt by a background thread
     /// that walks every node — `refresh_now` asks for that walk, it does
     /// not wait for it. A single read straight after the POST therefore
@@ -1349,9 +1353,9 @@ mod tests {
     fn the_viewer_tab_opens_viewer_and_offers_no_slots() {
         assert!(PAGE.contains("Viewer windows are made in LunaLux Viewer."));
         assert!(PAGE.contains("id=\"viewer-open\""));
-        assert!(PAGE.contains("'api/viewer/open'"));
+        assert!(PAGE.contains("'api/v1/viewer/open'"));
         assert!(PAGE.contains("id=\"viewer-settings\""));
-        for gone in ["api/slots", "slot-list", "set-slots", "slot-target"] {
+        for gone in ["api/v1/slots", "slot-list", "set-slots", "slot-target"] {
             assert!(!PAGE.contains(gone), "{gone} is still on the page");
         }
     }
@@ -1644,7 +1648,7 @@ mod tests {
     }
 
     /// R-31, found by actually watching a live tab through Chrome's own
-    /// devtools rather than by reading the diff: `/api/status`'s
+    /// devtools rather than by reading the diff: `/api/v1/status`'s
     /// `checked_at` field is refreshed by the background status poller
     /// every three seconds (`app.rs`'s `POLL_INTERVAL`) whether or not
     /// anything it reports changed, and nothing on the page ever reads it.
@@ -1751,5 +1755,43 @@ mod tests {
         // Save sends one lowercase word, and refuses spaces in one sentence.
         assert!(PAGE.contains("const token = $('site-token').value.trim().toLowerCase();"));
         assert!(PAGE.contains("toast('A site token is one word, with no spaces.');"));
+    }
+    /// R-41 (ADR 0033 "The words"): the tests are the Bench tab, and no
+    /// other word the operator reads says Bench — not the title, not a
+    /// heading, not a message. Comments are the page's own business.
+    #[test]
+    fn bench_is_a_tab_and_nothing_else_the_operator_reads() {
+        assert!(PAGE.contains("<a href=\"#bench\" data-section=\"bench\">Bench</a>"));
+        assert!(PAGE.contains("<section id=\"section-bench\" class=\"page\">"));
+        assert!(
+            PAGE.contains("tests: 'bench'"),
+            "an old #tests link still lands"
+        );
+        let mut text = String::new();
+        let mut rest = PAGE;
+        // Drop HTML and block comments, then line comments.
+        while let Some(start) = rest.find("<!--").into_iter().chain(rest.find("/*")).min() {
+            text.push_str(&rest[..start]);
+            let close = if rest[start..].starts_with("<!--") {
+                "-->"
+            } else {
+                "*/"
+            };
+            rest = match rest[start..].find(close) {
+                Some(end) => &rest[start + end + close.len()..],
+                None => "",
+            };
+        }
+        text.push_str(rest);
+        let spoken: Vec<&str> = text
+            .lines()
+            .map(|line| match line.find("// ") {
+                Some(i) if !line[..i].ends_with(':') => &line[..i],
+                _ => line,
+            })
+            .filter(|line| line.contains("Bench"))
+            .filter(|line| !line.contains(">Bench</a>"))
+            .collect();
+        assert!(spoken.is_empty(), "{spoken:#?}");
     }
 }

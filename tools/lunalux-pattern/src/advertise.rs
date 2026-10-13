@@ -64,7 +64,7 @@ pub struct Advert {
     pub sdp: String,
     /// The interface it leaves by, when it was told one.
     pub interface: Option<String>,
-    /// The machine's node service, on loopback: LunaLux Bench's page port.
+    /// The machine's node service, on loopback: LunaLux's page port.
     pub port: u16,
 }
 

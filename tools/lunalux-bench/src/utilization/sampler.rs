@@ -356,6 +356,6 @@ pub fn spawn(app: Arc<App>) {
             }
         });
     if let Err(e) = started {
-        lunalux_log::say!("lunalux-bench: utilization is not being measured ({e})");
+        lunalux_log::say!("lunalux: utilization is not being measured ({e})");
     }
 }

@@ -90,7 +90,7 @@ pub fn serve(registry: Arc<Registry>, addr: SocketAddr) -> Result<SocketAddr, St
             std::thread::sleep(SWEEP);
             for node in sweeping.collect_garbage() {
                 lunalux_log::say!(
-                    "lunalux-bench: node {node} stopped heartbeating and has been removed from \
+                    "lunalux: node {node} stopped heartbeating and has been removed from \
                      the registry with everything it registered"
                 );
             }

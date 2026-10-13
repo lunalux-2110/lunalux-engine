@@ -5,7 +5,7 @@
 //!
 //! So the tool is started here deliberately misconfigured — pointed at a
 //! NIC this machine does not have and a device nobody is serving — and
-//! everything after that happens through `/api/settings`: read what is
+//! everything after that happens through `/api/v1/settings`: read what is
 //! wrong, send corrections, read them back, and find them written to the
 //! settings file on disk. No text editor, and no restart.
 //!
@@ -135,7 +135,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
 
     // What the panel sees first: the interface it was told to use is not
     // on this machine, said in a sentence, and listed as blocking.
-    let before = get(&page, "/api/settings");
+    let before = get(&page, "/api/v1/settings");
     assert_eq!(before["settings"]["interface"], json!(NOT_A_NIC));
     let complaint = before["problems"]
         .as_array()
@@ -165,7 +165,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     let elsewhere = results.join("elsewhere");
     let (status, answer) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({
             "interface": loopback,
             "device": { "address": "127.0.0.1", "port": device_port },
@@ -183,7 +183,7 @@ fn a_machine_is_reconfigured_from_the_browser_alone() {
     );
 
     // The running tool is now the new machine — no restart involved.
-    let after = get(&page, "/api/settings");
+    let after = get(&page, "/api/v1/settings");
     assert_eq!(after["settings"]["interface"], json!(loopback));
     assert_eq!(after["settings"]["device"]["port"], json!(device_port));
     assert_eq!(
@@ -239,7 +239,7 @@ fn a_nic_this_machine_does_not_have_is_refused_with_what_it_does_have() {
 
     let (status, answer) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({ "interface": NOT_A_NIC }),
     );
     assert_eq!(status, 400, "{answer}");
@@ -276,7 +276,7 @@ fn a_device_nothing_answers_at_is_saved_and_said_out_loud() {
     let dead = free_port();
     let (status, answer) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({ "device": { "address": "127.0.0.1", "port": dead } }),
     );
     assert_eq!(status, 200, "{answer}");
@@ -304,7 +304,7 @@ fn a_stale_interface_carried_over_from_another_mac_does_not_block_fixing_somethi
 
     let (status, answer) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({ "interface": NOT_A_NIC, "send": { "ttl": 12 } }),
     );
     assert_eq!(status, 200, "{answer}");
@@ -342,7 +342,7 @@ fn actually_changing_a_setting_to_a_new_broken_value_still_refuses_the_whole_sav
 
     let (status, answer) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({ "interface": NOT_A_NIC, "send": { "ttl": 12 } }),
     );
     assert_eq!(status, 400, "{answer}");
@@ -362,7 +362,7 @@ fn one_field_at_a_time_leaves_the_rest_of_the_machine_alone() {
 
     let (status, _) = post(
         &page,
-        "/api/settings/save",
+        "/api/v1/settings/save",
         &json!({ "send": { "ttl": 12 } }),
     );
     assert_eq!(status, 200);

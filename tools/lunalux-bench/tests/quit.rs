@@ -1,9 +1,9 @@
 //! R-43: quitting the engine, every way it can be quit.
 //!
 //! - "Quit LunaLux" asks first when anything is on air, so the engine says
-//!   what that is: [`App::on_air`], served in `/api/status`.
+//!   what that is: [`App::on_air`], served in `/api/v1/status`.
 //! - `systemctl stop` — every upgrade and every removal of the .deb — and
-//!   Ctrl-C quit the way `/api/shutdown` does. Before R-43 they killed the
+//!   Ctrl-C quit the way `/api/v1/shutdown` does. Before R-43 they killed the
 //!   engine outright, and it never left the NMOS registry (LX-12).
 
 mod support;

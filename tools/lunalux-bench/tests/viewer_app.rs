@@ -143,10 +143,10 @@ fn the_page_opens_viewer_and_links_to_its_page() {
     let (app, launcher) = start(&directory, &["Viewer 1", "Viewer 2"]);
     let page = serve_for_test(&app);
 
-    let viewer = get(&page, "/api/viewer").expect("the Viewer card answers");
+    let viewer = get(&page, "/api/v1/viewer").expect("the Viewer card answers");
     assert_eq!(viewer["page"], "http://127.0.0.1:7815/");
 
-    let opened = post(&page, "/api/viewer/open", "{}").expect("Open Viewer answers");
+    let opened = post(&page, "/api/v1/viewer/open", "{}").expect("Open Viewer answers");
     assert_eq!(opened["ok"], true, "{opened}");
     let launched = launcher.launched.lock().unwrap().clone();
     assert_eq!(
@@ -157,10 +157,10 @@ fn the_page_opens_viewer_and_links_to_its_page() {
 
     // The slot doors are gone.
     for path in [
-        "/api/slots",
-        "/api/slots/show",
-        "/api/viewers/open",
-        "/api/viewers/ask",
+        "/api/v1/slots",
+        "/api/v1/slots/show",
+        "/api/v1/viewers/open",
+        "/api/v1/viewers/ask",
     ] {
         let status = status_of(&page, path);
         assert_eq!(status, Some(404), "{path}");
