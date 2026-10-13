@@ -96,6 +96,36 @@ mod macos {
     const USER_AGENT_APP: &str = "LunaLuxSettings";
     /// The window's title while there is no page title to show.
     const TITLE: &str = "LunaLux Settings";
+    /// R-41: LunaLux Sender.app is this same executable in a bundle of its
+    /// own (`scripts/lib-build.sh`), opened on the page's Test Pattern
+    /// Sender: the pattern generator as an app icon (ADR 0033 "The words").
+    const SENDER_BUNDLE_ID: &str = "org.lunalux.sender";
+    const SENDER_TITLE: &str = "LunaLux Sender";
+
+    /// Whether this process is the Sender app rather than Settings.
+    fn is_sender() -> bool {
+        NSBundle::mainBundle()
+            .bundleIdentifier()
+            .is_some_and(|id| id.to_string() == SENDER_BUNDLE_ID)
+    }
+
+    /// The name this app goes by in its menus and its window.
+    fn app_title() -> &'static str {
+        if is_sender() {
+            SENDER_TITLE
+        } else {
+            TITLE
+        }
+    }
+
+    /// The page this app opens on: the Sender opens on its section.
+    fn home(base: &str) -> String {
+        if is_sender() {
+            format!("{base}/#sender")
+        } else {
+            base.to_string()
+        }
+    }
 
     /// Where the worker thread's start-up has got to, read by a timer on
     /// the main thread (AppKit is main-thread only; the waiting is not).
@@ -597,8 +627,8 @@ mod macos {
             unsafe { window.setReleasedWhenClosed(false) };
             window.center();
             // Where the operator last put it, across launches.
-            window.setFrameAutosaveName(&NSString::from_str("LunaLux Settings"));
-            window.setTitle(&NSString::from_str(TITLE));
+            window.setFrameAutosaveName(&NSString::from_str(app_title()));
+            window.setTitle(&NSString::from_str(app_title()));
 
             let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
             unsafe {
@@ -663,7 +693,8 @@ mod macos {
         }
 
         fn load_page(&self) {
-            let Some(url) = NSURL::URLWithString(&NSString::from_str(&self.ivars().base)) else {
+            let home = home(&self.ivars().base);
+            let Some(url) = NSURL::URLWithString(&NSString::from_str(&home)) else {
                 return;
             };
             let request = NSURLRequest::requestWithURL(&url);
@@ -699,8 +730,8 @@ mod macos {
                     Startup::Waiting => return,
                     Startup::Up(machine) => {
                         let title = match machine {
-                            Some(machine) => format!("{TITLE} — {machine}"),
-                            None => TITLE.to_string(),
+                            Some(machine) => format!("{} — {machine}", app_title()),
+                            None => app_title().to_string(),
                         };
                         this.set_title(&title);
                         this.load_page();
@@ -725,15 +756,19 @@ mod macos {
     }
 
     /// What the window says for a page titled `page`: the page's own title
-    /// when it has one, "LunaLux Settings" when it does not. An engine
-    /// from before R-51 still titles its page "LunaLux — <machine>".
+    /// when it has one, this app's name when it does not. The Sender says
+    /// "LunaLux Sender — <machine>" over the same page (R-41). An engine
+    /// from before R-51 titles its page "LunaLux Bench — <machine>".
     fn window_title(page: &str) -> String {
         let page = page.trim();
         if page.is_empty() {
-            return TITLE.to_string();
+            return app_title().to_string();
         }
-        match page.strip_prefix("LunaLux Bench") {
-            Some(rest) => format!("{TITLE}{rest}"),
+        match ["LunaLux Settings", "LunaLux Bench"]
+            .iter()
+            .find_map(|prefix| page.strip_prefix(prefix))
+        {
+            Some(rest) => format!("{}{rest}", app_title()),
             None => page.to_string(),
         }
     }
@@ -827,12 +862,12 @@ mod macos {
         let menu = NSMenu::new(mtm);
         menu.addItem(&submenu(
             mtm,
-            "LunaLux Settings",
+            app_title(),
             &[
-                item(mtm, "Hide LunaLux Settings", sel!(hide:), "h", None),
+                item(mtm, &format!("Hide {}", app_title()), sel!(hide:), "h", None),
                 separator(),
                 item(mtm, "Quit LunaLux…", sel!(quitEngine:), "", me),
-                item(mtm, "Quit LunaLux Settings", sel!(terminate:), "q", None),
+                item(mtm, &format!("Quit {}", app_title()), sel!(terminate:), "q", None),
             ],
         ));
         menu.addItem(&submenu(

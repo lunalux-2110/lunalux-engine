@@ -36,7 +36,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/ptp03-shared-clock-$STAMP"
 WORK="$(mktemp -d)"
 
-BENCH=./target/release/lunalux-bench
+BENCH=./target/release/lunalux
 PATTERN=./target/release/lunalux-pattern
 PTPWATCH=./target/release/lunalux-ptpwatch
 for bin in "$BENCH" "$PATTERN" "$PTPWATCH"; do

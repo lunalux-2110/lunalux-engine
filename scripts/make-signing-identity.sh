@@ -11,7 +11,7 @@
 # machine, after every fleet install. Signed with one certificate, every
 # build's requirement is the same —
 #
-#   identifier "org.lunalux.bench" and certificate leaf = H"<this cert>"
+#   identifier "org.lunalux.engine" and certificate leaf = H"<this cert>"
 #
 # — so macOS remembers an answer from one build to the next.
 #

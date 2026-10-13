@@ -17,10 +17,9 @@ kept for developers and scripted setups.
 ./install.sh
 ```
 
-Copies the CLI binaries below to `/usr/local/bin`, copies **LunaLux
-Settings.app**, **LunaLux Bench.app**, **LunaLux Viewer.app** and
-**LunaLux Multiview.app** to
-`/Applications`, grants this
+Copies the CLI binaries below to `/usr/local/bin`, copies **LunaLux.app**,
+**LunaLux Settings.app**, **LunaLux Viewer.app**, **LunaLux
+Multiview.app** and **LunaLux Sender.app** to `/Applications`, grants this
 Mac's one-time packet-capture permission, and checks it all worked. Needs
 your password once, for the permission step. Add `--user` to install the
 CLI to `~/.local/bin` and the apps to `~/Applications` instead (no admin
@@ -28,8 +27,7 @@ rights needed for either copy; the capture-permission step still asks for
 your password, since that part is a machine-wide setting no matter who
 installs).
 
-Prefer to skip the script? Drag **LunaLux Settings.app**, **LunaLux
-Bench.app**, **LunaLux Viewer.app** and **LunaLux Multiview.app** straight into
+Prefer to skip the script? Drag the five apps straight into
 `/Applications` yourself — they are
 ad-hoc signed and quarantine-cleared the same way either path ends up, and
 double-clicking a freshly-downloaded one still needs the one-time
@@ -58,9 +56,10 @@ a window of its own: in the Dock, brought forward by a click, closed with
 running when Settings is closed: patterns keep sending, windows keep
 showing. Its menu has **Open Settings…** and **Quit LunaLux**, which asks
 first when anything is on air and then stops everything cleanly, with no
-orphaned process left holding the port. (It is `LunaLux Bench.app` in
-Applications until the 0.4.0 rename.) If a different build is already
-running, it asks rather than silently sharing the port with it.
+orphaned process left holding the port. It is `LunaLux.app` in
+Applications (before 0.4 it was `LunaLux Bench.app`; installing 0.4 removes
+that one). If a different build is already running, it asks rather than
+silently sharing the port with it.
 
 **LunaLux Viewer** — double-click it in Applications. Your windows open
 as you left them: names, places, and what was routed to each.
@@ -74,6 +73,10 @@ Renaming a window keeps its route. A closed window is off the network
 until you open it again. Closing the last one quits Viewer.
 The ⚙ MENU button, F1, Esc and the hiding pointer work as on the wall.
 
+**LunaLux Sender** — double-click it in Applications. It is LunaLux
+Settings opened on the Test Pattern Sender: add a pattern, name it, give it
+a group, start it.
+
 **LunaLux Multiview** — double-click it in Applications. It opens your
 wall as you left it: layout, names, fullscreen, outputs. Nothing routed
 yet is fine — every tile says NO SIGNAL and is already on the network,
@@ -85,7 +88,7 @@ There you set the layout, the tile names and the wall's 2110 outputs,
 and "Open at login", to bring it back by itself.
 Esc leaves fullscreen. ⌘Q quits, and asks first while tiles show pictures.
 
-All remain full command-line tools too — `lunalux-bench`,
+All remain full command-line tools too — `lunalux`,
 `lunalux-viewer-dev` and `lunalux-multiview` in the table below are the
 exact same binaries the apps wrap, for scripting or development.
 
@@ -93,7 +96,8 @@ exact same binaries the apps wrap, for scripting or development.
 
 | Binary | What it does |
 |---|---|
-| `lunalux-bench` | The hardware bench: a local web app for testing a stream. Run it, then open the URL it prints. |
+| `lunalux` | The engine: serves LunaLux Settings (with its Bench tab of tests) and hosts this machine's nodes. Run it, then open the URL it prints. |
+| `lunalux-bench` | 0.3's name for `lunalux`: says so and runs it. Gone in the release after 0.4. |
 | `lunalux-probe` | CLI analyzer: pcap or live ST 2110 streams → stats and PNG frame dumps. |
 | `lunalux-pattern` | Test-pattern / static-image ST 2110 sender. |
 | `lunalux-viewer-dev` | LunaLux Viewer with no arguments; with `--sdp`, `--stream` or a pcap, those streams in a window. |
@@ -102,7 +106,7 @@ exact same binaries the apps wrap, for scripting or development.
 Things to try first:
 
 ```sh
-lunalux-bench                                    # opens a local web page — follow the URL it prints
+lunalux                                          # serves LunaLux Settings — follow the URL it prints
 lunalux-pattern bars --size 1920x1080 --rate 60   # sends on this machine's default multicast group
 lunalux-probe live --width 1920 --height 1080     # joins that same default group and reports stats
 ```
@@ -114,7 +118,7 @@ override it.)
 `lunalux-pattern --help`, `lunalux-probe --help`, and `lunalux-viewer-dev
 --help` describe every subcommand and flag; each tool also reads a
 per-machine settings file (created on first run) so a real deployment
-rarely needs to type an address twice — see `lunalux-bench
+rarely needs to type an address twice — see `lunalux
 --print-settings`.
 
 ## Why installing asks for your password

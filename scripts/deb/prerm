@@ -2,11 +2,11 @@
 # Before the files go: stop everything that is running from them.
 #
 # Deleting a running binary does not stop it — the process keeps the
-# inode — so without this `apt remove` would leave Bench answering on its
+# inode — so without this `apt remove` would leave LunaLux answering on its
 # port, its NMOS node advertised and a viewer receiving, while apt says
 # LunaLux is gone (the Mac uninstaller learned the same).
 #
-# An upgrade stops nothing here: the new postinst restarts Bench onto the
+# An upgrade stops nothing here: the new postinst restarts LunaLux onto the
 # new binary, so the page is down for a second rather than for the whole
 # unpack.
 set -e
@@ -15,7 +15,7 @@ set -e
 
 stop_everything() {
     # The service first, for every account with a user manager — logged in
-    # at a desktop or over SSH. Bench, and every window and sender it
+    # at a desktop or over SSH. The engine, and every window and sender it
     # started, stop with it (KillMode=control-group).
     for account in $(running_user_managers); do
         if user_systemctl "$account" is-active --quiet "$LUNALUX_UNIT" 2>/dev/null; then

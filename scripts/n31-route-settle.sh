@@ -100,7 +100,7 @@ for n in $(seq 1 "$TILES"); do
 done
 
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
-    ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
+    ~/$SCRATCH/src/target/release/lunalux --config config.toml --headless > bench.txt 2>&1 &
     echo \$! > bench.pid
     for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/v1/connections > /dev/null && break; sleep 0.25; done
     ~/.local/bin/lunalux-ptpwatch --host-clock --seconds 45 > ptp.txt 2>&1 &

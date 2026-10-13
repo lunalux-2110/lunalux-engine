@@ -15,7 +15,7 @@
 #  - **No sudo, except to grant capabilities: without a password where
 #    sudoers allows it, and otherwise only when asked for at a terminal.** Binaries go to ~/.local/bin, which Ubuntu's own
 #    ~/.profile already puts on PATH. The one exception is LX-09's: the
-#    receiving binaries need `cap_sys_nice` for SCHED_FIFO (and Bench its
+#    receiving binaries need `cap_sys_nice` for SCHED_FIFO (and the engine its
 #    PTP capabilities), exactly as the .deb's postinst grants them, and a
 #    file capability needs root. Every install replaces the files, which
 #    erases their capabilities, so the grant runs after every install —
@@ -32,14 +32,18 @@
 #    scripts/deb/lunalux-receive-cpus install), when that is not done yet;
 #    `setup` says where they are. The launchers and icons go to
 #    ~/.local/share/applications and ~/.local/share/icons (LX-05), so
-#    Viewer and Bench are in the app grid with the Mac's icons.
-#  - **Bench runs as the .deb's does (LX-07)**: a systemd user service,
-#    ~/.config/systemd/user/lunalux-bench.service, tied to the desktop
+#    Settings, Viewer, Multiview and Sender are in the app grid with the
+#    Mac's icons.
+#  - **The engine runs as the .deb's does (LX-07)**: a systemd user service,
+#    ~/.config/systemd/user/lunalux.service, tied to the desktop
 #    session so the viewers it opens have a screen. Each update restarts it
-#    on the new build when the desktop is up, and replaces a Bench started
-#    any other way (over ssh, from a terminal). The Bench launcher starts
+#    on the new build when the desktop is up, and replaces an engine started
+#    any other way (over ssh, from a terminal). The Settings launcher starts
 #    the service and opens the page. Uninstall is `rm` of those files and
-#    `systemctl --user disable --now lunalux-bench.service`.
+#    `systemctl --user disable --now lunalux.service`. (R-41: it was
+#    lunalux-bench.service, and the engine lunalux-bench, before 0.4; an
+#    update takes the old unit away and leaves `lunalux-bench` as a script
+#    that says so and runs `lunalux`, for one release.)
 #  - **No release tarball**, because there is none for Linux: the Mac
 #    updates *to* a build, and this box updates *by* building. That is the
 #    whole difference. `gh` is not required (though it is used to clone if
@@ -101,15 +105,16 @@ receive_cpus_installed() {
         [ "$(systemctl is-enabled lunalux-receive-cpus.service 2>/dev/null)" = enabled ]
 }
 
-# Every CLI this workspace produces except `lunalux-bench-app`, which is
-# the macOS .app bundle's menu-bar wrapper and means nothing here.
-BINARIES=(viewer-dev lunalux-probe lunalux-pattern lunalux-multiview lunalux-bench lunalux-ptpwatch lunalux-timelab)
+# Every CLI this workspace produces except `lunalux-app`, which is the
+# macOS .app bundle's menu-bar wrapper and means nothing here.
+BINARIES=(viewer-dev lunalux-probe lunalux-pattern lunalux-multiview lunalux lunalux-ptpwatch lunalux-timelab)
 
 # The name a binary is installed under, when that is not the name cargo
 # gives it. The viewer ships as `lunalux-viewer-dev`, the same name as
 # the Mac release's `bin/` and `LunaLux Viewer.app`. That is also the
-# name Bench looks for beside itself when Watch opens a viewer. Installed
-# as `viewer-dev`, Bench on this box could never find it (LX-05).
+# name the engine looks for beside itself when Watch opens a viewer.
+# Installed as `viewer-dev`, the engine on this box could never find it
+# (LX-05).
 # `viewer-dev` stays as a link to it, for the scripts and hands that
 # type the dev name.
 installed_name() {
@@ -122,7 +127,9 @@ installed_name() {
 APPS_DIR="${LUNALUX_APPS_DIR:-$HOME/.local/share/applications}"
 ICONS_DIR="${LUNALUX_ICONS_DIR:-$HOME/.local/share/icons}"
 UNIT_DIR="${LUNALUX_UNIT_DIR:-$HOME/.config/systemd/user}"
-UNIT=lunalux-bench.service
+UNIT=lunalux.service
+# R-41: the unit's name before 0.4, taken away by an update.
+OLD_UNIT=lunalux-bench.service
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'linux-dev-update: %s\n' "$*" >&2; exit 1; }
@@ -253,8 +260,8 @@ if [ "${1:-}" = "setup" ]; then
         say "Operator .deb: lunalux $(dpkg-query -W -f='${Version}' lunalux) is installed too, in /usr/bin."
         say "  In a terminal, your $BIN_DIR copies come first on PATH."
         say "  In the app grid, your launchers replace the packaged ones of the same name."
-        say "  Bench: your $UNIT_DIR/$UNIT replaces the package's for this account,"
-        say "  so the Bench that starts at login is yours."
+        say "  LunaLux: your $UNIT_DIR/$UNIT replaces the package's for this account,"
+        say "  so the LunaLux that starts at login is yours."
         say ""
     fi
     if legacy_checkout_to_move; then
@@ -291,7 +298,7 @@ if [ "${1:-}" = "setup" ]; then
             say "  $b  (not installed)"
         fi
     done
-    for app in viewer bench; do
+    for app in settings viewer multiview sender; do
         name="LunaLux ${app^}"
         if [ -f "$APPS_DIR/org.lunalux.$app.desktop" ]; then
             say "  $name in the app grid ($APPS_DIR)"
@@ -314,9 +321,12 @@ if [ "${1:-}" = "setup" ]; then
         fi
     fi
     if [ -f "$UNIT_DIR/$UNIT" ] && [ ! -L "$UNIT_DIR/$UNIT" ]; then
-        say "  Bench service: $UNIT_DIR/$UNIT ($(systemctl --user is-active "$UNIT" 2>/dev/null || echo unknown))"
+        say "  LunaLux service: $UNIT_DIR/$UNIT ($(systemctl --user is-active "$UNIT" 2>/dev/null || echo unknown))"
     else
-        say "  Bench service  (not installed)"
+        say "  LunaLux service  (not installed)"
+    fi
+    if [ -f "$UNIT_DIR/$OLD_UNIT" ] && [ ! -L "$UNIT_DIR/$OLD_UNIT" ]; then
+        say "  $UNIT_DIR/$OLD_UNIT: 0.3's name for it; the next update takes it away (R-41)."
     fi
     headless_unit="lunalux-headless@$(id -un).service"
     if [ "$(systemctl is-enabled "$headless_unit" 2>/dev/null)" = enabled ]; then
@@ -405,12 +415,19 @@ for b in "${BINARIES[@]}"; do
         say "    $name"
     fi
 done
+# R-41: the engine's 0.3 name, for one release, as a script that says so
+# and runs `lunalux`. Renamed over whatever is there: an earlier install
+# left the 0.3 engine binary at this path, possibly still running.
+cp "$CHECKOUT/scripts/assets/aliases/lunalux-bench" "$BIN_DIR/.lunalux-bench.new"
+chmod +x "$BIN_DIR/.lunalux-bench.new"
+mv -f "$BIN_DIR/.lunalux-bench.new" "$BIN_DIR/lunalux-bench"
+say "    lunalux-bench  (0.3's name for lunalux, until the release after 0.4)"
 
 # ------------------------------------------------------------ capabilities
 
 # LX-09: what the .deb's postinst grants, granted to the dev install too, so
 # a dev box measures the receive path an operator's box runs. cap_sys_nice
-# lets the RX loop and receive sessions take SCHED_FIFO; Bench also keeps
+# lets the RX loop and receive sessions take SCHED_FIFO; the engine also keeps
 # PTP-06's hardware-timestamp capabilities. LX-14: and lunalux-pattern, so
 # a pattern row's pacer holds its 1 ms marks (the engine's own capability
 # does not pass to the patterns it starts; without it the-brain sent 1.8 %
@@ -418,7 +435,7 @@ done
 # One file per command: setcap takes a capability set per file, so a list
 # of files after one set is refused.
 CAP_COMMANDS=(
-    "setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep $BIN_DIR/lunalux-bench"
+    "setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep $BIN_DIR/lunalux"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-viewer-dev"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-multiview"
     "setcap cap_sys_nice=ep $BIN_DIR/lunalux-probe"
@@ -513,12 +530,16 @@ if [ -d "$ASSETS" ]; then
     command -v update-desktop-database >/dev/null 2>&1 \
         && update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
     touch "$ICONS_DIR/hicolor" 2>/dev/null || true
-    # What Bench's launcher runs (LX-07): beside lunalux-bench, which is
-    # how it finds the Bench to ask for the page's address.
-    cp "$ASSETS/lunalux-bench-open" "$BIN_DIR/.lunalux-bench-open.new"
-    chmod +x "$BIN_DIR/.lunalux-bench-open.new"
-    mv -f "$BIN_DIR/.lunalux-bench-open.new" "$BIN_DIR/lunalux-bench-open"
-    say "    lunalux-bench-open (to $BIN_DIR)"
+    # R-41: 0.3's Settings launcher, its script and its icon, by their old
+    # names. The new ones above replace them.
+    rm -f "$APPS_DIR/org.lunalux.bench.desktop" "$BIN_DIR/lunalux-bench-open"
+    rm -f "$ICONS_DIR"/hicolor/*/apps/org.lunalux.bench.png
+    # What Settings' and Sender's launchers run (LX-07): beside lunalux,
+    # which is how it finds the engine to ask for the page's address.
+    cp "$ASSETS/lunalux-settings-open" "$BIN_DIR/.lunalux-settings-open.new"
+    chmod +x "$BIN_DIR/.lunalux-settings-open.new"
+    mv -f "$BIN_DIR/.lunalux-settings-open.new" "$BIN_DIR/lunalux-settings-open"
+    say "    lunalux-settings-open (to $BIN_DIR)"
     # R-43: LunaLux Settings' own window, which the launcher runs.
     cp "$ASSETS/lunalux-settings-window" "$BIN_DIR/.lunalux-settings-window.new"
     chmod +x "$BIN_DIR/.lunalux-settings-window.new"
@@ -535,33 +556,41 @@ fi
 
 # After the install, so the binaries that look in the new folder are the
 # ones on disk by the time the old folder empties; before the service
-# restart, so the Bench it starts finds them.
+# restart, so the engine it starts finds them.
 if [ -n "$(legacy_codecs)" ]; then
     say "==> moving codec plugins to $LAYOUT_CODECS (LX-08)"
     move_legacy_codecs
 fi
 
-# ----------------------------------------------------------- Bench service
+# ---------------------------------------------------------- engine service
 
-# LX-07: Bench as the .deb runs it — a user service in the desktop session
-# — so a Bench this script leaves running can open viewers. On the bench day
-# of 2026-09-26, a Bench started over ssh had no display: it accepted
+# LX-07: the engine as the .deb runs it — a user service in the desktop
+# session — so an engine this script leaves running can open viewers. On
+# the bench day of 2026-09-26, one started over ssh had no display: it accepted
 # routes and opened nothing. The unit is the .deb's own, pointed at this
 # build. In ~/.config it outranks the package's copy in /usr/lib for this
 # account, so a box with both runs this one; it also replaces a mask an
 # earlier version of this script told a dev box to make.
 TEMPLATE="$CHECKOUT/scripts/deb/$UNIT"
-# An installed Bench, by its command line: this build, the package's, or
-# either by bare name. Never a Bench a test or a gate runs out of a
-# target/ directory on this box.
-INSTALLED_BENCH="^($BIN_DIR/|/usr/bin/)?lunalux-bench( |\$)"
+# An installed engine, by its command line: this build, the package's, or
+# either by bare name, under its 0.4 name or 0.3's. Never an engine a test
+# or a gate runs out of a target/ directory on this box.
+INSTALLED_BENCH="^($BIN_DIR/|/usr/bin/)?lunalux(-bench)?( |\$)"
 if [ -f "$TEMPLATE" ] && command -v systemctl >/dev/null 2>&1; then
-    say "==> installing Bench's service to $UNIT_DIR"
+    say "==> installing LunaLux's service to $UNIT_DIR"
     mkdir -p "$UNIT_DIR"
+    # R-41: 0.3's unit, written here by an earlier update. Stopped and
+    # taken away before the new one is enabled: the new unit carries the
+    # old name as an alias, which `enable` writes as a link at this path.
+    if [ -f "$UNIT_DIR/$OLD_UNIT" ] && [ ! -L "$UNIT_DIR/$OLD_UNIT" ]; then
+        systemctl --user disable --now "$OLD_UNIT" 2>/dev/null || true
+        rm -f "$UNIT_DIR/$OLD_UNIT"
+        say "    took away $OLD_UNIT: the engine is $UNIT from 0.4"
+    fi
     {
         say "# Written by scripts/linux-dev-update.sh from scripts/deb/$UNIT;"
         say "# only ExecStart differs. Re-written by every update."
-        sed -E "s|^ExecStart=/usr/bin/lunalux-bench|ExecStart=$BIN_DIR/lunalux-bench|" "$TEMPLATE"
+        sed -E "s|^ExecStart=/usr/bin/lunalux\$|ExecStart=$BIN_DIR/lunalux|" "$TEMPLATE"
     } > "$UNIT_DIR/.$UNIT.new"
     mv -f "$UNIT_DIR/.$UNIT.new" "$UNIT_DIR/$UNIT"
     if ! systemctl --user daemon-reload 2>/dev/null; then
@@ -570,28 +599,28 @@ if [ -f "$TEMPLATE" ] && command -v systemctl >/dev/null 2>&1; then
         systemctl --user enable --quiet "$UNIT" 2>/dev/null || true
         if systemctl is-enabled --quiet "lunalux-headless@$(id -un).service" 2>/dev/null; then
             # LX-18: the desktop's does not start while headless is on.
-            say "    LunaLux runs headless here: the desktop's Bench does not start."
+            say "    LunaLux runs headless here: the desktop's does not start."
         elif systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
-            # The desktop is up: run the new build there now. A Bench that
+            # The desktop is up: run the new build there now. An engine that
             # is not the service's (started over ssh or from a terminal)
             # is stopped first — it holds the port the service needs.
             systemctl --user stop "$UNIT" 2>/dev/null || true
             if pkill -u "$(id -u)" -f "$INSTALLED_BENCH" 2>/dev/null; then
-                say "    stopped a Bench that was running outside the service"
+                say "    stopped a LunaLux that was running outside the service"
                 for _ in $(seq 1 20); do
                     pgrep -u "$(id -u)" -f "$INSTALLED_BENCH" >/dev/null || break
                     sleep 0.25
                 done
             fi
             if systemctl --user start "$UNIT"; then
-                say "    Bench is running in the desktop session ($COMMIT)"
+                say "    LunaLux is running in the desktop session ($COMMIT)"
             else
-                say "    Bench did not start: journalctl --user -u $UNIT -n 30"
+                say "    LunaLux did not start: journalctl --user -u $UNIT -n 30"
             fi
         else
-            say "    nobody is logged in to the desktop: Bench starts at the next desktop login."
+            say "    nobody is logged in to the desktop: LunaLux starts at the next desktop login."
             if pgrep -u "$(id -u)" -f "$INSTALLED_BENCH" >/dev/null; then
-                say "    A Bench is running now outside the desktop session; it cannot open viewers."
+                say "    A LunaLux is running now outside the desktop session; it cannot open viewers."
             fi
         fi
     fi
@@ -614,5 +643,5 @@ case ":$PATH:" in
     *) say "NOTE: $BIN_DIR is not on this shell's PATH — log in again, or"
        say "      export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
-say "Try:  LunaLux Bench or LunaLux Viewer in the app grid (Super, then type LunaLux)."
+say "Try:  LunaLux Settings, Viewer, Multiview or Sender in the app grid (Super, then type LunaLux)."
 say "      ...or lunalux-viewer-dev --synthetic --duration 10"

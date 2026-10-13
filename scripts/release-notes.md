@@ -1,3 +1,24 @@
+## New names in 0.4
+
+LunaLux has the names it will keep (ADR 0033):
+
+- **LunaLux** is what runs on each machine: the menu-bar item, and the
+  process `lunalux`. It was **LunaLux Bench**. Installing 0.4 removes
+  `LunaLux Bench.app`.
+- **LunaLux Settings** is its page, in a window. The tests are its
+  **Bench** tab.
+- **LunaLux Viewer**, **LunaLux Multiview** and **LunaLux Sender** are the
+  apps. Sender is new: Settings, opened on the Test Pattern Sender.
+- Every route of the page's API is under **`/api/v1/`** now. The old
+  `/api/…` paths still answer in 0.4, with a `Deprecation` header naming
+  the new one; they go in the release after.
+- The command `lunalux-bench` still works in 0.4, and says it is now
+  `lunalux`. On Linux the service is `lunalux.service`.
+
+macOS asks once more whether **LunaLux** may find devices on the local
+network: it is a new name to macOS. Allow it; it is remembered from then
+on.
+
 ## Installing
 
 Download `LunaLux-<version>.pkg` and double-click it.
@@ -26,8 +47,10 @@ through Settings, is the only route, and the **Open Anyway** button
 only appears there *after* you've hit the block once in step 2 — so
 don't go looking for it first.
 
-The installer places **LunaLux Bench**, **LunaLux Viewer** and
-**LunaLux Multiview** in Applications, two command-line tools in `/usr/local/bin`, and grants
+The installer places **LunaLux Settings**, **LunaLux Viewer**,
+**LunaLux Multiview** and **LunaLux Sender** in Applications, with
+**LunaLux** itself (the menu-bar item that runs everything), two
+command-line tools in `/usr/local/bin`, and grants
 one-time packet-capture permission (ADR 0012) as part of the same
 install — the one password prompt macOS asks for covers all of it.
 
@@ -39,7 +62,7 @@ of what they install. LunaLux's installer and apps don't read or write
 anything in that folder; it's safe to allow.
 
 **To uninstall:** open **LunaLux Uninstall** from Applications. It asks
-for your password once and removes everything: both apps, the CLI
+for your password once and removes everything: the apps, the CLI
 tools, the capture-permission group, and its LaunchDaemon.
 
 **Prefer a tarball?** `lunalux-<version>-macos-arm64.tar.gz` on this

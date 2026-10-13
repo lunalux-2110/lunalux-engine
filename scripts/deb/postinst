@@ -37,7 +37,7 @@ installing_user() {
 
 # PTP-06: hardware timestamps need CAP_NET_ADMIN (SIOCSHWTSTAMP) and the
 # event port needs CAP_NET_BIND_SERVICE (319). The follower runs inside
-# Bench. File capabilities are erased whenever the file is replaced, so
+# the engine. File capabilities are erased whenever the file is replaced, so
 # this must run on every upgrade too — it is why the ADR chose a format
 # with an install step.
 #
@@ -46,13 +46,13 @@ installing_user() {
 # its pacer can) — the Linux counterpart of the Mac's
 # time-constraint reservation, which the Mac grants unprivileged. Without
 # it a busy machine starves the thread that drains the socket, and packets
-# die in the receiver's own queue (the-brain, 2026-09-26). Bench keeps its
-# PTP capabilities alongside.
+# die in the receiver's own queue (the-brain, 2026-09-26). The engine keeps
+# its PTP capabilities alongside.
 grant_capabilities() {
-    if setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep /usr/bin/lunalux-bench 2>/dev/null; then
-        say "PTP: lunalux-bench may use hardware timestamps."
+    if setcap cap_net_admin,cap_net_bind_service,cap_sys_nice=ep /usr/bin/lunalux 2>/dev/null; then
+        say "PTP: LunaLux may use hardware timestamps."
     else
-        say "PTP: could not grant lunalux-bench its network capabilities."
+        say "PTP: could not grant LunaLux its network capabilities."
         say "     PTP will use software timestamps. Everything else works."
     fi
     for receiver in lunalux-viewer-dev lunalux-multiview lunalux-probe; do
@@ -157,12 +157,29 @@ start_discovery() {
     fi
 }
 
+# R-41: an upgrade from 0.3, whose engine ran as lunalux-bench.service.
+# Its unit file is gone with the old package, but the engine it started is
+# still running from the replaced binary and holding the page's port, and
+# its login-item link is still there. Stop it for every account, and take
+# the link away; the new unit (which carries the old name as an alias)
+# takes over below.
+retire_old_unit() {
+    for account in $(running_user_managers); do
+        if user_systemctl "$account" is-active --quiet "$LUNALUX_OLD_UNIT" 2>/dev/null &&
+            [ "$(user_systemctl "$account" show -p Id --value "$LUNALUX_OLD_UNIT" 2>/dev/null)" = "$LUNALUX_OLD_UNIT" ]; then
+            user_systemctl "$account" stop "$LUNALUX_OLD_UNIT" 2>/dev/null || true
+            say "Stopped LunaLux Bench for $account: it is LunaLux from 0.4."
+        fi
+    done
+    rm -f /etc/systemd/user/graphical-session.target.wants/"$LUNALUX_OLD_UNIT"
+}
+
 # The Mac's login item: enabled for every account, and started (or, on an
 # upgrade, restarted onto the new binary) for everyone at a desktop now,
-# so the Bench icon opens a page straight away rather than after a login.
+# so the Settings icon opens a page straight away rather than after a login.
 start_service() {
     if ! systemctl --global enable "$LUNALUX_UNIT" >/dev/null 2>&1; then
-        say "Could not set LunaLux Bench to start at login."
+        say "Could not set LunaLux to start at login."
         say "    Start it by hand: systemctl --user enable --now $LUNALUX_UNIT"
         return
     fi
@@ -172,7 +189,7 @@ start_service() {
             # restart = start if stopped. A masked unit (an account that
             # opted out) refuses, which is its owner's choice to keep.
             if user_systemctl "$account" restart "$LUNALUX_UNIT" 2>/dev/null; then
-                say "LunaLux Bench is running for $account."
+                say "LunaLux is running for $account."
             fi
         else
             user_systemctl "$account" try-restart "$LUNALUX_UNIT" 2>/dev/null || true
@@ -198,8 +215,9 @@ case "$1" in
         join_clock_group
         apply_udev_rule
         start_discovery
+        retire_old_unit
         start_service
-        say "Open LunaLux Bench, LunaLux Viewer or LunaLux Multiview from your apps."
+        say "Open LunaLux Settings, Viewer, Multiview or Sender from your apps."
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
         ;;

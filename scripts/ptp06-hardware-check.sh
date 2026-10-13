@@ -64,7 +64,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/ptp06-hardware-$STAMP"
 WORK="$(mktemp -d)"
 
-BENCH=./target/release/lunalux-bench
+BENCH=./target/release/lunalux
 PTPWATCH=./target/release/lunalux-ptpwatch
 for bin in "$BENCH" "$PTPWATCH"; do
     [ -x "$bin" ] || {

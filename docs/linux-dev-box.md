@@ -17,9 +17,9 @@ code; change the two together.
 | `~/.config/lunalux/` | Settings: `config.toml`, Viewer's windows, the node's saved state. | the engine (`lunalux-config`) |
 | `~/.local/share/lunalux/` | Results (`results/`) and `bench.log`. | the engine (`lunalux-config`) |
 | `~/.local/share/lunalux/codecs/` | Codec plugins (`*.so`). | you, or `linux-dev-update.sh` moving an old one |
-| `~/.local/bin/` | The installed binaries, plus `lunalux-bench-open` and `lunalux-settings-window`. | `linux-dev-update.sh` |
+| `~/.local/bin/` | The installed binaries, plus `lunalux-settings-open`, `lunalux-settings-window` and the `lunalux-bench` alias (R-41: 0.3's name for `lunalux`, for one release). | `linux-dev-update.sh` |
 | `~/.local/share/applications/`, `~/.local/share/icons/` | The app-grid launchers and their icons. | `linux-dev-update.sh` |
-| `~/.config/systemd/user/lunalux-bench.service` | The engine's user service. | `linux-dev-update.sh` |
+| `~/.config/systemd/user/lunalux.service` | The engine's user service (`lunalux-bench.service` before 0.4; an update takes that away). | `linux-dev-update.sh` |
 
 The last five are the XDG places every desktop app uses. They hold
 nothing but LunaLux's own files under LunaLux's own names.
@@ -100,7 +100,7 @@ any other, and the folder is removed when its last copy goes.
 
 `linux-dev-update.sh` and the `.deb` grant file capabilities (LX-09):
 `cap_sys_nice` to `lunalux-viewer-dev`, `lunalux-multiview`,
-`lunalux-probe` and (LX-14) `lunalux-pattern`, and `lunalux-bench` also
+`lunalux-probe` and (LX-14) `lunalux-pattern`, and `lunalux` (the engine) also
 `cap_net_admin` and `cap_net_bind_service`. A binary with file capabilities runs with
 `AT_SECURE` set, and that changes what its environment can do:
 

@@ -13,7 +13,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 
 | Need | Why | Done by |
 |---|---|---|
-| `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` on `lunalux-bench` | PTP hardware timestamps (`SIOCSHWTSTAMP`) and the event port 319 (PTP-06). The follower runs inside Bench. | `postinst`, on **every** install and upgrade: replacing a file erases its capabilities. |
+| `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` on `lunalux` | PTP hardware timestamps (`SIOCSHWTSTAMP`) and the event port 319 (PTP-06). The follower runs inside the engine. | `postinst`, on **every** install and upgrade: replacing a file erases its capabilities. |
 | The `clock` group | `/dev/ptp*` is `root:clock 0660` (PTP-06). | `postinst` adds whoever installed: `SUDO_USER`, `PKEXEC_UID`, or the person at the desktop for an App Center install. |
 | Access to `/dev/ptp*` **now** | A new group only applies at the next login. | `70-lunalux-ptp.rules` tags the clocks `uaccess`, so the active desktop user gets them at once by ACL. It also sets `root:clock 0660`, which older Ubuntu does not. |
 | `net.core.rmem_max` of 16 MiB | Linux clamps each receive socket's buffer to it, and Ubuntu ships 208 KiB. A busy wall then has ~1 ms of room to ride out a stall; LunaLux asks for 8 MiB a stream (16 MiB granted). LX-13 measured the difference on the-brain. Settings warns on a machine below it. | `60-lunalux.conf`, read at every boot; `postinst` applies it now. Only raises: a larger running value is kept, and an admin's later-sorting file wins. |
@@ -21,7 +21,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | DNS-SD | `libdns_sd.so.1` from `libavahi-compat-libdnssd1`, which talks to `avahi-daemon` (LX-04). | `Depends`; `postinst` enables and starts `avahi-daemon` when it is off (R-49: Settings says installing LunaLux again turns discovery on). |
 | Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
 | Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
-| Bench at login | The Mac's login item. | `lunalux-bench.service`, a systemd **user** service, enabled for every account. |
+| LunaLux at login | The Mac's login item. | `lunalux.service`, a systemd **user** service, enabled for every account. Its 0.3 name, `lunalux-bench.service`, is an alias for one release; an upgrade from 0.3 stops the engine running under the old unit and removes its login link (R-41). |
 | LunaLux at boot, with no desktop | A headless box (MV-14): no login to start the user service. | `lunalux-headless@.service`, a systemd **system** service. Off until `sudo lunalux-headless on`; see `docs/headless.md`. |
 
 ## Files
@@ -29,33 +29,35 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | File | Installed as |
 |---|---|
 | `postinst`, `prerm`, `postrm` | `DEBIAN/` — `maint-common.sh` is pasted into each at `#LUNALUX_COMMON#` |
-| `lunalux-bench.service` | `/usr/lib/systemd/user/` |
-| (printed by `lunalux-headless unit /usr/bin/lunalux-bench`) | `/usr/lib/systemd/system/lunalux-headless@.service` |
+| `lunalux.service` | `/usr/lib/systemd/user/` |
+| (printed by `lunalux-headless unit /usr/bin/lunalux`) | `/usr/lib/systemd/system/lunalux-headless@.service` |
+| `../assets/aliases/lunalux-bench` | `/usr/bin/` — 0.3's name for `lunalux`, for one release: says so and runs it |
 | `70-lunalux-ptp.rules` | `/usr/lib/udev/rules.d/` |
 | `60-lunalux.conf` | `/usr/lib/sysctl.d/` |
 | `lunalux-receive-cpus` | `/usr/bin/`, and the unit it prints as `/usr/lib/systemd/system/lunalux-receive-cpus.service`; `test-receive-cpus.sh` is its test |
 
 Beside them, from `scripts/assets/linux/`: the launchers — Viewer and
-Multiviewer (LX-05), Bench and the `lunalux-bench-open` it runs (LX-07,
-shared with the source build) — and the `hicolor` icons. Every launcher's
+Multiview (LX-05), Settings and Sender and the `lunalux-settings-open` they
+run (LX-07, R-41, shared with the source build) — and the `hicolor` icons. Every launcher's
 `Exec` is made absolute (`/usr/bin/...`) at build time.
 
-## Bench on Linux
+## The engine on Linux
 
-Bench is a background server and a browser page. The service runs it for
-the logged-in desktop user, tied to the graphical session so that viewers it
-opens get a screen. The app-grid launcher starts the service if it is not
-running, waits for the page, and opens it. It never starts a second Bench.
+LunaLux (the engine) is a background server, and LunaLux Settings is its
+page. The service runs the engine for the logged-in desktop user, tied to
+the graphical session so that viewers it opens get a screen. The app-grid
+launcher starts the service if it is not running, waits for the page, and
+opens it. It never starts a second engine.
 
-A Bench started outside the desktop (over ssh) has no screen for a viewer
+An engine started outside the desktop (over ssh) has no screen for a viewer
 (LX-07). It says so in Connections rather than opening nothing, and the
 launcher replaces it with the service's: it hands the user manager the
-desktop's display, asks that Bench to stop, and restarts the service.
+desktop's display, asks that engine to stop, and restarts the service.
 
 ## Removing
 
-`apt remove lunalux` stops Bench for every logged-in account (and with it
-every window and sender Bench started), and closes anything else still
+`apt remove lunalux` stops LunaLux for every logged-in account (and with it
+every window and sender it started), and closes anything else still
 running from `/usr/bin`: a viewer opened from the app grid, a probe in a
 terminal. It says what it stopped and closed, by account. A source build in
 `~/.local/bin` is left alone. Then it deletes the files and reverts the udev
@@ -82,9 +84,9 @@ They share no file. Three things meet:
 - **PATH**: in a terminal, `~/.local/bin` comes first.
 - **App grid**: `~/.local/share/applications` replaces `/usr/share/applications`
   for launchers of the same name, so the dev Viewer launcher wins.
-- **Bench's service**: the source build installs its own
-  `~/.config/systemd/user/lunalux-bench.service` (LX-07), which outranks the
-  package's for that account, so the Bench that starts at login is the dev
+- **The engine's service**: the source build installs its own
+  `~/.config/systemd/user/lunalux.service` (LX-07), which outranks the
+  package's for that account, so the engine that starts at login is the dev
   one. Remove that file (and `systemctl --user daemon-reload`) to go back
   to the package's.
 

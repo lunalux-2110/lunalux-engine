@@ -14,7 +14,7 @@
 # Everything runs on this machine, on loopback, with its own Bench on its
 # own ports — the Bench already running here is not touched:
 #
-#   lunalux-bench                        the node and Connections
+#   lunalux                              the node and Connections
 #   lunalux-multiview --resend           a wall re-sending itself as
 #                                        PyroWave: a real NMOS sender
 #   lunalux-multiview --layout 2x2       the wall under test, tiles empty
@@ -75,7 +75,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP QUIT
 
 cargo build --release -q -p lunalux-bench -p lunalux-multiview || exit 1
-BENCH=target/release/lunalux-bench
+BENCH=target/release/lunalux
 WALL=target/release/lunalux-multiview
 
 # A settings file of this run's own: its ports, loopback everywhere.

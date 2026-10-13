@@ -8,7 +8,7 @@
 # Everything runs on this machine, on loopback, with its own Settings on
 # its own ports — the engine already running here is not touched:
 #
-#   lunalux-bench                  Settings: the node, Connections and
+#   lunalux                        Settings: the node, Connections and
 #                                  Utilization, read over its API
 #   lunalux-multiview --layout 2x2 the wall under test, tiles empty
 #
@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP QUIT
 
 cargo build --release -q -p lunalux-bench -p lunalux-multiview || exit 1
-BENCH=target/release/lunalux-bench
+BENCH=target/release/lunalux
 WALL=target/release/lunalux-multiview
 
 "$BENCH" --config "$CONFIG" --check > /dev/null || exit 1

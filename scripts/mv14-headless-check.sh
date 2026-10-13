@@ -41,7 +41,7 @@ fi
 DIR="$SCRATCH/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$DIR"
 UNIT="lunalux-headless@$(id -un).service"
-BENCH="$(command -v lunalux-bench || echo "$HOME/.local/bin/lunalux-bench")"
+BENCH="$(command -v lunalux || echo "$HOME/.local/bin/lunalux")"
 
 get() { curl -fsS --max-time 10 "$@"; }
 field() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))" "$@" 2>/dev/null; }

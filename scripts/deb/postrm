@@ -11,6 +11,9 @@ case "$1" in
         # that could not run it, so no account is left with a login item
         # pointing at a program that is not there.
         rm -f /etc/systemd/user/graphical-session.target.wants/"$LUNALUX_UNIT"
+        # R-41: and the old name, as an alias of this unit or as 0.3's own.
+        rm -f /etc/systemd/user/"$LUNALUX_OLD_UNIT" \
+            /etc/systemd/user/graphical-session.target.wants/"$LUNALUX_OLD_UNIT"
         for account in $(running_user_managers); do
             user_systemctl "$account" daemon-reload 2>/dev/null || true
         done

@@ -81,15 +81,22 @@ lunalux_sign() {
 # viewer-dev's crate and binary names differ (see
 # tools/lunalux-viewer-dev/Cargo.toml's explicit [[bin]]); everything else
 # ships under its own package name already.
+# R-41: the engine's binary is `lunalux` (its package keeps its old name,
+# `lunalux-bench`, which no operator sees).
 LUNALUX_PACKAGES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
-LUNALUX_BUILT_NAMES=(lunalux-probe lunalux-pattern viewer-dev lunalux-multiview lunalux-bench)
-LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
+LUNALUX_BUILT_NAMES=(lunalux-probe lunalux-pattern viewer-dev lunalux-multiview lunalux)
+LUNALUX_SHIP_NAMES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux)
+
+# Names a release before this one shipped, kept for one release as scripts
+# that say what they are called now and run it (R-41). Not binaries: no
+# minos to check and nothing to sign.
+LUNALUX_ALIASES=(lunalux-bench)
 
 # lunalux_build_stage <stage-dir>
 #
 # Builds every shipping binary --release, signs it, and populates
-# <stage-dir>/bin/* (the CLI binaries) and <stage-dir>/*.app (the Bench,
-# Settings, Viewer and Multiview bundles). Overwrites <stage-dir> if it already exists.
+# <stage-dir>/bin/* (the CLI binaries) and <stage-dir>/*.app (LunaLux, its
+# Settings, and the Viewer, Multiview and Sender bundles). Overwrites <stage-dir> if it already exists.
 lunalux_build_stage() {
     local STAGE="$1"
 
@@ -115,6 +122,10 @@ lunalux_build_stage() {
         cp "$src" "$dst"
         lunalux_sign "$dst"
     done
+    for name in "${LUNALUX_ALIASES[@]}"; do
+        cp "scripts/assets/aliases/$name" "$STAGE/bin/$name"
+        chmod +x "$STAGE/bin/$name"
+    done
 
     echo "==> Verifying the deployment target landed in each binary"
     local name minos
@@ -128,10 +139,11 @@ lunalux_build_stage() {
     done
 
     # --- app bundles (R-02) ---------------------------------------------------
-    # `lunalux-bench-app` is already built above: it is a second `[[bin]]` of
-    # the `lunalux-bench` package (see tools/lunalux-bench/Cargo.toml), so
+    # `lunalux-app` is already built above: it is a second `[[bin]]` of the
+    # `lunalux-bench` package (see tools/lunalux-bench/Cargo.toml), so
     # `cargo build --release -p lunalux-bench` above produced it along with
-    # the CLI. The viewer's bundle wraps the exact same `viewer-dev` binary
+    # the CLI. It ships as `LunaLux.app/Contents/MacOS/lunalux`, so the
+    # process is `lunalux` (R-41). The viewer's bundle wraps the exact same `viewer-dev` binary
     # already staged as `lunalux-viewer-dev` above — a bundle around it, per
     # the brief, not a fork of it.
     echo "==> Building macOS app bundles"
@@ -139,10 +151,16 @@ lunalux_build_stage() {
     # R-43: the engine is an agent again (LSUIElement=true) — the menu-bar
     # item "LunaLux" (app_macos.rs sets the same policy at runtime) — and
     # LunaLux Settings is the Dock app: its page in a window of its own,
-    # with the TV icon the owner knows as Bench's. LX-07 had made the engine
-    # itself the Dock app, whose click opened another browser tab.
-    _lunalux_build_app_bundle "$STAGE" "lunalux-bench-app" "lunalux-bench-app" "LunaLux Bench" "org.lunalux.bench" "true" "scripts/assets/icons/bench.png"
-    _lunalux_build_app_bundle "$STAGE" "lunalux-settings-app" "lunalux-settings-app" "LunaLux Settings" "org.lunalux.settings" "false" "scripts/assets/icons/bench.png"
+    # with the TV icon. LX-07 had made the engine itself the Dock app, whose
+    # click opened another browser tab. R-41: the engine is LunaLux.app,
+    # `org.lunalux.engine` (it was LunaLux Bench.app, `org.lunalux.bench`).
+    _lunalux_build_app_bundle "$STAGE" "lunalux-app" "lunalux" "LunaLux" "org.lunalux.engine" "true" "scripts/assets/icons/settings.png"
+    _lunalux_build_app_bundle "$STAGE" "lunalux-settings-app" "lunalux-settings-app" "LunaLux Settings" "org.lunalux.settings" "false" "scripts/assets/icons/settings.png"
+    # R-41 (ADR 0033): the pattern generator as an app of its own — the
+    # Settings window's executable in its own bundle, which opens the page
+    # on the Test Pattern Sender. The icon is a placeholder (colour bars,
+    # scripts/assets/icons/make-bars-art.swift) until the owner's arrives.
+    _lunalux_build_app_bundle "$STAGE" "lunalux-settings-app" "lunalux-settings-app" "LunaLux Sender" "org.lunalux.sender" "false" "scripts/assets/icons/sender.png"
     _lunalux_build_app_bundle "$STAGE" "viewer-dev" "lunalux-viewer-dev" "LunaLux Viewer" "org.lunalux.viewer" "false" "scripts/assets/icons/viewer.png"
     # MV-10: the multiviewer is an app too — a Dock icon, a window, no
     # terminal — around the same `lunalux-multiview` binary the tarball's
@@ -151,14 +169,27 @@ lunalux_build_stage() {
     # (lunalux_view::app::MULTIVIEW_APP_ID).
     _lunalux_build_app_bundle "$STAGE" "lunalux-multiview" "lunalux-multiview" "LunaLux Multiview" "org.lunalux.multiview" "false" "scripts/assets/icons/multiview.png"
 
-    # So LunaLux Bench.app can point at a real, runnable path when it explains
+    # So LunaLux.app can point at a real, runnable path when it explains
     # the packet-capture permission an operator who only dragged the .app
     # (and never ran install.sh) will not have granted yet (R-02's first-run
     # requirement). Re-signed after: codesign seals a bundle's Resources at
     # sign time, so adding a file afterwards without re-signing leaves the
     # bundle's own signature invalid.
-    cp scripts/setup-macos-bpf-capture.sh "$STAGE/LunaLux Bench.app/Contents/Resources/"
-    lunalux_sign "$STAGE/LunaLux Bench.app"
+    cp scripts/setup-macos-bpf-capture.sh "$STAGE/LunaLux.app/Contents/Resources/"
+    lunalux_sign "$STAGE/LunaLux.app"
+
+    # R-41 (bench day 3.5: "allow LunaLux Viewer to find devices on local
+    # networks" again): every bundle is signed by the step above. Say so,
+    # by name, so a build that slipped back to ad hoc is seen at build time
+    # rather than as a prompt at the bench.
+    local app
+    for app in "$STAGE"/*.app; do
+        if codesign -dv "$app" 2>&1 | grep -q '^Signature=adhoc'; then
+            echo "  $(basename "$app"): signed ad hoc"
+        else
+            echo "  $(basename "$app"): signed as \"$LUNALUX_SIGNING_IDENTITY\""
+        fi
+    done
 }
 
 # lunalux_build_icns <master-1024px.png> <out.icns>

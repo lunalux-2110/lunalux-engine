@@ -1,14 +1,17 @@
 #!/bin/bash
-# LunaLux Settings' app-grid launcher (LX-06, LX-07, R-43): open the page
+# LunaLux Settings' app-grid launcher (LX-06, LX-07, R-43, R-41): open the page
 # of the engine the systemd user service runs. It never starts a second
 # engine — a second one could not have the port anyway — it asks the
 # service to be running (a no-op when it already is), waits for the page
 # to answer, and opens it in LunaLux Settings' own window
 # (lunalux-settings-window), or the default browser without WebKitGTK.
+# `--sender`: LunaLux Sender's launcher — the same page, opened on its Test
+# Pattern Sender, in a window of its own (org.lunalux.sender.desktop).
 #
-# Installed beside `lunalux-bench` by both installs: /usr/bin by the .deb,
+# Installed beside `lunalux` by both installs: /usr/bin by the .deb,
 # ~/.local/bin by linux-dev-update.sh, each with its own
-# org.lunalux.bench.desktop to run it. It has no terminal: anything that
+# org.lunalux.settings.desktop to run it. (It was lunalux-bench-open, run by
+# org.lunalux.bench.desktop, before 0.4.) It has no terminal: anything that
 # goes wrong is said in a dialog (zenity, as the viewer does), falling back
 # to a desktop notification and then stderr.
 #
@@ -22,10 +25,20 @@
 # it can open windows.
 set -u
 
-UNIT=lunalux-bench.service
-# The Bench beside this script, so the .deb's launcher opens the .deb's
-# Bench and a source build's opens its own.
-BENCH="$(dirname "$(readlink -f "$0")")/lunalux-bench"
+UNIT=lunalux.service
+# The engine beside this script, so the .deb's launcher opens the .deb's
+# engine and a source build's opens its own.
+ENGINE="$(dirname "$(readlink -f "$0")")/lunalux"
+APP="LunaLux Settings"
+ICON=org.lunalux.settings
+WINDOW_ARGS=()
+SECTION=""
+if [ "${1:-}" = "--sender" ]; then
+    APP="LunaLux Sender"
+    ICON=org.lunalux.sender
+    WINDOW_ARGS=(--sender)
+    SECTION="#sender"
+fi
 # Long enough for a first start on a box that has never run Bench (it
 # writes its settings file and brings up its NMOS node first). Short
 # enough that a Bench that is not coming is reported, not waited on.
@@ -34,13 +47,13 @@ WAIT_SECONDS=15
 tell() {
     local message="$1"
     if command -v zenity >/dev/null 2>&1; then
-        zenity --error --title="LunaLux Settings" --no-wrap --text="$message" 2>/dev/null && return
+        zenity --error --title="$APP" --no-wrap --text="$message" 2>/dev/null && return
     fi
     if command -v notify-send >/dev/null 2>&1; then
-        notify-send --app-name="LunaLux Settings" --icon=org.lunalux.bench \
-            "LunaLux Settings" "$message" 2>/dev/null && return
+        notify-send --app-name="$APP" --icon="$ICON" \
+            "$APP" "$message" 2>/dev/null && return
     fi
-    printf 'lunalux-bench-open: %s\n' "$message" >&2
+    printf 'lunalux-settings-open: %s\n' "$message" >&2
 }
 
 # The desktop's display, for the service's Bench and every viewer it
@@ -59,13 +72,13 @@ fi
 # whether the page answers is the only thing that matters.
 systemctl --user start "$UNIT" 2>/dev/null
 
-# The page's address comes from Bench itself, so a port changed in
+# The page's address comes from the engine itself, so a port changed in
 # Settings is followed without this script knowing where settings live.
-if ! url="$("$BENCH" --check 2>/dev/null)" || [ -z "$url" ]; then
+if ! url="$("$ENGINE" --check 2>/dev/null)" || [ -z "$url" ]; then
     tell "LunaLux could not read its settings.
 
 Run this in a terminal to see why:
-    lunalux-bench --check"
+    lunalux --check"
     exit 1
 fi
 hostport="${url#http://}"
@@ -135,6 +148,6 @@ fi
 # and the Dock entry is this launcher's.
 WINDOW="$(dirname "$(readlink -f "$0")")/lunalux-settings-window"
 if [ -x "$WINDOW" ] && command -v python3 >/dev/null 2>&1; then
-    exec "$WINDOW" "$url"
+    exec "$WINDOW" "${WINDOW_ARGS[@]}" "$url"
 fi
-exec xdg-open "$url"
+exec xdg-open "$url$SECTION"

@@ -72,7 +72,7 @@ PY
 gate_lock_acquire
 trap cleanup EXIT INT TERM HUP
 
-target/release/lunalux-bench --config "$OUT/config.toml" > "$OUT/bench.txt" 2>&1 &
+target/release/lunalux --config "$OUT/config.toml" > "$OUT/bench.txt" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 40); do curl -s "$BENCH/api/v1/connections" > /dev/null && break; sleep 0.25; done
 

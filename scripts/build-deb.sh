@@ -9,11 +9,13 @@
 #                                        # the-brain), copy the .deb back
 #
 # What is in it (scripts/deb/README.md has the why of each):
-#   /usr/bin/                 lunalux-bench, lunalux-viewer-dev,
+#   /usr/bin/                 lunalux (the engine), lunalux-viewer-dev,
 #                             lunalux-multiview, lunalux-probe,
-#                             lunalux-pattern, lunalux-bench-open,
-#                             lunalux-settings-window
-#   /usr/lib/systemd/user/    lunalux-bench.service (the login item)
+#                             lunalux-pattern, lunalux-settings-open,
+#                             lunalux-settings-window; lunalux-bench
+#                             (0.3's name for lunalux, for one release)
+#   /usr/lib/systemd/user/    lunalux.service (the login item; alias
+#                             lunalux-bench.service for one release)
 #   /usr/lib/systemd/system/  lunalux-headless@.service (MV-14: at boot, no
 #                             desktop; off until `lunalux-headless on`)
 #   /usr/lib/udev/rules.d/    70-lunalux-ptp.rules
@@ -22,7 +24,7 @@
 #                             lunalux-receive-cpus.service (LX-16: the
 #                             media NIC's receive interrupts on CPUs of
 #                             their own, LunaLux's receivers on the rest)
-#   /usr/share/applications/  Bench, Viewer, Multiviewer launchers
+#   /usr/share/applications/  Settings, Viewer, Multiview, Sender launchers
 #   /usr/share/icons/hicolor/ the Mac's icons
 #
 # The operator set, not the dev tooling: ptpwatch and timelab stay in a
@@ -123,9 +125,10 @@ OUT="dist/lunalux_${VERSION}_${ARCH}.deb"
 
 # cargo's binary name -> the name it ships under. The viewer ships as
 # lunalux-viewer-dev on every platform: it is the Mac bundle's executable,
-# the name Bench looks for beside itself, and what the .desktop file runs.
-BUILT=(lunalux-bench viewer-dev lunalux-multiview lunalux-probe lunalux-pattern)
-SHIPPED=(lunalux-bench lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern)
+# the name the engine looks for beside itself, and what the .desktop file
+# runs. R-41: the engine is `lunalux`.
+BUILT=(lunalux viewer-dev lunalux-multiview lunalux-probe lunalux-pattern)
+SHIPPED=(lunalux lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern)
 
 echo "==> building release binaries"
 cargo build --release "${BUILT[@]/#/--bin=}"
@@ -142,14 +145,16 @@ for i in "${!BUILT[@]}"; do
     install -m 0755 "$src" "$ROOT/usr/bin/${SHIPPED[$i]}"
     strip --strip-unneeded "$ROOT/usr/bin/${SHIPPED[$i]}"
 done
-install -m 0755 scripts/assets/linux/lunalux-bench-open "$ROOT/usr/bin/"
+install -m 0755 scripts/assets/linux/lunalux-settings-open "$ROOT/usr/bin/"
+# R-41: 0.3's name for the engine, for one release: says so, runs lunalux.
+install -m 0755 scripts/assets/aliases/lunalux-bench "$ROOT/usr/bin/"
 # R-43: LunaLux Settings' window (GTK 4 + WebKitGTK, through PyGObject).
 install -m 0755 scripts/assets/linux/lunalux-settings-window "$ROOT/usr/bin/"
-install -m 0644 scripts/deb/lunalux-bench.service "$ROOT/usr/lib/systemd/user/"
+install -m 0644 scripts/deb/lunalux.service "$ROOT/usr/lib/systemd/user/"
 # MV-14: a headless machine's engine. The helper is where the unit is
 # written down, so the package ships what it prints for /usr/bin.
 install -m 0755 scripts/assets/linux/lunalux-headless "$ROOT/usr/bin/"
-scripts/assets/linux/lunalux-headless unit /usr/bin/lunalux-bench \
+scripts/assets/linux/lunalux-headless unit /usr/bin/lunalux \
     >"$ROOT/usr/lib/systemd/system/lunalux-headless@.service"
 chmod 0644 "$ROOT/usr/lib/systemd/system/lunalux-headless@.service"
 install -m 0644 scripts/deb/70-lunalux-ptp.rules "$ROOT/usr/lib/udev/rules.d/"
@@ -162,8 +167,9 @@ scripts/deb/lunalux-receive-cpus unit /usr/bin/lunalux-receive-cpus \
     >"$ROOT/usr/lib/systemd/system/lunalux-receive-cpus.service"
 chmod 0644 "$ROOT/usr/lib/systemd/system/lunalux-receive-cpus.service"
 
-# The launchers: LX-05's, and Bench's (shared with linux-dev-update.sh
-# since LX-07, so a source build has Bench in the app grid too). Exec is
+# The launchers: LX-05's, and Settings' and Sender's (shared with
+# linux-dev-update.sh since LX-07, so a source build has them in the app
+# grid too). Exec is
 # made absolute, as linux-dev-update.sh does for its
 # copies: a bare name resolves through the session's PATH, and on a box
 # that also has a source build ~/.local/bin comes first — the packaged
@@ -206,7 +212,7 @@ done
 
 # --- dependencies ------------------------------------------------------------
 # What the binaries link, with the minimum versions this build needs,
-# from dpkg-shlibdeps: libc6, libgcc-s1 and — for Bench's DNS-SD —
+# from dpkg-shlibdeps: libc6, libgcc-s1 and — for the engine's DNS-SD —
 # libavahi-compat-libdnssd1 (LX-04).
 shlib_dir=$(mktemp -d)
 trap 'rm -rf "$shlib_dir"' EXIT
@@ -238,7 +244,7 @@ MANUAL=(
     # binaries' own strings, so a new one fails this build by name).
     libwayland-client0 libwayland-egl1 libxkbcommon0 libegl1
     libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0
-    # lunalux-bench-open opens the page in the default browser when
+    # lunalux-settings-open opens the page in the default browser when
     # Settings' own window cannot open.
     xdg-utils
     # R-43: LunaLux Settings' window (lunalux-settings-window): GTK 4 and
@@ -294,14 +300,14 @@ Recommends: zenity, libnotify-bin
 Section: video
 Priority: optional
 Homepage: https://github.com/lunalux-2110/lunalux-engine
-Description: SMPTE ST 2110 bench, viewer and multiviewer
- LunaLux Bench, LunaLux Viewer, the multiviewer, lunalux-probe and
- lunalux-pattern: an open ST 2110 suite with its own PTP follower and
- NMOS node.
+Description: SMPTE ST 2110 engine, settings, viewer, multiviewer and sender
+ LunaLux (the engine, with LunaLux Settings), LunaLux Viewer, LunaLux
+ Multiview, LunaLux Sender, lunalux-probe and lunalux-pattern: an open
+ ST 2110 suite with its own PTP follower and NMOS node.
  .
  Installing grants what they need, so nothing is set up by hand: network
  capabilities for PTP hardware timestamps, the clock group for the NIC's
- PTP clock, and a Bench that starts at login.
+ PTP clock, and LunaLux starting at login.
 CONTROL
 
 (cd "$ROOT" && find usr -type f | LC_ALL=C sort | xargs md5sum) >"$ROOT/DEBIAN/md5sums"
