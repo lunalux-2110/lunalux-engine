@@ -856,6 +856,55 @@ fn a_refused_ask_is_answered_once_and_not_retried_for_ever() {
     assert!(hosted.advertised_receiver("Camera 4").is_some());
 }
 
+/// R-52: the service parks only so many long polls at once and answers the
+/// rest straight away with nothing. The app that gets that answer must not
+/// ask again straight away: on prawnstar one app past the cap asked ~10,000
+/// times a second, and the TIME_WAIT it left took every ephemeral port on
+/// the machine — ssh, the engine's own polls of the converters, everything.
+#[test]
+fn an_app_the_service_will_not_park_does_not_spin() {
+    // Short patience, so the polls parked below give their threads back
+    // soon after the test is done with them.
+    let patience = Duration::from_secs(4);
+    let hosted = Hosted::with_service(|node| {
+        Service::with_timing(node, lunalux_node_service::DEFAULT_LEASE, patience)
+    });
+    // Every parking place taken, by apps that are listening.
+    for listener in 0..lunalux_node_service::DEFAULT_MAX_WAITERS {
+        let attached = hosted.service.respond(
+            "POST",
+            &wire::url(wire::ATTACH, ""),
+            Some(&json!({ "app": "lunalux-wall", "instance": listener.to_string() }).to_string()),
+        );
+        let token = attached.body["token"]
+            .as_str()
+            .expect("a token")
+            .to_string();
+        let service = Arc::clone(&hosted.service);
+        std::thread::spawn(move || {
+            service.respond(
+                "GET",
+                &wire::url(wire::CHANGES, &format!("token={token}&wait=4")),
+                None,
+            )
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let before = hosted.requests();
+    let client = obs(hosted.port);
+    // Long enough that a spinning poller would make thousands of requests.
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = hosted.requests();
+    drop(client);
+
+    assert!(
+        after - before < 20,
+        "an app the service would not park made {} requests in 1.5 s — it is spinning",
+        after - before
+    );
+}
+
 /// N-01 §6, and the acceptance line that matters most to a stranger: with
 /// no service on this machine, the app still works and says plainly that it
 /// has no NMOS presence. Never a crash, never a hang.
