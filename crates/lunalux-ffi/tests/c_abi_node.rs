@@ -555,7 +555,11 @@ fn with_no_service_the_abi_still_answers_and_says_so() {
 
     assert_eq!(attached, 0, "there is no node on this machine to be on");
     assert!(note.contains("not available"), "{note}");
-    assert!(note.contains("Bench"), "{note}");
+    assert!(note.contains("LunaLux"), "{note}");
+    assert!(
+        !note.contains("Bench"),
+        "R-41: no Bench in what the operator reads: {note}"
+    );
     assert!(
         note.contains("works either way"),
         "the manual path is first-class and the panel has to say so: {note}"
@@ -714,7 +718,7 @@ fn a_sender_registers_and_a_controller_starts_it_through_the_c_abi() {
 #[test]
 fn a_host_can_say_which_engine_and_which_bench() {
     let engine = text(lunalux_version());
-    // A `git describe` string, as Bench's `/api/status` says it — or, in a
+    // A `git describe` string, as Bench's `/api/v1/status` says it — or, in a
     // tree with no git (a source tarball, or `scripts/linux-gate.sh`, which
     // does not copy `.git`), the crate version `lunalux-log` falls back to.
     assert!(

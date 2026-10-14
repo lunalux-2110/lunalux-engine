@@ -44,7 +44,7 @@ use lunalux_nmos::dnssd::{self, InterfaceIndex};
 use lunalux_nmos_node::{Node, SenderRegistration};
 
 /// Ports well away from anything this project serves by default, so a
-/// LunaLux Bench already running on this machine cannot be mistaken for
+/// LunaLux already running on this machine cannot be mistaken for
 /// one of these.
 const FIRST_PORT: u16 = 17811;
 const SECOND_PORT: u16 = 17812;

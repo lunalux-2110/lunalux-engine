@@ -394,14 +394,14 @@ bench_check() { # TAG
     local d="$OUT/bench-$1" h
     mkdir -p "$d"
     for h in $HOSTS; do
-        on_host "$h" "curl -s -m 3 http://127.0.0.1:7810/api/status" >"$d/$h-status.json" 2>/dev/null
+        on_host "$h" "curl -s -m 3 http://127.0.0.1:7810/api/v1/status" >"$d/$h-status.json" 2>/dev/null
         # The bracket keeps the grep (and the shell running it) out of
         # its own answer.
         on_host "$h" "ps -axo pid=,command= 2>/dev/null || ps -eo pid=,args=" 2>/dev/null |
             grep -E '[l]unalux-(multiview|viewer|pattern|probe)|[v]iewer-dev|[O]BS\.app|[o]bs-studio|/[o]bs( |$)' \
             >"$d/$h-procs.txt"
     done
-    curl -s -m 5 http://127.0.0.1:7810/api/connections >"$d/connections.json" 2>/dev/null
+    curl -s -m 5 http://127.0.0.1:7810/api/v1/connections >"$d/connections.json" 2>/dev/null
     python3 - "$d" "$HOSTS" >"$d/actions.txt" 2>&1 <<'EOF'
 import json, re, sys, subprocess
 d, hosts = sys.argv[1], sys.argv[2].split()
@@ -421,7 +421,7 @@ for h in hosts:
         m = re.search(r"Pattern (\d+)", str(name))
         if m:
             row = int(m.group(1)) - 1
-            print(f"  STOPPED {h} pattern row {row + 1}: {post(h, '/api/demo/stop', {'sender': row})}")
+            print(f"  STOPPED {h} pattern row {row + 1}: {post(h, '/api/v1/demo/stop', {'sender': row})}")
             stopped.append(f"Pattern {row + 1}")
         else:
             print(f"  FOUND sending, not a pattern row, left alone: {name}")
@@ -451,7 +451,7 @@ for n in conns.get("nodes", []):
                     continue
                 body = {"node": n["key"], "receiver": dst["id"]}
                 print(f"  UNPATCHED (one request) {n['key']} {dst.get('name')}: "
-                      f"{post('prawnstar', '/api/connections/unpatch', body)}")
+                      f"{post('prawnstar', '/api/v1/connections/unpatch', body)}")
 print("bench check done")
 EOF
     local line

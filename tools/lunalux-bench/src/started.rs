@@ -82,7 +82,7 @@ impl StartedRows {
                 Ok(rows) => rows,
                 Err(e) => {
                     eprintln!(
-                        "lunalux-bench: {} is not readable ({e}); no pattern row will start \
+                        "lunalux: {} is not readable ({e}); no pattern row will start \
                          again on its own this time.",
                         path.display()
                     );
@@ -148,7 +148,7 @@ impl StartedRows {
             std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &self.path));
         if let Err(e) = written {
             eprintln!(
-                "lunalux-bench: could not write {} ({e}); a restart may not start the pattern \
+                "lunalux: could not write {} ({e}); a restart may not start the pattern \
                  rows that are sending now.",
                 self.path.display()
             );

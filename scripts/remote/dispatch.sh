@@ -15,9 +15,9 @@
 # owner to read.
 #
 # The verbs, deliberately enumerated (no generic "run a command"):
-#   probe                          what machine, which build, is Bench up
-#   api GET  /api/…                read Bench's localhost-only page API
-#   api POST /api/…  (allowlist)   start/stop runs, patch, toggle logging
+#   probe                          what machine, which build, is LunaLux up
+#   api GET  /api/v1/…             read LunaLux's localhost-only page API
+#   api POST /api/v1/… (allowlist)   start/stop runs, patch, toggle logging
 #   run-tool pattern|probe <args>  launch a LunaLux CLI tool, --log forced on
 #   stop                           stop LunaLux CLI tools started this way
 #   reap                           kill orphaned viewer/pattern/probe (parent=launchd)
@@ -46,8 +46,13 @@ read -r -a A <<< "$REQ"
 case "${A[0]:-}" in
 probe)
     echo "$(scutil --get LocalHostName): up"
-    echo "  LunaLux: $(cat "$HOME/Applications/LunaLux/VERSION" 2>/dev/null || echo none)"
-    pgrep -fq "LunaLux Bench.app" && echo "  Bench: running" || echo "  Bench: not running"
+    echo "  Version: $(cat "$HOME/Applications/LunaLux/VERSION" 2>/dev/null || echo none)"
+    # R-41: the engine is LunaLux.app from 0.4; LunaLux Bench.app before.
+    if pgrep -fq "LunaLux.app/Contents/MacOS/lunalux|LunaLux Bench.app"; then
+        echo "  LunaLux: running"
+    else
+        echo "  LunaLux: not running"
+    fi
     ;;
 api)
     METHOD="${A[1]:-}"; APIPATH="${A[2]:-}"
@@ -60,7 +65,9 @@ api)
         # Write access is the sharp edge, so it is an allowlist of the
         # operations remote testing actually needs — not "any POST".
         case "$APIPATH" in
-        /api/run|/api/run/*|/api/stop|/api/logging/set|/api/connections/patch|/api/connections/unpatch)
+        # R-41: the /api/v1/ names, and for one release the old ones.
+        /api/v1/run|/api/v1/run/*|/api/v1/logging/set|/api/v1/connections/patch|/api/v1/connections/unpatch|\
+        /api/run|/api/run/*|/api/logging/set|/api/connections/patch|/api/connections/unpatch)
             # Body (JSON) comes over stdin, capped so a stream cannot be
             # poured into curl's memory.
             curl -s --max-time 30 -X POST -H 'Content-Type: application/json' \
@@ -85,10 +92,11 @@ stop)
         && echo "stopped" || echo "nothing running"
     ;;
 logs-tar)
-    # /api/logging reports the bench/ subfolder as "directory"; its parent
+    # /api/v1/logging reports the bench/ subfolder as "directory"; its parent
     # is the per-tool logs/ root (probe/, pattern/, viewer/, bench/), which
     # is what a session wants — every tool's run, not only Bench's.
-    BENCHDIR=$(curl -s --max-time 5 http://127.0.0.1:7810/api/logging 2>/dev/null \
+    BENCHDIR=$( { curl -sf --max-time 5 http://127.0.0.1:7810/api/v1/logging \
+            || curl -sf --max-time 5 http://127.0.0.1:7810/api/logging; } 2>/dev/null \
         | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("directory",""))' \
         2>/dev/null || true)
     if [ -n "$BENCHDIR" ] && [ -d "$BENCHDIR" ]; then

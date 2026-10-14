@@ -75,7 +75,7 @@ headless engine and leaves it running.
 
 Everything above is also a command, for a script or a first look:
 
-    lunalux-bench --headless                          # the engine, headless
+    lunalux --headless                                # the engine, headless
     lunalux-multiview --wall 1 --headless             # one wall, no window
     curl -o wall.png http://127.0.0.1:7820/api/v1/wall/snapshot   # its picture
 

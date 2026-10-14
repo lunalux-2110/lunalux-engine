@@ -178,6 +178,9 @@ pub(crate) fn tab_name(config: &Config) -> String {
 pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     let node_config = node_config(config, port);
     let host_for_label = node_config.host.clone();
+    // R-41: a machine that has never had a node identity has never had a
+    // sender anybody could route from.
+    let fresh = !config_path.with_file_name(STATE_FILE_NAME).exists();
     let mut identity = Identity::open(config_path.with_file_name(STATE_FILE_NAME));
     // Before the node reads a single id: G-02's positional sender keys
     // become ADR 0024's named ones, once, so that a machine upgrading into
@@ -187,7 +190,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     let migrated = crate::pattern_sender::migrate_identity(&mut identity);
     if migrated > 0 {
         lunalux_log::say!(
-            "lunalux-bench: this machine's test pattern senders are now named rows; {migrated} \
+            "lunalux: this machine's test pattern senders are now named rows; {migrated} \
              saved identities were carried over, so controllers keep the routes they have."
         );
     }
@@ -196,14 +199,14 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     // for the same reason as the line above: before the node reads an id.
     match crate::viewer_app::migrate_slots(config, config_path, &mut identity) {
         Ok(moved) if !moved.is_empty() => lunalux_log::say!(
-            "lunalux-bench: this machine's viewer slots ({}) are now LunaLux Viewer windows. \
+            "lunalux: this machine's viewer slots ({}) are now LunaLux Viewer windows. \
              Their NMOS identities and routes were carried over; open and rename them in \
              LunaLux Viewer.",
             moved.join(", ")
         ),
         Ok(_) => {}
         Err(problem) => lunalux_log::say!(
-            "lunalux-bench: this machine's viewer slots could not be moved into LunaLux Viewer \
+            "lunalux: this machine's viewer slots could not be moved into LunaLux Viewer \
              yet: {problem}. The next start tries again."
         ),
     }
@@ -213,6 +216,29 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     // after the upgrade each row keeps the one it sends on now — the group
     // typed on its card, or group n of the old block — so no route moves.
     let groups = crate::row_groups::RowGroups::beside(config_path);
+    // R-41: a fresh machine's default rows start on groups of its own, from
+    // its media address, rather than on the pool's first like every other
+    // machine's (N-12 found two engines' Pattern 1 on one group). Existing
+    // settings are never rewritten: only a machine with no identity yet.
+    if fresh {
+        let media = config
+            .interface(None)
+            .as_deref()
+            .and_then(|name| lunalux_net::find_interface(name).ok().flatten())
+            .and_then(|interface| interface.primary_ipv4())
+            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+        let given = groups.first_start(config, media);
+        if !given.is_empty() {
+            lunalux_log::say!(
+                "lunalux: this machine's test patterns start on groups of their own: {}.",
+                given
+                    .iter()
+                    .map(|(name, group)| format!("{name} on {group}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     let typed = crate::started::StartedRows::settings_beside(config_path);
     let moved = groups.migrate(config, |name| {
         crate::demo::DemoRequest::from_page(&typed.get(name)?)
@@ -221,7 +247,7 @@ pub fn build(config: &Config, config_path: &Path, port: u16) -> Arc<Node> {
     });
     if !moved.is_empty() {
         lunalux_log::say!(
-            "lunalux-bench: each test pattern row now keeps its own group: {}.",
+            "lunalux: each test pattern row now keeps its own group: {}.",
             moved
                 .iter()
                 .map(|(name, group)| format!("{name} on {group}"))

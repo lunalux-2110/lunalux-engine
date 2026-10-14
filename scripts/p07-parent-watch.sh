@@ -1,5 +1,5 @@
 #!/bin/bash
-# P-07's acceptance, on this machine: a real `lunalux-bench` launches a
+# P-07's acceptance, on this machine: a real `lunalux` (the engine) launches a
 # real viewer and a real sender, then is `kill -9`ed — the worst case,
 # no signal and no chance for Bench to reap anything — and both children
 # must be gone on their own, through `parent_watch.rs`'s `_exit`.
@@ -10,7 +10,7 @@
 # machine, so the run costs the bench network nothing. It takes about
 # twenty seconds, inside the project's 45 s cap (CLAUDE.md).
 #
-# Writes `/api/ps` and `pgrep` before and after, plus how long each child
+# Writes `/api/v1/ps` and `pgrep` before and after, plus how long each child
 # took to follow Bench down, under the evidence folder below.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -20,7 +20,7 @@ PORT=$((39000 + RANDOM % 2000))
 NODE_PORT=$((PORT + 1))
 CFG="${TMPDIR:-/tmp}/lunalux-p07-config-$$.toml"
 
-for bin in lunalux-bench viewer-dev lunalux-pattern; do
+for bin in lunalux viewer-dev lunalux-pattern; do
     [ -x "target/release/$bin" ] || {
         echo "p07: build first (cargo build --release -p lunalux-bench \
 -p lunalux-viewer-dev -p lunalux-pattern)" >&2
@@ -50,17 +50,17 @@ trap cleanup EXIT INT TERM
     sysctl -n hw.model machdep.cpu.brand_string
 } > "$OUT/env.txt" 2>&1
 
-./target/release/lunalux-bench --config "$CFG" --port "$PORT" \
+./target/release/lunalux --config "$CFG" --port "$PORT" \
     --node-port "$NODE_PORT" --iface lo0 --results "$OUT/results" \
     > "$OUT/bench-stdout.txt" 2>&1 &
 BENCH=$!
 echo "bench pid $BENCH"
 
 for _ in $(seq 1 100); do
-    curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null && break
+    curl -fsS "http://127.0.0.1:$PORT/api/v1/status" -o /dev/null 2>/dev/null && break
     pause 0.2
 done
-curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null || {
+curl -fsS "http://127.0.0.1:$PORT/api/v1/status" -o /dev/null 2>/dev/null || {
     echo "p07: the page never answered on $PORT" >&2
     exit 1
 }
@@ -68,7 +68,7 @@ curl -fsS "http://127.0.0.1:$PORT/api/status" -o /dev/null 2>/dev/null || {
 # The Test Pattern Sender panel, with its "watch" box ticked: one
 # `lunalux-pattern` and one `viewer-dev`, both spawned through Bench's own
 # launcher, which is what puts `--watch-parent <bench pid>` on them.
-curl -fsS -X POST "http://127.0.0.1:$PORT/api/demo/start" \
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/demo/start" \
     -d '{"pattern":"bars","channel":"","group_index":0,
          "width":640,"height":360,"rate":25,"watch":true}' \
     > "$OUT/demo-start.json" 2>&1
@@ -81,9 +81,9 @@ for _ in $(seq 1 100); do
     pause 0.2
 done
 
-curl -fsS "http://127.0.0.1:$PORT/api/demo" > "$OUT/demo-state.json" 2>&1
-curl -fsS "http://127.0.0.1:$PORT/api/ps" > "$OUT/ps-before.json" 2>&1
-pgrep -fl 'target/release/(viewer-dev|lunalux-pattern|lunalux-bench)' \
+curl -fsS "http://127.0.0.1:$PORT/api/v1/demo" > "$OUT/demo-state.json" 2>&1
+curl -fsS "http://127.0.0.1:$PORT/api/v1/ps" > "$OUT/ps-before.json" 2>&1
+pgrep -fl 'target/release/(viewer-dev|lunalux-pattern|lunalux)' \
     > "$OUT/pgrep-before.txt" 2>&1
 echo "--- before ---"; cat "$OUT/pgrep-before.txt"
 
@@ -115,7 +115,7 @@ for _ in $(seq 1 150); do
 done
 
 pause 0.5
-pgrep -fl 'target/release/(viewer-dev|lunalux-pattern|lunalux-bench)' \
+pgrep -fl 'target/release/(viewer-dev|lunalux-pattern|lunalux)' \
     > "$OUT/pgrep-after.txt" 2>&1
 echo "--- after ---"; cat "$OUT/pgrep-after.txt"; echo "(empty means gone)"
 

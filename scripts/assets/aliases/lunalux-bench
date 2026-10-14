@@ -1,0 +1,9 @@
+#!/bin/sh
+# R-41: the engine's command is `lunalux` from 0.4. This old name runs it
+# for one release, and says so; it goes in the release after 0.4.
+echo "lunalux-bench is now called lunalux; this name goes in the release after 0.4." >&2
+here=$(dirname "$0")
+if [ -x "$here/lunalux" ]; then
+    exec "$here/lunalux" "$@"
+fi
+exec lunalux "$@"

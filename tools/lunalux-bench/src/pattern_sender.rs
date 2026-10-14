@@ -419,11 +419,11 @@ pub fn declare(node: &Node, config: &Config, machine: &str, groups: &RowGroups) 
         match registration(config, node, &row, group) {
             Ok(registration) => {
                 if let Err(e) = node.register_sender(&registration) {
-                    eprintln!("lunalux-bench: cannot offer {}: {e}", row.label);
+                    eprintln!("lunalux: cannot offer {}: {e}", row.label);
                 }
             }
             Err(problem) => {
-                eprintln!("lunalux-bench: cannot offer {}: {problem}", row.label);
+                eprintln!("lunalux: cannot offer {}: {problem}", row.label);
             }
         }
     }

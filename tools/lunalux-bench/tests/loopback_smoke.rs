@@ -303,14 +303,14 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
     // sees this test in the list. UI-09: and the status says nothing about
     // the device it does not have — no headline, no advice — only what
     // this machine is sending on and receiving on.
-    let status = get(&page, "/api/status").unwrap();
+    let status = get(&page, "/api/v1/status").unwrap();
     assert_eq!(status["device_configured"], Value::Bool(false));
     assert_eq!(status["headline"], "", "{status}");
     assert_eq!(status["advice"], Value::Null, "{status}");
     assert!(status["groups"]["sending"].is_array(), "{status}");
     assert!(status["groups"]["receiving"].is_array(), "{status}");
 
-    let catalog = get(&page, "/api/catalog").unwrap();
+    let catalog = get(&page, "/api/v1/catalog").unwrap();
     let tests = catalog["tests"].as_array().unwrap();
     let loopback = tests
         .iter()
@@ -321,14 +321,14 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
 
     let started = post(
         &page,
-        "/api/run/start",
+        "/api/v1/run/start",
         r#"{"test":"loopback","seconds":3}"#,
     )
     .unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
 
     let run = wait_until(Duration::from_secs(30), || {
-        let run = get(&page, "/api/run")?;
+        let run = get(&page, "/api/v1/run")?;
         run["finished"].as_bool().unwrap_or(false).then_some(run)
     })
     .expect("the loopback check never finished");
@@ -378,7 +378,7 @@ fn the_loopback_check_runs_and_opens_a_window_with_no_device_configured_at_all()
     assert_eq!(manifest["channels"][0], "This machine");
 
     // And it shows up in history exactly like any other test.
-    let history = get(&page, "/api/history?limit=5").unwrap();
+    let history = get(&page, "/api/v1/history?limit=5").unwrap();
     let entry = &history["runs"][0];
     assert_eq!(entry["test_name"], "Loopback check");
     assert_eq!(

@@ -607,7 +607,7 @@ fn scan_for_masters(cli: &Cli) -> Result<ExitCode, String> {
         println!("{advice}");
     }
     println!();
-    println!("Set the domain you want in LunaLux Bench's Settings, then switch PTP on.");
+    println!("Set the domain you want in LunaLux Settings, then switch PTP on.");
     Ok(ExitCode::SUCCESS)
 }
 

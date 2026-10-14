@@ -71,7 +71,7 @@ if [ "${1:-}" = "setup" ]; then
     echo
     echo "One-time notes for this machine:"
     echo "  - BPF capture permission: checked after the update, below."
-    if [ -d "/Applications/LunaLux Bench.app" ]; then
+    if [ -d "/Applications/LunaLux.app" ] || [ -d "/Applications/LunaLux Bench.app" ]; then
         echo "  - /Applications has a .pkg-installed copy. Two copies confuse"
         echo "    Spotlight and 'open -a'; run 'LunaLux Uninstall' once to retire it."
     fi
@@ -94,17 +94,23 @@ tar xzf "$WORK/lunalux-$WANT-macos-arm64.tar.gz" -C "$WORK"
 xattr -dr com.apple.quarantine "$WORK/lunalux-$WANT-macos-arm64" 2>/dev/null || true
 
 # Swap only after a complete unpack, so a failed download can never leave
-# a half-installed app; remember whether Bench was running so the update
-# feels like an update rather than a quit.
-BENCH_WAS_UP=""
-if pgrep -f "$DEST/LunaLux Bench.app" >/dev/null 2>&1; then
-    BENCH_WAS_UP=yes
-    # SIGTERM: the engine leaves the registry and stops its clock (R-43).
-    pkill -f "$DEST/LunaLux Bench.app" || true
-    sleep 1
-fi
-# R-43: the Settings window goes with the files it runs from.
+# a half-installed app; remember whether LunaLux was running so the update
+# feels like an update rather than a quit. R-41: the engine is LunaLux.app
+# from 0.4; an install from before is LunaLux Bench.app, and is the one
+# running across the 0.4 update. The swap below removes it with the rest
+# of the old folder.
+ENGINE_WAS_UP=""
+for engine in "$DEST/LunaLux.app/" "$DEST/LunaLux Bench.app/"; do
+    if pgrep -f "$engine" >/dev/null 2>&1; then
+        ENGINE_WAS_UP=yes
+        # SIGTERM: the engine leaves the registry and stops its clock (R-43).
+        pkill -f "$engine" || true
+        sleep 1
+    fi
+done
+# R-43: the Settings and Sender windows go with the files they run from.
 pkill -f "$DEST/LunaLux Settings.app" 2>/dev/null || true
+pkill -f "$DEST/LunaLux Sender.app" 2>/dev/null || true
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST.new"
 mv "$WORK/lunalux-$WANT-macos-arm64" "$DEST.new"
@@ -118,14 +124,14 @@ echo "dev-update: $WANT installed at $DEST"
 # A build signed with the release Mac's "LunaLux Dev" certificate keeps the
 # Local Network grant from the last one; an ad-hoc one is a new app to
 # macOS, and it asks again.
-if codesign -dv "$DEST/LunaLux Bench.app" 2>&1 | grep -q '^Signature=adhoc'; then
+if codesign -dv "$DEST/LunaLux.app" 2>&1 | grep -q '^Signature=adhoc'; then
     echo "dev-update: this build is signed ad hoc, so macOS may ask about the local"
     echo "  network again. The Mac that builds releases needs, once:"
     echo "  bash scripts/make-signing-identity.sh"
 fi
-if [ -n "$BENCH_WAS_UP" ]; then
+if [ -n "$ENGINE_WAS_UP" ]; then
     # The engine opens LunaLux Settings itself.
-    open "$DEST/LunaLux Bench.app"
+    open "$DEST/LunaLux.app"
     echo "dev-update: LunaLux relaunched."
 fi
 bpf_check

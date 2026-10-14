@@ -1083,20 +1083,21 @@ fn the_slots_are_whatever_the_operator_named_in_whatever_order() {
     );
 }
 
-/// A send-only machine offering nothing is a real answer, not a syntax
-/// error — but it is worth telling the operator, because "nothing can
-/// route to me" is otherwise discovered from the other end.
+/// An empty slot list is a real answer, not a syntax error — and since
+/// V-06 it is nothing to tell the operator about either: slots are read
+/// once, for the move into LunaLux Viewer's windows, so "no slots" says
+/// nothing about whether this machine is a destination (R-41).
 #[test]
-fn a_machine_may_declare_no_slots_at_all_and_is_told_what_that_means() {
+fn a_machine_may_declare_no_slots_at_all_and_is_not_told_off_for_it() {
     let (config, _) = Config::from_toml("[viewer]\nslots = \"\"\n").unwrap();
     assert!(config.viewer_slots().is_empty());
-    let problem = config
-        .problems(&[])
-        .into_iter()
-        .find(|p| p.setting == "viewer.slots")
-        .expect("a machine nothing can route to should say so");
-    assert!(!problem.blocking, "it is a choice, not a fault");
-    assert!(problem.message.contains("route video to it"), "{problem:?}");
+    assert!(
+        !config
+            .problems(&[])
+            .iter()
+            .any(|p| p.setting == "viewer.slots"),
+        "no advisory about viewer slots"
+    );
 }
 
 #[test]
@@ -1414,7 +1415,7 @@ fn a_host_name_loses_its_domain_and_an_address_is_not_a_name() {
 fn a_build_tree_is_target_debug_or_release_and_nothing_else() {
     for dev in [
         "/Users/me/Desktop/Project 2110/lunalux-engine/target/debug/lunalux-multiview",
-        "/Users/me/src/lunalux-engine/target/release/lunalux-bench",
+        "/Users/me/src/lunalux-engine/target/release/lunalux",
         "/Users/me/src/lunalux-engine/target/debug/deps/lunalux_config-0123abcd",
         "/home/me/lunalux-engine/target/aarch64-apple-darwin/release/lunalux-pattern",
     ] {
@@ -1422,12 +1423,12 @@ fn a_build_tree_is_target_debug_or_release_and_nothing_else() {
     }
     for installed in [
         "/Users/me/Applications/LunaLux/LunaLux Multiview.app/Contents/MacOS/lunalux-multiview",
-        "/Users/me/Applications/LunaLux/bin/lunalux-bench",
-        "/Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app",
-        "/home/me/.local/bin/lunalux-bench",
+        "/Users/me/Applications/LunaLux/bin/lunalux",
+        "/Applications/LunaLux.app/Contents/MacOS/lunalux",
+        "/home/me/.local/bin/lunalux",
         "/usr/bin/lunalux-multiview",
         // A folder merely called `release` is not a build tree.
-        "/Users/me/Downloads/release/bin/lunalux-bench",
+        "/Users/me/Downloads/release/bin/lunalux",
     ] {
         assert!(!super::in_build_tree(Path::new(installed)), "{installed}");
     }

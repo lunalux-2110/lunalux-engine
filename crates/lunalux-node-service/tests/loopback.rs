@@ -930,7 +930,8 @@ fn with_no_service_there_is_no_presence_and_nothing_blocks() {
 
     assert!(!presence.attached);
     assert!(presence.note.contains("not available"), "{}", presence.note);
-    assert!(presence.note.contains("Bench"), "{}", presence.note);
+    assert!(presence.note.contains("LunaLux"), "{}", presence.note);
+    assert!(!presence.note.contains("Bench"), "R-41: {}", presence.note);
     assert!(
         presence.note.contains("works either way"),
         "the manual path is first-class and has to be said so: {}",
@@ -1255,7 +1256,7 @@ fn the_scan_route_is_a_read_at_one_segment() {
     assert_eq!(answer.status, 404);
 }
 
-/// A LunaLux Bench from before the node service (v0.2.4 and older), as the
+/// A LunaLux from before the node service (v0.2.4 and older), as the
 /// loopback port sees it: a web server that answers every request, and
 /// answers a route it does not have with `404 not found` in plain text —
 /// not the node service's JSON. `/api/status` carries its version, which
@@ -1362,7 +1363,7 @@ fn an_old_bench_is_named_as_too_old_rather_than_not_running() {
     let note = until_note(&client, "the old Bench to be recognised", "too old");
     assert!(!client.presence().attached);
     assert!(note.contains("v0.2.4"), "the version is named: {note}");
-    assert!(note.contains("Update Bench"), "{note}");
+    assert!(note.contains("Update LunaLux"), "{note}");
     assert!(!note.contains("not running"), "it is running: {note}");
     assert!(note.contains("works either way"), "{note}");
 }

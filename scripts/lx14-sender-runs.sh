@@ -95,7 +95,7 @@ node_main() {
         echo "rt_runtime_us $(cat /proc/sys/kernel/sched_rt_runtime_us)"
         echo "rmem_max $(cat /proc/sys/net/core/rmem_max) wmem_max $(cat /proc/sys/net/core/wmem_max)"
         echo "load $(cut -d' ' -f1-3 /proc/loadavg)"
-        echo "engine_pid $(pgrep -x lunalux-bench | head -1)"
+        echo "engine_pid $(pgrep -x lunalux | head -1)"
     } >>node.txt
 
     if [ -n "${LX14_GOVERNOR:-}" ]; then
@@ -125,7 +125,7 @@ node_main() {
     local pid=$!
     echo "pattern_pid $pid" >>node.txt
     local engine
-    engine=$(pgrep -x lunalux-bench | head -1)
+    engine=$(pgrep -x lunalux | head -1)
 
     # Once a second: every thread's CPU ticks (pattern and engine), the
     # machine's /proc/stat line, and the cores' clocks.

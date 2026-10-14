@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds dist/LunaLux-<version>.pkg: a double-clickable macOS installer.
-# It installs LunaLux Bench.app / Viewer.app / Multiview.app to /Applications,
+# It installs LunaLux.app (the engine), LunaLux Settings.app, and the
+# Viewer, Multiview and Sender apps to /Applications,
 # lunalux-probe / lunalux-pattern to /usr/local/bin, an uninstaller app,
 # and grants BPF packet-capture permission (ADR 0012) via a postinstall
 # script — which runs as root because a .pkg's postinstall always does,
@@ -39,13 +40,16 @@ lunalux_build_stage "$STAGE"
 
 echo "==> Staging the .pkg payload"
 mkdir -p "$PAYLOAD/Applications" "$PAYLOAD/usr/local/bin"
-cp -R "$STAGE/LunaLux Bench.app" "$PAYLOAD/Applications/"
+# R-41: the engine is LunaLux.app (0.3's LunaLux Bench.app; the
+# postinstall below takes that one away on an upgrade).
+cp -R "$STAGE/LunaLux.app" "$PAYLOAD/Applications/"
 # R-43: the engine's page in a window of its own; the Dock app.
 cp -R "$STAGE/LunaLux Settings.app" "$PAYLOAD/Applications/"
 cp -R "$STAGE/LunaLux Viewer.app" "$PAYLOAD/Applications/"
 cp -R "$STAGE/LunaLux Multiview.app" "$PAYLOAD/Applications/"
+cp -R "$STAGE/LunaLux Sender.app" "$PAYLOAD/Applications/"
 # lunalux-probe / lunalux-pattern only: developer convenience per the
-# brief, not required for the operator path (which is the .apps above). lunalux-bench / lunalux-viewer-dev CLIs stay tarball-only.
+# brief, not required for the operator path (which is the .apps above). lunalux / lunalux-viewer-dev CLIs stay tarball-only.
 cp "$STAGE/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/"
 cp "$STAGE/bin/lunalux-pattern" "$PAYLOAD/usr/local/bin/"
 chmod +x "$PAYLOAD/usr/local/bin/lunalux-probe" "$PAYLOAD/usr/local/bin/lunalux-pattern"
@@ -108,16 +112,17 @@ PLIST
 set -u
 
 # Stop anything still running FIRST. Deleting a running binary on macOS
-# does not stop it: the process holds the inode and keeps going. Bench is
-# an app serving a local web page, so without this an uninstall
+# does not stop it: the process holds the inode and keeps going. LunaLux
+# is an app serving a local web page, so without this an uninstall
 # leaves 127.0.0.1 still answering, the port still held, and capture
 # possibly still live — while the dialog claims everything is gone.
 #
 # This is every executable the .pkg installs, which is what makes it the
-# complete list: scripts/lib-build.sh's LUNALUX_SHIP_NAMES plus the two
-# .app bundle executables. The NMOS node added since (port 7811) needs no
-# entry of its own — it is served from inside `lunalux-bench`, not by a
-# process of its own, so it goes when the bench does. SIGTERM first and
+# complete list: scripts/lib-build.sh's LUNALUX_SHIP_NAMES plus the .app
+# bundle executables, and (R-41) 0.3's names for the engine, which an
+# upgraded Mac may still be running. The NMOS node added since (port 7811)
+# needs no entry of its own — it is served from inside the engine, not by
+# a process of its own, so it goes when the engine does. SIGTERM first and
 # only then SIGKILL, below, is what makes that going "cleanly": the node
 # withdraws its Bonjour advertisement as its process exits, rather than
 # leaving the network pointed at a machine that no longer answers.
@@ -127,7 +132,7 @@ set -u
 # `lunalux-bench-app` shows in `ps` as `lunalux-bench-ap`, but pgrep/pkill
 # match against the untruncated name and find it (checked on this machine
 # against a running Bench).
-LUNALUX_EXES=(lunalux-settings-app lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
+LUNALUX_EXES=(lunalux-settings-app lunalux lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern lunalux-bench-app lunalux-bench)
 was_running=""
 for exe in "${LUNALUX_EXES[@]}"; do
     if pkill -x "$exe" 2>/dev/null; then
@@ -159,8 +164,9 @@ fi
 keep_capture=""
 [ "${1:-}" = "keep-capture" ] && keep_capture="yes"
 {
-    rm -rf "/Applications/LunaLux Bench.app" "/Applications/LunaLux Settings.app" \
+    rm -rf "/Applications/LunaLux.app" "/Applications/LunaLux Settings.app" \
         "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Multiview.app" \
+        "/Applications/LunaLux Sender.app" "/Applications/LunaLux Bench.app" \
         "/Applications/LunaLux Uninstall.app"
     rm -f /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern
     if [ -z "$keep_capture" ]; then
@@ -180,8 +186,9 @@ keep_capture=""
 # string literal can hold neither a raw newline nor an unescaped quote.
 add_leftover() { leftovers="${leftovers:+$leftovers; }$1"; }
 leftovers=""
-for path in "/Applications/LunaLux Bench.app" "/Applications/LunaLux Settings.app" \
+for path in "/Applications/LunaLux.app" "/Applications/LunaLux Settings.app" \
             "/Applications/LunaLux Viewer.app" "/Applications/LunaLux Multiview.app" \
+            "/Applications/LunaLux Sender.app" "/Applications/LunaLux Bench.app" \
             /usr/local/bin/lunalux-probe /usr/local/bin/lunalux-pattern; do
     [ -e "$path" ] && add_leftover "$path"
 done
@@ -388,6 +395,18 @@ set -u
 
 TARGET_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 
+# R-41: 0.3's engine was LunaLux Bench.app. An upgrade installs LunaLux.app
+# beside it and leaves it there, still holding the port and still in
+# Spotlight. Stop it (SIGTERM: it leaves the registry and stops its clock)
+# and take it away.
+OLD_ENGINE="/Applications/LunaLux Bench.app"
+if [ -d "$OLD_ENGINE" ]; then
+    pkill -f "$OLD_ENGINE/Contents/MacOS/" 2>/dev/null && sleep 2
+    pkill -9 -f "$OLD_ENGINE/Contents/MacOS/" 2>/dev/null
+    rm -rf "$OLD_ENGINE"
+    echo "Removed LunaLux Bench.app: it is LunaLux.app from 0.4."
+fi
+
 # /dev/console belongs to root when nobody is logged in graphically — at
 # the login window, or during an `installer`-over-SSH or MDM push. Adding
 # root to access_bpf would "succeed" and grant the operator nothing, so
@@ -451,7 +470,8 @@ cat >"$RESOURCES_DIR/welcome.html" <<HTML
 streams on this Mac.</p>
 <p>This installer adds:</p>
 <ul>
-<li><b>LunaLux Bench</b>, <b>LunaLux Viewer</b> and <b>LunaLux Multiview</b>, in Applications</li>
+<li><b>LunaLux Settings</b>, <b>LunaLux Viewer</b>, <b>LunaLux Multiview</b> and <b>LunaLux Sender</b>, in Applications</li>
+<li><b>LunaLux</b> itself, which runs in the menu bar</li>
 <li>Two command-line tools, in /usr/local/bin</li>
 <li>One-time permission to capture packets &mdash; needed for full-rate video</li>
 </ul>
@@ -468,6 +488,7 @@ cat >"$RESOURCES_DIR/readme.html" <<HTML
 and stays in the menu bar when you close Settings.</li>
 <li>Open <b>LunaLux Viewer</b> to watch one.</li>
 <li>Open <b>LunaLux Multiview</b> for a wall of them. Its menu is &#8984;, &mdash; Settings is in there.</li>
+<li>Open <b>LunaLux Sender</b> to send a test pattern.</li>
 </ul>
 <p>No Terminal needed for any of them.</p>
 <p>To remove everything &mdash; the apps, the command-line tools, and the

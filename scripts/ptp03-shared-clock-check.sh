@@ -36,7 +36,7 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/ptp03-shared-clock-$STAMP"
 WORK="$(mktemp -d)"
 
-BENCH=./target/release/lunalux-bench
+BENCH=./target/release/lunalux
 PATTERN=./target/release/lunalux-pattern
 PTPWATCH=./target/release/lunalux-ptpwatch
 for bin in "$BENCH" "$PATTERN" "$PTPWATCH"; do
@@ -253,7 +253,7 @@ kill "$PATTERN_PID" 2>/dev/null; PATTERN_PID=
 step "switching PTP off from the settings, the way an operator does"
 curl -s --max-time 8 -X POST -H 'Content-Type: application/json' \
     -d '{"ptp":{"enabled":false}}' \
-    "http://127.0.0.1:$PORT/api/settings/save" > "$OUT/11-settings-off.json" 2>&1
+    "http://127.0.0.1:$PORT/api/v1/settings/save" > "$OUT/11-settings-off.json" 2>&1
 sleep 0.5
 curl -s --max-time 3 "$PTP_URL" > "$OUT/12-ptp-status-off.json" 2>/dev/null
 grep -q '"running":false' "$OUT/12-ptp-status-off.json" \
@@ -284,7 +284,7 @@ grep -q "ts-refclk:localmac" "$OUT/15-sender-freerunning.sdp" 2>/dev/null \
     || fail "a free-running sender did not declare localmac"
 
 step "quitting the service cleanly leaves nothing behind"
-curl -s --max-time 8 "http://127.0.0.1:$PORT/api/shutdown" > /dev/null 2>&1
+curl -s --max-time 8 "http://127.0.0.1:$PORT/api/v1/shutdown" > /dev/null 2>&1
 for _ in $(seq 1 50); do kill -0 "$BENCH_PID" 2>/dev/null || break; sleep 0.1; done
 kill "$BENCH_PID" 2>/dev/null
 wait "$BENCH_PID" 2>/dev/null

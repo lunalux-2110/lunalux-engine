@@ -6,7 +6,7 @@
 //! tool — `10.0.0.2`, `8090`, `en5`, `239.10.10.x`, `fixtures/validation`
 //! — which is fine for one bench and fatal for a second machine. Here they
 //! are one typed document, written to the platform's normal location,
-//! editable as a file *or* from LunaLux Bench's Settings page.
+//! editable as a file *or* from LunaLux Settings page.
 //!
 //! # Precedence
 //!
@@ -80,7 +80,7 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// with several LunaLux configurations or a test that wants its own.
 pub const CONFIG_ENV: &str = "LUNALUX_CONFIG";
 
-/// The default port a LunaLux Bench server listens on.
+/// The default port a LunaLux server listens on.
 pub const DEFAULT_BENCH_PORT: u16 = 7810;
 
 /// The default port this machine's IS-04 Node API is served on.
@@ -499,7 +499,7 @@ impl RegistrySettings {
 
 /// This machine as an NMOS node: the IS-04 Node API LunaLux serves for
 /// its own senders and receivers (ADR 0018 — one node per machine, hosted
-/// by LunaLux Bench).
+/// by LunaLux).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeSettings {
     /// The port the Node API is served on.
@@ -848,7 +848,7 @@ pub struct ReceiveSettings {
     pub groups: MulticastRange,
 }
 
-/// Settings that belong to LunaLux Bench specifically.
+/// Settings that belong to LunaLux specifically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchSettings {
     /// The loopback port the web UI is served on.
@@ -1107,7 +1107,7 @@ impl Config {
         self.sender.rows.clone()
     }
 
-    /// The port LunaLux Bench serves its page on.
+    /// The port LunaLux serves its page on.
     pub fn bench_port(&self, flag: Option<u16>) -> u16 {
         flag.unwrap_or(self.bench.port)
     }
@@ -1456,7 +1456,7 @@ impl Config {
     /// values" behaviour: gaps the file left are filled by enumerating
     /// this machine, and a file that was not there at all is written.
     ///
-    /// This is the operator-facing app's entry point (LunaLux Bench), not
+    /// This is the operator-facing app's entry point (LunaLux), not
     /// the CLI tools' — a tool that leaves a settings file behind as a
     /// side effect of analysing a capture would be a surprise, and a tool
     /// that guesses at a NIC nobody chose would be a worse one.
@@ -1548,9 +1548,9 @@ impl Config {
         w.comment(
             "LunaLux settings for this machine.\n\
              \n\
-             Written by LunaLux, and safe to edit by hand — or from the Settings\n\
-             panel in LunaLux Bench, which validates what you type. A command-line\n\
-             flag always overrides what is here.",
+             Written by LunaLux, and safe to edit by hand — or from LunaLux\n\
+             Settings, which validates what you type. A command-line flag always\n\
+             overrides what is here.",
         )
         .blank()
         .integer("version", SCHEMA_VERSION)
@@ -1697,7 +1697,7 @@ impl Config {
         .string("directory", &self.streams.directory.to_string_lossy())
         .blank();
 
-        w.comment("LunaLux Bench.")
+        w.comment("LunaLux Settings, the page this machine serves.")
             .table("bench")
             .comment("Port the local web page is served on (loopback only).")
             .integer("port", i64::from(self.bench.port))
@@ -2215,13 +2215,9 @@ impl Config {
             ));
         }
 
-        if self.viewer.slots.is_empty() {
-            problems.push(Problem::advisory(
-                "viewer.slots",
-                "This machine offers no viewer slots, so nothing on the network can route video \
-                 to it. Name at least one slot to make this machine a destination.",
-            ));
-        }
+        // R-41: no advisory for `[viewer] slots`. Since V-06 they are read
+        // once, for the move into LunaLux Viewer's own windows; an empty
+        // list says nothing about whether this machine is a destination.
 
         if self.sender.rows.is_empty() {
             problems.push(Problem::advisory(

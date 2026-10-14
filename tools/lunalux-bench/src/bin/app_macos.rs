@@ -1,4 +1,4 @@
-//! `LunaLux Bench.app`'s executable (R-02): the engine, on screen as the
+//! `LunaLux.app`'s executable (R-02, R-41): the engine, on screen as the
 //! menu-bar item "LunaLux" (R-43, ADR 0033 "The words").
 //!
 //! R-43 split what LX-07 had made one Dock app in two, because the owner
@@ -8,7 +8,7 @@
 //! - **This process is the engine.** No Dock icon (the bundle is an agent);
 //!   a menu-bar item, "LunaLux", with *Open Settings…* and *Quit LunaLux*,
 //!   which asks first when anything is on air. Quitting it stops everything
-//!   it hosts, as `/api/shutdown` does.
+//!   it hosts, as `/api/v1/shutdown` does.
 //! - **LunaLux Settings.app is the window** (`settings_macos.rs`): the page
 //!   in a WKWebView, in the Dock, closed with ⌘Q while this goes on
 //!   sending. Opening this app, or its menu's *Open Settings…*, opens that
@@ -49,8 +49,8 @@ mod probe;
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!(
-        "lunalux-bench-app is the LunaLux Bench.app bundle's executable and only runs on \
-         macOS — use `lunalux-bench` directly on this platform."
+        "lunalux-app is LunaLux.app's executable and only runs on macOS — use `lunalux` \
+         directly on this platform."
     );
     std::process::exit(1);
 }
@@ -96,7 +96,7 @@ mod macos {
         // R-43: first, while this process is one thread (see the function).
         lunalux_bench::startup::hold_termination_signals();
         let Some(mtm) = MainThreadMarker::new() else {
-            eprintln!("lunalux-bench-app: not on the main thread — cannot start AppKit.");
+            eprintln!("lunalux: not on the main thread — cannot start AppKit.");
             std::process::exit(1);
         };
         // Started by LunaLux Settings, which is already showing (or about
@@ -114,7 +114,7 @@ mod macos {
             }
         };
         for warning in &loaded.warnings {
-            eprintln!("lunalux-bench-app: {} — {warning}", loaded.path.display());
+            eprintln!("lunalux: {} — {warning}", loaded.path.display());
         }
         let config = loaded.config;
         let config_path = loaded.path;
@@ -125,7 +125,7 @@ mod macos {
         };
 
         // The server this process runs, kept so that quitting can take it
-        // off the network the way `/api/shutdown` does. `None` when this
+        // off the network the way `/api/v1/shutdown` does. `None` when this
         // launch adopted a Bench that was already running.
         let mut served: Option<std::sync::Arc<App>> = None;
         let port = match action {
@@ -135,14 +135,14 @@ mod macos {
                 // is: a switch an operator set on the page must mean the
                 // same thing whichever way this machine was started.
                 if let Some(note) = lunalux_bench::startup::open_run_log(&config, &config_path) {
-                    eprintln!("lunalux-bench-app: {note}");
+                    eprintln!("lunalux: {note}");
                 }
                 // R-35, and only on this branch: `Action::Adopt` means
                 // another Bench is already serving here and owns whatever
                 // it launched, so sweeping from here would be reaping a
                 // running Bench's children out from under it.
                 for note in lunalux_bench::startup::clear_leftovers() {
-                    lunalux_log::say!("lunalux-bench-app: {note}");
+                    lunalux_log::say!("lunalux: {note}");
                 }
                 let app = App::new(config.clone(), config_path);
                 app.spawn_status_poller();
@@ -150,10 +150,9 @@ mod macos {
                 // shutdown) quits the way Quit LunaLux does.
                 {
                     let app = std::sync::Arc::clone(&app);
-                    lunalux_bench::startup::quit_cleanly_on_termination(
-                        "lunalux-bench-app",
-                        move || app.shut_down(),
-                    );
+                    lunalux_bench::startup::quit_cleanly_on_termination("lunalux", move || {
+                        app.shut_down()
+                    });
                 }
                 // The whole of M6 lives behind this call, and this binary
                 // did not make it until R-23: the operator's app served the
@@ -177,11 +176,11 @@ mod macos {
                     &app,
                     &config,
                     None,
-                    "lunalux-bench-app",
+                    "lunalux",
                     |_| {},
                 );
                 for note in &network.notes {
-                    lunalux_log::say!("lunalux-bench-app: {note}");
+                    lunalux_log::say!("lunalux: {note}");
                 }
                 served = Some(std::sync::Arc::clone(&app));
                 std::thread::Builder::new()
@@ -193,7 +192,7 @@ mod macos {
                         // socket is released by the kernel — there is no
                         // separate process left to leak.
                         if let Err(message) = lunalux_bench::server::serve(app, addr) {
-                            eprintln!("lunalux-bench-app: {message}");
+                            eprintln!("lunalux: {message}");
                         }
                     })
                     .expect("a thread for the server");
@@ -202,7 +201,7 @@ mod macos {
             Action::Adopt(port) => {
                 // Another process is the engine; this one only fronts it,
                 // and a signal to it has nothing of its own to let go of.
-                lunalux_bench::startup::quit_cleanly_on_termination("lunalux-bench-app", || {});
+                lunalux_bench::startup::quit_cleanly_on_termination("lunalux", || {});
                 port
             }
         };
@@ -219,7 +218,7 @@ mod macos {
     /// two together, so a dev engine opens the dev Settings.
     fn settings_app() -> Option<std::path::PathBuf> {
         let exe = std::env::current_exe().ok()?;
-        // …/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
+        // …/LunaLux.app/Contents/MacOS/lunalux
         let folder = exe.parent()?.parent()?.parent()?.parent()?;
         let settings = folder.join("LunaLux Settings.app");
         settings.is_dir().then_some(settings)
@@ -292,10 +291,10 @@ mod macos {
                 let alternative = probe::pick_free_port(preferred);
                 alert(
                     mtm,
-                    "LunaLux Bench is using a different port this time",
+                    "LunaLux is using a different port this time",
                     &format!(
                         "Port {preferred} is already in use by something else on this machine — \
-                         LunaLux Bench will run on {alternative} instead."
+                         LunaLux will run on {alternative} instead."
                     ),
                     &["OK"],
                 );
@@ -328,14 +327,22 @@ mod macos {
         }
     }
 
-    /// A raw `GET /api/shutdown` — the graceful stop `server.rs` answers
-    /// before exiting, used instead of anything more forceful because the
-    /// process being replaced is asked to let go on its own terms rather
-    /// than killed from outside.
+    /// A raw `GET /api/v1/shutdown` — the graceful stop `server.rs`
+    /// answers before exiting, used instead of anything more forceful
+    /// because the process being replaced is asked to let go on its own
+    /// terms rather than killed from outside. Then the same at `/api/…`,
+    /// for an engine from before 0.4 (R-41); a newer one has gone by then.
     fn request_shutdown(port: u16) {
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.write_all(b"GET /api/shutdown HTTP/1.0\r\nConnection: close\r\n\r\n");
+        for path in ["/api/v1/shutdown", "/api/shutdown"] {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.write_all(
+                    format!("GET {path} HTTP/1.0\r\nConnection: close\r\n\r\n").as_bytes(),
+                );
+                // Its answer (or the 404 of an older engine) before the next.
+                let _ = std::io::Read::read_to_end(&mut stream, &mut Vec::new());
+            }
         }
     }
 
@@ -354,7 +361,7 @@ mod macos {
     ) -> StaleChoice {
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(
-            "LunaLux Bench is already running a different build",
+            "LunaLux is already running a different build",
         ));
         alert.setInformativeText(&NSString::from_str(&format!(
             "Port {port} is already answering as build {other_version}. This app is build {}. \
@@ -471,7 +478,7 @@ mod macos {
             fn will_terminate(&self, _notification: &NSNotification) {
                 quit_settings();
                 match &self.ivars().served {
-                    // What `/api/shutdown` does before it exits (N-04,
+                    // What `/api/v1/shutdown` does before it exits (N-04,
                     // ADR 0030): AppKit's exit runs no destructors, so the
                     // registry and the clock are let go deliberately or a
                     // clean quit looks like a crash to everything reading

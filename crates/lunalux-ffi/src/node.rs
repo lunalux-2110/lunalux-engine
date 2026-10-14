@@ -833,7 +833,7 @@ pub unsafe extern "C" fn lunalux_node_presence(
     }
 }
 
-/// Which build hosts this machine's node — LunaLux Bench today — as its
+/// Which build hosts this machine's node — LunaLux today — as its
 /// attach reply said it (OBS-12), and which loopback port it is on.
 ///
 /// Returns an owned string to free with `lunalux_string_free`, or null

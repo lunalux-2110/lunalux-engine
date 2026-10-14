@@ -3,11 +3,17 @@
 # maintainer script must stand alone — it runs while the package's own
 # files are being unpacked or removed, so it cannot source one of them.
 
-LUNALUX_UNIT=lunalux-bench.service
+LUNALUX_UNIT=lunalux.service
+# R-41: the unit's name before 0.4. The new unit carries it as an alias for
+# one release; an upgrade stops the old engine still running under it.
+LUNALUX_OLD_UNIT=lunalux-bench.service
 
-# Every executable the package installs to /usr/bin. `lunalux-bench-open`
-# is a bash script and shows up as bash, so it is not listed.
-LUNALUX_EXES="lunalux-bench lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern"
+# Every executable the package installs to /usr/bin. `lunalux-settings-open`
+# is a bash script and shows up as bash, so it is not listed; nor is the
+# `lunalux-bench` alias, a script that runs `lunalux`. The name stays here
+# for 0.3's engine binary: an upgrade replaces it while it runs, and it
+# reads back as /usr/bin/lunalux-bench (deleted).
+LUNALUX_EXES="lunalux lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern lunalux-bench"
 
 say() { printf 'LunaLux: %s\n' "$*"; }
 

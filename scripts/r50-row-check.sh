@@ -8,13 +8,13 @@
 # Everything runs on this machine, on loopback, with its own Settings on
 # its own ports — the engine already running here is not touched:
 #
-#   lunalux-bench                  Settings: the node, Connections and
+#   lunalux                        Settings: the node, Connections and
 #                                  Utilization, read over its API
 #   lunalux-multiview --layout 2x2 the wall under test, tiles empty
 #
 # Tile 1 is patched over IS-05 (the PATCH Connections sends) with a
 # description of a group nobody sends to. After four seconds the row is
-# read from /api/v1/utilization (and /api/connections, which on a
+# read from /api/v1/utilization (and /api/v1/connections, which on a
 # loopback-only run is empty: Connections finds nodes by DNS-SD, and that
 # finds nothing on loopback — mv07-tile-caps-check.sh says the same; the
 # Connections row's reason is `judge_from_receivers` and its unit test).
@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP QUIT
 
 cargo build --release -q -p lunalux-bench -p lunalux-multiview || exit 1
-BENCH=target/release/lunalux-bench
+BENCH=target/release/lunalux
 WALL=target/release/lunalux-multiview
 
 "$BENCH" --config "$CONFIG" --check > /dev/null || exit 1
@@ -74,7 +74,7 @@ PY
 
 "$BENCH" --config "$CONFIG" > "$OUT/bench.log" 2>&1 &
 PIDS="$PIDS $!"
-for _ in $(seq 1 40); do curl -s "$API/api/connections" > /dev/null && break; sleep 0.25; done
+for _ in $(seq 1 40); do curl -s "$API/api/v1/connections" > /dev/null && break; sleep 0.25; done
 
 "$WALL" --config "$CONFIG" --layout 2x2 --duration 14 --log "$OUT/wall.jsonl" \
     > "$OUT/wall.log" 2>&1 &
@@ -126,7 +126,7 @@ PY
 check $? "Tile 1 is patched to a group nobody sends to"
 
 sleep 4
-curl -s --max-time 5 "$API/api/connections" > "$OUT/connections.json"
+curl -s --max-time 5 "$API/api/v1/connections" > "$OUT/connections.json"
 curl -s --max-time 5 "$API/api/v1/utilization" > "$OUT/utilization.json"
 python3 - "$OUT" "$TILE_ID" <<'PY'
 import json, sys

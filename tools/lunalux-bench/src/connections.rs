@@ -41,7 +41,7 @@
 //! file per video sender — a dozen or so for the bench converter. Doing
 //! that inside an HTTP handler would put a browser request behind a device
 //! that has just been unplugged. So a worker keeps a published view up to
-//! date and `/api/connections` only ever reads what it published, which is
+//! date and `/api/v1/connections` only ever reads what it published, which is
 //! the same shape `discovery.rs` and `status.rs` already use.
 
 use std::collections::HashMap;
@@ -67,13 +67,13 @@ use crate::discovery::NodeDirectory;
 const POLL: Duration = Duration::from_secs(5);
 
 /// How often every node is read while no page is watching (N-26): nobody
-/// reads `/api/connections`, so nobody waits on a fresh answer, and the
+/// reads `/api/v1/connections`, so nobody waits on a fresh answer, and the
 /// converters — small embedded HTTP servers that began failing once three
 /// engines asked them 32 things every 5 s, day and night — get a rest. A
 /// page reading it brings [`POLL`] back at once ([`Connections::watched`]).
 const IDLE_POLL: Duration = Duration::from_secs(30);
 
-/// How long after a page last read `/api/connections` it still counts as
+/// How long after a page last read `/api/v1/connections` it still counts as
 /// watching (N-26).
 const WATCHED_FOR: Duration = Duration::from_secs(30);
 
@@ -168,7 +168,7 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    /// As `/api/connections` and `/api/v1/engine` say it.
+    /// As `/api/v1/connections` and `/api/v1/engine` say it.
     pub fn as_str(self) -> &'static str {
         match self {
             SourceKind::Pattern => "pattern",
@@ -421,7 +421,7 @@ struct Shared {
     wanted: AtomicBool,
     /// Every route this controller has made and not yet undone.
     routes: Mutex<Vec<Route>>,
-    /// When a page last read `/api/connections` (N-26): the poll runs at
+    /// When a page last read `/api/v1/connections` (N-26): the poll runs at
     /// [`POLL`] while one has within [`WATCHED_FOR`], at [`IDLE_POLL`]
     /// otherwise.
     page_read: Mutex<Option<std::time::Instant>>,
@@ -7795,7 +7795,7 @@ mod tests {
         );
 
         let sending = || -> Vec<serde_json::Value> {
-            let (_, view) = http(port, "GET", "/api/connections", "");
+            let (_, view) = http(port, "GET", "/api/v1/connections", "");
             view["nodes"]
                 .as_array()
                 .into_iter()

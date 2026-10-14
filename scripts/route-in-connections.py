@@ -61,7 +61,7 @@ deadline = time.time() + PATIENCE_S
 source = target = None
 while time.time() < deadline:
     try:
-        source, target = find(call("/api/connections"))
+        source, target = find(call("/api/v1/connections"))
     except (urllib.error.URLError, OSError) as e:
         print(f"the engine is not answering at {ENGINE} ({e})")
         sys.exit(2)
@@ -76,7 +76,7 @@ if not target:
     sys.exit(2)
 
 print(f"routing {source[2]} -> {target[1]} on {target[2]} (from Connections)")
-answer = call("/api/connections/patch", {"from_node": source[0], "sender": source[1],
+answer = call("/api/v1/connections/patch", {"from_node": source[0], "sender": source[1],
                                         "to_node": target[0], "receiver": RECEIVER})
 if answer.get("error"):
     print(f"   refused: {answer['error']}")

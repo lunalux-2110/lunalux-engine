@@ -1,6 +1,6 @@
 [package]
 name = "lunalux-bench"
-description = "LunaLux Bench: the local web app that runs the hardware bench."
+description = "The engine (on screen, \"LunaLux\"): the per-machine process that serves LunaLux Settings and hosts this machine's nodes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,16 +11,22 @@ authors.workspace = true
 name = "lunalux_bench"
 path = "src/lib.rs"
 
+# R-41 (ADR 0033 "The words"): the engine's process is `lunalux` on
+# every platform. Before 0.4 this was `lunalux-bench`; the packages still
+# install that name for one release, as a script that says so and runs
+# this.
 [[bin]]
-name = "lunalux-bench"
+name = "lunalux"
 path = "src/main.rs"
 
-# The .app bundle's executable (R-02): a menu-bar wrapper around this same
-# library, not a fork of it — see src/bin/app_macos.rs. Builds (as a
-# one-line stub) on every OS so `cargo build --workspace` stays green on
-# Linux CI; only macOS pulls in AppKit and does anything.
+# LunaLux.app's executable (R-02, R-41): a menu-bar wrapper around this
+# same library, not a fork of it — see src/bin/app_macos.rs. Shipped
+# inside the bundle as `Contents/MacOS/lunalux` (scripts/lib-build.sh),
+# so the running process is `lunalux` there too. Builds (as a one-line
+# stub) on every OS so `cargo build --workspace` stays green on Linux;
+# only macOS pulls in AppKit and does anything.
 [[bin]]
-name = "lunalux-bench-app"
+name = "lunalux-app"
 path = "src/bin/app_macos.rs"
 
 # R-43: LunaLux Settings.app's executable — the engine's page in a window

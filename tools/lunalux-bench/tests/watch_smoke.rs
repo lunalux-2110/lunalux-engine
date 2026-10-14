@@ -22,7 +22,7 @@ mod support;
 use support::{free_port, serve_for_test, wait_until};
 
 /// Stands in for a real PNG: small, ASCII, and enough to prove the bytes
-/// that were written are the bytes that come back over `/api/history/snapshot`.
+/// that were written are the bytes that come back over `/api/v1/history/snapshot`.
 const FAKE_SNAPSHOT: &[u8] = b"not a real png -- just a marker for the test";
 
 /// A launcher that never touches a process or a GPU: it records every spawn
@@ -125,25 +125,25 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
     let page = serve_for_test(&app);
 
     // Not being watched yet: stopping it is a refusal, not a silent no-op.
-    let stopped_early = post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    let stopped_early = post(&page, "/api/v1/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
     assert!(stopped_early["error"]
         .as_str()
         .unwrap()
         .contains("not being watched"));
 
-    let started = post(&page, "/api/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
+    let started = post(&page, "/api/v1/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
     assert_eq!(started["ok"], Value::Bool(true));
 
     // Starting it again while it is live is refused too — one viewer at a
     // time per sender (M4-04).
-    let again = post(&page, "/api/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
+    let again = post(&page, "/api/v1/watch/start", r#"{"channel":"SDI 1"}"#).unwrap();
     assert!(again["error"]
         .as_str()
         .unwrap()
         .contains("Already watching"));
 
     let live = wait_until(Duration::from_secs(5), || {
-        let watch = get(&page, "/api/watch")?;
+        let watch = get(&page, "/api/v1/watch")?;
         let channel = watch["channels"][0].clone();
         (channel["phase"] == "live").then_some(channel)
     })
@@ -163,9 +163,9 @@ fn a_standalone_watch_goes_live_writes_a_snapshot_and_stops_cleanly() {
         "the SDP handed to the viewer has no video in it"
     );
 
-    post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    post(&page, "/api/v1/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
     let stopped = wait_until(Duration::from_secs(5), || {
-        let watch = get(&page, "/api/watch")?;
+        let watch = get(&page, "/api/v1/watch")?;
         let channel = watch["channels"][0].clone();
         channel["finished"]
             .as_bool()
@@ -273,14 +273,14 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
     for channel in ["SDI 1", "SDI 2", "SDI 3"] {
         post(
             &page,
-            "/api/watch/start",
+            "/api/v1/watch/start",
             &format!(r#"{{"channel":"{channel}"}}"#),
         )
         .unwrap();
         // Wait for the set to actually be live before adding to it, so the
         // test measures the steady state rather than a race.
         wait_until(Duration::from_secs(5), || {
-            let watch = get(&page, "/api/watch")?;
+            let watch = get(&page, "/api/v1/watch")?;
             let channels = watch["channels"].as_array()?.clone();
             channels
                 .iter()
@@ -290,7 +290,7 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
         .unwrap_or_else(|| panic!("the watch never went live after adding {channel}"));
     }
 
-    let watch = get(&page, "/api/watch").unwrap();
+    let watch = get(&page, "/api/v1/watch").unwrap();
     let rows = watch["channels"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "one row per channel: {rows:?}");
     let mut named: Vec<&str> = rows
@@ -327,9 +327,9 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
     assert_eq!(groups.len(), 3, "the three streams are not distinct");
 
     // Stopping one leaves the other two showing, in a new single window.
-    post(&page, "/api/watch/stop", r#"{"channel":"SDI 2"}"#).unwrap();
+    post(&page, "/api/v1/watch/stop", r#"{"channel":"SDI 2"}"#).unwrap();
     let remaining = wait_until(Duration::from_secs(5), || {
-        let watch = get(&page, "/api/watch")?;
+        let watch = get(&page, "/api/v1/watch")?;
         let rows = watch["channels"].as_array()?.clone();
         let live: Vec<&Value> = rows.iter().filter(|row| row["phase"] == "live").collect();
         (live.len() == 2).then(|| {
@@ -351,7 +351,7 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
     );
     // And SDI 2's row is still there, finished, so its evidence stays
     // reachable rather than vanishing with the window.
-    let watch = get(&page, "/api/watch").unwrap();
+    let watch = get(&page, "/api/v1/watch").unwrap();
     let stopped = watch["channels"]
         .as_array()
         .unwrap()
@@ -360,8 +360,8 @@ fn watching_three_channels_opens_one_window_with_three_streams_in_it() {
         .expect("SDI 2's row disappeared when it stopped");
     assert_eq!(stopped["finished"], Value::Bool(true));
 
-    post(&page, "/api/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
-    post(&page, "/api/watch/stop", r#"{"channel":"SDI 3"}"#).unwrap();
+    post(&page, "/api/v1/watch/stop", r#"{"channel":"SDI 1"}"#).unwrap();
+    post(&page, "/api/v1/watch/stop", r#"{"channel":"SDI 3"}"#).unwrap();
     device.stop();
     let _ = std::fs::remove_dir_all(results);
 }
@@ -424,14 +424,14 @@ fn a_viewer_that_fails_to_open_does_not_fail_the_run() {
 
     let started = post(
         &page,
-        "/api/run/start",
+        "/api/v1/run/start",
         r#"{"test":"visual-check","channel":"SDI 1","seconds":3}"#,
     )
     .unwrap();
     assert_eq!(started["ok"], Value::Bool(true));
 
     let run = wait_until(Duration::from_secs(30), || {
-        let run = get(&page, "/api/run")?;
+        let run = get(&page, "/api/v1/run")?;
         run["finished"].as_bool().unwrap_or(false).then_some(run)
     })
     .expect("the run never finished");
@@ -489,14 +489,14 @@ fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history()
     // because its policy is Always, not Optional.
     let started = post(
         &page,
-        "/api/run/start",
+        "/api/v1/run/start",
         r#"{"test":"visual-check","channel":"SDI 1","seconds":3,"watch":false}"#,
     )
     .unwrap();
     assert_eq!(started["ok"], Value::Bool(true));
 
     let run = wait_until(Duration::from_secs(30), || {
-        let run = get(&page, "/api/run")?;
+        let run = get(&page, "/api/v1/run")?;
         run["finished"].as_bool().unwrap_or(false).then_some(run)
     })
     .expect("the run never finished");
@@ -514,7 +514,7 @@ fn a_visual_check_opens_a_viewer_and_the_snapshot_lands_in_the_run_and_history()
 
     // And it is what "the result page" and its history both mean, per the
     // brief: the same picture shows up looking the run up later.
-    let history = get(&page, "/api/history?limit=5").unwrap();
+    let history = get(&page, "/api/v1/history?limit=5").unwrap();
     let entry = &history["runs"][0];
     assert_eq!(entry["test_name"], "Visual check");
     assert_eq!(
@@ -908,7 +908,7 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
                TP=2110TPN;\r\na=mediaclk:direct=0\r\n";
     let started = post(
         &page,
-        "/api/watch/start",
+        "/api/v1/watch/start",
         &serde_json::json!({ "sdp": sdp }).to_string(),
     )
     .unwrap();
@@ -918,7 +918,7 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
     // viewer was really spawned with an --sdp path whose file holds the
     // pasted text.
     let live = wait_until(Duration::from_secs(5), || {
-        let watch = get(&page, "/api/watch")?;
+        let watch = get(&page, "/api/v1/watch")?;
         let row = watch["channels"]
             .as_array()?
             .iter()
@@ -939,7 +939,7 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
     // And garbage is refused with a sentence, not a dead window.
     let refused = post(
         &page,
-        "/api/watch/start",
+        "/api/v1/watch/start",
         &serde_json::json!({ "sdp": "this is not an sdp" }).to_string(),
     )
     .unwrap();
@@ -950,7 +950,7 @@ fn pasted_sdp_is_watched_with_no_device_anywhere_in_the_chain() {
 
     post(
         &page,
-        "/api/watch/stop",
+        "/api/v1/watch/stop",
         r#"{"channel":"TB bridge pattern"}"#,
     )
     .unwrap();
@@ -986,13 +986,13 @@ fn a_watch_windows_report_makes_its_utilization_row_measured() {
                TP=2110TPN;\r\na=mediaclk:direct=0\r\n";
     let started = post(
         &page,
-        "/api/watch/start",
+        "/api/v1/watch/start",
         &serde_json::json!({ "sdp": sdp }).to_string(),
     )
     .unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
     wait_until(Duration::from_secs(5), || {
-        let watch = get(&page, "/api/watch")?;
+        let watch = get(&page, "/api/v1/watch")?;
         let row = watch["channels"]
             .as_array()?
             .iter()
@@ -1024,7 +1024,7 @@ fn a_watch_windows_report_makes_its_utilization_row_measured() {
 
     let reported = post(
         &page,
-        "/api/watch/report",
+        "/api/v1/watch/report",
         &serde_json::json!({
             "reports": [{
                 "key": "TB bridge pattern",
@@ -1054,7 +1054,7 @@ fn a_watch_windows_report_makes_its_utilization_row_measured() {
     // report can never be mistaken for one of this window's own channels.
     let ignored = post(
         &page,
-        "/api/watch/report",
+        "/api/v1/watch/report",
         &serde_json::json!({
             "reports": [{ "key": "not a channel anyone opened", "counters": null }],
         })
@@ -1065,7 +1065,7 @@ fn a_watch_windows_report_makes_its_utilization_row_measured() {
 
     post(
         &page,
-        "/api/watch/stop",
+        "/api/v1/watch/stop",
         r#"{"channel":"TB bridge pattern"}"#,
     )
     .unwrap();

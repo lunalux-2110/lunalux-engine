@@ -104,7 +104,7 @@ fn the_toggle_starts_and_finishes_a_file_without_restarting_anything() {
     // Off is the shipped state, and the panel still names the folder — an
     // operator has to be able to go and find yesterday's file before
     // today's exists.
-    let before = get(&page, "/api/logging");
+    let before = get(&page, "/api/v1/logging");
     assert_eq!(before["enabled"], json!(false));
     assert_eq!(before["current"], Value::Null);
     let folder = before["directory"].as_str().unwrap().to_string();
@@ -112,7 +112,7 @@ fn the_toggle_starts_and_finishes_a_file_without_restarting_anything() {
 
     // One click. Nothing is restarted, and the answer says where the file
     // went in a sentence an operator can act on.
-    let on = post(&page, "/api/logging/set", &json!({ "on": true }));
+    let on = post(&page, "/api/v1/logging/set", &json!({ "on": true }));
     assert_eq!(on["enabled"], json!(true), "{on}");
     let path = PathBuf::from(on["current"].as_str().expect("a file"));
     assert!(path.exists(), "{} was not created", path.display());
@@ -139,7 +139,7 @@ fn the_toggle_starts_and_finishes_a_file_without_restarting_anything() {
     assert!(saved.contains("logging = true"), "{saved}");
 
     // Off again finishes the file rather than abandoning it half-written.
-    let off = post(&page, "/api/logging/set", &json!({ "on": false }));
+    let off = post(&page, "/api/v1/logging/set", &json!({ "on": false }));
     assert_eq!(off["enabled"], json!(false), "{off}");
     let text = std::fs::read_to_string(&path).unwrap();
     let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
@@ -161,9 +161,9 @@ fn clicking_it_on_twice_starts_a_second_file_rather_than_appending() {
     let app = App::new(a_machine(&results), results.join("config.toml"));
     let page = serve_for_test(&app);
 
-    let first = post(&page, "/api/logging/set", &json!({ "on": true }));
+    let first = post(&page, "/api/v1/logging/set", &json!({ "on": true }));
     let first_path = PathBuf::from(first["current"].as_str().unwrap());
-    let second = post(&page, "/api/logging/set", &json!({ "on": true }));
+    let second = post(&page, "/api/v1/logging/set", &json!({ "on": true }));
     let second_path = PathBuf::from(second["current"].as_str().unwrap());
 
     assert_ne!(first_path, second_path);
@@ -174,7 +174,7 @@ fn clicking_it_on_twice_starts_a_second_file_rather_than_appending() {
         "the first file was abandoned rather than finished: {first_text}"
     );
 
-    post(&page, "/api/logging/set", &json!({ "on": false }));
+    post(&page, "/api/v1/logging/set", &json!({ "on": false }));
     std::fs::remove_dir_all(&results).unwrap();
 }
 
@@ -187,13 +187,13 @@ fn the_page_can_download_the_file_the_run_is_writing() {
 
     // With nothing logged, the route is a plain 404 rather than an empty
     // file that would read as a run with nothing in it.
-    let missing = request(&page, "/api/logging/download", None);
+    let missing = request(&page, "/api/v1/logging/download", None);
     assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 
-    let on = post(&page, "/api/logging/set", &json!({ "on": true }));
+    let on = post(&page, "/api/v1/logging/set", &json!({ "on": true }));
     let path = PathBuf::from(on["current"].as_str().unwrap());
 
-    let response = request(&page, "/api/logging/download", None);
+    let response = request(&page, "/api/v1/logging/download", None);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     // A browser must save it, not render a megabyte of JSON into a tab,
     // and under the name the file has on this machine so two runs do not
@@ -214,7 +214,7 @@ fn the_page_can_download_the_file_the_run_is_writing() {
     assert_eq!(body, std::fs::read_to_string(&path).unwrap());
     assert!(body.contains("\"kind\":\"header\""), "{body}");
 
-    post(&page, "/api/logging/set", &json!({ "on": false }));
+    post(&page, "/api/v1/logging/set", &json!({ "on": false }));
     std::fs::remove_dir_all(&results).unwrap();
 }
 
@@ -227,11 +227,11 @@ fn the_download_falls_back_to_the_most_recent_run_when_nothing_is_open() {
     let app = App::new(a_machine(&results), results.join("config.toml"));
     let page = serve_for_test(&app);
 
-    let on = post(&page, "/api/logging/set", &json!({ "on": true }));
+    let on = post(&page, "/api/v1/logging/set", &json!({ "on": true }));
     let path = PathBuf::from(on["current"].as_str().unwrap());
-    post(&page, "/api/logging/set", &json!({ "on": false }));
+    post(&page, "/api/v1/logging/set", &json!({ "on": false }));
 
-    let response = request(&page, "/api/logging/download", None);
+    let response = request(&page, "/api/v1/logging/download", None);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     assert_eq!(body, std::fs::read_to_string(&path).unwrap());
@@ -249,7 +249,7 @@ fn a_run_that_was_never_logged_leaves_the_settings_file_alone() {
     let app = App::new(a_machine(&results), results.join("config.toml"));
     let page = serve_for_test(&app);
 
-    let status = get(&page, "/api/logging");
+    let status = get(&page, "/api/v1/logging");
     assert_eq!(status["enabled"], json!(false));
     assert!(
         !results.join("logs").exists(),

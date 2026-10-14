@@ -2,7 +2,7 @@
 //! senders and receivers on this machine's NMOS node.
 //!
 //! **ADR 0022** — *the NMOS node is a machine service, not a Bench
-//! feature*. ADR 0018 put one IS-04 node per machine and made LunaLux Bench
+//! feature*. ADR 0018 put one IS-04 node per machine and made LunaLux
 //! its host. The OBS plugin is the first *second* application that needs to
 //! contribute resources to that node, and it cannot host one of its own
 //! without recreating the two-nodes-one-machine race 0018 forbids. So the

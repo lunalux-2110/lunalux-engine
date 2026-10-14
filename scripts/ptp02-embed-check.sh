@@ -23,7 +23,7 @@
 #
 # PTP-03 changed what `--ptp` means: the follower now lives in the
 # machine's node service (ADR 0030), so **PTP must be switched on in
-# LunaLux Bench's Settings before you run this**. The sender reads that
+# LunaLux Settings before you run this**. The sender reads that
 # service's clock instead of acquiring one of its own, which is why it
 # now starts instantly rather than paying `--ptp-wait`. This script
 # checks for the service up front rather than letting the sender refuse
@@ -51,7 +51,7 @@ if [ ! -e "$REGION" ]; then
     echo "This machine's PTP service is not running, so there is no clock to" >&2
     echo "send on and the converter will refuse the audio (2026-09-20)." >&2
     echo >&2
-    echo "Switch PTP on in LunaLux Bench's Settings and run this again." >&2
+    echo "Switch PTP on in LunaLux Settings and run this again." >&2
     exit 1
 fi
 

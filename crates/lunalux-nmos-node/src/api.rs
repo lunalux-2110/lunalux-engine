@@ -4,7 +4,7 @@
 //!
 //! The whole point of building the node as a crate (ADR 0018,
 //! `goals/app-family.md` invariant 1) is that the *host* is replaceable:
-//! LunaLux Bench hosts it today, a standalone Viewer or a machine daemon
+//! LunaLux hosts it today, a standalone Viewer or a machine daemon
 //! hosts the same crate unchanged tomorrow. A server baked in here would
 //! make that a lie — every host would inherit this crate's choice of HTTP
 //! stack, its threading model and its shutdown behaviour whether they

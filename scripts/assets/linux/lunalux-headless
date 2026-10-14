@@ -4,7 +4,7 @@
 #   sudo lunalux-headless on [ACCOUNT]    start LunaLux at boot, headless, for ACCOUNT
 #   sudo lunalux-headless off [ACCOUNT]   back to LunaLux starting at a desktop login
 #   lunalux-headless status [ACCOUNT]     what is set, and what is running
-#   lunalux-headless unit BENCH           print the systemd unit, for BENCH
+#   lunalux-headless unit ENGINE          print the systemd unit, for ENGINE
 #
 # ACCOUNT is whose settings and walls LunaLux runs on: the one that ran
 # sudo, by default. On a desktop, LunaLux starts at login (a systemd *user*
@@ -15,17 +15,19 @@
 # machine, or wall 1 on an account with none — and keeps them up. They are
 # configured from LunaLux Settings on any other machine (ADR 0033).
 #
-# Installed beside `lunalux-bench` by both installs: /usr/bin by the .deb,
+# Installed beside `lunalux` (the engine) by both installs: /usr/bin by the .deb,
 # ~/.local/bin by linux-dev-update.sh. Each runs its own build: the .deb's
 # unit is in /usr/lib/systemd/system; a source build's is written to
-# /etc/systemd/system, pointed at the lunalux-bench beside this script.
+# /etc/systemd/system, pointed at the lunalux beside this script.
 #
 # This script is the one place the unit is written down: `build-deb.sh`
-# ships what `unit /usr/bin/lunalux-bench` prints.
+# ships what `unit /usr/bin/lunalux` prints. (R-41: the engine was
+# lunalux-bench before 0.4; a unit written then runs it through the
+# alias of that name until the next `on` rewrites it.)
 set -euo pipefail
 
 SELF_DIR="$(dirname "$(readlink -f "$0")")"
-BENCH="$SELF_DIR/lunalux-bench"
+BENCH="$SELF_DIR/lunalux"
 TEMPLATE=lunalux-headless@.service
 PACKAGED_UNIT="/usr/lib/systemd/system/$TEMPLATE"
 WRITTEN_UNIT="/etc/systemd/system/$TEMPLATE"
@@ -43,7 +45,7 @@ unit() {
 # account's walls with no window and keeps them up. Turned on and off with
 # \`lunalux-headless on|off\`; nothing enables it by itself.
 #
-# The desktop's own LunaLux (lunalux-bench.service, a user service) does
+# The desktop's own LunaLux (lunalux.service, a user service) does
 # not start while this one is on for the same account.
 
 [Unit]
@@ -94,7 +96,7 @@ install_unit() {
         fi
         return
     fi
-    [ -x "$BENCH" ] || die "no lunalux-bench beside this script ($BENCH)"
+    [ -x "$BENCH" ] || die "no lunalux beside this script ($BENCH)"
     if [ -f "$WRITTEN_UNIT" ] && ! grep -qF "$MARK" "$WRITTEN_UNIT"; then
         die "$WRITTEN_UNIT is not this script's; leaving it alone"
     fi
@@ -117,7 +119,7 @@ page() {
 
 case "${1:-status}" in
     unit)
-        [ $# -eq 2 ] || die "usage: lunalux-headless unit /path/to/lunalux-bench"
+        [ $# -eq 2 ] || die "usage: lunalux-headless unit /path/to/lunalux"
         unit "$2"
         ;;
     on)
@@ -126,8 +128,8 @@ case "${1:-status}" in
         instance="lunalux-headless@$account.service"
         install_unit
         # The desktop's LunaLux holds the page's port; it steps aside.
-        if systemctl --user --machine="$account@" is-active --quiet lunalux-bench.service 2>/dev/null; then
-            systemctl --user --machine="$account@" stop lunalux-bench.service 2>/dev/null || true
+        if systemctl --user --machine="$account@" is-active --quiet lunalux.service 2>/dev/null; then
+            systemctl --user --machine="$account@" stop lunalux.service 2>/dev/null || true
             say "Stopped the desktop's LunaLux for $account."
         fi
         systemctl daemon-reload

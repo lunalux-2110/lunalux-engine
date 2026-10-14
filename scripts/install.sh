@@ -35,14 +35,19 @@ for arg in "$@"; do
     esac
 done
 
-BINARIES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux-bench)
+# R-41: `lunalux` is the engine; `lunalux-bench` is its 0.3 name, a script
+# that says so and runs it, for one release.
+BINARIES=(lunalux-probe lunalux-pattern lunalux-viewer-dev lunalux-multiview lunalux lunalux-bench)
 # R-02: the double-clickable apps. ~/Applications with --user (created if
 # it does not exist — Finder and Launchpad both already look there), or
 # the usual /Applications otherwise. Either way this is optional: an
-# operator who would rather just drag "LunaLux Bench.app" and
-# "LunaLux Viewer.app" out of this folder into Applications by hand can
-# do that instead of running this script at all for this part.
-APPS=("LunaLux Bench.app" "LunaLux Settings.app" "LunaLux Viewer.app" "LunaLux Multiview.app")
+# operator who would rather just drag the apps out of this folder into
+# Applications by hand can do that instead of running this script at all
+# for this part.
+APPS=("LunaLux.app" "LunaLux Settings.app" "LunaLux Viewer.app" "LunaLux Multiview.app" "LunaLux Sender.app")
+# R-41: what 0.3 installed and 0.4 replaces: removed by an install and an
+# uninstall alike, so an upgrade leaves one engine, not two.
+OLD_APPS=("LunaLux Bench.app")
 if [ "$PREFIX" = "$HOME/.local/bin" ]; then
     APP_PREFIX="$HOME/Applications"
 else
@@ -67,7 +72,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     # goes on to report a clean removal. The same list `scripts/package.sh`'s
     # `.pkg` uninstaller kills for the same reason — kept in sync with it by
     # hand, since neither is generated from the other.
-    LUNALUX_EXES=(lunalux-settings-app lunalux-bench-app lunalux-viewer-dev lunalux-multiview lunalux-bench lunalux-probe lunalux-pattern)
+    LUNALUX_EXES=(lunalux-settings-app lunalux lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern lunalux-bench-app lunalux-bench)
     was_running=""
     for exe in "${LUNALUX_EXES[@]}"; do
         if pkill -x "$exe" 2>/dev/null; then
@@ -94,7 +99,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
 
     echo "==> Removing LunaLux apps from $APP_PREFIX"
     apps_removed=0
-    for app in "${APPS[@]}"; do
+    for app in "${APPS[@]}" "${OLD_APPS[@]}"; do
         if [ -e "$APP_PREFIX/$app" ]; then
             priv rm -rf "$APP_PREFIX/$app"
             apps_removed=$((apps_removed + 1))
@@ -173,6 +178,13 @@ if [ -w "$APP_PREFIX" ]; then
 else
     APP_SUDO="sudo"
 fi
+for app in "${OLD_APPS[@]}"; do
+    if [ -e "$APP_PREFIX/$app" ]; then
+        pkill -f "$APP_PREFIX/$app/Contents/MacOS/" 2>/dev/null && sleep 2
+        $APP_SUDO rm -rf "${APP_PREFIX:?}/$app"
+        echo "Removed $app: it is LunaLux.app from 0.4."
+    fi
+done
 apps_installed=0
 for app in "${APPS[@]}"; do
     if [ ! -d "$app" ]; then
@@ -244,6 +256,6 @@ fi
 rm -f "$version_out"
 
 echo
-echo "Done. Double-click \"LunaLux Bench\" in $APP_PREFIX to start the hardware"
-echo "bench — no terminal needed from here on. (The lunalux-bench CLI installed"
-echo "above still works the same way for scripting.)"
+echo "Done. Double-click \"LunaLux Settings\" in $APP_PREFIX — it starts LunaLux,"
+echo "which stays in the menu bar. No terminal needed from here on. (The lunalux"
+echo "CLI installed above still works the same way for scripting.)"

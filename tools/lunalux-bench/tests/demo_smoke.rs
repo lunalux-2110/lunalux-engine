@@ -400,8 +400,8 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 /// budget ran out, rather than leaving a bare timeout to guess from.
 fn expect_phase<T>(page: &str, result: Option<T>, context: &str) -> T {
     result.unwrap_or_else(|| {
-        let last = get(page, "/api/demo");
-        panic!("{context}; last /api/demo was {last:?}");
+        let last = get(page, "/api/v1/demo");
+        panic!("{context}; last /api/v1/demo was {last:?}");
     })
 }
 
@@ -431,11 +431,11 @@ fn get(base: &str, path: &str) -> Option<Value> {
     serde_json::from_str(&request(base, path, None)?).ok()
 }
 
-/// One sender row's state, out of `/api/demo`'s list of them (G-02).
+/// One sender row's state, out of `/api/v1/demo`'s list of them (G-02).
 /// `Value::Null` for a row nothing has ever been started in, which is how
 /// the page reads it too.
 fn sender_state(page: &str, row: usize) -> Option<Value> {
-    let demo = get(page, "/api/demo")?;
+    let demo = get(page, "/api/v1/demo")?;
     Some(demo["senders"][row]["state"].clone())
 }
 
@@ -549,7 +549,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    let started = post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    let started = post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
     assert_eq!(started["ok"], Value::Bool(true), "{started}");
 
     let live = expect_phase(
@@ -594,7 +594,7 @@ fn a_demo_sends_continuously_gets_patched_and_shows_its_own_counters_then_stops_
     );
 
     // Stop tears down in reverse: the receiver first, then the sender.
-    let stopped_ok = post(&page, "/api/demo/stop", "{}").unwrap();
+    let stopped_ok = post(&page, "/api/v1/demo/stop", "{}").unwrap();
     assert_eq!(stopped_ok["ok"], Value::Bool(true));
     wait_until(Duration::from_secs(8), || {
         (sender_state(&page, 0)?["phase"] == "stopped").then_some(())
@@ -624,8 +624,8 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", &start_row_body(0, "bars")).unwrap();
-    post(&page, "/api/demo/start", &start_row_body(1, "grid")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(0, "bars")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(1, "grid")).unwrap();
 
     for row in 0..2 {
         expect_phase(
@@ -676,7 +676,7 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
 
     // Each row's evidence goes in its own folder, or one sender's SDP
     // would describe the other's stream.
-    let demo = get(&page, "/api/demo").unwrap();
+    let demo = get(&page, "/api/v1/demo").unwrap();
     let sdps: Vec<&str> = (0..2)
         .map(|row| {
             demo["senders"][row]["state"]["sdp"]
@@ -690,7 +690,7 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
     let before = sender_state(&page, 1).unwrap()["stats"]["frames_sent"]
         .as_u64()
         .expect("sender 2 is reporting frames");
-    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(0)).unwrap();
     wait_until(Duration::from_secs(8), || {
         (sender_state(&page, 0)?["phase"] == "stopped").then_some(())
     })
@@ -712,7 +712,7 @@ fn two_rows_send_two_patterns_to_two_groups_and_stop_independently() {
         "stopping one row must not restart anything"
     );
 
-    post(&page, "/api/demo/stop", &stop_row_body(1)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(1)).unwrap();
     device.stop();
     let _ = std::fs::remove_dir_all(app.results().root());
 }
@@ -727,7 +727,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", &start_row_body(0, "bars")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(0, "bars")).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -738,7 +738,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
     let first = Arc::clone(&launcher.processes_alive);
     assert_eq!(first.load(Ordering::Relaxed), 1);
 
-    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(0)).unwrap();
     // The whole point: by the time Stop has answered, the generator is
     // gone — not scheduled to go. Asserted with no waiting at all.
     assert_eq!(
@@ -747,7 +747,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
         "Stop answered while the generator was still running"
     );
 
-    post(&page, "/api/demo/start", &start_row_body(0, "grid")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(0, "grid")).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -762,7 +762,7 @@ fn restarting_a_row_reaps_the_generator_it_had() {
     );
     assert_eq!(launcher.spawned.load(Ordering::Relaxed), 2);
 
-    post(&page, "/api/demo/stop", &stop_row_body(0)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(0)).unwrap();
     device.stop();
     let _ = std::fs::remove_dir_all(app.results().root());
 }
@@ -778,7 +778,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
     let app = start_app(&device, Arc::clone(&launcher));
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -787,7 +787,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
         "the first demo never went live",
     );
 
-    let again = post(&page, "/api/demo/start", &start_row_body(0, "grid")).unwrap();
+    let again = post(&page, "/api/v1/demo/start", &start_row_body(0, "grid")).unwrap();
     assert!(again["error"].is_null(), "{again}");
     assert!(
         again["message"]
@@ -815,7 +815,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
     // silently becoming row 0.
     let nowhere = post(
         &page,
-        "/api/demo/start",
+        "/api/v1/demo/start",
         &start_row_body(lunalux_config::DEFAULT_SENDER_ROWS.len(), "bars"),
     )
     .unwrap();
@@ -827,7 +827,7 @@ fn starting_a_row_that_is_live_restarts_it_with_one_generator() {
         "{nowhere}"
     );
 
-    post(&page, "/api/demo/stop", "{}").unwrap();
+    post(&page, "/api/v1/demo/stop", "{}").unwrap();
     device.stop();
     let _ = std::fs::remove_dir_all(app.results().root());
 }
@@ -842,7 +842,7 @@ fn a_missing_pattern_binary_is_reported_in_one_sentence_and_nothing_is_patched()
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
     let failed = wait_until(Duration::from_secs(8), || {
         let state = sender_state(&page, 0)?;
         (state["phase"] == "failed").then_some(state)
@@ -883,7 +883,7 @@ fn a_sender_nothing_arrives_from_still_publishes_its_sdp_and_keeps_sending() {
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
 
     // The SDP is the point, and it must not wait on the arrival check —
     // this passes while that check is still running, which is the whole
@@ -950,7 +950,7 @@ fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
     );
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
 
     let state = wait_until(Duration::from_secs(20), || {
         let state = sender_state(&page, 0)?;
@@ -980,7 +980,7 @@ fn an_unreachable_box_does_not_take_the_sender_down_with_it() {
 
     // And it is still sending: stop it cleanly rather than finding a corpse.
     // (No device to stop — an unreachable box is this test's premise.)
-    post(&page, "/api/demo/stop", "{}").unwrap();
+    post(&page, "/api/v1/demo/stop", "{}").unwrap();
     let _ = std::fs::remove_dir_all(app.results().root());
 }
 
@@ -993,7 +993,7 @@ fn a_sender_that_dies_on_its_own_is_disconnected_rather_than_left_locked_to_a_de
     let app = start_app(&device, launcher);
     let page = serve_for_test(&app);
 
-    post(&page, "/api/demo/start", start_demo_body()).unwrap();
+    post(&page, "/api/v1/demo/start", start_demo_body()).unwrap();
     expect_phase(
         &page,
         wait_until(Duration::from_secs(20), || {
@@ -1298,7 +1298,7 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
     // --- what this machine's own page shows -------------------------------
     // One card per row, in the operator's order, named what they named
     // them. The page gets the count from the list, not from a constant.
-    let demo = get(&page, "/api/demo").unwrap();
+    let demo = get(&page, "/api/v1/demo").unwrap();
     let senders = demo["senders"].as_array().expect("a list of senders");
     assert_eq!(senders.len(), 4, "{senders:?}");
     let names: Vec<&str> = senders
@@ -1350,8 +1350,8 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
     // --- two of them at once, which is the proof G-02 left at two ---------
     // Deliberately not rows 0 and 1: a machine that only ever worked for
     // the first two rows would pass that.
-    post(&page, "/api/demo/start", &start_row_body(2, "grid")).unwrap();
-    post(&page, "/api/demo/start", &start_row_body(3, "bars")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(2, "grid")).unwrap();
+    post(&page, "/api/v1/demo/start", &start_row_body(3, "bars")).unwrap();
     for row in [2, 3] {
         expect_phase(
             &page,
@@ -1374,7 +1374,7 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
 
     // Per-row stats, and per-row transport files: one row's evidence must
     // never describe another row's stream.
-    let demo = get(&page, "/api/demo").unwrap();
+    let demo = get(&page, "/api/v1/demo").unwrap();
     let sdps: Vec<&str> = [2, 3]
         .iter()
         .map(|&row| {
@@ -1407,7 +1407,7 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
     let before = sender_state(&page, 3).unwrap()["stats"]["frames_sent"]
         .as_u64()
         .expect("row 4 is reporting frames");
-    post(&page, "/api/demo/stop", &stop_row_body(2)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(2)).unwrap();
     wait_until(Duration::from_secs(8), || {
         (sender_state(&page, 2)?["phase"] == "stopped").then_some(())
     })
@@ -1421,11 +1421,11 @@ fn four_named_rows_are_four_sources_the_page_and_a_controller_both_see() {
         }),
         "stopping row 3 disturbed row 4",
     );
-    post(&page, "/api/demo/stop", &stop_row_body(3)).unwrap();
+    post(&page, "/api/v1/demo/stop", &stop_row_body(3)).unwrap();
 
     // And a row this machine does not have is refused by name rather than
     // silently becoming row 0.
-    let nowhere = post(&page, "/api/demo/start", &start_row_body(4, "bars")).unwrap();
+    let nowhere = post(&page, "/api/v1/demo/start", &start_row_body(4, "bars")).unwrap();
     assert!(
         nowhere["error"]
             .as_str()

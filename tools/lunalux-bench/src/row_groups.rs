@@ -25,7 +25,7 @@
 //! the move again, never a failure.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -52,7 +52,7 @@ impl RowGroups {
                     .collect(),
                 Err(e) => {
                     eprintln!(
-                        "lunalux-bench: {} is not readable ({e}); each pattern row takes the \
+                        "lunalux: {} is not readable ({e}); each pattern row takes the \
                          group it had before N-29 again.",
                         path.display()
                     );
@@ -85,6 +85,28 @@ impl RowGroups {
     pub fn group_of(&self, config: &Config, name: &str, index: usize) -> SocketAddrV4 {
         self.get(name)
             .unwrap_or_else(|| crate::pattern_sender::legacy_destination(config, index))
+    }
+
+    /// A fresh machine's rows (R-41): the groups of [`host_groups`], one
+    /// each, for rows with none. Only for a machine that has never had a
+    /// node identity — nothing on the network can hold a route from one of
+    /// its senders, so nothing moves. Returns what was written.
+    pub fn first_start(&self, config: &Config, media: Ipv4Addr) -> Vec<(String, SocketAddrV4)> {
+        let names = config.sender_rows();
+        let groups = host_groups(config, media, names.len());
+        let mut rows = self.rows.lock().unwrap();
+        let mut given = Vec::new();
+        for (name, group) in names.into_iter().zip(groups) {
+            if rows.contains_key(&name) {
+                continue;
+            }
+            rows.insert(name.clone(), group);
+            given.push((name, group));
+        }
+        if !given.is_empty() {
+            self.write(&rows);
+        }
+        given
     }
 
     /// The one-time move (see the module docs): every row of `config`
@@ -128,7 +150,7 @@ impl RowGroups {
             std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &self.path));
         if let Err(e) = written {
             eprintln!(
-                "lunalux-bench: could not write {} ({e}); a pattern row's group may not survive \
+                "lunalux: could not write {} ({e}); a pattern row's group may not survive \
                  a restart.",
                 self.path.display()
             );
@@ -136,9 +158,87 @@ impl RowGroups {
     }
 }
 
+/// A fresh machine's first `count` groups (R-41). N-12 found prawnstar's
+/// and the-brain's Pattern 1 both on 239.21.10.1:5004: every engine's
+/// default rows started on the pool's first group. The owner's own fix,
+/// typed by hand on the-brain, is the convention: the pool's first group
+/// with the media address's last octet as its third — `239.21.155.1` for
+/// `….155` — counting up from there. Empty, so the caller keeps the old
+/// groups, when there is no media address or a group would be reserved.
+pub fn host_groups(config: &Config, media: Ipv4Addr, count: usize) -> Vec<SocketAddrV4> {
+    if media.is_unspecified() || media.is_loopback() {
+        return Vec::new();
+    }
+    let pool = &config.send.groups;
+    let [a, b, _, d] = pool.first_group.octets();
+    let third = media.octets()[3];
+    let groups: Vec<SocketAddrV4> = (0..count)
+        .map_while(|n| {
+            let fourth = d.checked_add(u8::try_from(n).ok()?)?;
+            Some(SocketAddrV4::new(
+                Ipv4Addr::new(a, b, third, fourth),
+                pool.port,
+            ))
+        })
+        .collect();
+    let reserved = |group: &SocketAddrV4| {
+        config
+            .send
+            .reserved
+            .iter()
+            .any(|span| span.contains(*group.ip()))
+    };
+    if groups.len() < count || groups.iter().any(reserved) {
+        return Vec::new();
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-41: the-brain's media address ends in .155, so its rows start on
+    /// 239.21.155.1 — what the owner typed there by hand — and prawnstar's
+    /// on its own octet, never both on 239.21.10.1. Kept, and not moved by
+    /// the upgrade path after.
+    #[test]
+    fn a_fresh_machines_rows_start_on_a_group_of_its_own() {
+        let config = Config::default();
+        let brain = host_groups(&config, Ipv4Addr::new(10, 0, 0, 155), 2);
+        assert_eq!(
+            brain,
+            vec![
+                "239.21.155.1:5004".parse().unwrap(),
+                "239.21.155.2:5004".parse().unwrap()
+            ]
+        );
+        let prawnstar = host_groups(&config, Ipv4Addr::new(10, 0, 0, 42), 2);
+        assert_eq!(prawnstar[0], "239.21.42.1:5004".parse().unwrap());
+        assert!(host_groups(&config, Ipv4Addr::UNSPECIFIED, 2).is_empty());
+
+        let path = scratch("fresh");
+        let groups = RowGroups::beside(&path);
+        let given = groups.first_start(&config, Ipv4Addr::new(10, 0, 0, 155));
+        assert_eq!(given.len(), 2, "{given:?}");
+        assert_eq!(
+            RowGroups::beside(&path).get("Pattern 1"),
+            Some("239.21.155.1:5004".parse().unwrap())
+        );
+        assert!(
+            groups.migrate(&config, |_| None).is_empty(),
+            "nothing left to move"
+        );
+    }
+
+    /// A group the site keeps for something that does not advertise is not
+    /// handed to a fresh row; the row keeps the old way instead.
+    #[test]
+    fn a_reserved_host_group_is_not_handed_out() {
+        let (config, _) =
+            Config::from_toml("[send]\nreserved = \"239.21.155.0-239.21.155.255\"\n").unwrap();
+        assert!(host_groups(&config, Ipv4Addr::new(10, 0, 0, 155), 2).is_empty());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

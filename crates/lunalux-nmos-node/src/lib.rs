@@ -2,7 +2,7 @@
 //! and receivers.
 //!
 //! Goal doc: `../lunalux-meta/goals/lunalux-nmos.md`. Shaped by **ADR
-//! 0018** (one node per machine, hosted by LunaLux Bench) and by
+//! 0018** (one node per machine, hosted by LunaLux) and by
 //! `goals/app-family.md` invariant 1, which is the reason this is a crate
 //! and not a Bench feature:
 //!

@@ -422,7 +422,7 @@ impl App {
         );
         let node_service = Arc::new(Service::new(Arc::clone(&node)));
         // OBS-12: every app that attaches is told which Bench it reached,
-        // the same string `/api/status` reports.
+        // the same string `/api/v1/status` reports.
         node_service.set_host_version(crate::VERSION);
         let started = StartedRows::beside(&config_path);
         let row_settings = StartedRows::settings_beside(&config_path);
@@ -689,7 +689,7 @@ impl App {
                 }
             });
         if let Err(e) = spawned {
-            lunalux_log::say!("lunalux-bench: System → Events will stay empty: {e}");
+            lunalux_log::say!("lunalux: System → Events will stay empty: {e}");
         }
     }
 
@@ -802,7 +802,7 @@ impl App {
                 }
             });
         if let Err(e) = spawned {
-            lunalux_log::say!("lunalux-bench: routes will not follow their senders: {e}");
+            lunalux_log::say!("lunalux: routes will not follow their senders: {e}");
         }
     }
 
@@ -847,7 +847,7 @@ impl App {
                     let local_media = app.local_media();
                     for line in crate::follow::follow(&connections, &routing, &change, &local_media)
                     {
-                        lunalux_log::say!("lunalux-bench: {key}: {line}");
+                        lunalux_log::say!("lunalux: {key}: {line}");
                     }
                 });
         }
@@ -936,7 +936,7 @@ impl App {
 
     /// Everything a deliberate quit owes the network before the process
     /// goes (R-43): off the registry, and the machine's clock taken down.
-    /// `/api/shutdown`, the Mac app's Quit and a termination signal
+    /// `/api/v1/shutdown`, the Mac app's Quit and a termination signal
     /// (`systemctl stop`, an upgrade, a removal) all end through here, so
     /// none of them looks like a crash to a controller.
     pub fn shut_down(&self) {
@@ -1211,7 +1211,7 @@ impl App {
         nmos_would_start_now(&self.node_address(), &crate::node::host(&self.config()))
     }
 
-    /// R-33's one sentence for Settings and `/api/status`: `None` when the
+    /// R-33's one sentence for Settings and `/api/v1/status`: `None` when the
     /// node is running, or when it is not running for a reason the
     /// settings as saved have not fixed — that path already has its own
     /// answer, from `Config::problems` or `nmos_link` itself.
@@ -1384,12 +1384,11 @@ impl App {
                     let group = suggestion.groups[0];
                     handed_out.push(*group.ip());
                     self.row_groups.set(&row.name, group);
-                    lunalux_log::say!("lunalux-bench: {} was added on {group}.", row.label);
+                    lunalux_log::say!("lunalux: {} was added on {group}.", row.label);
                 }
-                Err(why) => lunalux_log::say!(
-                    "lunalux-bench: {} was added with no free group: {why}",
-                    row.label
-                ),
+                Err(why) => {
+                    lunalux_log::say!("lunalux: {} was added with no free group: {why}", row.label)
+                }
             }
         }
         // A row's group may have moved, and the sender's declared transport
@@ -1478,10 +1477,7 @@ impl App {
             .and_then(|(group, port)| Some(SocketAddrV4::new(group.parse().ok()?, *port)));
         if let Err(problem) = self.start_demo_by(row.index, request, by) {
             self.node().sender_transmitting(&change.key, false);
-            eprintln!(
-                "lunalux-bench: a controller asked for {}: {problem}",
-                row.label
-            );
+            eprintln!("lunalux: a controller asked for {}: {problem}", row.label);
         }
     }
 
@@ -1499,7 +1495,7 @@ impl App {
         // is what a lease is for (ADR 0022 §5). Its resources come off the
         // node here, off the wire first, with their identities kept.
         for note in self.node_service.sweep() {
-            lunalux_log::say!("lunalux-bench: {note}");
+            lunalux_log::say!("lunalux: {note}");
         }
         // Before the controller's restored activations below, so a row an
         // operator started comes back with the picture they chose; the
@@ -2190,10 +2186,7 @@ impl App {
         let row = self
             .sender_row(row)
             .ok_or_else(|| format!("This machine has no sender {}.", row + 1))?;
-        lunalux_log::say!(
-            "lunalux-bench: {} is starting, asked for by {by}.",
-            row.label
-        );
+        lunalux_log::say!("lunalux: {} is starting, asked for by {by}.", row.label);
         // ADR 0035 decision 6: every door — the page, a restart, Apply —
         // meets the MTU here. LunaLux never changes it.
         if request.large_packets {
@@ -2612,7 +2605,7 @@ impl App {
         by: &str,
     ) -> Result<String, String> {
         lunalux_log::say!(
-            "lunalux-bench: {}'s sound is changing, asked for by {by}.",
+            "lunalux: {}'s sound is changing, asked for by {by}.",
             this.label
         );
         let context = self.demo_context(this.clone());
@@ -2881,6 +2874,31 @@ impl App {
         (!check.is_free()).then_some(check)
     }
 
+    /// Row `row` is set to `request` without starting it (R-41, UI-05): an
+    /// idle row keeps what the operator typed — its destination above all —
+    /// across a reload and a restart. A sending row is changed by Apply,
+    /// which restarts it; this refuses rather than let what the row is set
+    /// to disagree with what it is sending.
+    pub fn set_demo(&self, row: usize, request: DemoRequest) -> Result<(), String> {
+        let row = self
+            .sender_row(row)
+            .ok_or_else(|| "This machine has no such Test Pattern Sender row.".to_string())?;
+        let slot = self.demo_slot(&row.name);
+        if slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|demo| !demo.is_finished())
+        {
+            return Err(format!(
+                "{} is sending. Apply changes what it sends.",
+                row.name
+            ));
+        }
+        self.row_settings.remember(&row.name, &request);
+        Ok(())
+    }
+
     /// What row `name` is set to (P-10): the request it was last started
     /// or applied with, kept through its Stop and across a restart. `None`
     /// for a row nobody has set.
@@ -2951,7 +2969,7 @@ impl App {
                 continue;
             }
             lunalux_log::say!(
-                "lunalux-bench: this machine's PTP clock has locked, so {} is restarting on it.",
+                "lunalux: this machine's PTP clock has locked, so {} is restarting on it.",
                 row.label
             );
             if let Err(problem) = self.apply_demo_by(
@@ -2959,10 +2977,7 @@ impl App {
                 state.request,
                 "this machine's PTP clock locking (a row that started free-running moves onto it)",
             ) {
-                lunalux_log::say!(
-                    "lunalux-bench: {} could not restart on PTP: {problem}",
-                    row.label
-                );
+                lunalux_log::say!("lunalux: {} could not restart on PTP: {problem}", row.label);
             }
         }
     }
@@ -3041,7 +3056,7 @@ impl App {
         self.started.forget(&row.name);
         self.node().sender_stopped(&row.key);
         lunalux_log::say!(
-            "lunalux-bench: {} stopped by the operator; it stays stopped across a restart.",
+            "lunalux: {} stopped by the operator; it stays stopped across a restart.",
             row.label
         );
     }
@@ -3070,7 +3085,7 @@ impl App {
                 && self.node().sender_stopped(&row.key)
             {
                 lunalux_log::say!(
-                    "lunalux-bench: {} was stopped when LunaLux last stopped, so it stays \
+                    "lunalux: {} was stopped when LunaLux last stopped, so it stays \
                      stopped. A controller's earlier start of it is forgotten.",
                     row.label
                 );
@@ -3095,13 +3110,13 @@ impl App {
             });
             match started {
                 Ok(()) => lunalux_log::say!(
-                    "lunalux-bench: {} was sending when LunaLux last stopped, so it is sending again.",
+                    "lunalux: {} was sending when LunaLux last stopped, so it is sending again.",
                     row.label
                 ),
                 Err(problem) => {
                     self.node().sender_transmitting(&row.key, false);
                     lunalux_log::say!(
-                        "lunalux-bench: {} was sending when LunaLux last stopped, and could not \
+                        "lunalux: {} was sending when LunaLux last stopped, and could not \
                          start again: {problem}",
                         row.label
                     );
@@ -3482,7 +3497,7 @@ fn waiting_note(interface: &str, what: &str) -> String {
 const NETWORK_WAITS: &str = "The node, PTP and the network listeners start";
 
 /// R-33's one sentence, quoted from the brief: three call sites
-/// (Connections' `self_note`, Settings, and `/api/status`'s `nodes`
+/// (Connections' `self_note`, Settings, and `/api/v1/status`'s `nodes`
 /// section) say this and nothing else about it, so an operator reads the
 /// same words wherever they are looking.
 fn restart_to_start_note(interface: &str) -> String {

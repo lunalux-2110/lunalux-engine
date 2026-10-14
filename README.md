@@ -19,7 +19,7 @@ One Cargo workspace, layered bottom-up:
 | `crates/lunalux-view` | The window: received streams unpacked on the GPU and composed into one surface, and the layouts that say where each picture goes. `viewer-dev` and `lunalux-multiview` are both binaries over it. |
 | `crates/lunalux-pcap` | Classic pcap reading + fixture-replay `PacketSource`s. Dev/tool concern, not engine-core — apps must not need it. |
 | `crates/lunalux-log` | Opt-in run logs: one process lifetime, one self-contained JSON Lines file you can hand to someone on another machine. Off by default, and off costs the hot paths one atomic load. |
-| `tools/lunalux-bench` | LunaLux Bench: the local web app that runs the hardware bench. |
+| `tools/lunalux-bench` | The engine — `lunalux`, on screen just "LunaLux" (ADR 0033) — and LunaLux Settings, the page it serves, whose Tests page runs the hardware tests. Also `LunaLux.app`'s menu-bar wrapper and the Settings/Sender window on the Mac. |
 | `tools/lunalux-probe` | CLI analyzer: pcap/live → stats, PNG frame dumps. |
 | `tools/lunalux-pattern` | Test pattern / static image sender, and the 2110-30 tone. |
 | `tools/lunalux-timelab` | Rerunnable measurements of macOS clock, timer, socket-timestamp and PTP behaviour. |
@@ -77,11 +77,11 @@ a tool:
 | Linux and other Unix | `$XDG_CONFIG_HOME/lunalux/config.toml`, else `~/.config/lunalux/config.toml` |
 
 It is commented TOML, so it can be read, edited, version-controlled and
-copied to another machine — but nobody has to: **LunaLux Bench has a
-Settings panel** with a picker of this machine's real interfaces, and it
+copied to another machine — but nobody has to: **LunaLux Settings has a
+System page** with a picker of this machine's real interfaces, and it
 validates what you type (an interface that is not there refuses the save
 and says what is; a device that does not answer saves anyway and says so).
-LunaLux Bench creates the file on first run with *discovered* values.
+LunaLux creates the file on first run with *discovered* values.
 
 Four sources answer every setting, in this order:
 
@@ -96,7 +96,7 @@ Four sources answer every setting, in this order:
    address of a device nobody has named, there is none.
 
 `--config <PATH>` and `$LUNALUX_CONFIG` point a tool at a different file.
-`lunalux-bench --print-settings` prints what a run would actually use.
+`lunalux --print-settings` prints what a run would actually use.
 
 Tests never read a developer's settings file: library code takes an
 explicit `Config`, and every test that starts a LunaLux binary points it
@@ -108,14 +108,14 @@ An ST 2110 plant answers "what streams are there?" from an NMOS IS-04
 registry. LunaLux has no registry client yet (M6), so until then the
 answer comes from whoever hands you an SDP — a device's own web page, an
 email, a vendor's chat message. **Manual mode is the interim**, and the
-suite says so out loud rather than leaving you to guess: LunaLux Bench
-carries a *Manual mode* badge, and the Settings panel spells out that
+suite says so out loud rather than leaving you to guess: LunaLux Settings
+carries a *Manual mode* badge, and the System page spells out that
 every address on the page came from the settings file and nothing was
 discovered.
 
 So a stream can be given three ways, and they are equal citizens:
 
-| Where the SDP is | Bench | `probe live` | `viewer-dev` |
+| Where the SDP is | Settings | `probe live` | `viewer-dev` |
 |------------------|-------|--------------|--------------|
 | On your clipboard | paste it into the receiver panel | `probe live -` | `viewer-dev --sdp -` |
 | Saved on this machine | pick it from the list | `--stream <name>` | `--stream <name>` |
@@ -149,9 +149,9 @@ viewer-dev --sdp cam1.sdp --sdp cam2.sdp --log
 lunalux-pattern bars --size 1920x1080 --rate 60 --log
 ```
 
-In LunaLux Bench it is a switch in Settings, next to the folder path and
-a "Show in Finder" button, with a download link on the page. It takes
-effect on the click — nothing is restarted — and a Bench that is logging
+In LunaLux Settings it is a switch under System, next to the folder path
+and a "Show in Finder" button, with a download link on the page. It takes
+effect on the click — nothing is restarted — and an engine that is logging
 tells the viewers and senders it launches to log too.
 
 The file is **JSON Lines**: one object per line, `kind` first. The first
@@ -178,7 +178,7 @@ promised here — `crates/lunalux-log/tests/` and `lunalux-net`'s
 `no_alloc_steady_state.rs`, which makes every measurement twice, with
 logging off and on.
 
-Logs are never served on any non-loopback interface. Bench's download
+Logs are never served on any non-loopback interface. Settings' download
 link is on its localhost-only page; getting the file to another machine
 is a file transfer, which is the point.
 
@@ -235,7 +235,7 @@ Answering them changes nothing for a signed build.
 2. Click **Don't Allow** on each Desktop prompt still on screen.
 3. Clear the old Desktop answers, in Terminal:
    ```sh
-   for id in org.lunalux.bench org.lunalux.multiview org.lunalux.viewer; do
+   for id in org.lunalux.engine org.lunalux.bench org.lunalux.multiview org.lunalux.viewer; do
      tccutil reset SystemPolicyDesktopFolder "$id"
    done
    ```
@@ -254,8 +254,9 @@ An Ubuntu operator installs one file, the way a Mac operator installs the
 sudo apt install ./lunalux_<version>_amd64.deb    # or double-click it
 ```
 
-Then LunaLux Bench and LunaLux Viewer are in the app grid with the Mac's
-icons. Bench starts at login. The install grants PTP what it needs
+Then LunaLux Settings, Viewer, Multiview and Sender are in the app grid
+with the Mac's icons. LunaLux (the engine, `lunalux.service`) starts at
+login. The install grants PTP what it needs
 (network capabilities, the `clock` group) and pulls in avahi and Vulkan.
 `apt remove lunalux` takes it all away again.
 

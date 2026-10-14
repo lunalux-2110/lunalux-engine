@@ -126,15 +126,15 @@ impl Machine {
     /// The Settings panel's own round trip: read what it shows, change one
     /// field, send the whole form back — which is how the browser does it.
     fn save_rows(&self, rows: &str) -> Value {
-        let settings = get(&self.page, "/api/settings").expect("the settings panel answers");
+        let settings = get(&self.page, "/api/v1/settings").expect("the settings panel answers");
         let mut form = settings["settings"].clone();
         form["sender"]["rows"] = Value::String(rows.to_string());
-        post(&self.page, "/api/settings/save", &form.to_string()).expect("a save answers")
+        post(&self.page, "/api/v1/settings/save", &form.to_string()).expect("a save answers")
     }
 
     /// The cards this machine's own page would draw.
     fn cards(&self) -> Vec<Value> {
-        get(&self.page, "/api/demo").expect("the sender panel answers")["senders"]
+        get(&self.page, "/api/v1/demo").expect("the sender panel answers")["senders"]
             .as_array()
             .expect("a list of senders")
             .clone()

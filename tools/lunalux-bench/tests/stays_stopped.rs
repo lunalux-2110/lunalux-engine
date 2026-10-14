@@ -71,7 +71,7 @@ struct Engine {
 
 fn launch(settings: &Path) -> Engine {
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_lunalux-bench"))
+    let child = Command::new(env!("CARGO_BIN_EXE_lunalux"))
         .arg("--config")
         .arg(settings)
         .arg("--port")
@@ -160,7 +160,7 @@ fn a_row_a_controller_started_and_the_operator_stopped_stays_stopped_across_sigt
     let (status, body) = http(
         engine.port,
         "POST",
-        "/api/demo/start",
+        "/api/v1/demo/start",
         Some(
             &json!({ "sender": 0, "pattern": "bars", "width": 320, "height": 180,
                       "rate": 30, "destination": format!("239.44.22.1:{sink}") }),
@@ -191,7 +191,7 @@ fn a_row_a_controller_started_and_the_operator_stopped_stays_stopped_across_sigt
     let (status, body) = http(
         engine.port,
         "POST",
-        "/api/demo/stop",
+        "/api/v1/demo/stop",
         Some(&json!({ "sender": 0 })),
     );
     assert_eq!(status, 200, "{body}");
@@ -214,7 +214,7 @@ fn a_row_a_controller_started_and_the_operator_stopped_stays_stopped_across_sigt
     // The second run: nothing starts.
     let engine = launch(&settings);
     std::thread::sleep(Duration::from_secs(15));
-    let demo = json_of(engine.port, "/api/demo");
+    let demo = json_of(engine.port, "/api/v1/demo");
     let state = &demo["senders"][0]["state"];
     let live = state.is_object() && state["finished"] != Value::Bool(true);
     let file = std::fs::read_to_string(&started_file).unwrap_or_default();

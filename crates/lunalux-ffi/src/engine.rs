@@ -217,7 +217,7 @@ pub unsafe extern "C" fn lunalux_string_free(text: *mut std::ffi::c_char) {
 }
 
 /// Which engine this is: the `git describe` string of the build a host
-/// linked — the same form LunaLux Bench reports on `/api/status`, e.g.
+/// linked — the same form LunaLux reports on `/api/v1/status`, e.g.
 /// `v0.3.0-144-gd6fddb4` — so a host can show both and a person can see
 /// whether they agree.
 ///

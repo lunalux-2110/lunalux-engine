@@ -6,8 +6,11 @@ on Settings rather than on a browser tab (bench day, 2026-09-27: "there's no
 way to quit it because there's no way to select it"). GTK 4 and WebKitGTK
 6.0 through PyGObject — the system's own libraries, no toolkit of ours.
 
-- Its application id is org.lunalux.bench, the launcher's own, so GNOME
+- Its application id is org.lunalux.settings, the launcher's own, so GNOME
   shows it in the Dock under the Settings icon and ends the launch spinner.
+- `--sender` (R-41): LunaLux Sender, the same page opened on its Test
+  Pattern Sender, as an app of its own (org.lunalux.sender) — the pattern
+  generator's icon in the app grid (ADR 0033 "The words").
 - One window: opening Settings again brings it forward.
 - Closing it (or Ctrl+Q) quits Settings, never the engine. Quitting the
   engine is the menu's "Quit LunaLux…", which asks first when anything is on
@@ -20,7 +23,7 @@ another machine's page, which keeps a fixed bar with Back at its top), and
 the page knows it is in this window (its user agent says LunaLuxSettings),
 so its "not running" cover offers Start LunaLux.
 
-Run by lunalux-bench-open once the page answers, with the page's address.
+Run by lunalux-settings-open once the page answers, with the page's address.
 Without WebKitGTK (a source build on a box that lacks gir1.2-webkit-6.0)
 it opens the page in the browser instead, as before R-43.
 """
@@ -31,9 +34,13 @@ import subprocess
 import sys
 import urllib.request
 
-APP_ID = "org.lunalux.bench"
-TITLE = "LunaLux Settings"
-URL = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:7810").rstrip("/")
+SENDER = "--sender" in sys.argv[1:]
+APP_ID = "org.lunalux.sender" if SENDER else "org.lunalux.settings"
+TITLE = "LunaLux Sender" if SENDER else "LunaLux Settings"
+ARGS = [a for a in sys.argv[1:] if a != "--sender"]
+URL = (ARGS[0] if ARGS else "http://127.0.0.1:7810").rstrip("/")
+# Where this app opens: Settings on the page, the Sender on its section.
+HOME = URL + "/#sender" if SENDER else URL
 
 
 def in_browser(url):
@@ -47,13 +54,13 @@ try:
     gi.require_version("WebKit", "6.0")
     from gi.repository import Gio, GLib, Gtk, WebKit
 except (ImportError, ValueError):
-    in_browser(URL)
+    in_browser(HOME)
 
 
 def status():
-    """The engine's /api/status, or None when nothing answers."""
+    """The engine's /api/v1/status, or None when nothing answers."""
     try:
-        with urllib.request.urlopen(URL + "/api/status", timeout=1) as answer:
+        with urllib.request.urlopen(URL + "/api/v1/status", timeout=1) as answer:
             return json.load(answer)
     except (OSError, ValueError):
         return None
@@ -123,7 +130,7 @@ class Settings(Gtk.Application):
         menu.append_section(None, page)
         leave = Gio.Menu()
         leave.append("Quit LunaLux…", "app.quit-engine")
-        leave.append("Quit LunaLux Settings", "app.quit")
+        leave.append("Quit %s" % TITLE, "app.quit")
         menu.append_section(None, leave)
         button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu)
         header.pack_end(button)
@@ -133,7 +140,7 @@ class Settings(Gtk.Application):
         self.window.set_titlebar(header)
 
         for name, handler, keys in [
-            ("home", lambda *_: self.web.load_uri(URL), ["<Control><Shift>h"]),
+            ("home", lambda *_: self.web.load_uri(HOME), ["<Control><Shift>h"]),
             ("reload", lambda *_: self.web.reload(), ["<Control>r", "F5"]),
             ("browser", lambda *_: self.open_elsewhere(self.web.get_uri() or URL), []),
             ("quit-engine", lambda *_: self.quit_engine(), []),
@@ -147,16 +154,19 @@ class Settings(Gtk.Application):
             if keys:
                 self.set_accels_for_action("app." + name, keys)
 
-        self.web.load_uri(URL)
+        self.web.load_uri(HOME)
         self.window.present()
 
     def on_title(self, web, _param):
         # The page names its machine once its status answers; a wall's or
         # Viewer's page, through the engine, is titled by the engine's bar.
-        # An engine from before R-51 still says "LunaLux Bench — <machine>".
+        # An engine from before R-51 still says "LunaLux Bench — <machine>";
+        # the Sender says its own name over the same page (R-41).
         title = (web.get_title() or "").strip()
-        if title.startswith("LunaLux Bench"):
-            title = TITLE + title[len("LunaLux Bench"):]
+        for prefix in ("LunaLux Settings", "LunaLux Bench"):
+            if title.startswith(prefix):
+                title = TITLE + title[len(prefix):]
+                break
         if title:
             self.window.set_title(title)
 
@@ -176,8 +186,8 @@ class Settings(Gtk.Application):
         url = decision.get_navigation_action().get_request().get_uri()
         if url == "lunalux-settings:start":
             decision.ignore()
-            subprocess.Popen(["systemctl", "--user", "start", "lunalux-bench.service"])
-            GLib.timeout_add(1500, lambda: self.web.load_uri(URL) and False)
+            subprocess.Popen(["systemctl", "--user", "start", "lunalux.service"])
+            GLib.timeout_add(1500, lambda: self.web.load_uri(HOME) and False)
             return True
         if kind == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.ignore()
@@ -248,7 +258,7 @@ class Settings(Gtk.Application):
         # sees a clean exit and does not restart it; it starts again at the
         # next login, or from this launcher.
         try:
-            urllib.request.urlopen(URL + "/api/shutdown", timeout=2).read()
+            urllib.request.urlopen(URL + "/api/v1/shutdown", timeout=2).read()
         except OSError:
             pass
         self.quit()

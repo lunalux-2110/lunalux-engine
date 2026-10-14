@@ -43,6 +43,10 @@ use serde_json::{json, Value};
 /// `scripts/lib-build.sh`'s `LUNALUX_SHIP_NAMES`).
 const NAME_PREFIXES: [&str; 2] = ["lunalux-", "viewer-dev"];
 
+/// The engine's own process name (R-41, ADR 0033 "The words"): the one
+/// project binary with no `lunalux-` prefix to match on.
+const ENGINE_NAME: &str = "lunalux";
+
 /// One LunaLux process, as the machine's own process table describes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessInfo {
@@ -150,19 +154,22 @@ fn is_viewer_app(ucomm: &str, args: &str) -> bool {
         })
 }
 
-/// Whether a `ps` name is LunaLux Bench itself rather than one of the
-/// tools it launches.
+/// Whether a `ps` name is the engine itself rather than one of the tools
+/// it launches.
 ///
-/// Prefix rather than equality: the shipped `.app` executable is
-/// `lunalux-bench-app` and the CLI is `lunalux-bench`, and Darwin's
-/// 16-character `ucomm` cap cuts the first to `lunalux-bench-ap` — all
-/// three start with the 13 characters compared here (see
+/// `lunalux` since 0.4 (R-41: the `.app`'s executable and the CLI alike);
+/// `lunalux-app` is the same `.app` executable in a developer's own build
+/// tree. Before 0.4 the engine was `lunalux-bench-app` / `lunalux-bench`,
+/// still recognised for the one release an older engine may be found
+/// running beside a newer one. Prefix for those: Darwin's 16-character
+/// `ucomm` cap cuts `lunalux-bench-app` to `lunalux-bench-ap` (see
 /// [`a_kernel_truncated_ucomm_still_matches`] for the same reasoning
 /// applied to the prefix list itself).
 ///
 /// [`a_kernel_truncated_ucomm_still_matches`]: tests::a_kernel_truncated_ucomm_still_matches
 fn is_bench(name: &str) -> bool {
-    basename(name).starts_with("lunalux-bench")
+    let name = basename(name);
+    name == ENGINE_NAME || name == "lunalux-app" || name.starts_with("lunalux-bench")
 }
 
 /// Whether a `ps` name is LunaLux Settings' window: `lunalux-settings-app`
@@ -219,7 +226,7 @@ pub enum LinkState {
 }
 
 impl LinkState {
-    /// The word `/api/ps` carries, and the one the page switches on.
+    /// The word `/api/v1/ps` carries, and the one the page switches on.
     pub fn as_str(&self) -> &'static str {
         match self {
             LinkState::Carrier => "carrier",
@@ -321,7 +328,7 @@ fn basename(name: &str) -> &str {
 
 pub(crate) fn is_lunalux(ucomm: &str) -> bool {
     let name = basename(ucomm);
-    NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    name == ENGINE_NAME || NAME_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 fn parse(text: &str, interfaces: &[Interface]) -> Vec<ProcessInfo> {
@@ -382,7 +389,7 @@ fn describe_parent(app: bool, ppid: u32, names: &HashMap<u32, String>) -> String
 ///
 /// R-35, fourth bullet. The owner found a `viewer-dev` at 79% of a core
 /// whose parent was launchd, still joined to three multicast groups,
-/// invisible everywhere but `/api/ps` — and every measurement taken while
+/// invisible everywhere but `/api/v1/ps` — and every measurement taken while
 /// it lived was wrong. P-03 called the same shape "orphaned-process
 /// contamination"; this is the sweep that stops a fresh Bench inheriting
 /// it.
@@ -564,7 +571,7 @@ pub fn stop(pid: u32) -> Result<String, String> {
     };
 
     // The row this pid drew on the page is about to become stale — the
-    // next `/api/ps` read must not hand back a cached answer that still
+    // next `/api/v1/ps` read must not hand back a cached answer that still
     // shows it running.
     PS_CACHE.invalidate();
 
@@ -684,7 +691,7 @@ fn is_zombie(pid: libc::pid_t) -> bool {
 /// R-31: the single most expensive thing an idle Bench tab does — forking
 /// `ps` on a timer for a diagnostic panel nobody may be reading — costs
 /// once per [`PS_CACHE_TTL`] no matter how many tabs (or browser windows)
-/// are polling `/api/ps` inside that window, rather than once per poll per
+/// are polling `/api/v1/ps` inside that window, rather than once per poll per
 /// tab. A short-lived cache rather than gating the poll on which panel is
 /// on screen: the header's own process-count badge (`ps-indicator`) reads
 /// this same endpoint from every section, not just Settings, so the
@@ -734,7 +741,7 @@ impl TtlCache {
 
 static PS_CACHE: TtlCache = TtlCache::new(PS_CACHE_TTL);
 
-/// `/api/ps`'s whole answer: every LunaLux process on this machine, or an
+/// `/api/v1/ps`'s whole answer: every LunaLux process on this machine, or an
 /// error sentence if `ps` itself could not be read — never a hard
 /// failure, since this panel is a diagnostic, not a control.
 pub fn page_json() -> Value {
@@ -1263,7 +1270,7 @@ mod tests {
     }
 
     /// The bug this module actually shipped with once, on a real machine:
-    /// a LaunchServices-started `LunaLux Bench.app` has `lunalux-bench-app`
+    /// a LaunchServices-started `LunaLux.app` has `lunalux-bench-app`
     /// (17 chars) as its kernel `ucomm`, which Darwin's `MAXCOMLEN` (16)
     /// truncates to `lunalux-bench-ap`. Matching by prefix rather than
     /// equality is what survives that; this pins it against regressing
@@ -1278,5 +1285,31 @@ mod tests {
         let processes = parse(truncated, &[]);
         assert_eq!(processes.len(), 1, "{processes:?}");
         assert_eq!(processes[0].pid, 13677);
+    }
+
+    /// R-41: the engine is `lunalux` from 0.4 — no `lunalux-` prefix to
+    /// match on — and is still the engine, never a stray tool or orphan.
+    /// The pre-0.4 names stay recognised for one release.
+    #[test]
+    fn the_engine_is_lunalux_and_its_old_names_still_count() {
+        for name in [
+            "lunalux",
+            "lunalux-app",
+            "lunalux-bench",
+            "lunalux-bench-ap",
+        ] {
+            assert!(is_lunalux(name), "{name}");
+            assert!(is_bench(name), "{name}");
+        }
+        assert!(!is_bench("lunalux-pattern"));
+        assert!(!is_lunalux("lunaluxd"));
+        let table = "\
+  20001     1 01:00:00   1.0 lunalux /Applications/LunaLux.app/Contents/MacOS/lunalux
+  20002     1 01:00:00   0.0 lunalux-settings /Applications/LunaLux Settings.app/Contents/MacOS/lunalux-settings-app
+";
+        let processes = parse(table, &[]);
+        assert_eq!(processes.len(), 2, "{processes:?}");
+        assert_eq!(processes[0].part(), Some("app"));
+        assert!(!processes[0].unwatched(), "the engine is never an orphan");
     }
 }

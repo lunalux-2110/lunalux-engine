@@ -12,7 +12,7 @@
 # The steps:
 #   1. Install the .deb. Check that the grants were made for you: the
 #      capabilities, the clock group, the service running.
-#   2. Open LunaLux Bench from the app grid (the TV). Turn PTP on in
+#   2. Open LunaLux Settings from the app grid (the TV). Turn PTP on in
 #      Settings. The check reads back "hardware" timestamps and a lock,
 #      and what DNS-SD found.
 #   3. Open LunaLux Viewer from the app grid (the cat): its Dock icon, and
@@ -42,7 +42,7 @@
 # the packaged ones, and win (that is how the desktop resolves them). So
 # they are moved aside before the install — early, so the desktop has
 # long forgotten them by step 2 — and put back when this ends. So is the
-# dev Bench's own user service (LX-07): in ~/.config/systemd/user it
+# dev engine's own user service (LX-07): in ~/.config/systemd/user it
 # outranks the package's. Everything set aside comes back on any exit,
 # Ctrl-C included. Nothing else of the dev install is touched.
 #
@@ -105,10 +105,10 @@ restore_dev() {
             [ -f $STATE_ASIDE/\$f ] && mv -f $STATE_ASIDE/\$f ~/.config/lunalux/
         done
         rmdir $STATE_ASIDE" 2>/dev/null
-    ssh "$HOST" "[ -f $UNIT_ASIDE/lunalux-bench.service ] || exit 0
-        mv -f $UNIT_ASIDE/lunalux-bench.service ~/.config/systemd/user/ && rmdir $UNIT_ASIDE
+    ssh "$HOST" "[ -f $UNIT_ASIDE/lunalux.service ] || exit 0
+        mv -f $UNIT_ASIDE/lunalux.service ~/.config/systemd/user/ && rmdir $UNIT_ASIDE
         systemctl --user daemon-reload
-        systemctl --user is-active --quiet graphical-session.target && systemctl --user restart lunalux-bench.service" 2>/dev/null
+        systemctl --user is-active --quiet graphical-session.target && systemctl --user restart lunalux.service" 2>/dev/null
 }
 trap 'restore_dev; echo; echo "==> $OUT"; ls -1 "$OUT" | sed "s/^/    /"' EXIT
 trap 'exit 130' INT TERM
@@ -125,18 +125,18 @@ ask() {
 snapshot() {
     ssh "$HOST" 'bash -s' > "$OUT/$1" 2>&1 <<'SNAP'
 echo "## package";      dpkg-query -W -f='${Status} ${Version}\n' lunalux 2>&1
-echo "## /usr files";   ls -li /usr/bin/lunalux-* 2>&1
-echo "## capabilities"; getcap /usr/bin/lunalux-* 2>&1
+echo "## /usr files";   ls -li /usr/bin/lunalux /usr/bin/lunalux-* 2>&1
+echo "## capabilities"; getcap /usr/bin/lunalux /usr/bin/lunalux-* 2>&1
 echo "## groups (database, then this login)"; id -nG "$USER"; id -nG
 echo "## /dev/ptp2";    getfacl -p /dev/ptp2 2>&1
-echo "## service";      systemctl --user is-enabled lunalux-bench.service 2>&1
-                        systemctl --user is-active lunalux-bench.service 2>&1
+echo "## service";      systemctl --user is-enabled lunalux.service 2>&1
+                        systemctl --user is-active lunalux.service 2>&1
 echo "## processes (command lines: /usr/bin is the package, ~/.local/bin the dev install)"
-ps -eo pid=,args= | grep -E '(/|^ *[0-9]+ )(lunalux-[a-z-]+|viewer-dev)( |$)' | grep -v -E 'grep|bash -s' || echo "none"
+ps -eo pid=,args= | grep -E '(/|^ *[0-9]+ )(lunalux|lunalux-[a-z-]+|viewer-dev)( |$)' | grep -v -E 'grep|bash -s' || echo "none"
 echo "## port 7810";    ss -ltnp 2>/dev/null | grep ':7810 ' || echo "nothing listening"
 echo "## launchers";    ls -l /usr/share/applications/org.lunalux.* ~/.local/share/applications/org.lunalux.* 2>&1
 echo "## dev install (sha256)"
-sha256sum ~/.local/bin/lunalux-* ~/.local/bin/viewer-dev ~/.local/share/applications/org.lunalux.* 2>&1
+sha256sum ~/.local/bin/lunalux ~/.local/bin/lunalux-* ~/.local/bin/viewer-dev ~/.local/share/applications/org.lunalux.* 2>&1
 SNAP
 }
 
@@ -168,18 +168,18 @@ ssh "$HOST" "dpkg-query -W -f='\${Status}' lunalux 2>/dev/null | grep -q 'ok ins
 snapshot 0-before.txt
 
 echo "   Setting your dev install aside for the check (all of it comes back at the end):"
-ssh "$HOST" "if [ -f ~/.config/systemd/user/lunalux-bench.service ]; then
-        systemctl --user stop lunalux-bench.service
-        mkdir -p $UNIT_ASIDE && mv -f ~/.config/systemd/user/lunalux-bench.service $UNIT_ASIDE/
+ssh "$HOST" "if [ -f ~/.config/systemd/user/lunalux.service ]; then
+        systemctl --user stop lunalux.service
+        mkdir -p $UNIT_ASIDE && mv -f ~/.config/systemd/user/lunalux.service $UNIT_ASIDE/
         systemctl --user daemon-reload
-        echo '     - the dev Bench service, stopped'
+        echo '     - the dev LunaLux service, stopped'
     fi
     mkdir -p $STATE_ASIDE
     for f in $STATE_FILES; do
         [ -f ~/.config/lunalux/\$f ] && mv -f ~/.config/lunalux/\$f $STATE_ASIDE/ && echo \"     - ~/.config/lunalux/\$f (routes / started rows)\"
     done
     mkdir -p $ASIDE && mv -f ~/.local/share/applications/org.lunalux.*.desktop $ASIDE/ 2>/dev/null \
-        && echo '     - the dev launchers (LunaLux Bench / Viewer / Multiview in the grid)'
+        && echo '     - the dev launchers (LunaLux Settings / Viewer / Multiview / Sender in the grid)'
     true"
 
 # ------------------------------------------------------------ 1. install
@@ -196,18 +196,19 @@ sed -n '/## service/,/## processes/p' "$OUT/1-installed.txt" | sed 's/^/   /'
 crashes_since "$CHECK_START" | tee "$OUT/1-crashes.txt" | sed 's/^/   CRASH: /'
 ask "1. apt finished without an error, no \"internal error\" dialog, and nothing to do by hand?"
 
-# ------------------------------------------------ 2. Bench from the grid
+# ------------------------------------------------ 2. Settings from the grid
 echo ""
-echo "==> 2/6  LunaLux Bench from the app grid"
+echo "==> 2/6  LunaLux Settings from the app grid"
 cat <<T
 
   On $HOST's screen: press Super, type LunaLux.
-    - LunaLux Bench is there with the TV icon (the Mac's Bench icon).
-    - Click it: the browser opens the Bench page. No terminal, no second Bench.
-    - In Settings, turn PTP on: follow, on $RIFACE, the domain the converter
+    - LunaLux Settings is there with the TV icon (the Mac's Settings icon),
+      and LunaLux Sender with the colour bars.
+    - Click Settings: its window opens on the page. No terminal, no second LunaLux.
+    - Under PTP clock, turn PTP on: follow, on $RIFACE, the domain the converter
       uses. Save.
 T
-ask "2a. LunaLux Bench in the grid with the TV icon, and the click opened the page?"
+ask "2a. LunaLux Settings (the TV) and LunaLux Sender (the bars) in the grid, and Settings opened the page?"
 echo ""
 echo "   Waiting for PTP to lock (at most 45 s)..."
 for _ in $(seq 1 45); do
@@ -216,8 +217,8 @@ for _ in $(seq 1 45); do
     sleep 1
 done
 python3 -m json.tool "$OUT/2-ptp.json" 2>/dev/null | grep -E '"(enabled|running|interface|domain|mechanism|timestamp_note|state|locked|offset_ns)"' | sed 's/^/   /'
-ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/catalog" > "$OUT/2-catalog.json"
-# What Bench's own DNS-SD browse found: the catalog's device names.
+ssh "$HOST" "curl -s --max-time 3 $BENCH_URL/api/v1/catalog" > "$OUT/2-catalog.json"
+# What the engine's own DNS-SD browse found: the catalog's device names.
 python3 - "$OUT/2-catalog.json" > "$OUT/2-dnssd-devices.txt" 2>&1 <<'PY'
 import json, sys
 def names(node):
@@ -236,9 +237,9 @@ except Exception as e:
     found = [f"(could not read the catalog: {e})"]
 print("\n".join(found) or "(nothing discovered)")
 PY
-echo "   What Bench's DNS-SD browse found:"
+echo "   What the engine's DNS-SD browse found:"
 sed 's/^/     /' "$OUT/2-dnssd-devices.txt"
-ask "2b. The Bench page shows PTP locked on hardware timestamps, and the devices you expect?"
+ask "2b. The Settings page shows PTP locked on hardware timestamps, and the devices you expect?"
 
 # ------------------------------------------------ 3. Viewer from the grid
 echo ""
@@ -294,7 +295,7 @@ def address(iface):
                           text=True).stdout.split()[3].split("/")[0]
 
 def node(iface):
-    status = get("http://127.0.0.1:7810/api/status", 3)
+    status = get("http://127.0.0.1:7810/api/v1/status", 3)
     port = next(n["port"] for n in status["nodes"]["found"] if n.get("is_self"))
     return f"http://{address(iface)}:{port}"
 
@@ -476,11 +477,11 @@ for _ in $(seq 1 45); do
     sleep 1
 done
 echo "   inode before -> after, and capabilities after:"
-grep 'lunalux-bench$' "$OUT/1-installed.txt" | awk '{print "     before: inode " $1}'
-grep 'lunalux-bench$' "$OUT/5-upgraded.txt" | awk '{print "     after:  inode " $1}'
-sed -n '/## capabilities/,/## groups/p' "$OUT/5-upgraded.txt" | grep bench | sed 's/^/     /'
+grep 'lunalux$' "$OUT/1-installed.txt" | awk '{print "     before: inode " $1}'
+grep 'lunalux$' "$OUT/5-upgraded.txt" | awk '{print "     after:  inode " $1}'
+sed -n '/## capabilities/,/## groups/p' "$OUT/5-upgraded.txt" | grep -E "lunalux( |$)" | sed 's/^/     /'
 python3 -m json.tool "$OUT/5-ptp.json" 2>/dev/null | grep -E '"(mechanism|state|locked)"' | sed 's/^/   /'
-ask "5. After the upgrade, is Bench's page back, with PTP still locked on hardware?"
+ask "5. After the upgrade, is the Settings page back, with PTP still locked on hardware?"
 
 # ------------------------------------------------------------- 6. remove
 # Nothing is closed by hand first: closing the package's windows is the
@@ -502,7 +503,7 @@ cat <<T
 
   On $HOST's screen: every LunaLux window the package had open has
   closed — LunaLux Viewer and its "${WINDOW:-routed}" window.
-  (A browser tab showing the Bench page stays: it is the browser's.)
+  (A browser tab showing the Settings page stays: it is the browser's.)
   Super, type LunaLux: nothing is there (your dev launchers are still
   set aside).
 T
@@ -528,14 +529,14 @@ else
     sed 's/^/     /' "$OUT/7-dev-diff.txt"
 fi
 ssh "$HOST" 'export PATH=$HOME/.cargo/bin:$PATH
-    echo "## dev bench:";  ~/.local/bin/lunalux-bench --check
+    echo "## dev engine:"; ~/.local/bin/lunalux --check
     echo "## dev viewer:"; ~/.local/bin/lunalux-viewer-dev --version
     echo "## dev build:";  cd ~/lunalux/engine && timeout 45 cargo build --release --bin lunalux-probe 2>&1 | tail -2' \
     > "$OUT/7-dev-still-works.txt" 2>&1
 sed 's/^/   /' "$OUT/7-dev-still-works.txt"
 cat <<T
 
-  Your dev install is back: its launchers, its Bench service, its routes
+  Your dev install is back: its launchers, its LunaLux service, its routes
   and its sending rows. Super, type LunaLux: your dev copies are there.
 T
 ask "7. Your dev LunaLux is back as you left it?"

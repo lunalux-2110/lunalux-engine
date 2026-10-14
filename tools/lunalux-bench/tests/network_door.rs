@@ -204,15 +204,60 @@ fn a_machine_with_no_site_token_says_so_through_its_door() {
 fn the_door_refuses_a_capture_setup_asked_for_from_another_machine() {
     let app = engine("capture", TOKEN);
     let door = open_door(&app);
-    let answer = call(&door, "POST", "/api/capture/setup", Some(TOKEN), None);
-    assert_eq!(answer.status, 403, "{}", answer.body);
+    // R-41: and by its 0.3 name, which must not be a way round the door.
+    for path in ["/api/v1/capture/setup", "/api/capture/setup"] {
+        let answer = call(&door, "POST", path, Some(TOKEN), None);
+        assert_eq!(answer.status, 403, "{path}: {}", answer.body);
+        assert!(
+            answer.body["error"]
+                .as_str()
+                .unwrap()
+                .contains("that machine's own screen"),
+            "{path}: {}",
+            answer.body
+        );
+    }
+}
+
+/// R-41 (ADR 0033 §4): every page route is under `/api/v1/`. The 0.3 path
+/// answers the same for one release, on loopback and through the door,
+/// and says in its headers that it is deprecated and where the route went.
+#[test]
+fn an_old_api_path_answers_for_one_release_and_says_where_it_went() {
+    let app = engine("aliases", TOKEN);
+    let page = serve_for_test(&app);
+    let current = call(&page, "GET", "/api/v1/settings", None, None);
+    assert_eq!(current.status, 200, "{}", current.body);
     assert!(
-        answer.body["error"]
-            .as_str()
-            .unwrap()
-            .contains("that machine's own screen"),
+        !current.headers.to_ascii_lowercase().contains("deprecation"),
         "{}",
-        answer.body
+        current.headers
+    );
+    let old = call(&page, "GET", "/api/settings", None, None);
+    assert_eq!(old.status, 200, "{}", old.body);
+    assert_eq!(old.body, current.body);
+    let headers = old.headers.to_ascii_lowercase();
+    assert!(headers.contains("deprecation: true"), "{}", old.headers);
+    assert!(
+        headers.contains("link: </api/v1/settings>; rel=\"successor-version\""),
+        "{}",
+        old.headers
+    );
+    // The next request on the same worker is not marked by the last one.
+    let after = call(&page, "GET", "/api/v1/settings", None, None);
+    assert!(!after.headers.to_ascii_lowercase().contains("deprecation"));
+    // Through the door too, with the token, like every route there.
+    let door = open_door(&app);
+    let through = call(&door, "GET", "/api/engine", Some(TOKEN), None);
+    assert_eq!(through.status, 200, "{}", through.body);
+    assert!(through
+        .headers
+        .to_ascii_lowercase()
+        .contains("deprecation: true"));
+    // Something that was never a route is still not one.
+    assert_eq!(
+        call(&page, "GET", "/api/no-such-thing", None, None).status,
+        404
     );
 }
 

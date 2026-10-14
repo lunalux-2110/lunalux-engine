@@ -36,21 +36,37 @@ for script in postinst prerm postrm; do
 done
 
 echo "  2. every binary starts"
-for bin in lunalux-bench lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern; do
+for bin in lunalux lunalux-viewer-dev lunalux-multiview lunalux-probe lunalux-pattern; do
     "$R/usr/bin/$bin" --version >/dev/null || fail "$bin does not start"
 done
+# R-41: 0.3's name runs the engine, and says what it is called now.
+alias_out=$(cd "$R/usr/bin" && ./lunalux-bench --version 2>&1) || fail "the lunalux-bench alias does not run lunalux"
+case "$alias_out" in
+    *"now called lunalux"*) ;;
+    *) fail "the lunalux-bench alias does not say its new name: $alias_out" ;;
+esac
+[ ! -e "$R/usr/bin/lunalux-bench-open" ] || fail "0.3's launcher script is still packaged"
+for gone in org.lunalux.bench.desktop; do
+    [ ! -e "$R/usr/share/applications/$gone" ] || fail "0.3's $gone is still packaged"
+done
+for launcher in org.lunalux.settings org.lunalux.viewer org.lunalux.multiview org.lunalux.sender; do
+    [ -f "$R/usr/share/applications/$launcher.desktop" ] || fail "no $launcher.desktop"
+    [ -f "$R/usr/share/icons/hicolor/256x256/apps/$launcher.png" ] || fail "no icon for $launcher"
+done
+grep -qx 'Alias=lunalux-bench.service' "$R/usr/lib/systemd/user/lunalux.service" ||
+    fail "lunalux.service does not carry 0.3's name as an alias"
 
 echo "  3. units, udev rule and launchers validate; receive CPUs pin"
-sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
-    "$R/usr/lib/systemd/user/lunalux-bench.service" >"$W/lunalux-bench.service"
+sed "s|/usr/bin/lunalux$|$R/usr/bin/lunalux|" \
+    "$R/usr/lib/systemd/user/lunalux.service" >"$W/lunalux.service"
 # Only this unit's own findings: verify also reports on unrelated units
 # already installed on the box.
-if systemd-analyze --user verify "$W/lunalux-bench.service" 2>&1 | grep -F "$W/"; then
+if systemd-analyze --user verify "$W/lunalux.service" 2>&1 | grep -F "$W/"; then
     fail "the unit does not verify"
 fi
 # MV-14: the headless system service, as an instance for the account
 # building this.
-sed "s|/usr/bin/lunalux-bench|$R/usr/bin/lunalux-bench|" \
+sed "s|/usr/bin/lunalux |$R/usr/bin/lunalux |" \
     "$R/usr/lib/systemd/system/lunalux-headless@.service" >"$W/lunalux-headless@.service"
 cp "$W/lunalux-headless@.service" "$W/lunalux-headless@$(id -un).service"
 if systemd-analyze verify "$W/lunalux-headless@$(id -un).service" 2>&1 | grep -F "$W/"; then

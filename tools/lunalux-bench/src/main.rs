@@ -1,4 +1,4 @@
-//! LunaLux Bench — the binary. Everything it does lives in the library
+//! LunaLux — the binary. Everything it does lives in the library
 //! next door (`lib.rs`); this reads the settings, applies whatever the
 //! command line overrode, and starts the server.
 //!
@@ -19,9 +19,9 @@ use lunalux_bench::procs::LinkState;
 use lunalux_bench::server::serve;
 use lunalux_config::Config;
 
-/// LunaLux Bench: run the hardware bench from a browser.
+/// LunaLux: run the hardware bench from a browser.
 #[derive(Parser)]
-#[command(name = "lunalux-bench", version)]
+#[command(name = "lunalux", version)]
 struct Cli {
     /// Settings file to use instead of this machine's own
     /// (`~/Library/Application Support/LunaLux/config.toml` on macOS).
@@ -107,12 +107,12 @@ fn main() -> ExitCode {
     let loaded = match Config::open_or_create(cli.config.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
-            eprintln!("lunalux-bench: {e}");
+            eprintln!("lunalux: {e}");
             return ExitCode::FAILURE;
         }
     };
     for warning in &loaded.warnings {
-        eprintln!("lunalux-bench: {} — {warning}", loaded.path.display());
+        eprintln!("lunalux: {} — {warning}", loaded.path.display());
     }
     let config = apply_flags(loaded.config, &cli);
 
@@ -123,7 +123,7 @@ fn main() -> ExitCode {
 
     if let Err(e) = std::fs::create_dir_all(&config.bench.results) {
         eprintln!(
-            "lunalux-bench: cannot use {} for results: {e}",
+            "lunalux: cannot use {} for results: {e}",
             config.bench.results.display()
         );
         return ExitCode::FAILURE;
@@ -140,12 +140,10 @@ fn main() -> ExitCode {
     let app = App::new(config.clone(), path.clone());
     app.spawn_status_poller();
     // R-43: `systemctl stop` (an upgrade, a removal) and Ctrl-C quit the
-    // way `/api/shutdown` does — off the registry, clock down.
+    // way `/api/v1/shutdown` does — off the registry, clock down.
     {
         let app = std::sync::Arc::clone(&app);
-        lunalux_bench::startup::quit_cleanly_on_termination("lunalux-bench", move || {
-            app.shut_down()
-        });
+        lunalux_bench::startup::quit_cleanly_on_termination("lunalux", move || app.shut_down());
     }
 
     // Both this binary and the .app bring NMOS up the same way, through
@@ -154,13 +152,13 @@ fn main() -> ExitCode {
     // L-01: before NMOS, so the node coming up (or not) is inside the
     // file rather than a moment before it starts.
     if let Some(note) = lunalux_bench::startup::open_run_log(&config, &path) {
-        eprintln!("lunalux-bench: {note}");
+        eprintln!("lunalux: {note}");
     }
     // R-35: before anything of this launch's own is started, so a viewer
     // left behind by a Bench that is gone cannot go on receiving into
     // every measurement this one takes.
     for note in lunalux_bench::startup::clear_leftovers() {
-        lunalux_log::say!("lunalux-bench: {note}");
+        lunalux_log::say!("lunalux: {note}");
     }
     // The clock, then NMOS — now, or when the media interface has an
     // address (LX-18). MV-14: a headless engine's walls start once the
@@ -171,20 +169,20 @@ fn main() -> ExitCode {
         &app,
         &config,
         cli.registry_port,
-        "lunalux-bench",
+        "lunalux",
         move |app| {
             if headless {
                 if let Err(e) = app.keep_walls_up() {
-                    lunalux_log::say!("lunalux-bench: could not start the walls: {e}");
+                    lunalux_log::say!("lunalux: could not start the walls: {e}");
                 }
             }
         },
     );
     for note in &network.notes {
-        lunalux_log::say!("lunalux-bench: {note}");
+        lunalux_log::say!("lunalux: {note}");
     }
 
-    println!("LunaLux Bench");
+    println!("LunaLux");
     if loaded.created {
         println!(
             "  settings  {} (new — check them on the page)",
@@ -248,13 +246,13 @@ fn main() -> ExitCode {
     match serve(app, addr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("lunalux-bench: {message}");
+            eprintln!("lunalux: {message}");
             ExitCode::FAILURE
         }
     }
 }
 
-/// `--ps`'s whole job: the same list `/api/ps` gives the page, read as a
+/// `--ps`'s whole job: the same list `/api/v1/ps` gives the page, read as a
 /// table instead of JSON. Needs no settings file and starts nothing, so it
 /// answers even while a real Bench on this machine is misbehaving.
 fn print_ps() -> ExitCode {
@@ -262,7 +260,7 @@ fn print_ps() -> ExitCode {
     let processes = match lunalux_bench::procs::snapshot(&interfaces) {
         Ok(processes) => processes,
         Err(message) => {
-            eprintln!("lunalux-bench: {message}");
+            eprintln!("lunalux: {message}");
             return ExitCode::FAILURE;
         }
     };

@@ -1,25 +1,29 @@
-# LunaLux Bench as a systemd *user* service: the Linux counterpart of the
-# Mac's login item (LX-06, ADR 0031 §3). The .deb installs this to
-# /usr/lib/systemd/user and enables it for every account
+# LunaLux — the engine — as a systemd *user* service: the Linux
+# counterpart of the Mac's login item (LX-06, ADR 0031 §3). The .deb
+# installs this to /usr/lib/systemd/user and enables it for every account
 # (`systemctl --global enable`), so each person who logs in to the desktop
-# gets their own Bench, on their own settings, with no root at run time.
+# gets their own engine, on their own settings, with no root at run time.
+#
+# R-41: it was lunalux-bench.service until 0.4. That name is an alias of
+# this one for one release ([Install] below), so a script or a habit that
+# says it still reaches the engine.
 #
 # A source build (scripts/linux-dev-update.sh) installs this same file,
 # ExecStart pointed at ~/.local/bin, to ~/.config/systemd/user, where it
 # outranks this one for that account (LX-07). To opt an account out
 # entirely:
-#     systemctl --user mask --now lunalux-bench.service
+#     systemctl --user mask --now lunalux.service
 # `disable` is not enough: the enable is global, and only a mask overrides
 # it for one account.
 
 [Unit]
-Description=LunaLux Bench
+Description=LunaLux
 Documentation=https://github.com/lunalux-2110/lunalux-engine
-# The graphical session, not default.target. Bench opens viewers on the
+# The graphical session, not default.target. LunaLux opens viewers on the
 # desktop, and a service started before the desktop has handed the user
 # manager its WAYLAND_DISPLAY / DISPLAY would give every viewer it
 # launched no screen to open on. Stopping with the session also matches
-# the Mac, where Bench is a login item and quits at logout.
+# the Mac, where LunaLux is a login item and quits at logout.
 PartOf=graphical-session.target
 After=graphical-session.target
 
@@ -35,17 +39,18 @@ ExecCondition=/bin/sh -c '! systemctl is-enabled --quiet lunalux-headless@%u.ser
 # otherwise land on a running engine. A user service cannot be ordered
 # after a system one, so it asks; at once when nothing is pending.
 ExecStartPre=-/bin/sh -c 'command -v lunalux-receive-cpus >/dev/null 2>&1 && exec lunalux-receive-cpus wait; exit 0'
-ExecStart=/usr/bin/lunalux-bench
+ExecStart=/usr/bin/lunalux
 # Home, so results never land in whatever directory the manager started
-# in. Bench looks for a repository's fixtures/validation above its
+# in. LunaLux looks for a repository's fixtures/validation above its
 # working directory first; an operator's home has none, so results go to
 # ~/.local/share/lunalux.
 WorkingDirectory=%h
 Restart=on-failure
 RestartSec=5
 # The default KillMode (control-group) is wanted: a viewer or test sender
-# Bench started is stopped with it, never left receiving on its own
+# LunaLux started is stopped with it, never left receiving on its own
 # (R-35's leftover-process problem, which the Mac solves by hand).
 
 [Install]
 WantedBy=graphical-session.target
+Alias=lunalux-bench.service

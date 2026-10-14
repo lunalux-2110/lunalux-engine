@@ -125,6 +125,20 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // token and its patience there.
         None => (url.clone(), String::new()),
     };
+    // R-41 (ADR 0033 §4): every page route lives under `/api/v1/`. The
+    // old `/api/…` path answers the same for one release, and says so in
+    // its headers, so a script written against 0.3 keeps working while it
+    // is moved.
+    let path = match legacy_api_path(&path) {
+        Some(current) => {
+            deprecated_alias(&path, &current);
+            current
+        }
+        None => {
+            SUCCESSOR.with(|s| s.borrow_mut().take());
+            path
+        }
+    };
 
     // N-12: the door lets in another machine's Settings with the site
     // token, and nothing else. The node service is this machine's alone
@@ -151,7 +165,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // R-46 met N-12 at the merge: the capture setup raises macOS's
         // password dialog on *this* machine's screen, so it is only ever
         // asked for by the operator sitting at it.
-        if path == "/api/capture/setup" {
+        if path == "/api/v1/capture/setup" {
             return respond_json(request, 403, &json!({ "error": CAPTURE_SETUP_IS_LOCAL }));
         }
     }
@@ -182,18 +196,18 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
 
     let response = match path.as_str() {
         "/" | "/index.html" => return respond_html(request, ui::PAGE),
-        "/api/status" => Ok(status_json(&app.status(), &app.discovered(), app)),
-        "/api/catalog" => Ok(catalog_json()),
-        "/api/run" => Ok(match app.run_state() {
+        "/api/v1/status" => Ok(status_json(&app.status(), &app.discovered(), app)),
+        "/api/v1/catalog" => Ok(catalog_json()),
+        "/api/v1/run" => Ok(match app.run_state() {
             Some(state) => run_json(&state, &app.results()),
             None => Value::Null,
         }),
-        "/api/run/start" => start_run(app, &body),
-        "/api/run/stop" => {
+        "/api/v1/run/start" => start_run(app, &body),
+        "/api/v1/run/stop" => {
             app.stop_run();
             Ok(json!({ "ok": true }))
         }
-        "/api/run/continue" => {
+        "/api/v1/run/continue" => {
             app.confirm_step();
             Ok(json!({ "ok": true }))
         }
@@ -202,7 +216,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         // place (R-02: "adopts it or says so" — this is the "or" a
         // Replace choice takes). Answered before the process exits, since a
         // response written after would race the socket closing.
-        "/api/shutdown" => {
+        "/api/v1/shutdown" => {
             respond_json(request, 200, &json!({ "ok": true }));
             // Off the registry before the process goes (N-04). `exit` runs
             // no destructors, so without this the registrar's own `Drop`
@@ -220,71 +234,72 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
             app.shut_down();
             std::process::exit(0);
         }
-        "/api/channel" => set_channel(app, &body),
-        "/api/receiver" => set_receiver(app, &body),
-        "/api/settings" => Ok(settings_json(app)),
-        "/api/settings/save" => save_settings(app, &body),
-        // L-01. Separate from `/api/settings/save` on purpose: that route
+        "/api/v1/channel" => set_channel(app, &body),
+        "/api/v1/receiver" => set_receiver(app, &body),
+        "/api/v1/settings" => Ok(settings_json(app)),
+        "/api/v1/settings/save" => save_settings(app, &body),
+        // L-01. Separate from `/api/v1/settings/save` on purpose: that route
         // refuses while a test is running, because a save changes what
         // this machine *is* and a run filed against changed settings would
         // be evidence about neither. Turning the log on changes nothing
         // about the machine, and the run you most want logged is the one
         // already going wrong.
-        "/api/logging" => Ok(crate::runlog::status(&app.config())),
-        "/api/logging/set" => set_logging(app, &body),
-        "/api/logging/reveal" => {
+        "/api/v1/logging" => Ok(crate::runlog::status(&app.config())),
+        "/api/v1/logging/set" => set_logging(app, &body),
+        "/api/v1/logging/reveal" => {
             crate::runlog::reveal(&app.config()).map(|message| json!({ "message": message }))
         }
-        "/api/logging/download" => return respond_log(request, app),
+        "/api/v1/logging/download" => return respond_log(request, app),
         // TOOL-05: the logs the Timing page can draw, and one of them.
-        "/api/timing" => Ok(crate::timing::logs(&app.config().results_dir(None))),
-        "/api/timing/log" => return respond_timing_log(request, app, &query),
-        "/api/sdp/describe" => describe_sdp(&body),
-        "/api/streams" => Ok(streams_json(app)),
-        "/api/streams/save" => save_stream(app, &body),
-        "/api/streams/forget" => forget_stream(app, &body),
+        "/api/v1/timing" => Ok(crate::timing::logs(&app.config().results_dir(None))),
+        "/api/v1/timing/log" => return respond_timing_log(request, app, &query),
+        "/api/v1/sdp/describe" => describe_sdp(&body),
+        "/api/v1/streams" => Ok(streams_json(app)),
+        "/api/v1/streams/save" => save_stream(app, &body),
+        "/api/v1/streams/forget" => forget_stream(app, &body),
         // V-06: LunaLux Viewer is an application of its own; this page
         // links to its page and opens it, and nothing more.
-        "/api/viewer" => Ok(json!({ "page": app.viewer_page() })),
-        "/api/viewer/open" => app
+        "/api/v1/viewer" => Ok(json!({ "page": app.viewer_page() })),
+        "/api/v1/viewer/open" => app
             .open_viewer_app()
             .map(|message| json!({ "ok": true, "message": message })),
-        "/api/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
-        "/api/watch/start" => start_watch(app, &body),
-        "/api/watch/stop" => stop_watch(app, &body),
+        "/api/v1/watch" => Ok(watch_json(&app.watch_states(), &app.results())),
+        "/api/v1/watch/start" => start_watch(app, &body),
+        "/api/v1/watch/stop" => stop_watch(app, &body),
         // N-14: a standalone Watch window's own half-second report of
         // what it is receiving — it already knows what to show.
-        "/api/watch/report" => report_watch(app, &body),
-        "/api/demo" => Ok(demo_json(app)),
-        "/api/demo/start" => start_demo(app, &body, &asker(&request)),
-        "/api/demo/stop" => stop_demo(app, &body),
+        "/api/v1/watch/report" => report_watch(app, &body),
+        "/api/v1/demo" => Ok(demo_json(app)),
+        "/api/v1/demo/start" => start_demo(app, &body, &asker(&request)),
+        "/api/v1/demo/stop" => stop_demo(app, &body),
+        "/api/v1/demo/set" => set_demo(app, &body),
         // The controller (M6-05). Read from a view a worker keeps up to
         // date, so a browser request never waits on a device.
-        "/api/nodes/forget" => forget_node(app, &body),
-        "/api/connections" => {
+        "/api/v1/nodes/forget" => forget_node(app, &body),
+        "/api/v1/connections" => {
             // N-26: a page is looking, so the poll keeps its 5 s pace.
             app.connections_watched();
             Ok(connections_json(&app.routing()))
         }
-        "/api/connections/patch" => patch_connection(app, &body),
-        "/api/connections/unpatch" => unpatch_connection(app, &body),
-        "/api/history" => Ok(history_json(app, &query)),
-        "/api/history/detail" => Ok(history_detail_json(app, &query)),
-        "/api/history/snapshot" => return respond_snapshot(request, app, &query),
+        "/api/v1/connections/patch" => patch_connection(app, &body),
+        "/api/v1/connections/unpatch" => unpatch_connection(app, &body),
+        "/api/v1/history" => Ok(history_json(app, &query)),
+        "/api/v1/history/detail" => Ok(history_detail_json(app, &query)),
+        "/api/v1/history/snapshot" => return respond_snapshot(request, app, &query),
         // P-03: every LunaLux process this machine's own process table
         // lists, not only what this Bench instance remembers spawning —
         // the ten-hour-ghost-sender case needs the whole machine, not this
         // process's memory of it.
-        "/api/ps" => Ok(crate::procs::page_json()),
+        "/api/v1/ps" => Ok(crate::procs::page_json()),
         // R-24: and the one thing an operator can do about what they see
         // there. Still nothing automatic — this route exists only because
         // somebody pressed a button next to a row.
-        "/api/ps/stop" => stop_process(&body),
+        "/api/v1/ps/stop" => stop_process(&body),
         // R-46: the capture warning's one action — the setup, through
         // macOS's own password dialog on this machine's screen (the page is
         // served on loopback only, so the dialog is always the operator's).
         // POST only: a link or an image elsewhere must not raise a dialog.
-        "/api/capture/setup" => match request.method() {
+        "/api/v1/capture/setup" => match request.method() {
             tiny_http::Method::Post => set_up_capture(),
             _ => Err("Set up capture with a POST.".into()),
         },
@@ -331,7 +346,7 @@ fn handle(app: &Arc<App>, mut request: Request, door: Door) {
         }
         _ => {
             let response = Response::from_string("not found").with_status_code(404);
-            let _ = request.respond(response);
+            send(request, response);
             return;
         }
     };
@@ -570,7 +585,7 @@ fn forward(
             }
             let no_cache = Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..])
                 .expect("a valid header");
-            let _ = request.respond(response.with_header(no_cache));
+            send(request, response.with_header(no_cache));
         }
         Err(why) => respond_json(
             request,
@@ -580,9 +595,66 @@ fn forward(
     }
 }
 
+thread_local! {
+    /// The `/api/v1/` path this worker's current request was a legacy
+    /// alias of, if it was one (R-41). Every response goes out through
+    /// [`send`], which turns this into the deprecation headers. Per thread
+    /// because each worker answers one request at a time, start to finish.
+    static SUCCESSOR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The paths a 0.3 script was told about, already printed once each.
+static ALIASES_NOTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `/api/<rest>` → `/api/v1/<rest>`: the path a pre-0.4 page route now
+/// lives at (R-41). `None` for anything already under `/api/v1/`, and for
+/// anything that is not an `/api/` route at all.
+pub fn legacy_api_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/")?;
+    if rest == "v1" || rest.starts_with("v1/") {
+        return None;
+    }
+    Some(format!("/api/v1/{rest}"))
+}
+
+/// Marks this request as an old path's, and says so once per path on the
+/// engine's own output.
+fn deprecated_alias(old: &str, current: &str) {
+    SUCCESSOR.with(|s| *s.borrow_mut() = Some(current.to_string()));
+    let mut noted = ALIASES_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !noted.iter().any(|n| n == old) {
+        noted.push(old.to_string());
+        lunalux_log::say!(
+            "lunalux: {old} is an old name for {current}; it answers until the release after 0.4."
+        );
+    }
+}
+
+/// Every response this server writes, so an alias's carries its headers:
+/// `Deprecation: true` and a `Link` to the route's own name.
+fn send<R: std::io::Read>(request: Request, response: Response<R>) {
+    let successor = SUCCESSOR.with(|s| s.borrow().clone());
+    let response = match successor {
+        Some(current) => response
+            .with_header(
+                Header::from_bytes(&b"Deprecation"[..], &b"true"[..]).expect("a valid header"),
+            )
+            .with_header(
+                Header::from_bytes(
+                    &b"Link"[..],
+                    format!("<{current}>; rel=\"successor-version\"").as_bytes(),
+                )
+                .expect("a valid header"),
+            ),
+        None => response,
+    };
+    let _ = request.respond(response);
+}
+
 fn redirect(request: Request, to: &str) {
     let location = Header::from_bytes(&b"Location"[..], to.as_bytes()).expect("a valid header");
-    let _ = request.respond(
+    send(
+        request,
         Response::from_string("")
             .with_status_code(301)
             .with_header(location),
@@ -611,7 +683,7 @@ fn respond_html(request: Request, page: &str) {
     let response = Response::from_string(page)
         .with_header(content_type)
         .with_header(no_cache);
-    let _ = request.respond(response);
+    send(request, response);
 }
 
 fn respond_json(request: Request, status: u16, value: &Value) {
@@ -620,25 +692,28 @@ fn respond_json(request: Request, status: u16, value: &Value) {
     let response = Response::from_string(value.to_string())
         .with_header(header)
         .with_status_code(status);
-    let _ = request.respond(response);
+    send(request, response);
 }
 
 /// The one binary route: a run or watch folder's `viewer-dev --snapshot`
 /// PNG, served straight to an `<img>` tag (M4-04: "serve it inline").
 fn respond_snapshot(request: Request, app: &Arc<App>, query: &str) {
     let Some(id) = query_value(query, "id") else {
-        let _ = request.respond(Response::from_string("no run id given").with_status_code(400));
+        send(
+            request,
+            Response::from_string("no run id given").with_status_code(400),
+        );
         return;
     };
     match app.results().snapshot_bytes(&id) {
         Some(bytes) => {
             let header = Header::from_bytes(&b"Content-Type"[..], &b"image/png"[..])
                 .expect("a valid header");
-            let _ = request.respond(Response::from_data(bytes).with_header(header));
+            send(request, Response::from_data(bytes).with_header(header));
         }
         None => {
             let response = Response::from_string("no snapshot for this run").with_status_code(404);
-            let _ = request.respond(response);
+            send(request, response);
         }
     }
 }
@@ -674,7 +749,7 @@ fn respond_log(request: Request, app: &Arc<App>) {
     let Some(path) = crate::runlog::newest(&app.config()) else {
         let response = Response::from_string("no run has been logged on this machine yet")
             .with_status_code(404);
-        let _ = request.respond(response);
+        send(request, response);
         return;
     };
     let name = path
@@ -695,7 +770,8 @@ fn respond_log(request: Request, app: &Arc<App>) {
                 format!("attachment; filename=\"{name}\"").as_bytes(),
             )
             .expect("a valid header");
-            let _ = request.respond(
+            send(
+                request,
                 Response::from_data(bytes)
                     .with_header(content_type)
                     .with_header(disposition),
@@ -704,7 +780,7 @@ fn respond_log(request: Request, app: &Arc<App>) {
         Err(e) => {
             let response = Response::from_string(format!("cannot read {}: {e}", path.display()))
                 .with_status_code(500);
-            let _ = request.respond(response);
+            send(request, response);
         }
     }
 }
@@ -720,7 +796,10 @@ fn respond_timing_log(request: Request, app: &Arc<App>, query: &str) {
             let content_type =
                 Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
                     .expect("a valid header");
-            let _ = request.respond(Response::from_data(bytes).with_header(content_type));
+            send(
+                request,
+                Response::from_data(bytes).with_header(content_type),
+            );
         }
         Err(why) => respond_json(request, 404, &json!({ "error": why })),
     }
@@ -747,6 +826,11 @@ fn settings_json(app: &Arc<App>) -> Value {
     // from. `None` renders as `null`, which the picker's JS treats as
     // nothing to show.
     described["settings"]["node"]["restart_note"] = json!(app.nmos_restart_note());
+    // R-41 (R-45): the folder this build really writes to, which an
+    // installed build reads differently from a file that names a checkout.
+    // Shown under the field, never written back into the file.
+    described["settings"]["bench"]["results_effective"] =
+        json!(app.config().results_dir(None).to_string_lossy());
     // Which source these values came from, said rather than left to be
     // assumed (R-03). It rides on the settings answer because that is the
     // panel it labels, and because it is derived from the same settings.
@@ -1030,6 +1114,20 @@ fn start_demo(app: &Arc<App>, body: &str, by: &str) -> Result<Value, String> {
     // format is a new stream, and its routes are put back (UI-04).
     let message = app.apply_demo_by(row, request, by)?;
     Ok(json!({ "ok": true, "message": message }))
+}
+
+/// What an idle row is set to, kept without starting it (R-41, UI-05): the
+/// card as the operator left it, its typed destination among it, so the
+/// row shows the same after a reload and a restart. Nothing is sent and
+/// nothing is checked against the network — that is Start's, which checks
+/// a destination that is not yet the row's own.
+fn set_demo(app: &Arc<App>, body: &str) -> Result<Value, String> {
+    let body: Value = serde_json::from_str(body)
+        .map_err(|_| "The Test Pattern Sender panel sent something unreadable.".to_string())?;
+    let row = sender_row(app, &body)?;
+    let request = DemoRequest::from_page_on(&body, app.config().send.groups.port)?;
+    app.set_demo(row, request)?;
+    Ok(json!({ "ok": true }))
 }
 
 /// Who is asking, as a row's start is logged (N-22): the page and the API
@@ -1461,7 +1559,7 @@ fn connections_json(routing: &Routing) -> Value {
 }
 
 /// Patches one node's receiver onto another node's sender. Every field is
-/// an id the page read out of `/api/connections`; nothing here is typed.
+/// an id the page read out of `/api/v1/connections`; nothing here is typed.
 fn patch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
     let body: Value = serde_json::from_str(body)
         .map_err(|_| "The Connections panel sent something unreadable.".to_string())?;
@@ -1571,7 +1669,7 @@ fn unpatch_connection(app: &Arc<App>, body: &str) -> Result<Value, String> {
 /// `POST /api/v1/connections/switch` `{node, sender, on}` turns one sender
 /// on or off; `POST /api/v1/connections/switch-all` `{node, device}` turns
 /// on every sender of that device that is off (N-21). `node` is the key
-/// `/api/connections` lists; `sender` and `device` are the ids under it.
+/// `/api/v1/connections` lists; `sender` and `device` are the ids under it.
 fn switch_senders(app: &Arc<App>, path: &str, body: &str) -> Result<Value, String> {
     let body: Value =
         serde_json::from_str(body).map_err(|_| "The request is not readable JSON.".to_string())?;

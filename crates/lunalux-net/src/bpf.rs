@@ -794,7 +794,7 @@ fn no_device_message(scan: &DeviceScan) -> String {
 fn setup_command() -> String {
     const SCRIPT: &str = "setup-macos-bpf-capture.sh";
     let mut candidates = vec![std::path::PathBuf::from(format!(
-        "/Applications/LunaLux Bench.app/Contents/Resources/{SCRIPT}"
+        "/Applications/LunaLux.app/Contents/Resources/{SCRIPT}"
     ))];
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(

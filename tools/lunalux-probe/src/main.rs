@@ -120,7 +120,7 @@ enum Command {
         /// from standard input — for the one an operator was handed in an
         /// email and has on the clipboard rather than on disk.
         sdp: Option<PathBuf>,
-        /// Name of a stream saved on this machine (LunaLux Bench's "Save
+        /// Name of a stream saved on this machine (LunaLux's "Save
         /// this stream", or a `.sdp` dropped into the streams folder by
         /// hand). `--list-streams` shows what there is.
         #[arg(long, value_name = "NAME", conflicts_with = "sdp")]

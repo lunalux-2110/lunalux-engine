@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LunaLux Sender
+GenericName=ST 2110 Test Pattern Sender
+Comment=Send a test pattern as ST 2110
+Exec=lunalux-settings-open --sender
+Icon=org.lunalux.sender
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=2110;SMPTE;NMOS;pattern;bars;sender;LunaLux;
+StartupNotify=true
+StartupWMClass=org.lunalux.sender

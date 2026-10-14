@@ -11,7 +11,7 @@
 # node, no PTP follower of its own: the installed engine's clock is read)
 # and a 2x2 wall attached to it (`--name`, so nothing is saved). The
 # sources are routed to tiles 1..N through that Bench's Connections
-# (`/api/connections/patch`, what the page sends), a second apart, about
+# (`/api/v1/connections/patch`, what the page sends), a second apart, about
 # six seconds in. Then it watches, for the wall's 45 s:
 #
 #   wall.jsonl   the wall's run log: each tile's `signal` changes, re-joins,
@@ -100,9 +100,9 @@ for n in $(seq 1 "$TILES"); do
 done
 
 ssh the-brain "cd ~/$SCRATCH && export XDG_RUNTIME_DIR=/run/user/\$(id -u) WAYLAND_DISPLAY=wayland-0; \
-    ~/$SCRATCH/src/target/release/lunalux-bench --config config.toml --headless > bench.txt 2>&1 &
+    ~/$SCRATCH/src/target/release/lunalux --config config.toml --headless > bench.txt 2>&1 &
     echo \$! > bench.pid
-    for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/connections > /dev/null && break; sleep 0.25; done
+    for _ in \$(seq 1 40); do curl -s 127.0.0.1:7930/api/v1/connections > /dev/null && break; sleep 0.25; done
     ~/.local/bin/lunalux-ptpwatch --host-clock --seconds 45 > ptp.txt 2>&1 &
     ~/$SCRATCH/src/target/release/lunalux-multiview --config config.toml --node-service-port 7930 --name N31 \
         --layout 2x2 --labels on --duration 45 --log wall.jsonl > wall.txt 2>&1" &
@@ -113,7 +113,7 @@ sleep 4
 
 # Wait for the scratch Bench's Connections to see the sources and tiles.
 for _ in $(seq 1 30); do
-    ssh the-brain "curl -s 127.0.0.1:7930/api/connections" > "$OUT/connections-before.json"
+    ssh the-brain "curl -s 127.0.0.1:7930/api/v1/connections" > "$OUT/connections-before.json"
     python3 - "$OUT/connections-before.json" "$TILES" > "$OUT/routes.txt" <<'PY' && break
 import json, sys
 view = json.load(open(sys.argv[1]))
@@ -151,7 +151,7 @@ while IFS=$'\t' read -r from sender to receiver; do
     body=$(python3 -c 'import json, sys; print(json.dumps(dict(zip(
         ["from_node", "sender", "to_node", "receiver"], sys.argv[1:]), follow_audio=False)))' \
         "$from" "$sender" "$to" "$receiver")
-    ssh -n the-brain "curl -s -X POST 127.0.0.1:7930/api/connections/patch -H 'Content-Type: application/json' \
+    ssh -n the-brain "curl -s -X POST 127.0.0.1:7930/api/v1/connections/patch -H 'Content-Type: application/json' \
         -d '$body'" \
         > "$OUT/patch-$n.json"
     sleep 1

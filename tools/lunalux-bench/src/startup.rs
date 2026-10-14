@@ -517,7 +517,7 @@ pub fn bring_up_ptp(app: &Arc<App>, config: &Config) -> Vec<String> {
 /// R-35's fourth criterion. The owner's shrimpbrat session found a
 /// `viewer-dev` from an earlier Bench still alive at 79% of a core, still
 /// joined to three multicast groups, receiving every stream a second time
-/// through the one adapter — and invisible everywhere except `/api/ps`,
+/// through the one adapter — and invisible everywhere except `/api/v1/ps`,
 /// because the slot on the page was showing the *new* viewer. The cost was
 /// measured on the sender: 2,165,532 late packets that stopped
 /// accumulating the instant the ghost was killed. Inheriting one of those
@@ -951,7 +951,7 @@ pub fn release_held_signals(command: &mut std::process::Command) {
 /// to every controller it looked like a crash, still listed and offering
 /// routes until the registry's garbage collection caught up (LX-12).
 /// `on_quit` is [`App::shut_down`] for an engine, the same thing
-/// `/api/shutdown` and the Mac app's Quit do. A signal that arrived before
+/// `/api/v1/shutdown` and the Mac app's Quit do. A signal that arrived before
 /// this was called waits, pending, and is taken as soon as it is.
 pub fn quit_cleanly_on_termination(who: &'static str, on_quit: impl FnOnce() + Send + 'static) {
     #[cfg(unix)]
@@ -1241,8 +1241,8 @@ mod tests {
             routing.message
         );
 
-        // `/api/status`'s `nodes` section — R-30's SESSION-NOTES calls it
-        // "/api/nodes" — carries the same sentence rather than the frozen
+        // `/api/v1/status`'s `nodes` section — R-30's SESSION-NOTES calls it
+        // "/api/v1/nodes" — carries the same sentence rather than the frozen
         // "en99-not-here" reason from before the fix.
         let directory = app.discovered();
         assert!(!directory.running, "the node still is not actually up");
