@@ -1825,12 +1825,46 @@ const POLLERS = [];
 // cannot say this, because it still holds the already-fired handle while
 // `fn()` is running (R-31 review).
 let POLL_EPOCH = 0;
+// R-52: a floor under every poll, whatever its interval says, and a poll
+// whose request failed (refused, an error status, no answer at all) waits
+// twice as long each time, up to half a minute, until one succeeds. A
+// server that is gone or broken is asked less, not more.
+const POLL_FLOOR_MS = 1000;
+const POLL_BACKOFF_MAX_MS = 30000;
+// A polled read that has had no answer by now is a failure, so a hung
+// server is retried on the backoff rather than holding the poll for ever.
+// Longer than the engine's own patience with another machine (20 s), so a
+// slow machine through the door is that engine's 502, not ours.
+const POLL_TIMEOUT_MS = 25000;
+// The poll a request belongs to: set while a poll's function starts, and
+// read by `fetch` below. Every refresh asks before its first `await`, so
+// its first request is always counted against it.
+let POLL_SCOPE = null;
+{
+  const send = window.fetch;
+  window.fetch = function (url, options) {
+    const scope = POLL_SCOPE;
+    if (!scope) return send.call(this, url, options);
+    const stop = new AbortController();
+    const late = setTimeout(() => stop.abort(), POLL_TIMEOUT_MS);
+    return send.call(this, url, {...options, signal: stop.signal}).then(
+      (response) => { clearTimeout(late); if (!response.ok) scope.failed = true; return response; },
+      (e) => { clearTimeout(late); scope.failed = true; throw e; });
+  };
+}
 function poll(fn, interval) {
   POLLERS.push({
     fn,
     interval: typeof interval === 'function' ? interval : () => interval,
     timer: null,
+    failures: 0,
+    lastRun: 0,
   });
+}
+function pollDelay(p) {
+  const interval = Math.max(POLL_FLOOR_MS, p.interval());
+  if (!p.failures) return interval;
+  return Math.max(interval, Math.min(POLL_BACKOFF_MAX_MS, interval * 2 ** p.failures));
 }
 function runPoller(p, epoch) {
   // A stale chain returns without touching `p.timer`: by the time it gets
@@ -1839,16 +1873,34 @@ function runPoller(p, epoch) {
   // with two chains running at once — the unbounded polling this brief
   // exists to remove, arriving by the back door.
   if (PAGE_HIDDEN || epoch !== POLL_EPOCH) return;
-  Promise.resolve(p.fn()).finally(() => {
+  p.lastRun = Date.now();
+  const scope = {failed: false};
+  POLL_SCOPE = scope;
+  let ran;
+  try {
+    ran = Promise.resolve(p.fn());
+  } catch (e) {
+    ran = Promise.reject(e);
+  } finally {
+    POLL_SCOPE = null;
+  }
+  ran.catch(() => { scope.failed = true; }).then(() => {
     if (PAGE_HIDDEN || epoch !== POLL_EPOCH) return;
-    p.timer = setTimeout(() => runPoller(p, epoch), p.interval());
+    p.failures = scope.failed ? p.failures + 1 : 0;
+    p.timer = setTimeout(() => runPoller(p, epoch), pollDelay(p));
   });
 }
 function startPolling(immediate) {
   const epoch = POLL_EPOCH;
   for (const p of POLLERS) {
     if (p.timer) continue;
-    p.timer = setTimeout(() => runPoller(p, epoch), immediate ? 0 : p.interval());
+    // "Immediate" is still never sooner than the floor after the last
+    // run: a window flicking between hidden and shown must not be a way
+    // round it.
+    const wait = immediate
+      ? Math.max(0, POLL_FLOOR_MS - (Date.now() - p.lastRun))
+      : pollDelay(p);
+    p.timer = setTimeout(() => runPoller(p, epoch), wait);
   }
 }
 function stopPolling() {
@@ -5698,27 +5750,30 @@ $('settings-section').addEventListener('change', markSettingsDirty);
 (async function start() {
   showSection();
 
-  // The heartbeat is set up first and on its own interval, independent of
-  // everything below: even a page loaded while the server was briefly
-  // unreachable (or one whose first fetch fails for any other reason)
-  // still has a working "is it dead?" indicator, and still recovers on its
-  // own once the server answers again.
-  await heartbeat();
+  // The heartbeat goes first: even a page loaded while the server was
+  // briefly unreachable (or one whose first fetch fails for any other
+  // reason) still has a working "is it dead?" indicator, and still
+  // recovers on its own once the server answers again. R-52: that needs
+  // every load below to be allowed to fail — one that threw used to end
+  // this function before a single poll was registered, leaving a page
+  // that never asked anything again and never said so.
+  const load = async (step) => { try { await step(); } catch (e) {} };
+  await load(heartbeat);
 
-  await refreshStatus();
-  await refreshConnections();
-  renderCatalog(await getJSON('api/catalog'));
-  await refreshRun();
-  await refreshWatch();
-  await refreshViewerCard();
-  await refreshStreams();
-  await refreshDemo();
-  await refreshSettings();
-  await refreshPtp();
-  await refreshUtilization();
-  await refreshMachines();
-  await refreshPs();
-  await renderHistory();
+  await load(refreshStatus);
+  await load(refreshConnections);
+  await load(async () => renderCatalog(await getJSON('api/catalog')));
+  await load(refreshRun);
+  await load(refreshWatch);
+  await load(refreshViewerCard);
+  await load(refreshStreams);
+  await load(refreshDemo);
+  await load(refreshSettings);
+  await load(refreshPtp);
+  await load(refreshUtilization);
+  await load(refreshMachines);
+  await load(refreshPs);
+  await load(renderHistory);
 
   // R-31: every recurring poll goes through `poll()` rather than its own
   // `setInterval`, so a hidden tab can stop all nine as one unit — see

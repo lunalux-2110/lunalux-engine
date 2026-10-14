@@ -123,6 +123,14 @@ And names (N-28):
   again; the patching-from chip and a Patch's hover name both ends host
   first.
 
+And the page's own polling (R-52), running, in every section — healthy,
+then with every answer a 404, a refused connection, or no answer at all:
+
+- at most five requests a second while the answers fail, and no one thing
+  asked more than once a second, failing or not;
+- once the answers are good again, every poll comes back within a hung
+  request's timeout (25 s) and the longest backoff (30 s).
+
 Add a scenario when a UI brief fixes a bug this would have caught.
 """
 
@@ -558,6 +566,20 @@ window.fetch = async function (url, options) {
   const reply = (value, status) =>
     new Response(JSON.stringify(value), {status: status || 200,
       headers: {'Content-Type': 'application/json'}});
+  // R-52: what the page asked for, and a failure on every answer when a
+  // scenario says so — an error status, a refused connection, or no answer
+  // until the page gives up on it, as a real fetch would.
+  const fake = window.__FAKE;
+  if (fake.asked) fake.asked[path] = (fake.asked[path] || 0) + 1;
+  if (fake.fail === '404') return reply({error: 'Not found'}, 404);
+  if (fake.fail === 'refused') throw new TypeError('Failed to fetch');
+  if (fake.fail === 'hang') {
+    return new Promise((_, refuse) => {
+      const signal = options && options.signal;
+      if (signal) signal.addEventListener('abort', () => refuse(new DOMException('aborted', 'AbortError')));
+    });
+  }
+  if (fake.routes && path in fake.routes) return reply(JSON.parse(JSON.stringify(fake.routes[path])));
   const state = window.__FAKE.state;
   const find = (node, id) => {
     for (const n of (state ? state.nodes : [])) {
@@ -690,6 +712,8 @@ DRIVER = r"""
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
   const results = {};
   await sleep(50);                       // let the page's own start-up run
+  // …all of it: the polls are registered at its end, and stopped here.
+  for (let i = 0; i < 50 && typeof POLLERS !== 'undefined' && !POLLERS.length; i++) await sleep(20);
   try { stopPolling(); } catch (e) {}
 
   const colour = (value) => {
@@ -1269,6 +1293,40 @@ DRIVER = r"""
         results[scenario.name] = {error: String(e && e.stack || e)};
       } finally {
         if (!ONLY) { history.replaceState(null, '', was || '#'); showSection(); }
+      }
+      continue;
+    }
+    if (scenario.panel === 'polling') {
+      // R-52: the page's own polls, running, counted in every section —
+      // healthy, then with every answer failing one way, then healthy
+      // again to see the page come back.
+      try {
+        Object.assign(window.__FAKE, JSON.parse(JSON.stringify(scenario.fake)));
+        window.__FAKE.asked = {};
+        const sections = [...document.querySelectorAll('#sidenav a')].map((a) => a.dataset.section);
+        startPolling(true);
+        await sleep(3000);
+        const out = {panel: 'polling', seconds: scenario.seconds, pollers: POLLERS.length, modes: []};
+        for (const mode of scenario.modes) {
+          window.__FAKE.fail = mode === 'healthy' ? null : mode;
+          const bySection = {};
+          for (const section of sections) {
+            location.hash = '#' + section;
+            await sleep(1000);             // the section's own first refresh
+            window.__FAKE.asked = {};
+            await sleep(scenario.seconds * 1000);
+            bySection[section] = window.__FAKE.asked;
+          }
+          window.__FAKE.fail = null;
+          window.__FAKE.asked = {};
+          await sleep(scenario.recover * 1000);
+          out.modes.push({mode, sections: bySection, recovered: window.__FAKE.asked,
+                          last: sections.at(-1)});
+        }
+        stopPolling();
+        results[scenario.name] = out;
+      } catch (e) {
+        results[scenario.name] = {error: String(e && e.stack || e)};
       }
       continue;
     }
@@ -1897,7 +1955,25 @@ def events_two_machines():
 
 EVENTS_MACHINES, EVENTS_LOGGED = events_two_machines()
 
+# R-52: what the polls read while they run — enough that every refresh
+# succeeds, so "healthy" is healthy and a failure is the one injected.
+POLLING_FAKE = {
+    "state": fixture(), "demo": demo(), "ptp": ptp(), "utilization": utilization(),
+    "machines": machines_doc(),
+    "routes": {"/api/status": this_machine_status(), "/api/settings": {"interfaces": []},
+               "/api/ps": ps_lunalux_itself(), "/api/run": None, "/api/watch": {"channels": []}},
+}
+
 SCENARIOS = [
+    # R-52: requests a second in every section, healthy and failing. Its own
+    # Chrome (the `window`), with the virtual time it needs (`budget`).
+    {"name": "polling-under-failure", "panel": "polling", "fake": POLLING_FAKE,
+     # `recover`: a request left hanging gives up at 25 s, then the
+     # longest backoff is 30 s.
+     "modes": ["healthy", "404", "refused", "hang"], "seconds": 10, "recover": 60,
+     "window": (1400, 1100), "budget": 900000,
+     "silent": "the page never reported back — a poll asking again with no wait keeps it "
+               "too busy to finish"},
     {"name": "events-a-dropout-and-its-cause", "panel": "events",
      "machines": EVENTS_MACHINES, "events": EVENTS_LOGGED},
     {"name": "sender-every-picture", "panel": "sender", "demo": demo(),
@@ -2136,7 +2212,8 @@ def find_chrome():
     return None
 
 
-def run_chrome(chrome, url, profile, extra, until, timeout=60, size=(1400, 1100)):
+def run_chrome(chrome, url, profile, extra, until, timeout=60, size=(1400, 1100),
+               budget=60000):
     """Run headless Chrome and stop it once `until()` says the job is done.
 
     Current Chrome's headless mode does its `--dump-dom` or `--screenshot`
@@ -2148,7 +2225,7 @@ def run_chrome(chrome, url, profile, extra, until, timeout=60, size=(1400, 1100)
     command = [chrome, "--headless=new", "--disable-gpu", "--no-first-run",
                "--no-default-browser-check", "--disable-extensions",
                "--hide-scrollbars", f"--user-data-dir={profile}",
-               f"--window-size={size[0]},{size[1]}", "--virtual-time-budget=60000", *extra, url]
+               f"--window-size={size[0]},{size[1]}", f"--virtual-time-budget={budget}", *extra, url]
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     selector = selectors.DefaultSelector()
@@ -3605,6 +3682,36 @@ def check(results, tokens):
                           or [b["width"] for b in other["buttons"]] != widths):
                 fail("long-name-chosen", f"{row} changes shape with the source's name "
                                          f"({shape['height']:.0f}px → {other['height']:.0f}px)")
+
+    # R-52: the page asks gently, and less when its answers fail. A failure
+    # is at most five requests a second in any section; no one thing is
+    # asked more than once a second, failing or not; and once the answers
+    # are good again, every poll is back inside the longest backoff.
+    s = "polling-under-failure"
+    if s in ran:
+        shape = results[s]
+        seconds = shape["seconds"]
+        if not shape["pollers"]:
+            fail(s, "the page registered no polls — its start-up stopped before the end")
+        healthy = next(seen for seen in shape["modes"] if seen["mode"] == "healthy")
+        for seen in shape["modes"]:
+            mode = seen["mode"]
+            for section, asked in seen["sections"].items():
+                total = sum(asked.values()) / seconds
+                if mode != "healthy" and total > 5:
+                    fail(s, f"{mode}: {total:.1f} requests a second on {section} (at most 5)")
+                for path, count in asked.items():
+                    if count > seconds * 1.2:
+                        fail(s, f"{mode}: {path} asked {count} times in {seconds} s on {section} "
+                                f"(no poll faster than once a second)")
+            if mode == "healthy":
+                continue
+            wanted = {p for p in healthy["sections"][seen["last"]]
+                      if p.startswith("/api/")}
+            missing = sorted(wanted - set(seen["recovered"]))
+            if missing:
+                fail(s, f"after {mode}, answers came back and {', '.join(missing)} was not asked "
+                        f"again within the backoff")
     return problems
 
 
@@ -3644,6 +3751,14 @@ def summarise(results):
             print(f"  {name:<24} {result['word']['text']} · "
                   f"{(result['stamps'] or {}).get('text', 'no badge')} · "
                   f"{rows or (result['before'] or {}).get('text', '')}")
+            continue
+        if result.get("panel") == "polling":
+            print(f"  {name:<24} requests a second, {result['seconds']} s in each section:")
+            sections = list(result["modes"][0]["sections"])
+            print(f"  {'':<24} {'':<8}" + "".join(f"{x[:7]:>8}" for x in sections))
+            for seen in result["modes"]:
+                rates = [sum(seen["sections"][x].values()) / result["seconds"] for x in sections]
+                print(f"  {'':<24} {seen['mode']:<8}" + "".join(f"{r:>8.1f}" for r in rates))
             continue
         if result.get("panel") == "processes":
             print(f"  {name:<24} {len(result['rows'])} rows · {result['itself']!r}")
@@ -3716,10 +3831,11 @@ def main():
             name = scenario["name"]
             dom = run_chrome(chrome, f"{url}#only={name}", os.path.join(work, f"profile-{name}"),
                              ["--dump-dom"], until=lambda out: b"</html>" in out,
-                             size=scenario["window"])
+                             size=scenario["window"], budget=scenario.get("budget", 60000))
             found = re.search(rb'data-results="([^"]+)"', dom)
             results[name] = (json.loads(base64.b64decode(found.group(1)).decode("utf-8")).get(name)
-                             if found else None) or {"error": "the page never reported back"}
+                             if found else None) or {"error": scenario.get(
+                                 "silent", "the page never reported back")}
 
         if args.screenshots:
             os.makedirs(args.screenshots, exist_ok=True)
