@@ -13,7 +13,7 @@
 //! That is a deliberate trade — an IS-05 "start sending now" deserves
 //! prompt delivery rather than a poll interval's delay — and it is bounded
 //! twice: by [`Service::max_wait`], and by a cap on how many requests may
-//! be parked at once ([`Service::max_waiters`]), past which the route
+//! be parked at once ([`DEFAULT_MAX_WAITERS`]), past which the route
 //! degrades to an immediate empty answer and the client simply asks again.
 //! A host sizes its worker pool for that cap and its page stays responsive
 //! however many apps are listening.
@@ -49,12 +49,15 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(20);
 
 /// How many long polls may be parked at once.
 ///
-/// One per attached app, not per resource — an app attaches once and
-/// registers whatever it has — so this is "how many LunaLux-using
-/// applications are running on this machine", and four is already generous.
-/// Past it the route answers immediately with nothing rather than taking
-/// another of the host's threads.
-pub const DEFAULT_MAX_WAITERS: usize = 4;
+/// One per attachment, not per resource — so this is "how many LunaLux-using
+/// applications are running on this machine", counted the way they attach:
+/// a wall once for its tiles and once more for each output it sends, every
+/// Viewer, every pattern sender, OBS. It was four, "already generous", and
+/// a bench day passes that before lunch (R-52: two walls with their outputs,
+/// OBS and a pattern on prawnstar). Past it the route answers immediately
+/// with nothing rather than taking another of the host's threads, and a
+/// client told that so soon waits before it asks again.
+pub const DEFAULT_MAX_WAITERS: usize = 16;
 
 /// What joins this machine's name to an app's words in a label:
 /// `the-brain · Program`. `lunalux_config::STREAM_NAME_SEPARATOR`'s

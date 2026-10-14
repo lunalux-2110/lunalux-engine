@@ -54,6 +54,15 @@ const POLL_SECONDS: u64 = 15;
 /// making a connection a second for ever.
 const RETRY: Duration = Duration::from_secs(2);
 
+/// An empty answer to the long poll sooner than this was not a wait that
+/// ran out: the service would not park this poll at all — it parks only so
+/// many at once ([`crate::DEFAULT_MAX_WAITERS`]) and answers the rest at
+/// once with nothing. Asked again straight away, that is a spin at the
+/// speed of a loopback socket (R-52: one app past the cap made ~10,000
+/// requests a second and filled prawnstar's 16,384 ephemeral ports with
+/// TIME_WAIT in eight seconds). Such an answer waits [`RETRY`] instead.
+const PARKED_AT_LEAST: Duration = Duration::from_secs(1);
+
 /// Why this app is not attached, in the terms a person can act on.
 ///
 /// OBS-08: the one sentence there used to be — "Bench is not running" —
@@ -1246,6 +1255,7 @@ fn poll_loop(shared: &Arc<Shared>, port: u16) {
         };
 
         let path = wire::url(wire::CHANGES, &format!("token={token}&wait={POLL_SECONDS}"));
+        let asked = Instant::now();
         let reply = http::request(
             port,
             "GET",
@@ -1273,10 +1283,25 @@ fn poll_loop(shared: &Arc<Shared>, port: u16) {
             wait(shared, &shared.ready, RETRY);
             continue;
         }
+        // A change goes straight back to waiting for the next: the service
+        // takes what it hands over, so the same change cannot come twice.
+        if carries_nothing(&reply.body) && asked.elapsed() < PARKED_AT_LEAST {
+            wait(shared, &shared.ready, RETRY);
+            continue;
+        }
         let mut state = shared.lock();
         let namespace = state.namespace.clone();
         remember_all(&mut state, &namespace, &reply.body);
     }
+}
+
+/// Whether a long poll's answer has no change in it for anybody.
+fn carries_nothing(body: &Value) -> bool {
+    ["receivers", "senders"].iter().all(|kind| {
+        body.get(kind)
+            .and_then(Value::as_array)
+            .is_none_or(|changes| changes.is_empty())
+    })
 }
 
 /// Files everything one answer carried — from the long poll or from the

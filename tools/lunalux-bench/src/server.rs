@@ -46,7 +46,7 @@ const PAGE_WORKERS: usize = 4;
 /// activation reach an OBS source in milliseconds instead of at the end of
 /// a poll interval. The cost is a thread per attached application, and it
 /// is paid **beside** the page's workers rather than out of them: a
-/// machine running four LunaLux applications must not be a machine whose
+/// machine running sixteen LunaLux applications must not be a machine whose
 /// Bench page has stopped answering. `Service` caps how many it will park
 /// at the same number, so the arithmetic here cannot be wrong in the
 /// direction that matters.
