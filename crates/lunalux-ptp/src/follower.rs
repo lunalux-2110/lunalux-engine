@@ -670,15 +670,15 @@ impl Follower {
                 let forward = (self.clock.estimate(t2) as f64) - t1;
                 let reverse = t4 - (self.clock.estimate(t3) as f64);
                 let error_ns = (forward - reverse) / 2.0;
-                (
-                    error_ns,
-                    self.clock.estimate(t2) - error_ns.round() as i128,
-                )
+                (error_ns, self.clock.estimate(t2) - error_ns.round() as i128)
             }
             _ => {
                 // Master time at the instant the Sync reached us.
                 let master_at_t2 = origin + (pending.correction_ns + path_delay) as i128;
-                ((self.clock.estimate(t2) - master_at_t2) as f64, master_at_t2)
+                (
+                    (self.clock.estimate(t2) - master_at_t2) as f64,
+                    master_at_t2,
+                )
             }
         };
 

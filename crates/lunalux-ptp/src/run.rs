@@ -324,7 +324,10 @@ pub fn run_watching(
     let identity = io.identity();
     let mut driver = Driver::new(cfg, identity);
     if let Some(out) = record.as_deref_mut() {
-        writeln!(out, "# lunalux-ptp recording v1 — PTP-09; `ptpwatch --replay` reads it")?;
+        writeln!(
+            out,
+            "# lunalux-ptp recording v1 — PTP-09; `ptpwatch --replay` reads it"
+        )?;
         writeln!(
             out,
             "identity {} {} {}",
@@ -348,7 +351,8 @@ pub fn run_watching(
                     "rx {:.3} {:.3} {} {} {}",
                     got.ts_ns,
                     got.sched_ns,
-                    got.read_lag_ns.map_or("-".to_string(), |l| format!("{l:.3}")),
+                    got.read_lag_ns
+                        .map_or("-".to_string(), |l| format!("{l:.3}")),
                     u8::from(got.kernel_stamped),
                     hex(msg)
                 )?;
@@ -435,7 +439,9 @@ pub fn replay(
                 driver = Some(Driver::new(cfg, id));
             }
             Some("rx") => {
-                let d = driver.as_mut().ok_or_else(|| bad(n, "rx before identity"))?;
+                let d = driver
+                    .as_mut()
+                    .ok_or_else(|| bad(n, "rx before identity"))?;
                 let num = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok());
                 let ts_ns = num(f.next()).ok_or_else(|| bad(n, "rx ts"))?;
                 let sched_ns = num(f.next()).ok_or_else(|| bad(n, "rx sched"))?;
@@ -456,7 +462,9 @@ pub fn replay(
                 d.follower.check_announce_timeout(sched_ns);
             }
             Some("tx") => {
-                let d = driver.as_mut().ok_or_else(|| bad(n, "tx before identity"))?;
+                let d = driver
+                    .as_mut()
+                    .ok_or_else(|| bad(n, "tx before identity"))?;
                 let seq = f
                     .next()
                     .and_then(|v| v.parse::<u16>().ok())
@@ -517,12 +525,7 @@ impl Driver {
         }
     }
 
-    fn received(
-        &mut self,
-        got: &Received,
-        msg: &[u8],
-        on_event: &mut dyn FnMut(&ClockEvent, f64),
-    ) {
+    fn received(&mut self, got: &Received, msg: &[u8], on_event: &mut dyn FnMut(&ClockEvent, f64)) {
         // A Sync we cannot stamp in the run's own timestamping domain
         // is not a weaker sample, it is a sample from a different
         // clock. Drop it and count it.
@@ -628,7 +631,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     (0..text.len())

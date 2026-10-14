@@ -253,7 +253,10 @@ impl LockWatch {
             locked_offset_ns: self.locked_offset,
             raw_offset_ns: s.offset_ns,
             path_delay_ns: s.path_delay_ns,
-            earlier_path_delay_ns: self.recent.front().map_or(s.path_delay_ns, |r| r.path_delay_ns),
+            earlier_path_delay_ns: self
+                .recent
+                .front()
+                .map_or(s.path_delay_ns, |r| r.path_delay_ns),
             freq_ppb: s.freq_ppb,
             syncs_missed: missed,
             longest_gap_ns: longest_gap,
@@ -307,7 +310,13 @@ mod tests {
 
     /// A sample every 125 ms: `filtered` offset, `path_delay`, and what
     /// was seen around it.
-    fn sample(i: u32, state: LockState, filtered: f64, path_delay: f64, seen: SyncSeen) -> OffsetSample {
+    fn sample(
+        i: u32,
+        state: LockState,
+        filtered: f64,
+        path_delay: f64,
+        seen: SyncSeen,
+    ) -> OffsetSample {
         OffsetSample {
             local_ns: i as f64 * 125e6,
             offset_ns: filtered,
@@ -328,9 +337,21 @@ mod tests {
     fn lose_with(seen: SyncSeen, path_delay_after: f64) -> Vec<ClockEvent> {
         let mut watch = LockWatch::new(BAND);
         for i in 0..40 {
-            watch.on_sample(&sample(i, LockState::Locked, 20_000.0, 250_000.0, SyncSeen::default()));
+            watch.on_sample(&sample(
+                i,
+                LockState::Locked,
+                20_000.0,
+                250_000.0,
+                SyncSeen::default(),
+            ));
         }
-        watch.on_sample(&sample(40, LockState::Locked, 120_000.0, path_delay_after, seen));
+        watch.on_sample(&sample(
+            40,
+            LockState::Locked,
+            120_000.0,
+            path_delay_after,
+            seen,
+        ));
         watch.on_sample(&sample(
             41,
             LockState::Settling,
@@ -353,7 +374,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(cause_of(&events), LossCause::Wander);
         let line = events[0].line(0.0);
-        assert!(line.starts_with("event lock_lost t=5.125s offset_us=160.0"), "{line}");
+        assert!(
+            line.starts_with("event lock_lost t=5.125s offset_us=160.0"),
+            "{line}"
+        );
         assert!(line.contains("locked_offset_us=120.0"), "{line}");
         assert!(line.contains("cause=wander"), "{line}");
     }
@@ -375,7 +399,10 @@ mod tests {
             ClockEventKind::LockLost { cause } => cause.words(),
             _ => unreachable!(),
         };
-        assert!(words.starts_with("6 Sync message(s) did not arrive"), "{words}");
+        assert!(
+            words.starts_with("6 Sync message(s) did not arrive"),
+            "{words}"
+        );
     }
 
     #[test]
@@ -420,13 +447,31 @@ mod tests {
     #[test]
     fn a_relock_says_how_long_the_clock_was_out() {
         let mut watch = LockWatch::new(BAND);
-        let first = watch.on_sample(&sample(0, LockState::Locked, 0.0, 250_000.0, SyncSeen::default()));
+        let first = watch.on_sample(&sample(
+            0,
+            LockState::Locked,
+            0.0,
+            250_000.0,
+            SyncSeen::default(),
+        ));
         assert!(matches!(
             first[0].kind,
             ClockEventKind::Locked { out_for_ns: None }
         ));
-        watch.on_sample(&sample(1, LockState::Settling, 160_000.0, 250_000.0, SyncSeen::default()));
-        let back = watch.on_sample(&sample(49, LockState::Locked, 0.0, 250_000.0, SyncSeen::default()));
+        watch.on_sample(&sample(
+            1,
+            LockState::Settling,
+            160_000.0,
+            250_000.0,
+            SyncSeen::default(),
+        ));
+        let back = watch.on_sample(&sample(
+            49,
+            LockState::Locked,
+            0.0,
+            250_000.0,
+            SyncSeen::default(),
+        ));
         assert!(matches!(
             back[0].kind,
             ClockEventKind::Locked { out_for_ns: Some(ns) } if ns == 48.0 * 125e6

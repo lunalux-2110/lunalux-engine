@@ -276,10 +276,12 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         return scan_for_masters(&cli);
     }
     let interface = if cli.replay.is_some() {
-        cli.interface.clone().unwrap_or_else(|| "(replay)".to_string())
+        cli.interface
+            .clone()
+            .unwrap_or_else(|| "(replay)".to_string())
     } else {
         cli.interface.clone().ok_or(
-        "--interface names the network to follow PTP on (or --host-clock to read this \
+            "--interface names the network to follow PTP on (or --host-clock to read this \
          machine's own clock, or --scan to find grandmasters)",
         )?
     };
@@ -420,7 +422,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         );
         for s in &summary.series {
             println!(
-                "{:.0},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{:.0},{},{:.0},{}",
+                "{:.0},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{:.0},{:.0},{:.0},{}",
                 s.local_ns,
                 s.offset_ns,
                 s.filtered_offset_ns,
@@ -431,7 +433,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
                 s.seen.sequence_id,
                 s.seen.syncs_missed,
                 s.seen.since_last_ns,
-                format!("{:.0}", s.seen.read_lag_ns),
+                s.seen.read_lag_ns,
                 s.seen.origin_jump_ns,
                 s.seen
                     .delay_sample_ns
