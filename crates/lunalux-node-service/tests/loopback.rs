@@ -1100,6 +1100,9 @@ fn the_machine_answers_what_its_clock_is_doing() {
         body["empty_wakes_limit"],
         json!(lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S)
     );
+    // PTP-09: no follower, no lock to have lost.
+    assert_eq!(body["lock_losses_last_hour"], Value::Null);
+    assert_eq!(body["last_lock_loss"], Value::Null);
     assert_eq!(body["domain"], json!(127), "the SMPTE ST 2059-2 default");
 }
 

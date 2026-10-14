@@ -4,15 +4,16 @@
 //! than in the tool: the Mac and the-brain must produce the *same* numbers
 //! computed the *same* way, or comparing them proves nothing.
 
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::net::Ipv4Addr;
 
 use crate::follower::{
     DelayRespMatch, Follower, FollowerConfig, FollowerStats, OffsetSample, Stamp,
 };
+use crate::lockwatch::{ClockEvent, LockWatch};
 use crate::servo::{LockState, TimestampQuality};
-use crate::sys::PtpIo;
-use crate::wire::{Header, MessageType};
+use crate::sys::{PtpIo, Received};
+use crate::wire::{Header, MessageType, PortIdentity};
 
 /// One run's settings.
 #[derive(Debug, Clone)]
@@ -144,6 +145,10 @@ pub struct RunSummary {
     /// Every post-warmup sample, for plotting and for re-deriving any of
     /// the above.
     pub series: Vec<OffsetSample>,
+    /// Every lock lost, regained or step, with its cause (PTP-09), and
+    /// the local instant of the run's first sample they are timed from.
+    pub events: Vec<ClockEvent>,
+    pub first_sample_ns: Option<f64>,
 }
 
 impl RunSummary {
@@ -179,6 +184,22 @@ impl RunSummary {
                 format!(", unlocks past {}", fmt_ns(self.servo.unlock_threshold_ns))
             } else {
                 String::new()
+            },
+        ));
+        out.push_str(&format!(
+            "  offset from {}; tracking starts from {}\n",
+            if self.servo.paired_legs {
+                "paired legs"
+            } else {
+                "the filtered path delay"
+            },
+            if self.servo.handover_mean_samples > 0 {
+                format!(
+                    "acquisition's mean over {} samples",
+                    self.servo.handover_mean_samples
+                )
+            } else {
+                "acquisition's last value".to_string()
             },
         ));
         match (&self.master, &self.grandmaster) {
@@ -286,122 +307,337 @@ pub fn fmt_ns(ns: f64) -> String {
 /// twelve packets a second and the simplest possible structure is the one
 /// least likely to add jitter of its own to the thing it measures.
 pub fn run(io: &mut dyn PtpIo, cfg: &RunConfig, machine: &str) -> io::Result<RunSummary> {
+    run_watching(io, cfg, machine, &mut |_, _| {}, None)
+}
+
+/// [`run`], handing each [`ClockEvent`] to `on_event` as it happens, with
+/// the run's first-sample instant to time it from — so a person watching
+/// sees a lock lost when it is lost, not 45 s later — and writing the
+/// wire to `record` when given one ([`replay`] reads it back).
+pub fn run_watching(
+    io: &mut dyn PtpIo,
+    cfg: &RunConfig,
+    machine: &str,
+    on_event: &mut dyn FnMut(&ClockEvent, f64),
+    mut record: Option<&mut dyn Write>,
+) -> io::Result<RunSummary> {
     let identity = io.identity();
-    let servo = cfg.servo;
-    let mut follower = Follower::new(FollowerConfig {
-        domain: cfg.domain,
-        identity,
-        delay_req_interval_s: cfg.delay_req_interval_s,
-        match_mode: cfg.match_mode,
-        servo,
-        path_delay_filter_len: cfg.path_delay_filter_len,
-        announce_timeout_s: 5.0,
-    });
+    let mut driver = Driver::new(cfg, identity);
+    if let Some(out) = record.as_deref_mut() {
+        writeln!(
+            out,
+            "# lunalux-ptp recording v1 — PTP-09; `ptpwatch --replay` reads it"
+        )?;
+        writeln!(
+            out,
+            "identity {} {} {}",
+            hex(&identity.clock.0),
+            identity.port,
+            io.quality().name()
+        )?;
+    }
 
     let start = io.sched_now_ns();
     let deadline = start + cfg.seconds * 1e9;
     let mut buf = [0u8; 2_048];
-    let mut series: Vec<OffsetSample> = Vec::new();
-    let mut unstamped_syncs = 0u64;
-    let mut reqs_without_tx_stamp = 0u64;
-    let mut first_sample_ns: Option<f64> = None;
-    let mut first_lock_ns: Option<f64> = None;
-    let mut master_seen = None;
 
     while io.sched_now_ns() < deadline {
         io.wait(50)?;
         while let Some(got) = io.recv(&mut buf)? {
             let msg = &buf[..got.len];
-            // A Sync we cannot stamp in the run's own timestamping domain
-            // is not a weaker sample, it is a sample from a different
-            // clock. Drop it and count it.
-            if !got.kernel_stamped && is_event_with_timestamp(msg) {
-                unstamped_syncs += 1;
-                continue;
+            if let Some(out) = record.as_deref_mut() {
+                writeln!(
+                    out,
+                    "rx {:.3} {:.3} {} {} {}",
+                    got.ts_ns,
+                    got.sched_ns,
+                    got.read_lag_ns
+                        .map_or("-".to_string(), |l| format!("{l:.3}")),
+                    u8::from(got.kernel_stamped),
+                    hex(msg)
+                )?;
             }
-            let at = Stamp {
-                ts_ns: got.ts_ns,
-                sched_ns: got.sched_ns,
-            };
-            if let Some(sample) = follower.on_message(at, msg) {
-                if first_sample_ns.is_none() {
-                    first_sample_ns = Some(got.sched_ns);
-                }
-                if sample.state == LockState::Locked && first_lock_ns.is_none() {
-                    first_lock_ns = Some(got.sched_ns);
-                }
-                series.push(sample);
-            }
-            if master_seen.is_none() {
-                master_seen = follower.master().map(|m| {
-                    (
-                        m.identity.to_string(),
-                        m.grandmaster.to_string(),
-                        m.timescale.name(),
-                        m.announce.clock_class,
-                        m.announce.time_source_name(),
-                    )
-                });
-            }
+            driver.received(&got, msg, on_event);
         }
 
         let now = io.sched_now_ns();
-        follower.check_announce_timeout(now);
-        if let Some(seq) = follower.delay_req_due(now) {
-            let msg = follower.build_delay_req(seq);
+        driver.follower.check_announce_timeout(now);
+        if let Some(seq) = driver.follower.delay_req_due(now) {
+            let msg = driver.follower.build_delay_req(seq);
             match io.send_delay_req(&msg)? {
-                Some(t3) => follower.on_delay_req_sent(seq, t3),
-                None => reqs_without_tx_stamp += 1,
+                Some(t3) => {
+                    if let Some(out) = record.as_deref_mut() {
+                        writeln!(out, "tx {seq} {t3:.3} {now:.3}")?;
+                    }
+                    driver.follower.on_delay_req_sent(seq, t3);
+                }
+                None => driver.reqs_without_tx_stamp += 1,
             }
         }
     }
 
     let duration_s = (io.sched_now_ns() - start) / 1e9;
-    let steady: Vec<&OffsetSample> = series.iter().skip(cfg.warmup_samples).collect();
-    let offsets: Vec<f64> = steady.iter().map(|s| s.filtered_offset_ns).collect();
-    let delays: Vec<f64> = steady.iter().map(|s| s.path_delay_ns).collect();
-    let freqs: Vec<f64> = steady.iter().map(|s| s.freq_ppb).collect();
-    let locked = steady.iter().filter(|s| s.state.is_locked()).count();
-
-    let offset = Spread::of(&offsets);
-    let abs_offset = Spread::of(&offsets.iter().map(|o| o.abs()).collect::<Vec<_>>());
-    Ok(RunSummary {
-        machine: machine.to_string(),
-        interface: cfg.interface.clone(),
-        // What the socket **got**, never what the caller asked for.
-        quality: io.quality(),
-        timestamp_note: io.timestamp_note().map(str::to_string),
-        servo,
-        match_mode: cfg.match_mode,
-        domain: cfg.domain,
+    Ok(driver.finish(
+        cfg,
+        machine,
+        identity,
+        io.quality(),
+        io.timestamp_note().map(str::to_string),
         duration_s,
-        identity: identity.to_string(),
-        master: master_seen.as_ref().map(|m| m.0.clone()),
-        grandmaster: master_seen.as_ref().map(|m| m.1.clone()),
-        timescale: master_seen.as_ref().map(|m| m.2),
-        clock_class: master_seen.as_ref().map(|m| m.3),
-        time_source: master_seen.as_ref().map(|m| m.4),
-        final_state: follower.state(),
-        time_to_lock_s: match (first_sample_ns, first_lock_ns) {
-            (Some(a), Some(b)) => Some((b - a) / 1e9),
-            _ => None,
-        },
-        locked_fraction: if steady.is_empty() {
-            0.0
-        } else {
-            locked as f64 / steady.len() as f64
-        },
-        samples: series.len(),
-        wander_ns: offset.range,
-        offset,
-        abs_offset,
-        path_delay: Spread::of(&delays),
-        freq_ppb: Spread::of(&freqs),
-        stats: follower.stats(),
-        unstamped_syncs,
-        delay_reqs_without_tx_stamp: reqs_without_tx_stamp,
-        series: steady.iter().map(|s| **s).collect(),
-    })
+    ))
+}
+
+/// Re-runs a recorded wire ([`run_watching`]'s `record`) through this
+/// build's follower, with `cfg`'s servo and filters (PTP-09).
+///
+/// Every packet arrives with the stamps it had, and every Delay_Req
+/// leaves when it left, so the only thing that differs from the live run
+/// is the code — which is what a fix is measured by. `cfg.seconds` and
+/// the interface are ignored: the recording says what happened.
+pub fn replay(
+    input: &mut dyn BufRead,
+    cfg: &RunConfig,
+    machine: &str,
+    on_event: &mut dyn FnMut(&ClockEvent, f64),
+) -> io::Result<RunSummary> {
+    let bad = |line: usize, why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("recording line {line}: {why}"),
+        )
+    };
+    let mut driver: Option<Driver> = None;
+    let mut identity = None;
+    let mut quality = TimestampQuality::Software;
+    let mut first_sched: Option<f64> = None;
+    let mut last_sched = 0.0_f64;
+    let mut buf = Vec::with_capacity(2_048);
+
+    for (n, line) in input.lines().enumerate() {
+        let line = line?;
+        let n = n + 1;
+        let mut f = line.split_whitespace();
+        match f.next() {
+            None | Some("#") => {}
+            Some(w) if w.starts_with('#') => {}
+            Some("identity") => {
+                let clock = unhex(f.next().unwrap_or(""))
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .ok_or_else(|| bad(n, "identity clock"))?;
+                let port = f
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or_else(|| bad(n, "identity port"))?;
+                if f.next() == Some("hardware") {
+                    quality = TimestampQuality::Hardware;
+                }
+                let id = PortIdentity {
+                    clock: crate::wire::ClockId(clock),
+                    port,
+                };
+                identity = Some(id);
+                driver = Some(Driver::new(cfg, id));
+            }
+            Some("rx") => {
+                let d = driver
+                    .as_mut()
+                    .ok_or_else(|| bad(n, "rx before identity"))?;
+                let num = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok());
+                let ts_ns = num(f.next()).ok_or_else(|| bad(n, "rx ts"))?;
+                let sched_ns = num(f.next()).ok_or_else(|| bad(n, "rx sched"))?;
+                let read_lag_ns = num(f.next());
+                let kernel_stamped = f.next() == Some("1");
+                buf.clear();
+                buf.extend(unhex(f.next().unwrap_or("")).ok_or_else(|| bad(n, "rx bytes"))?);
+                first_sched.get_or_insert(sched_ns);
+                last_sched = sched_ns;
+                let got = Received {
+                    len: buf.len(),
+                    ts_ns,
+                    sched_ns,
+                    kernel_stamped,
+                    read_lag_ns,
+                };
+                d.received(&got, &buf, on_event);
+                d.follower.check_announce_timeout(sched_ns);
+            }
+            Some("tx") => {
+                let d = driver
+                    .as_mut()
+                    .ok_or_else(|| bad(n, "tx before identity"))?;
+                let seq = f
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .ok_or_else(|| bad(n, "tx sequence"))?;
+                let t3 = f
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .ok_or_else(|| bad(n, "tx t3"))?;
+                d.follower.on_delay_req_sent(seq, t3);
+            }
+            Some(other) => return Err(bad(n, &format!("unknown line kind {other:?}"))),
+        }
+    }
+
+    let (driver, identity) = match (driver, identity) {
+        (Some(d), Some(i)) => (d, i),
+        _ => return Err(bad(0, "no identity line: not a recording")),
+    };
+    let duration_s = first_sched.map_or(0.0, |f| (last_sched - f) / 1e9);
+    Ok(driver.finish(cfg, machine, identity, quality, None, duration_s))
+}
+
+/// What a run and a replay share: the follower, and everything counted
+/// as its samples come out.
+struct Driver {
+    follower: Follower,
+    watch: LockWatch,
+    series: Vec<OffsetSample>,
+    events: Vec<ClockEvent>,
+    unstamped_syncs: u64,
+    reqs_without_tx_stamp: u64,
+    first_sample_ns: Option<f64>,
+    first_lock_ns: Option<f64>,
+    master_seen: Option<(String, String, &'static str, u8, &'static str)>,
+}
+
+impl Driver {
+    fn new(cfg: &RunConfig, identity: PortIdentity) -> Driver {
+        let servo = cfg.servo;
+        Driver {
+            follower: Follower::new(FollowerConfig {
+                domain: cfg.domain,
+                identity,
+                delay_req_interval_s: cfg.delay_req_interval_s,
+                match_mode: cfg.match_mode,
+                servo,
+                path_delay_filter_len: cfg.path_delay_filter_len,
+                announce_timeout_s: 5.0,
+            }),
+            watch: LockWatch::new(servo.unlock_threshold_ns.max(servo.lock_threshold_ns)),
+            series: Vec::new(),
+            events: Vec::new(),
+            unstamped_syncs: 0,
+            reqs_without_tx_stamp: 0,
+            first_sample_ns: None,
+            first_lock_ns: None,
+            master_seen: None,
+        }
+    }
+
+    fn received(&mut self, got: &Received, msg: &[u8], on_event: &mut dyn FnMut(&ClockEvent, f64)) {
+        // A Sync we cannot stamp in the run's own timestamping domain
+        // is not a weaker sample, it is a sample from a different
+        // clock. Drop it and count it.
+        if !got.kernel_stamped && is_event_with_timestamp(msg) {
+            self.unstamped_syncs += 1;
+            return;
+        }
+        let at = Stamp {
+            ts_ns: got.ts_ns,
+            sched_ns: got.sched_ns,
+            read_lag_ns: got.read_lag_ns,
+        };
+        if let Some(sample) = self.follower.on_message(at, msg) {
+            if self.first_sample_ns.is_none() {
+                self.first_sample_ns = Some(got.sched_ns);
+            }
+            if sample.state == LockState::Locked && self.first_lock_ns.is_none() {
+                self.first_lock_ns = Some(got.sched_ns);
+            }
+            let start = self.series.first().map_or(sample.local_ns, |s| s.local_ns);
+            for event in self.watch.on_sample(&sample) {
+                on_event(&event, start);
+                self.events.push(event);
+            }
+            self.series.push(sample);
+        }
+        if self.master_seen.is_none() {
+            self.master_seen = self.follower.master().map(|m| {
+                (
+                    m.identity.to_string(),
+                    m.grandmaster.to_string(),
+                    m.timescale.name(),
+                    m.announce.clock_class,
+                    m.announce.time_source_name(),
+                )
+            });
+        }
+    }
+
+    fn finish(
+        self,
+        cfg: &RunConfig,
+        machine: &str,
+        identity: PortIdentity,
+        quality: TimestampQuality,
+        timestamp_note: Option<String>,
+        duration_s: f64,
+    ) -> RunSummary {
+        let series = self.series;
+        let steady: Vec<&OffsetSample> = series.iter().skip(cfg.warmup_samples).collect();
+        let offsets: Vec<f64> = steady.iter().map(|s| s.filtered_offset_ns).collect();
+        let delays: Vec<f64> = steady.iter().map(|s| s.path_delay_ns).collect();
+        let freqs: Vec<f64> = steady.iter().map(|s| s.freq_ppb).collect();
+        let locked = steady.iter().filter(|s| s.state.is_locked()).count();
+
+        let offset = Spread::of(&offsets);
+        let abs_offset = Spread::of(&offsets.iter().map(|o| o.abs()).collect::<Vec<_>>());
+        let master_seen = self.master_seen;
+        RunSummary {
+            machine: machine.to_string(),
+            interface: cfg.interface.clone(),
+            // What the socket **got**, never what the caller asked for.
+            quality,
+            timestamp_note,
+            servo: cfg.servo,
+            match_mode: cfg.match_mode,
+            domain: cfg.domain,
+            duration_s,
+            identity: identity.to_string(),
+            master: master_seen.as_ref().map(|m| m.0.clone()),
+            grandmaster: master_seen.as_ref().map(|m| m.1.clone()),
+            timescale: master_seen.as_ref().map(|m| m.2),
+            clock_class: master_seen.as_ref().map(|m| m.3),
+            time_source: master_seen.as_ref().map(|m| m.4),
+            final_state: self.follower.state(),
+            time_to_lock_s: match (self.first_sample_ns, self.first_lock_ns) {
+                (Some(a), Some(b)) => Some((b - a) / 1e9),
+                _ => None,
+            },
+            locked_fraction: if steady.is_empty() {
+                0.0
+            } else {
+                locked as f64 / steady.len() as f64
+            },
+            samples: series.len(),
+            wander_ns: offset.range,
+            offset,
+            abs_offset,
+            path_delay: Spread::of(&delays),
+            freq_ppb: Spread::of(&freqs),
+            stats: self.follower.stats(),
+            unstamped_syncs: self.unstamped_syncs,
+            delay_reqs_without_tx_stamp: self.reqs_without_tx_stamp,
+            series: steady.iter().map(|s| **s).collect(),
+            first_sample_ns: series.first().map(|s| s.local_ns),
+            events: self.events,
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Whether a message's arrival instant is one the servo will use, and so

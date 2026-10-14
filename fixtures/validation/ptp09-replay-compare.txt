@@ -1,0 +1,23 @@
+recording                                       before (main)                                 after (PTP-09)
+lab-brat-cpu-step-20261013-204215               1 lost  3.4s out, lock@ 6.9s, p99 163.9us     0 lost  0.0s out, lock@13.1s, p99  63.4us
+lab-brat-cpu-step-20261013-204401               0 lost  0.0s out, lock@ 4.4s, p99 109.9us     0 lost  0.0s out, lock@10.0s, p99  69.8us
+lab-brat-idle-20261013-204037                   1 lost  2.7s out, lock@ 7.9s, p99 125.8us     0 lost  0.0s out, lock@10.0s, p99  53.2us
+lab-brat-idle-20261013-204126                   0 lost  0.0s out, lock@ 5.0s, p99  69.1us     0 lost  0.0s out, lock@10.0s, p99  42.9us
+lab-brat-idle-20261013-204308                   0 lost  0.0s out, lock@ 9.4s, p99  58.0us     0 lost  0.0s out, lock@10.0s, p99  39.5us
+lab-brat-idle-20261013-211109                   0 lost  0.0s out, lock@ 4.1s, p99 103.9us     0 lost  0.0s out, lock@10.0s, p99  36.3us
+lab-brat-idle-20261013-211458                   1 lost  5.1s out, lock@ 6.9s, p99 137.3us     0 lost  0.0s out, lock@10.0s, p99  67.3us
+lab-brat-wall-20261013-211947                   0 lost  0.0s out, lock@ 2.5s, p99  57.4us     0 lost  0.0s out, lock@10.0s, p99  79.6us
+lab-brat-wall-full-20261013-210917              0 lost  0.0s out, lock@11.1s, p99  77.0us     0 lost  0.0s out, lock@10.0s, p99  86.8us
+lab-brat-wall-full-20261013-211547              1 lost  0.0s out, lock@11.2s, p99 176.4us     1 lost  0.0s out, lock@11.1s, p99 157.3us
+prawnstar-cpu-20261013-204625                   0 lost  0.0s out, lock@ 2.5s, p99  44.9us     0 lost  0.0s out, lock@10.0s, p99  25.7us
+prawnstar-cpu-step-20261013-203910              0 lost  0.0s out, lock@ 2.5s, p99  78.7us     0 lost  0.0s out, lock@10.0s, p99  48.9us
+prawnstar-cpu-step-20261013-204444              1 lost  0.0s out, lock@18.6s, p99 285.4us     0 lost  0.0s out, lock@10.0s, p99  78.4us
+prawnstar-cpu-step-20261013-204803              1 lost  0.0s out, lock@12.9s, p99 305.3us     0 lost  0.0s out, lock@10.3s, p99 127.7us
+prawnstar-idle-20261013-204356                  0 lost  0.0s out, lock@12.1s, p99 101.5us     0 lost  0.0s out, lock@10.3s, p99  71.1us
+prawnstar-idle-20261013-204532                  1 lost  8.4s out, lock@ 4.4s, p99 142.1us     0 lost  0.0s out, lock@11.1s, p99  58.2us
+prawnstar-idle-20261013-204713                  0 lost  0.0s out, lock@11.8s, p99 117.8us     0 lost  0.0s out, lock@11.6s, p99  47.7us
+prawnstar-idle-20261013-211020                  0 lost  0.0s out, lock@13.5s, p99  81.0us     0 lost  0.0s out, lock@10.0s, p99  98.2us
+prawnstar-idle-20261013-211258                  1 lost  7.6s out, lock@ 4.1s, p99 157.9us     0 lost  0.0s out, lock@12.7s, p99  51.9us
+prawnstar-wall-20261013-211851                  0 lost  0.0s out, lock@ 7.0s, p99  72.3us     0 lost  0.0s out, lock@10.0s, p99  53.1us
+prawnstar-wall-full-20261013-210808             0 lost  0.0s out, lock@ 2.5s, p99  36.6us     0 lost  0.0s out, lock@10.0s, p99  22.4us
+prawnstar-wall-full-20261013-211401             0 lost  0.0s out, lock@ 2.5s, p99  65.1us     0 lost  0.0s out, lock@10.0s, p99  25.8us

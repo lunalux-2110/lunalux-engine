@@ -258,6 +258,15 @@ pub fn ptp_status_json(status: &crate::ptp::PtpStatus) -> Value {
         // automation system does not hard-code where a fault starts.
         "empty_wakes_per_s": status.empty_wakes_per_s,
         "empty_wakes_limit": lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S,
+        // PTP-09: lock losses in the last hour, and the last one's cause —
+        // one word for a machine, a sentence for a person. `null` when no
+        // follower is running.
+        "lock_losses_last_hour": status.lock_losses.as_ref().map(|l| l.last_hour),
+        "last_lock_loss": status.lock_losses.as_ref().and_then(|l| l.last.as_ref()).map(|last| json!({
+            "ago_s": last.ago.as_secs_f64(),
+            "cause": last.cause,
+            "why": last.why,
+        })),
         // The trend, oldest first, as the page draws it: how long ago,
         // and what the offset was then (ADR 0030 §8). Kept by the service
         // rather than by a browser tab, so a reload does not lose it.

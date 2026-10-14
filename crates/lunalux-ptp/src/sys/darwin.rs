@@ -305,6 +305,8 @@ fn recv_stamped(
         ts_ns,
         sched_ns,
         kernel_stamped,
+        // One clock, the mach timebase, on both sides.
+        read_lag_ns: kernel_stamped.then(|| (sched_ns - ts_ns).max(0.0)),
     }))
 }
 

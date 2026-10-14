@@ -180,6 +180,18 @@ struct Cli {
     #[arg(long)]
     unlock_band_us: Option<f64>,
 
+    /// How the offset is formed: `paired` (this Sync's forward leg against
+    /// the latest Delay_Req's reverse leg) or `path-delay` (the forward leg
+    /// less the filtered path delay). Defaults to the profile's: paired
+    /// on software stamps (PTP-09), path-delay on hardware.
+    #[arg(long)]
+    offset_from: Option<OffsetFrom>,
+
+    /// Samples of acquisition whose mean frequency tracking starts from;
+    /// 0 hands over the last value. Defaults to the profile's (PTP-09).
+    #[arg(long)]
+    handover_mean: Option<u64>,
+
     /// PTP multicast group.
     #[arg(long, default_value_t = wire::PRIMARY_GROUP)]
     group: Ipv4Addr,
@@ -192,6 +204,27 @@ struct Cli {
     /// re-deriving the summary elsewhere.
     #[arg(long)]
     csv: bool,
+
+    /// Print one `event ...` line the moment the clock loses its lock,
+    /// regains it, or steps — with the cause, and the facts around it:
+    /// missed Syncs, how late the machine read one, the grandmaster's own
+    /// time jumping, the path delay moving (PTP-09). With `--host-clock`,
+    /// the machine's clock's changes of state, as its region shows them.
+    #[arg(long)]
+    events: bool,
+
+    /// Write every PTP message received, with its stamps, and every
+    /// Delay_Req sent, to this file — a recording `--replay` can run
+    /// through another build or another tuning (PTP-09).
+    #[arg(long, value_name = "FILE")]
+    record: Option<std::path::PathBuf>,
+
+    /// Run a `--record`ed wire through this build's follower instead of
+    /// listening to the network: the same packets at the same instants,
+    /// so the only thing that differs is the code and the tuning given
+    /// here. Opens no socket.
+    #[arg(long, value_name = "FILE")]
+    replay: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -199,6 +232,12 @@ enum Stamps {
     Auto,
     Hardware,
     Software,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OffsetFrom {
+    Paired,
+    PathDelay,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -236,10 +275,16 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     if cli.scan {
         return scan_for_masters(&cli);
     }
-    let interface = cli.interface.clone().ok_or(
-        "--interface names the network to follow PTP on (or --host-clock to read this \
+    let interface = if cli.replay.is_some() {
+        cli.interface
+            .clone()
+            .unwrap_or_else(|| "(replay)".to_string())
+    } else {
+        cli.interface.clone().ok_or(
+            "--interface names the network to follow PTP on (or --host-clock to read this \
          machine's own clock, or --scan to find grandmasters)",
-    )?;
+        )?
+    };
 
     let asked = match cli.timestamps {
         // The best this platform can do. macOS has no PHC at all, so
@@ -266,14 +311,23 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
         warmup_samples: cli.warmup_samples,
     };
 
-    let machine = cli.machine.unwrap_or_else(hostname);
+    let machine = cli.machine.clone().unwrap_or_else(hostname);
     // **Open the socket before tuning the servo.** What was asked for is
     // not what was got: a Linux NIC with no PHC gives software
     // timestamps, and hardware gains on a 34 µs software stamp are a
     // loop chasing its own noise. The overrides below are applied after,
-    // so an explicit `--kp` still wins over either profile.
-    let mut io = lunalux_ptp::open_io(&cfg).map_err(|e| e.to_string())?;
-    cfg.quality = io.quality();
+    // so an explicit `--kp` still wins over either profile. A replay has
+    // no socket: the recording's own stamps are software unless
+    // `--timestamps hardware` says otherwise.
+    let mut io = match cli.replay {
+        Some(_) => None,
+        None => Some(lunalux_ptp::open_io(&cfg).map_err(|e| e.to_string())?),
+    };
+    cfg.quality = match (&io, cli.timestamps) {
+        (Some(io), _) => io.quality(),
+        (None, Stamps::Hardware) => TimestampQuality::Hardware,
+        (None, _) => TimestampQuality::Software,
+    };
     cfg.servo = ServoConfig::for_quality(cfg.quality);
     let servo = &mut cfg.servo;
     if let Some(v) = cli.kp {
@@ -302,27 +356,88 @@ fn real_main(cli: Cli) -> Result<ExitCode, String> {
     if let Some(v) = cli.unlock_band_us {
         servo.unlock_threshold_ns = v * 1_000.0;
     }
+    if let Some(v) = cli.offset_from {
+        servo.paired_legs = matches!(v, OffsetFrom::Paired);
+    }
+    if let Some(v) = cli.handover_mean {
+        servo.handover_mean_samples = v;
+    }
 
-    eprintln!(
-        "ptpwatch: {} — listening {:.0} s",
-        lunalux_ptp::sys::describe(io.as_ref()),
-        cfg.seconds
-    );
-    let summary = run::run(io.as_mut(), &cfg, &machine).map_err(|e| e.to_string())?;
+    let events = cli.events;
+    let mut on_event = |event: &lunalux_ptp::lockwatch::ClockEvent, start: f64| {
+        if events {
+            use std::io::Write;
+            println!("{}", event.line(start));
+            let _ = std::io::stdout().flush();
+        }
+    };
+    let summary = match (io.as_mut(), &cli.replay) {
+        (Some(io), _) => {
+            eprintln!(
+                "ptpwatch: {} — listening {:.0} s",
+                lunalux_ptp::sys::describe(io.as_ref()),
+                cfg.seconds
+            );
+            let mut record = match &cli.record {
+                Some(path) => Some(std::io::BufWriter::new(
+                    std::fs::File::create(path)
+                        .map_err(|e| format!("--record {}: {e}", path.display()))?,
+                )),
+                None => None,
+            };
+            let summary = run::run_watching(
+                io.as_mut(),
+                &cfg,
+                &machine,
+                &mut on_event,
+                record.as_mut().map(|w| w as &mut dyn std::io::Write),
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(mut w) = record {
+                use std::io::Write;
+                w.flush().map_err(|e| format!("--record: {e}"))?;
+            }
+            summary
+        }
+        (None, Some(path)) => {
+            eprintln!("ptpwatch: replaying {}", path.display());
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("--replay {}: {e}", path.display()))?;
+            run::replay(
+                &mut std::io::BufReader::new(file),
+                &cfg,
+                &machine,
+                &mut on_event,
+            )
+            .map_err(|e| e.to_string())?
+        }
+        (None, None) => unreachable!("a run without --replay opened a socket above"),
+    };
 
     print!("{}", summary.render_text());
     if cli.csv {
-        println!("\nlocal_ns,offset_ns,filtered_offset_ns,path_delay_ns,freq_ppb,state,stepped");
+        println!(
+            "\nlocal_ns,offset_ns,filtered_offset_ns,path_delay_ns,freq_ppb,state,stepped,\
+             sequence_id,syncs_missed,since_last_ns,read_lag_ns,origin_jump_ns,delay_sample_ns"
+        );
         for s in &summary.series {
             println!(
-                "{:.0},{:.1},{:.1},{:.1},{:.1},{},{}",
+                "{:.0},{:.1},{:.1},{:.1},{:.1},{},{},{},{},{:.0},{:.0},{:.0},{}",
                 s.local_ns,
                 s.offset_ns,
                 s.filtered_offset_ns,
                 s.path_delay_ns,
                 s.freq_ppb,
                 s.state.name(),
-                s.stepped
+                s.stepped,
+                s.seen.sequence_id,
+                s.seen.syncs_missed,
+                s.seen.since_last_ns,
+                s.seen.read_lag_ns,
+                s.seen.origin_jump_ns,
+                s.seen
+                    .delay_sample_ns
+                    .map_or_else(String::new, |d| format!("{d:.0}")),
             );
         }
     }
@@ -511,13 +626,55 @@ fn watch_host_clock(cli: &Cli) -> Result<ExitCode, String> {
         clock.path().display()
     );
 
-    let deadline = Instant::now() + Duration::from_secs_f64(cli.seconds.max(0.0));
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs_f64(cli.seconds.max(0.0));
     let mut locked;
+    // (locked, steps, error_us) at the last reading, and when the lock
+    // was last lost — for `--events`.
+    let mut last: Option<(bool, u32, f64)> = None;
+    let mut lost_at: Option<Instant> = None;
     loop {
         let raw = host.raw_clock_ns().unwrap_or(0);
         match clock.read() {
             Ok(published) => {
                 locked = published.is_locked();
+                let error_us = published.error_ns as f64 / 1000.0;
+                if cli.events {
+                    let t = started.elapsed().as_secs_f64();
+                    // Where the clock stood when the watch began: a watch
+                    // started mid-settle would otherwise open on a
+                    // `locked` line with no loss before it.
+                    if last.is_none() {
+                        println!(
+                            "event start t={t:.3}s state={} error_us={error_us:.1} steps={}",
+                            published.state.name(),
+                            published.steps
+                        );
+                    }
+                    if let Some((was_locked, was_steps, was_error_us)) = last {
+                        if published.steps > was_steps {
+                            println!(
+                                "event step t={t:.3}s steps={} error_us={error_us:.1}",
+                                published.steps
+                            );
+                        }
+                        if was_locked && !locked {
+                            lost_at = Some(Instant::now());
+                            println!(
+                                "event lock_lost t={t:.3}s state={} error_us={error_us:.1} \
+                                 error_before_us={was_error_us:.1}",
+                                published.state.name()
+                            );
+                        } else if !was_locked && locked {
+                            let out = lost_at
+                                .take()
+                                .map(|at| format!(" out_for_s={:.1}", at.elapsed().as_secs_f64()))
+                                .unwrap_or_default();
+                            println!("event locked t={t:.3}s error_us={error_us:.1}{out}");
+                        }
+                    }
+                    last = Some((locked, published.steps, error_us));
+                }
                 let gm = lunalux_ptp_clock::grandmaster_of(&published)
                     .map(|g| g.identity)
                     .unwrap_or_else(|| "-".to_string());
