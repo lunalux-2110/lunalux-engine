@@ -1,0 +1,76 @@
+v=0
+o=- 2773511077 1 IN IP4 10.0.0.99
+s=PTP-09 pattern 3
+t=0 0
+m=video 5031 RTP/AVP 96
+c=IN IP4 239.21.39.3/64
+a=source-filter: incl IN IP4 239.21.39.3 10.0.0.99
+a=rtcp:5032
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=14-98-77-82-B5-41
+a=mediaclk:direct=0
+a=sendonly
+pattern: sending 1920x1080@60 to 239.21.39.3:5031 as 'PTP-09 pattern 3'
+v=0
+o=- 2938611963 1 IN IP4 10.0.0.99
+s=PTP-09 pattern 1
+t=0 0
+m=video 5031 RTP/AVP 96
+c=IN IP4 239.21.39.1/64
+a=source-filter: incl IN IP4 239.21.39.1 10.0.0.99
+a=rtcp:5032
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=14-98-77-82-B5-41
+a=mediaclk:direct=0
+a=sendonly
+v=0
+o=- 3368413450 1 IN IP4 10.0.0.99
+s=PTP-09 pattern 2
+t=0 0
+m=video 5031 RTP/AVP 96
+c=IN IP4 239.21.39.2/64
+a=source-filter: incl IN IP4 239.21.39.2 10.0.0.99
+a=rtcp:5032
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=14-98-77-82-B5-41
+a=mediaclk:direct=0
+a=sendonly
+v=0
+o=- 3856036540 1 IN IP4 10.0.0.99
+s=PTP-09 pattern 4
+t=0 0
+m=video 5031 RTP/AVP 96
+c=IN IP4 239.21.39.4/64
+a=source-filter: incl IN IP4 239.21.39.4 10.0.0.99
+a=rtcp:5032
+a=rtpmap:96 raw/90000
+a=fmtp:96 sampling=YCbCr-4:2:2;width=1920;height=1080;exactframerate=60;depth=10;colorimetry=BT709;PM=2110GPM;SSN=ST2110-20:2017;TP=2110TPW
+a=ts-refclk:localmac=14-98-77-82-B5-41
+a=mediaclk:direct=0
+a=sendonly
+pattern: sending 1920x1080@60 to 239.21.39.1:5031 as 'PTP-09 pattern 1'
+pattern: sending 1920x1080@60 to 239.21.39.2:5031 as 'PTP-09 pattern 2'
+pattern: sending 1920x1080@60 to 239.21.39.4:5031 as 'PTP-09 pattern 4'
+[   10.01s] PTP-09 pattern 2: frames 601 sent / 0 dropped / 0 skipped | packets 2596721 queued, 3136838968 bytes | tx 2435872 sent, 945891 late, 155585 drops, 58.0/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.01s] PTP-09 pattern 3: frames 601 sent / 0 dropped / 0 skipped | packets 2596468 queued, 3136533344 bytes | tx 2438012 sent, 842979 late, 153288 drops, 57.8/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.01s] PTP-09 pattern 4: frames 601 sent / 0 dropped / 0 skipped | packets 2596775 queued, 3136904200 bytes | tx 2440010 sent, 955449 late, 151450 drops, 58.0/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   10.01s] PTP-09 pattern 1: frames 601 sent / 0 dropped / 0 skipped | packets 2596709 queued, 3136824472 bytes | tx 2434724 sent, 907114 late, 157198 drops, 57.9/syscall | rtcp 11 sent, 0 dropped [unexplained drops]
+[   20.01s] PTP-09 pattern 2: frames 1201 sent / 0 dropped / 0 skipped | packets 5189083 queued, 6268412264 bytes | tx 4871967 sent, 1977295 late, 311422 drops, 58.1/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   20.01s] PTP-09 pattern 3: frames 1201 sent / 0 dropped / 0 skipped | packets 5188766 queued, 6268029328 bytes | tx 4876274 sent, 1751663 late, 307348 drops, 57.9/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   20.01s] PTP-09 pattern 4: frames 1201 sent / 0 dropped / 0 skipped | packets 5188777 queued, 6268042616 bytes | tx 4877164 sent, 2096837 late, 306669 drops, 58.2/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   20.03s] PTP-09 pattern 1: frames 1202 sent / 0 dropped / 0 skipped | packets 5193102 queued, 6273267216 bytes | tx 4874898 sent, 1898336 late, 312954 drops, 58.0/syscall | rtcp 21 sent, 0 dropped [unexplained drops]
+[   30.01s] PTP-09 pattern 2: frames 1801 sent / 0 dropped / 0 skipped | packets 7781146 queued, 9399624368 bytes | tx 7311471 sent, 2974346 late, 464170 drops, 58.1/syscall | rtcp 31 sent, 0 dropped [unexplained drops]
+[   30.01s] PTP-09 pattern 4: frames 1801 sent / 0 dropped / 0 skipped | packets 7780731 queued, 9399123048 bytes | tx 7315157 sent, 3152047 late, 460429 drops, 58.2/syscall | rtcp 31 sent, 0 dropped [unexplained drops]
+[   30.02s] PTP-09 pattern 3: frames 1802 sent / 0 dropped / 0 skipped | packets 7785124 queued, 9404429792 bytes | tx 7317371 sent, 2755420 late, 462771 drops, 57.9/syscall | rtcp 31 sent, 0 dropped [unexplained drops]
+[   30.04s] PTP-09 pattern 1: frames 1803 sent / 0 dropped / 0 skipped | packets 7789031 queued, 9409149448 bytes | tx 7316328 sent, 2957718 late, 467711 drops, 58.0/syscall | rtcp 31 sent, 0 dropped [unexplained drops]
+[   40.02s] PTP-09 pattern 2: frames 2402 sent / 0 dropped / 0 skipped | packets 10377670 queued, 12536225360 bytes | tx 9752774 sent, 3995188 late, 619393 drops, 58.1/syscall | rtcp 41 sent, 0 dropped [unexplained drops]
+[   40.02s] PTP-09 pattern 4: frames 2402 sent / 0 dropped / 0 skipped | packets 10376870 queued, 12535258960 bytes | tx 9754553 sent, 4197632 late, 617453 drops, 58.2/syscall | rtcp 41 sent, 0 dropped [unexplained drops]
+[   40.04s] PTP-09 pattern 3: frames 2403 sent / 0 dropped / 0 skipped | packets 10381045 queued, 12540302360 bytes | tx 9756325 sent, 3729862 late, 620046 drops, 57.9/syscall | rtcp 41 sent, 0 dropped [unexplained drops]
+[   40.04s] PTP-09 pattern 1: frames 2403 sent / 0 dropped / 0 skipped | packets 10381401 queued, 12540732408 bytes | tx 9753573 sent, 4018238 late, 622518 drops, 58.1/syscall | rtcp 41 sent, 0 dropped [unexplained drops]
+[   50.04s] PTP-09 pattern 2: frames 3003 sent / 0 dropped / 0 skipped | packets 12973382 queued, 15671845456 bytes | tx 12194172 sent, 5055417 late, 774402 drops, 58.1/syscall | rtcp 51 sent, 0 dropped [unexplained drops]
+[   50.04s] PTP-09 pattern 3: frames 3003 sent / 0 dropped / 0 skipped | packets 12973589 queued, 15672095512 bytes | tx 12193775 sent, 4734383 late, 774336 drops, 58.0/syscall | rtcp 51 sent, 0 dropped [unexplained drops]
+[   50.04s] PTP-09 pattern 4: frames 3003 sent / 0 dropped / 0 skipped | packets 12973433 queued, 15671907064 bytes | tx 12196078 sent, 5267465 late, 771149 drops, 58.2/syscall | rtcp 51 sent, 0 dropped [unexplained drops]
+[   50.04s] PTP-09 pattern 1: frames 3003 sent / 0 dropped / 0 skipped | packets 12973394 queued, 15671859952 bytes | tx 12191455 sent, 5015548 late, 776930 drops, 58.1/syscall | rtcp 51 sent, 0 dropped [unexplained drops]

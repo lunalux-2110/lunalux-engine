@@ -1,0 +1,19 @@
+lunalux-multiview: PTP-09 wall (opened from the command line; nothing is saved)
+lunalux-multiview: settings at http://127.0.0.1:7840/
+viewer-dev: rendering on Apple M1 (IntegratedGpu, metal backend, driver unreported)
+lunalux-multiview: prawnstar · Bars — live 239.21.39.1:5031 1920x1080
+lunalux-multiview: prawnstar · Bars — live 239.21.39.2:5031 1920x1080
+lunalux-multiview: prawnstar · Bars — live 239.21.39.3:5031 1920x1080
+lunalux-multiview: prawnstar · Bars — live 239.21.39.4:5031 1920x1080
+lunalux-multiview: BPF receive path: /dev/bpf1 on en0 (Ethernet frames, 16384 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)
+lunalux-view: a patch kept 0 tile(s) as they were, started 4 and took off 0
+lunalux-multiview: asked to quit — saving and leaving the network
+viewer-dev: GPU ms/frame: tiles 2.60 · window 1.35 = 3.94, 24 % of the GPU at 60.0 passes/s (2959 of 2961 passes timed)
+lunalux-multiview: [prawnstar · Bars] 0 frames ok, 2925 damaged, 15 dropped (0 consumer, 0 no buffer); 11322302 packets placed, 1507180 lost in 37335 events; rx 11377772 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Bars] shown 2970 / repeated 15 / skipped 3; upload 0.00 ms copy + 0.08 ms submit (worst 0.09 / 0.41) over 2970 frames
+lunalux-multiview: [prawnstar · Bars] 0 frames ok, 2925 damaged, 20 dropped (0 consumer, 0 no buffer); 11296260 packets placed, 1512762 lost in 38775 events; rx 11371568 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Bars] shown 2966 / repeated 19 / skipped 2; upload 0.00 ms copy + 0.07 ms submit (worst 0.05 / 0.38) over 2966 frames
+lunalux-multiview: [prawnstar · Bars] 0 frames ok, 2925 damaged, 14 dropped (0 consumer, 0 no buffer); 11333972 packets placed, 1499552 lost in 37473 events; rx 11385611 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Bars] shown 2973 / repeated 10 / skipped 1; upload 0.00 ms copy + 0.07 ms submit (worst 0.03 / 0.68) over 2973 frames
+lunalux-multiview: [prawnstar · Bars] 0 frames ok, 2925 damaged, 10 dropped (0 consumer, 0 no buffer); 11343121 packets placed, 1506230 lost in 38728 events; rx 11379075 packets, 0 drops, 0 kernel-tap drops
+lunalux-multiview: [prawnstar · Bars] shown 2977 / repeated 8 / skipped 1; upload 0.00 ms copy + 0.08 ms submit (worst 0.05 / 0.40) over 2977 frames

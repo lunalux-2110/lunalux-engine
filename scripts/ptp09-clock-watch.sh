@@ -7,8 +7,10 @@
 #   label     what else the machine is doing: idle, wall, cpu, cpu-step;
 #             `cpu` loads every core (`yes`) for the run: a busy machine;
 #             `cpu-step` loads them from 15 s to 30 s;
-#             `wall` runs a 2x2 wall here of four 1080p60 patterns sent from
-#             the other Mac (machine to machine), on 239.21.39.1-4:5031
+#             `wall` runs a 2x2 wall here of patterns sent from the other Mac
+#             (machine to machine), on 239.21.39.1-4:5031: two 1080p60 and
+#             two 720p60, ~7.6 Gb/s, bench day's wall 1; `wall-full` is four
+#             1080p60, ~10.4 Gb/s — more than a 10G port carries
 #   interface the PTP NIC; default: en5 on prawnstar, en0 on lab-brat
 #
 # Side by side, for the same 45 s:
@@ -85,19 +87,26 @@ stop_patterns() {
     fi
     true
 }
-if [ "$LABEL" = wall ]; then
+case "$LABEL" in
+    wall) SIZES=(1920x1080 1920x1080 1280x720 1280x720) ;;
+    wall-full) SIZES=(1920x1080 1920x1080 1920x1080 1920x1080) ;;
+    *) SIZES=() ;;
+esac
+if [ ${#SIZES[@]} -gt 0 ]; then
     PAT='~/Applications/LunaLux/bin/lunalux-pattern'
     run_other() {
         if [ "$OTHER" = lab-brat ]; then ssh lab-brat "$1"; else bash -c "$1"; fi
     }
+    SEND=""
     for n in 1 2 3 4; do
-        run_other "$PAT bars --size 1920x1080 --rate 60 --dest 239.21.39.$n:5031 \
+        size=${SIZES[$((n - 1))]}
+        run_other "$PAT bars --size $size --rate 60 --dest 239.21.39.$n:5031 \
             --iface $OTHER_IFACE --no-nmos --sdp-only" > "$OUT/tile$n.sdp" || exit 1
+        SEND="$SEND $PAT bars --size $size --rate 60 --dest 239.21.39.$n:5031 \
+            --iface $OTHER_IFACE --no-nmos --name 'PTP-09 pattern $n' \
+            --duration $((SECS + 25)) --interval 10 &"
     done
-    run_other "for n in 1 2 3 4; do $PAT bars --size 1920x1080 --rate 60 \
-        --dest 239.21.39.\$n:5031 --iface $OTHER_IFACE --no-nmos \
-        --name \"PTP-09 pattern \$n\" --duration $((SECS + 25)) --interval 10 & done; wait" \
-        > "$OUT/patterns.txt" 2>&1 &
+    run_other "$SEND wait" > "$OUT/patterns.txt" 2>&1 &
     PATTERN_PID=$!
     trap 'cleanup; stop_patterns' EXIT INT TERM HUP
     sleep 5
@@ -115,7 +124,7 @@ case "$MACHINE" in
         ssh lab-brat "mkdir -p ~/$SCRATCH" || exit 1
         scp -q target/release/lunalux-ptpwatch scripts/lib-gate-lock.sh \
             scripts/ptp09-on-machine.sh "lab-brat:$SCRATCH/" || exit 1
-        if [ "$LABEL" = wall ]; then
+        if [ ${#SIZES[@]} -gt 0 ]; then
             ssh lab-brat "mkdir -p ~/$SCRATCH/out" && scp -q "$OUT"/tile?.sdp "lab-brat:$SCRATCH/out/" || exit 1
         fi
         watch_brain > "$OUT/brain.jsonl" &

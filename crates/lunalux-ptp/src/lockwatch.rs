@@ -26,6 +26,11 @@ pub const LOOK_BACK_NS: f64 = 6e9;
 /// such stamps; a millisecond is clear of both.
 pub const GRANDMASTER_JUMP_NS: f64 = 1_000_000.0;
 
+/// A Sync whose offset sits this far above the filtered one arrived late:
+/// the network held it. Arrival noise on a Mac is a few hundred
+/// microseconds at worst (M7-01); a millisecond is a queue.
+pub const LATE_SYNC_NS: f64 = 1_000_000.0;
+
 /// A Sync read this late after its stamp means the machine was busy.
 pub const LATE_READ_NS: f64 = 20_000_000.0;
 
@@ -34,8 +39,12 @@ pub const LATE_READ_NS: f64 = 20_000_000.0;
 pub enum LossCause {
     /// The follower stepped its clock.
     Stepped,
-    /// The grandmaster's own time jumped by this much in one interval.
+    /// The grandmaster's own time jumped by this much, and stayed there.
     GrandmasterJumped { by_ns: f64 },
+    /// Syncs arrived up to this late, and this many never came: the
+    /// network was holding them — a full link, or a busy switch. A late
+    /// Sync looks like a grandmaster jump that the next one takes back.
+    SyncsLate { worst_ns: f64, missed: u32 },
     /// Syncs stopped arriving: this many missed, the longest gap this long.
     SyncsMissed { missed: u32, longest_gap_ns: f64 },
     /// This machine read a Sync this late after it arrived.
@@ -53,6 +62,7 @@ impl LossCause {
         match self {
             LossCause::Stepped => "step",
             LossCause::GrandmasterJumped { .. } => "grandmaster_jump",
+            LossCause::SyncsLate { .. } => "syncs_late",
             LossCause::SyncsMissed { .. } => "syncs_missed",
             LossCause::Busy { .. } => "busy",
             LossCause::PathDelayMoved { .. } => "path_delay_moved",
@@ -67,6 +77,16 @@ impl LossCause {
             LossCause::GrandmasterJumped { by_ns } => format!(
                 "The grandmaster's clock jumped by {}.",
                 crate::run::fmt_ns(by_ns)
+            ),
+            LossCause::SyncsLate { worst_ns, missed } => format!(
+                "Sync messages arrived up to {} late{}. The network was holding them: \
+                 a full link, or a busy switch.",
+                crate::run::fmt_ns(worst_ns),
+                if missed > 0 {
+                    format!(", and {missed} never came")
+                } else {
+                    String::new()
+                }
             ),
             LossCause::SyncsMissed {
                 missed,
@@ -120,6 +140,13 @@ pub struct ClockEvent {
     pub longest_gap_ns: f64,
     pub worst_read_lag_ns: f64,
     pub worst_origin_jump_ns: f64,
+    /// The sum of the grandmaster's time jumps over the window: a step of
+    /// its clock stays in it, a late Sync's jump and the next one's
+    /// return cancel.
+    pub net_origin_jump_ns: f64,
+    /// How far the latest-arriving Sync's offset sat above the filtered
+    /// offset of its moment.
+    pub worst_late_ns: f64,
 }
 
 impl ClockEvent {
@@ -155,12 +182,15 @@ impl ClockEvent {
                 ));
                 out.push_str(&format!(
                     " freq_ppb={:.0} syncs_missed={} longest_gap_ms={:.1} \
-                     worst_read_lag_ms={:.2} worst_gm_jump_us={} cause={} why=\"{}\"",
+                     worst_read_lag_ms={:.2} worst_late_ms={:.2} worst_gm_jump_us={} \
+                 net_gm_jump_us={} cause={} why=\"{}\"",
                     self.freq_ppb,
                     self.syncs_missed,
                     self.longest_gap_ns / 1e6,
                     self.worst_read_lag_ns / 1e6,
+                    self.worst_late_ns / 1e6,
                     us(self.worst_origin_jump_ns),
+                    us(self.net_origin_jump_ns),
                     cause.name(),
                     cause.words()
                 ));
@@ -238,7 +268,16 @@ impl LockWatch {
         let mut longest_gap = 0.0_f64;
         let mut worst_lag = 0.0_f64;
         let mut worst_jump = 0.0_f64;
-        for r in &self.recent {
+        let mut net_jump = 0.0_f64;
+        let mut worst_late = 0.0_f64;
+        // The window's first sample's jump reaches back before it.
+        for (i, r) in self.recent.iter().enumerate() {
+            if i > 0 {
+                net_jump += r.seen.origin_jump_ns;
+            }
+            if !r.stepped {
+                worst_late = worst_late.max(r.offset_ns - r.filtered_offset_ns);
+            }
             missed += u32::from(r.seen.syncs_missed);
             longest_gap = longest_gap.max(r.seen.since_last_ns);
             worst_lag = worst_lag.max(r.seen.read_lag_ns);
@@ -262,21 +301,30 @@ impl LockWatch {
             longest_gap_ns: longest_gap,
             worst_read_lag_ns: worst_lag,
             worst_origin_jump_ns: worst_jump,
+            net_origin_jump_ns: net_jump,
+            worst_late_ns: worst_late,
         }
     }
 
     /// The cause, in the order the evidence is believed: a step is
-    /// certain; a grandmaster jump is one sample nothing local explains;
-    /// missing Syncs and a busy machine are measured directly; a moved
-    /// path delay is arithmetic on the offset. Wander is what is left.
+    /// certain; a grandmaster jump is a move of its time that stays;
+    /// late and missing Syncs and a busy machine are measured directly; a
+    /// moved path delay is arithmetic on the offset. Wander is what is
+    /// left.
     fn cause(&self, s: &OffsetSample) -> LossCause {
         if self.recent.iter().any(|r| r.stepped) {
             return LossCause::Stepped;
         }
         let ev = self.event(s, ClockEventKind::Stepped { by_ns: 0.0 });
-        if ev.worst_origin_jump_ns.abs() >= GRANDMASTER_JUMP_NS {
+        if ev.net_origin_jump_ns.abs() >= GRANDMASTER_JUMP_NS {
             return LossCause::GrandmasterJumped {
-                by_ns: ev.worst_origin_jump_ns,
+                by_ns: ev.net_origin_jump_ns,
+            };
+        }
+        if ev.worst_late_ns >= LATE_SYNC_NS {
+            return LossCause::SyncsLate {
+                worst_ns: ev.worst_late_ns,
+                missed: ev.syncs_missed,
             };
         }
         // Four missed is half a second without the grandmaster at 8 Sync/s.
@@ -335,6 +383,11 @@ mod tests {
     /// Forty locked samples, then one out of the band with `seen` on the
     /// sample before it; returns the events of the last.
     fn lose_with(seen: SyncSeen, path_delay_after: f64) -> Vec<ClockEvent> {
+        lose_after(&[seen], path_delay_after)
+    }
+
+    /// As [`lose_with`], with several samples' `seen` before the loss.
+    fn lose_after(seens: &[SyncSeen], path_delay_after: f64) -> Vec<ClockEvent> {
         let mut watch = LockWatch::new(BAND);
         for i in 0..40 {
             watch.on_sample(&sample(
@@ -345,15 +398,19 @@ mod tests {
                 SyncSeen::default(),
             ));
         }
+        let mut i = 40;
+        for seen in seens {
+            watch.on_sample(&sample(
+                i,
+                LockState::Locked,
+                120_000.0,
+                path_delay_after,
+                *seen,
+            ));
+            i += 1;
+        }
         watch.on_sample(&sample(
-            40,
-            LockState::Locked,
-            120_000.0,
-            path_delay_after,
-            seen,
-        ));
-        watch.on_sample(&sample(
-            41,
+            i,
             LockState::Settling,
             160_000.0,
             path_delay_after,
@@ -428,6 +485,68 @@ mod tests {
         assert_eq!(
             cause_of(&lose_with(seen, 250_000.0)),
             LossCause::GrandmasterJumped { by_ns: 2_500_000.0 }
+        );
+    }
+
+    /// PTP-09's lab-brat wall: a full link held Syncs for milliseconds.
+    /// Each late one looks like a grandmaster jump, and the next takes it
+    /// back — so it is the network, not the grandmaster.
+    #[test]
+    fn syncs_held_by_a_full_link_are_late_not_a_grandmaster_jump() {
+        let late = SyncSeen {
+            origin_jump_ns: -5_200_000.0,
+            syncs_missed: 4,
+            ..SyncSeen::default()
+        };
+        let back = SyncSeen {
+            origin_jump_ns: 5_700_000.0,
+            ..SyncSeen::default()
+        };
+        let mut watch = LockWatch::new(BAND);
+        for i in 0..40 {
+            watch.on_sample(&sample(
+                i,
+                LockState::Locked,
+                20_000.0,
+                250_000.0,
+                SyncSeen::default(),
+            ));
+        }
+        let mut held = sample(40, LockState::Locked, 120_000.0, 250_000.0, late);
+        held.offset_ns = 4_800_000.0;
+        watch.on_sample(&held);
+        watch.on_sample(&sample(41, LockState::Locked, 130_000.0, 250_000.0, back));
+        let events = watch.on_sample(&sample(
+            42,
+            LockState::Settling,
+            160_000.0,
+            250_000.0,
+            SyncSeen::default(),
+        ));
+        assert_eq!(
+            cause_of(&events),
+            LossCause::SyncsLate {
+                worst_ns: 4_680_000.0,
+                missed: 4
+            }
+        );
+        let words = cause_of(&events).words();
+        assert!(
+            words.starts_with("Sync messages arrived up to 4.680 ms late, and 4 never came."),
+            "{words}"
+        );
+
+        // A jump that stays is the grandmaster's.
+        let stayed = lose_after(
+            &[SyncSeen {
+                origin_jump_ns: 2_000_000.0,
+                ..SyncSeen::default()
+            }],
+            250_000.0,
+        );
+        assert_eq!(
+            cause_of(&stayed),
+            LossCause::GrandmasterJumped { by_ns: 2_000_000.0 }
         );
     }
 

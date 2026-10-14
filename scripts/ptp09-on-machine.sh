@@ -8,7 +8,7 @@
 # Holds the machine's gate lock for the run. `cpu` loads every core with
 # `yes` for the run and stops them after; `cpu-step` loads them from 15 s
 # to 30 s, so the run sees a machine get busy and go quiet again; `wall`
-# runs a 2x2 lunalux-multiview (the installed one) on the tile SDPs in
+# (and `wall-full`) runs a 2x2 lunalux-multiview (the installed one) on the tile SDPs in
 # $OUT/tile?.sdp for the run, from 5 s before it.
 set -u
 BIN=$1 IFACE=$2 MACHINE=$3 LABEL=$4 SECS=$5 OUT=$6
@@ -35,7 +35,7 @@ if [ "$LABEL" = cpu ]; then
     sleep 1
 fi
 
-if [ "$LABEL" = wall ]; then
+if [ "$LABEL" = wall ] || [ "$LABEL" = wall-full ]; then
     WALL=(~/Applications/LunaLux/bin/lunalux-multiview --layout 2x2 --iface "$IFACE"
           --no-nmos --stats on --name "PTP-09 wall" --duration $((SECS + 8)))
     for tile in 1 2 3 4; do WALL+=(--sdp "$OUT/tile$tile.sdp"); done
