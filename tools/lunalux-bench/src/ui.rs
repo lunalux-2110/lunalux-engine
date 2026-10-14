@@ -423,6 +423,21 @@ mod tests {
         );
     }
 
+    /// PTP-09: the PTP page counts this clock's lock losses in the last
+    /// hour and says why the last one happened, from what the service
+    /// sends.
+    #[test]
+    fn the_page_counts_lock_losses_and_says_the_last_reason() {
+        assert!(
+            PAGE.contains("status.lock_losses_last_hour"),
+            "the page does not count lock losses"
+        );
+        assert!(
+            PAGE.contains("status.last_lock_loss") && PAGE.contains("last.why"),
+            "the page does not say why the clock last lost its lock"
+        );
+    }
+
     /// PTP-06 gives the page two more things to be honest about, and
     /// both are the kind that is quietly dropped in a redesign.
     ///

@@ -1261,6 +1261,9 @@ DRIVER = r"""
                                                  && box(before).top - box(el('ptp-toggle')).bottom < 24}
                                              : null,
           mechanism: el('ptp-mechanism').textContent.trim(),
+          // PTP-09: the last lock loss's reason, under the readout.
+          lossWhy: el('ptp-loss-why') && visible(el('ptp-loss-why'))
+            ? el('ptp-loss-why').textContent.trim() : null,
           amber: coloured(tokens.warn),
           red: coloured(tokens.bad),
           dim: getComputedStyle(el('ptp-toggle-hint')).color,
@@ -1715,7 +1718,9 @@ def ptp(state="locked", mechanism="software", steps=1, enabled=True, running=Tru
                             "priority2": 128, "clock_class": 6, "clock_accuracy": 33,
                             "offset_scaled_log_variance": 20061, "steps_removed": 1,
                             "time_source": 32, "traceable": True},
-            "steps": steps, "region": "/tmp/lunalux-ptp", "note": None, **more}
+            "steps": steps, "region": "/tmp/lunalux-ptp", "note": None,
+            # PTP-09: lock losses in the last hour, and the last one's cause.
+            "lock_losses_last_hour": 0, "last_lock_loss": None, **more}
 
 
 # LX-14: demo.rs's ORDINARY_PRIORITY_WARNING, as the server sends it.
@@ -2057,6 +2062,11 @@ SCENARIOS = [
     {"name": "ptp-locked-software", "panel": "ptp", "ptp": ptp()},
     {"name": "ptp-locked-hardware", "panel": "ptp", "ptp": ptp(mechanism="hardware")},
     {"name": "ptp-after-a-step", "panel": "ptp", "ptp": ptp(steps=2)},
+    # PTP-09: a clock that lost its lock three times this hour, and why.
+    {"name": "ptp-lock-lost", "panel": "ptp",
+     "ptp": ptp(lock_losses_last_hour=3,
+                last_lock_loss={"ago_s": 250.0, "cause": "busy",
+                                "why": "This machine was busy: a Sync waited 30.0 ms to be read."})},
     {"name": "ptp-not-running", "panel": "ptp",
      "ptp": ptp(running=False, note="The PTP network en8 is not on this machine.")},
     # N-23: a converter after a power cycle — every sender off, its heading
@@ -2544,17 +2554,18 @@ def check(results, tokens):
 
     # UI-08: the PTP page reads at a glance.
     ptp_rows = ["Offset from master", "Worst in 5s", "Frequency correction", "Path delay",
-                "Clock steps"]
+                "Clock steps", "Lock lost, last hour"]
     # N-21: signed with a true minus, never an ASCII hyphen.
     figure = re.compile(r"^(?:[+\u2212\u00b1]?\d+(?:\.\d+)? (?:\u00b5s|ppm)|\d+|not yet)$")
     for s in [n for n in ran if results[n].get("panel") == "ptp"]:
         r = results[s]
         on = s != "ptp-off"
-        live = s.startswith("ptp-locked") or s == "ptp-after-a-step"
+        live = s.startswith("ptp-locked") or s in ("ptp-after-a-step", "ptp-lock-lost")
         # Warnings only for things that are wrong: nothing amber or red on
         # an off or a locked clock, except the count of a running clock
-        # being stepped.
-        allowed_amber = ["(one while running)"] if s == "ptp-after-a-step" else []
+        # being stepped, and of a clock that has lost its lock (PTP-09).
+        allowed_amber = (["(one while running)"] if s == "ptp-after-a-step"
+                         else ["3"] if s == "ptp-lock-lost" else [])
         if [t for t in r["amber"] if t not in allowed_amber]:
             fail(s, f"amber on the panel: {r['amber']}")
         if s != "ptp-not-running" and r["red"]:
@@ -2605,8 +2616,16 @@ def check(results, tokens):
                     fail(s, f"Clock steps reads {value!r}, not '2 (one while running)'")
                 if row["amber"] != ["(one while running)"]:
                     fail(s, f"the running step is not amber: {row['amber']}")
+            elif row["label"] == "Lock lost, last hour" and s == "ptp-lock-lost":
+                if value != "3" or row["amber"] != ["3"]:
+                    fail(s, f"three lock losses read {value!r}, amber {row['amber']}")
             elif not figure.match(value):
                 fail(s, f"{row['label']} holds {value!r}, not a figure")
+        # PTP-09: the last reason, under the readout, only when there is one.
+        want_why = ("Last lost 4 minutes ago. This machine was busy: a Sync waited "
+                    "30.0 ms to be read.") if s == "ptp-lock-lost" else None
+        if r.get("lossWhy") != want_why:
+            fail(s, f"the last lock loss reads {r.get('lossWhy')!r}, not {want_why!r}")
         if hardware and "Hardware timestamps" not in r["mechanism"]:
             fail(s, f"the hardware explanation is missing: {r['mechanism']!r}")
         if not hardware and "Software timestamps" not in r["mechanism"]:

@@ -75,6 +75,7 @@
 
 pub mod bridge;
 pub mod follower;
+pub mod lockwatch;
 pub mod run;
 pub mod scan;
 pub mod service;

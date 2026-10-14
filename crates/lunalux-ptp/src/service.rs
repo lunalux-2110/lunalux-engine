@@ -41,7 +41,10 @@ use std::time::{Duration, Instant};
 use lunalux_ptp_clock::{ClockWriter, Mechanism, PublishedClock};
 use lunalux_timebase::{ClockQuality, ClockState, GrandmasterId, MediaTime, TimeBase};
 
+use std::collections::VecDeque;
+
 use crate::follower::{DelayRespMatch, Follower, FollowerConfig, Stamp};
+use crate::lockwatch::{ClockEventKind, LockWatch, LossCause};
 use crate::servo::{LockState, ServoConfig, TimestampQuality};
 use crate::sys::PtpIo;
 use crate::wire;
@@ -188,6 +191,47 @@ pub const EMPTY_WAKES_LIMIT_PER_S: u32 = 5;
 /// arrival, so reading one 10 ms later changes no measurement.
 const EMPTY_WAKE_NAP: Duration = Duration::from_millis(10);
 
+/// How far back [`PtpService::lock_losses`] counts (PTP-09): the PTP page's
+/// "lock losses in the last hour".
+pub const LOCK_LOSS_WINDOW: Duration = Duration::from_secs(3_600);
+
+/// This clock's lock losses over [`LOCK_LOSS_WINDOW`], and why the last
+/// one happened (PTP-09).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LockLosses {
+    pub last_hour: u32,
+    pub last: Option<LastLockLoss>,
+}
+
+/// The most recent lock loss.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastLockLoss {
+    pub ago: Duration,
+    /// [`LossCause::name`]: one word, for a machine.
+    pub cause: &'static str,
+    /// [`LossCause::words`]: a sentence, for a person.
+    pub why: String,
+}
+
+/// Counts and names the losses in `list` as of `now`, dropping any older
+/// than the window.
+fn lock_losses_at(list: &mut VecDeque<(Instant, LossCause)>, now: Instant) -> LockLosses {
+    while list
+        .front()
+        .is_some_and(|(at, _)| now.saturating_duration_since(*at) > LOCK_LOSS_WINDOW)
+    {
+        list.pop_front();
+    }
+    LockLosses {
+        last_hour: list.len() as u32,
+        last: list.back().map(|(at, cause)| LastLockLoss {
+            ago: now.saturating_duration_since(*at),
+            cause: cause.name(),
+            why: cause.words(),
+        }),
+    }
+}
+
 /// Counts the loop's wake-ups that read nothing, a second at a time.
 #[derive(Debug)]
 struct EmptyWakes {
@@ -293,6 +337,9 @@ struct Shared {
     /// (PTP-08). Control plane only, like `history`.
     empty_wakes_per_s: AtomicU32,
     empty_wakes_total: AtomicU64,
+    /// Each lock loss and its cause, newest last, over the last hour
+    /// (PTP-09). Control plane only.
+    losses: std::sync::Mutex<VecDeque<(Instant, LossCause)>>,
     stop: AtomicBool,
 }
 
@@ -359,6 +406,7 @@ impl Shared {
             master: std::sync::Mutex::new(None),
             empty_wakes_per_s: AtomicU32::new(0),
             empty_wakes_total: AtomicU64::new(0),
+            losses: std::sync::Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
         }
     }
@@ -600,6 +648,17 @@ impl PtpService {
         }
     }
 
+    /// How often this clock lost its lock in the last hour, and why it
+    /// last did (PTP-09). The follower's own [`LockWatch`] names the
+    /// cause at the moment it happens.
+    pub fn lock_losses(&self) -> LockLosses {
+        self.shared
+            .losses
+            .lock()
+            .map(|mut list| lock_losses_at(&mut list, Instant::now()))
+            .unwrap_or_default()
+    }
+
     /// Blocks until the follower reaches `Locked`, or `timeout` passes.
     ///
     /// This is how a caller avoids the acquisition step landing under a
@@ -658,6 +717,8 @@ fn follow(
     let window_ns = cfg.error_window.as_nanos() as f64;
     let mut published_gm: Option<GrandmasterId> = None;
     let mut empty_wakes = EmptyWakes::new(Instant::now());
+    let servo = ServoConfig::for_quality(quality);
+    let mut watch = LockWatch::new(servo.unlock_threshold_ns.max(servo.lock_threshold_ns));
 
     while !shared.stop.load(Ordering::Acquire) {
         // Keep the bridge to the host's raw clock fresh **before**
@@ -696,10 +757,21 @@ fn follow(
                 let at = Stamp {
                     ts_ns: got.ts_ns,
                     sched_ns: got.sched_ns,
+                    read_lag_ns: got.read_lag_ns,
                 };
                 if let Some(sample) = follower.on_message(at, msg) {
                     if sample.state == LockState::Locked {
                         ever_locked = true;
+                    }
+                    // PTP-09: every lock lost, with what caused it, for
+                    // the page's count and the events log's reason.
+                    for event in watch.on_sample(&sample) {
+                        if let ClockEventKind::LockLost { cause } = event.kind {
+                            if let Ok(mut list) = shared.losses.lock() {
+                                list.push_back((Instant::now(), cause));
+                                lock_losses_at(&mut list, Instant::now());
+                            }
+                        }
                     }
                     // Signed, unlike the bound below: "12 µs behind" and
                     // "12 µs ahead" are different facts about a clock and
@@ -1606,6 +1678,36 @@ mod tests {
 
     /// The guard publishes a whole second's count, says so once when it
     /// is over the limit, and goes back to zero when it stops.
+    /// The page's "lock losses in the last hour": an hour-old loss drops
+    /// out, and the last one is named with its cause (PTP-09).
+    #[test]
+    fn lock_losses_are_counted_over_the_last_hour_with_the_last_cause() {
+        let t0 = Instant::now();
+        let mut list: VecDeque<(Instant, LossCause)> = VecDeque::new();
+        assert_eq!(lock_losses_at(&mut list, t0), LockLosses::default());
+
+        list.push_back((t0, LossCause::Wander));
+        list.push_back((
+            t0 + Duration::from_secs(1_800),
+            LossCause::SyncsMissed {
+                missed: 6,
+                longest_gap_ns: 875e6,
+            },
+        ));
+        let now = t0 + Duration::from_secs(1_800 + 60);
+        let at_half = lock_losses_at(&mut list, now);
+        assert_eq!(at_half.last_hour, 2);
+        let last = at_half.last.expect("a last loss");
+        assert_eq!(last.cause, "syncs_missed");
+        assert_eq!(last.ago, Duration::from_secs(60));
+        assert!(last.why.contains("6 Sync"), "{}", last.why);
+
+        // An hour and a minute on, the first has left the window.
+        let later = t0 + Duration::from_secs(3_660);
+        assert_eq!(lock_losses_at(&mut list, later).last_hour, 1);
+        assert_eq!(list.len(), 1, "the old one is dropped, not kept for ever");
+    }
+
     #[test]
     fn empty_wakes_are_counted_per_second_and_logged_once() {
         let shared = Shared::new();

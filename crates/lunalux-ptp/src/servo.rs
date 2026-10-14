@@ -164,6 +164,40 @@ pub struct ServoConfig {
     /// more than this is broken, so a servo asking for it is chasing
     /// something that is not frequency.
     pub max_freq_ppb: f64,
+    /// How the follower forms the offset this servo acts on (PTP-09).
+    ///
+    /// `false` is the textbook form: this Sync's forward leg less the
+    /// filtered path delay. `true` pairs this Sync's forward leg with the
+    /// latest Delay_Req's reverse leg, both against the disciplined clock,
+    /// and takes half their difference — so a latency that changes in
+    /// *both* directions at once cancels in that same sample.
+    ///
+    /// On a Mac that matters. A machine that gets busy, or goes idle,
+    /// stamps and sends its packets 100–200 µs sooner or later (PTP-09
+    /// measured prawnstar's path delay at 329 µs idle and 150 µs with
+    /// every core busy). The forward leg moves at once; a median path
+    /// delay follows seconds later; until it does, the whole move lands
+    /// in the offset — −204 µs on the engine, a lost lock, and a
+    /// frequency kicked 18 ppm the wrong way. Paired, only the part of
+    /// the change that is *not* common to both directions moves the
+    /// offset, and that part is real.
+    ///
+    /// Hardware stamps have no such swing, and the-brain's lock was
+    /// certified on the textbook form (PTP-06), so it keeps it.
+    pub paired_legs: bool,
+    /// When acquisition hands over to tracking, start tracking from the
+    /// **mean** frequency over this many of acquisition's last samples
+    /// rather than the integral's last value. 0 keeps the last value.
+    ///
+    /// Acquisition's gains are hot so it converges in seconds, and on
+    /// software stamps its integral swings ±10 ppm sample to sample about
+    /// the true frequency. The tracking loop is a hundred times slower:
+    /// handed one of those swings, it spends half a minute walking it
+    /// back, and the offset it carries while it does is the swing times
+    /// `T/kp` — 120–150 µs for 10 ppm. PTP-09 watched a fresh follower
+    /// handed −14.5 ppm against a true −5 lose its lock for 25 s. The
+    /// mean of the swings is the frequency they swing about.
+    pub handover_mean_samples: u64,
 }
 
 impl ServoConfig {
@@ -232,6 +266,9 @@ impl ServoConfig {
                 lock_run: 20,
                 median_len: 5,
                 max_freq_ppb: 100_000.0,
+                // As certified on the-brain (PTP-06): unchanged by PTP-09.
+                paired_legs: false,
+                handover_mean_samples: 0,
             },
             TimestampQuality::Software => ServoConfig {
                 // Damping, not speed, is what this loop needs. See
@@ -263,6 +300,11 @@ impl ServoConfig {
                 // not worth the instability.
                 median_len: 31,
                 max_freq_ppb: 100_000.0,
+                paired_legs: true,
+                // The second half of acquisition: about five seconds, a
+                // little over a quarter of its natural period either side
+                // of the last sample.
+                handover_mean_samples: 40,
             },
         }
     }
@@ -302,6 +344,8 @@ pub struct PiServo {
     /// Samples since the last step, which is what decides whether the
     /// acquisition or the tracking gains apply.
     since_step: u64,
+    /// Acquisition's recent frequency estimates, for the handover's mean.
+    acquired: std::collections::VecDeque<f64>,
 }
 
 impl PiServo {
@@ -314,6 +358,7 @@ impl PiServo {
             in_band_run: 0,
             samples: 0,
             since_step: 0,
+            acquired: std::collections::VecDeque::new(),
         }
     }
 
@@ -362,6 +407,7 @@ impl PiServo {
             self.window.push(0.0);
             self.in_band_run = 0;
             self.since_step = 0;
+            self.acquired.clear();
             self.state = LockState::Stepping;
             return ServoUpdate {
                 filtered_offset_ns: filtered,
@@ -389,10 +435,22 @@ impl PiServo {
         } else {
             (self.cfg.kp, self.cfg.ki)
         };
+        // The handover: tracking starts from what acquisition's swings
+        // were swinging about, not from wherever the last one left it.
+        if self.since_step == self.cfg.acquire_samples && !self.acquired.is_empty() {
+            self.freq_ppb = self.acquired.iter().sum::<f64>() / self.acquired.len() as f64;
+            self.acquired.clear();
+        }
         self.freq_ppb -= ki * err_ppb;
         self.freq_ppb = self
             .freq_ppb
             .clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);
+        if self.acquiring() && self.cfg.handover_mean_samples > 0 {
+            if self.acquired.len() as u64 >= self.cfg.handover_mean_samples {
+                self.acquired.pop_front();
+            }
+            self.acquired.push_back(self.freq_ppb);
+        }
 
         let out =
             (self.freq_ppb - kp * err_ppb).clamp(-self.cfg.max_freq_ppb, self.cfg.max_freq_ppb);

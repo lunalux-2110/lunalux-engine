@@ -1160,7 +1160,14 @@ Only LunaLux receivers on a jumbo network can take them.</p>
         <dt class="hidden" id="ptp-wakes-k"
             title="The clock woke with nothing to read. It should not. This machine&rsquo;s log has it.">Empty wake-ups</dt>
         <dd class="hidden" id="ptp-wakes"></dd>
+        <!-- PTP-09: how often this clock left its lock in the last hour.
+             Amber when it has; the last reason is the line under the
+             readout, where a sentence fits. -->
+        <dt id="ptp-losses-k"
+            title="Times this clock left its lock in the last hour. Senders wait for the clock while it is out.">Lock lost, last hour</dt>
+        <dd id="ptp-losses"></dd>
       </dl>
+      <p class="clock-before hidden" id="ptp-loss-why"></p>
 
       <!-- The trend. One number tells you where the clock is; the shape
            tells you whether it is settling, wandering or falling apart,
@@ -5243,6 +5250,18 @@ function renderPtp(status) {
       $('ptp-wakes').innerHTML = '<span class="stepped">'
         + escapeHtml(wakes.toLocaleString()) + ' a second</span>';
     }
+    // PTP-09: lock losses in the last hour, and why the last one happened,
+    // in the follower's own words. None is a plain 0.
+    const losses = status.lock_losses_last_hour || 0;
+    $('ptp-losses').innerHTML = losses > 0
+      ? '<span class="stepped">' + escapeHtml(String(losses)) + '</span>'
+      : '0';
+    const last = losses > 0 ? status.last_lock_loss : null;
+    show($('ptp-loss-why'), last
+      ? 'Last lost ' + howLongAgo(last.ago_s) + '. ' + (last.why || '')
+      : '');
+  } else {
+    show($('ptp-loss-why'), '');
   }
 
   // UI-08: hardware or software, beside the lock word, with the accuracy

@@ -91,6 +91,9 @@ pub struct Ptp {
     /// Steps since the service started; the first is acquisition.
     pub steps: u32,
     pub offset_now_ns: Option<f64>,
+    /// Why the clock last lost its lock, in the follower's words, while
+    /// that loss is [`CAUSE_WINDOW`] old or younger (PTP-09).
+    pub loss_why: Option<String>,
 }
 
 /// Everything one look sees.
@@ -279,10 +282,18 @@ impl Watcher {
             }
             let locked = |state: &str| state == "locked";
             if locked(&was.state) && !locked(&ptp.state) {
+                // The follower names its own losses (PTP-09); a
+                // grandmaster gone quiet is the one it cannot, because no
+                // sample arrives to judge.
+                let cause = if ptp.state == "holdover" {
+                    Some("The grandmaster went quiet: no Announce for 5 s.".to_string())
+                } else {
+                    ptp.loss_why.clone()
+                };
                 noted.push(Noted {
                     what: "PTP lost lock",
                     stream: String::new(),
-                    cause: None,
+                    cause,
                     detail: format!("PTP went from locked to {}.", ptp.state),
                 });
             } else if !locked(&was.state) && locked(&ptp.state) {
@@ -1022,6 +1033,8 @@ mod tests {
                     state: state.into(),
                     steps,
                     offset_now_ns: Some(-1.5e6),
+                    loss_why: (state == "settling")
+                        .then(|| "This machine was busy: a Sync waited 30.0 ms to be read.".into()),
                 }),
                 cpu: None,
                 busiest: None,
@@ -1039,7 +1052,21 @@ mod tests {
             stepped[0].detail,
             "PTP stepped this machine's clock. It was 1.5 ms off."
         );
-        assert_eq!(look(4, "holdover", 2)[0].what, "PTP lost lock");
+        let quiet = look(4, "holdover", 2);
+        assert_eq!(quiet[0].what, "PTP lost lock");
+        assert_eq!(
+            quiet[0].cause.as_deref(),
+            Some("The grandmaster went quiet: no Announce for 5 s.")
+        );
+        // PTP-09: a loss the follower saw is said with the follower's
+        // reason.
+        assert_eq!(look(5, "locked", 2)[0].what, "PTP locked");
+        let busy = look(6, "settling", 2);
+        assert_eq!(busy[0].what, "PTP lost lock");
+        assert_eq!(
+            busy[0].cause.as_deref(),
+            Some("This machine was busy: a Sync waited 30.0 ms to be read.")
+        );
     }
 
     /// Busy for three seconds is said once per spell, with the busiest

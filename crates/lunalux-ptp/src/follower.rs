@@ -97,6 +97,10 @@ pub struct Stamp {
     pub ts_ns: f64,
     /// A plain monotonic read, for timeouts and pacing.
     pub sched_ns: f64,
+    /// How long after its stamp the packet was read, where the stamp and
+    /// the read are the same clock (macOS) — `None` where they are not
+    /// (Linux: the PHC, or `CLOCK_REALTIME`, against `CLOCK_MONOTONIC`).
+    pub read_lag_ns: Option<f64>,
 }
 
 /// Which timescale the grandmaster says it is running.
@@ -162,6 +166,49 @@ pub struct OffsetSample {
     pub freq_ppb: f64,
     pub state: LockState,
     pub stepped: bool,
+    /// What happened around this sample, for saying *why* a lock was lost
+    /// (PTP-09). None of it steers the servo.
+    pub seen: SyncSeen,
+}
+
+/// The facts about one Sync that explain a clock's bad moment (PTP-09).
+///
+/// The servo acts on a median of ~4 s of offsets, so one late packet
+/// cannot move it; what can is a *sustained* change, and these are the
+/// candidates, each measured where it happens:
+///
+/// - the grandmaster's own time jumping ([`SyncSeen::origin_jump_ns`]);
+/// - Syncs that never arrived ([`SyncSeen::syncs_missed`],
+///   [`SyncSeen::since_last_ns`]);
+/// - this machine too busy to read a packet when it came
+///   ([`SyncSeen::read_lag_ns`]);
+/// - the path-delay estimate moving under the offset
+///   ([`SyncSeen::delay_sample_ns`] against [`OffsetSample::path_delay_ns`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SyncSeen {
+    /// The Sync's `sequenceId`.
+    pub sequence_id: u16,
+    /// Sequence numbers skipped since the previous completed Sync: Syncs
+    /// lost on the way, or never sent.
+    pub syncs_missed: u16,
+    /// Local time since the previous completed Sync arrived, nanoseconds;
+    /// zero for the first.
+    pub since_last_ns: f64,
+    /// How long after the kernel stamped the Sync this thread read it,
+    /// nanoseconds. The stamp is what the servo uses, so lateness costs
+    /// nothing until it is long enough to lose packets — but it is the
+    /// direct measure of "the machine was busy".
+    pub read_lag_ns: f64,
+    /// How far the grandmaster's time moved **beyond** ours between this
+    /// Sync and the previous one, nanoseconds: `Δt1 − Δt2`, with our
+    /// interval corrected by the servo's rate. Arrival jitter puts tens of
+    /// microseconds of noise in it; a grandmaster that steps its clock
+    /// puts the whole step in one sample, and every later sample agrees.
+    pub origin_jump_ns: f64,
+    /// The newest raw path-delay measurement, before the median filter,
+    /// nanoseconds. A run of these away from the filtered value is the
+    /// delay estimate about to move — and the offset moves with it.
+    pub delay_sample_ns: Option<f64>,
 }
 
 /// What the currently selected master looks like.
@@ -199,6 +246,10 @@ pub struct FollowerStats {
     pub delay_resp_unsolicited: u64,
     /// Sync messages dropped because no path delay was known yet.
     pub sync_without_path_delay: u64,
+    /// Path-delay measurements thrown away as negative or absurd
+    /// (PTP-09: a mispaired response, or a clock that moved between the
+    /// two legs).
+    pub delay_samples_rejected: u64,
     /// Two-step Syncs still waiting for their Follow_Up when the next
     /// Sync arrived.
     pub follow_up_missing: u64,
@@ -217,6 +268,16 @@ struct PendingSync {
     origin_ns: Option<i128>,
     /// Accumulated `correctionField`, nanoseconds.
     correction_ns: f64,
+    /// How late the thread read the Sync after the kernel stamped it.
+    read_lag_ns: f64,
+}
+
+/// The previous completed Sync, for [`SyncSeen`]'s differences.
+#[derive(Debug, Clone, Copy)]
+struct LastSync {
+    sequence_id: u16,
+    t1_ns: f64,
+    t2_ns: f64,
 }
 
 /// An outstanding Delay_Req.
@@ -246,6 +307,13 @@ pub struct Follower {
     /// reason the minimum filter exists rather than a mean.
     forward_leg: Option<f64>,
     reverse_leg: Option<f64>,
+    /// The newest raw path-delay measurement, for [`SyncSeen`].
+    last_delay_sample: Option<f64>,
+    /// The latest answered Delay_Req: `t3` (local) and `t4` less the
+    /// response's correction (master), for the paired offset
+    /// ([`ServoConfig::paired_legs`]).
+    last_exchange: Option<(f64, f64)>,
+    last_sync: Option<LastSync>,
     servo: PiServo,
     clock: DisciplinedClock,
     last_sample_local_ns: Option<f64>,
@@ -271,6 +339,9 @@ impl Follower {
             path_delay_ns: None,
             forward_leg: None,
             reverse_leg: None,
+            last_delay_sample: None,
+            last_exchange: None,
+            last_sync: None,
             servo,
             clock: DisciplinedClock::new(),
             last_sample_local_ns: None,
@@ -326,7 +397,7 @@ impl Follower {
                 self.on_announce(at.sched_ns, msg, &header);
                 None
             }
-            MessageType::Sync => self.on_sync(at.ts_ns, msg, &header),
+            MessageType::Sync => self.on_sync(at, msg, &header),
             MessageType::FollowUp => self.on_follow_up(msg, &header),
             MessageType::DelayResp => {
                 self.on_delay_resp(msg, &header);
@@ -394,6 +465,9 @@ impl Follower {
                 self.path_delay_ns = None;
                 self.forward_leg = None;
                 self.reverse_leg = None;
+                self.last_delay_sample = None;
+                self.last_exchange = None;
+                self.last_sync = None;
                 self.servo = PiServo::new(self.cfg.servo);
                 self.clock = DisciplinedClock::new();
                 self.last_sample_local_ns = None;
@@ -401,7 +475,7 @@ impl Follower {
         }
     }
 
-    fn on_sync(&mut self, local_ns: f64, msg: &[u8], header: &Header) -> Option<OffsetSample> {
+    fn on_sync(&mut self, at: Stamp, msg: &[u8], header: &Header) -> Option<OffsetSample> {
         if !self.is_from_master(header) {
             return None;
         }
@@ -423,9 +497,10 @@ impl Follower {
 
         self.pending_sync = Some(PendingSync {
             sequence_id: header.sequence_id,
-            rx_local_ns: local_ns,
+            rx_local_ns: at.ts_ns,
             origin_ns: origin,
             correction_ns: header.correction_ns,
+            read_lag_ns: at.read_lag_ns.unwrap_or(0.0),
         });
 
         if origin.is_some() {
@@ -489,6 +564,7 @@ impl Follower {
         // forward leg is small, and that sum is the path delay.
         let reverse_ns = t4 as f64 - t3 - header.correction_ns;
         self.reverse_leg = Some(reverse_ns);
+        self.last_exchange = Some((t3, t4 as f64 - header.correction_ns));
         self.update_path_delay();
     }
 
@@ -506,8 +582,10 @@ impl Follower {
         // one bad sample, which is the classic way a PTP client ends up
         // confidently wrong.
         if !delay.is_finite() || !(0.0..=100_000_000.0).contains(&delay) {
+            self.stats.delay_samples_rejected += 1;
             return;
         }
+        self.last_delay_sample = Some(delay);
         if self.path_delays.len() >= self.cfg.path_delay_filter_len.max(1) {
             self.path_delays.pop_front();
         }
@@ -551,17 +629,58 @@ impl Follower {
         self.forward_leg = Some(t2 - t1);
         self.update_path_delay();
 
+        // What this Sync says against the previous one, before anything
+        // can return early: a gap is a gap whether or not a sample
+        // comes of it.
+        let rate = 1.0 + self.clock.freq_ppb() / 1e9;
+        let previous = self.last_sync.replace(LastSync {
+            sequence_id: pending.sequence_id,
+            t1_ns: t1,
+            t2_ns: t2,
+        });
+        let seen = SyncSeen {
+            sequence_id: pending.sequence_id,
+            syncs_missed: previous.map_or(0, |p| {
+                pending
+                    .sequence_id
+                    .wrapping_sub(p.sequence_id)
+                    .saturating_sub(1)
+            }),
+            since_last_ns: previous.map_or(0.0, |p| t2 - p.t2_ns),
+            read_lag_ns: pending.read_lag_ns,
+            origin_jump_ns: previous.map_or(0.0, |p| (t1 - p.t1_ns) - (t2 - p.t2_ns) * rate),
+            delay_sample_ns: self.last_delay_sample,
+        };
+
         let Some(path_delay) = self.path_delay_ns else {
             self.stats.sync_without_path_delay += 1;
             return None;
         };
 
-        // Master time at the instant the Sync reached us.
-        let master_at_t2 = origin + (pending.correction_ns + path_delay) as i128;
-        // How wrong our estimate of it was. This is the servo's error
-        // signal, and it is small — the enormous epoch difference lives in
-        // the clock's anchor, not here.
-        let error_ns = (self.clock.estimate(t2) - master_at_t2) as f64;
+        // How wrong our estimate of master time at t2 is. This is the
+        // servo's error signal, and it is small — the enormous epoch
+        // difference lives in the clock's anchor, not here.
+        let (error_ns, master_at_t2) = match self.last_exchange {
+            // Half the difference of the two legs, each against our own
+            // clock: forward = delay + error, reverse = delay − error.
+            // A latency both directions share cancels here, in this
+            // sample, instead of waiting for a filtered path delay to
+            // catch up with it (see `ServoConfig::paired_legs`).
+            Some((t3, t4)) if self.cfg.servo.paired_legs => {
+                let forward = (self.clock.estimate(t2) as f64) - t1;
+                let reverse = t4 - (self.clock.estimate(t3) as f64);
+                let error_ns = (forward - reverse) / 2.0;
+                (
+                    error_ns,
+                    self.clock.estimate(t2) - error_ns.round() as i128,
+                )
+            }
+            _ => {
+                // Master time at the instant the Sync reached us.
+                let master_at_t2 = origin + (pending.correction_ns + path_delay) as i128;
+                ((self.clock.estimate(t2) - master_at_t2) as f64, master_at_t2)
+            }
+        };
 
         let interval_s = self
             .last_sample_local_ns
@@ -591,6 +710,7 @@ impl Follower {
             freq_ppb: self.servo.freq_ppb(),
             state,
             stepped: stepped_ns.is_some(),
+            seen,
         })
     }
 
@@ -668,6 +788,9 @@ impl Follower {
             self.pending_delay_req = None;
             self.path_delays.clear();
             self.path_delay_ns = None;
+            self.last_delay_sample = None;
+            self.last_exchange = None;
+            self.last_sync = None;
             self.servo = PiServo::new(self.cfg.servo);
             self.clock = DisciplinedClock::new();
             self.last_sample_local_ns = None;
@@ -695,4 +818,230 @@ fn better(a: &Announce, b: &Announce) -> bool {
         b.priority2,
         b.grandmaster,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::servo::TimestampQuality;
+    use crate::wire::{ClockId, PortIdentity};
+
+    const GM: PortIdentity = PortIdentity {
+        clock: ClockId([0x7c, 0x2e, 0x0d, 0xff, 0xfe, 0x1b, 0xa4, 0x74]),
+        port: 1,
+    };
+    const US: PortIdentity = PortIdentity {
+        clock: ClockId([0x64, 0x4b, 0xf0, 0xff, 0xfe, 0x14, 0x1f, 0x50]),
+        port: 1,
+    };
+
+    fn header(kind: u8, len: u16, seq: u16) -> Vec<u8> {
+        let mut m = vec![0u8; len as usize];
+        m[0] = kind;
+        m[1] = 2;
+        m[2..4].copy_from_slice(&len.to_be_bytes());
+        m[4] = wire::SMPTE_DEFAULT_DOMAIN;
+        m[20..28].copy_from_slice(&GM.clock.0);
+        m[28..30].copy_from_slice(&GM.port.to_be_bytes());
+        m[30..32].copy_from_slice(&seq.to_be_bytes());
+        m
+    }
+
+    fn put_ts(m: &mut [u8], at: usize, ns: i128) {
+        let secs = (ns / 1_000_000_000) as u64;
+        let nanos = (ns % 1_000_000_000) as u32;
+        m[at..at + 6].copy_from_slice(&secs.to_be_bytes()[2..]);
+        m[at + 6..at + 10].copy_from_slice(&nanos.to_be_bytes());
+    }
+
+    fn announce(seq: u16) -> Vec<u8> {
+        let mut m = header(0x0B, 64, seq);
+        let b = wire::HEADER_LEN + 10;
+        m[b + 3] = 127; // priority1
+        m[b + 4] = 248; // clockClass
+        m[b + 5] = 254; // clockAccuracy
+        m[b + 8] = 128; // priority2
+        m[b + 9..b + 17].copy_from_slice(&GM.clock.0);
+        m
+    }
+
+    /// A one-step Sync stamped `t1`, as the bench grandmaster sends them.
+    fn sync(seq: u16, t1: i128) -> Vec<u8> {
+        let mut m = header(0x00, 44, seq);
+        put_ts(&mut m, wire::HEADER_LEN, t1);
+        m
+    }
+
+    fn delay_resp(seq: u16, t4: i128) -> Vec<u8> {
+        let mut m = header(0x09, 54, seq);
+        put_ts(&mut m, wire::HEADER_LEN, t4);
+        m[wire::HEADER_LEN + 10..wire::HEADER_LEN + 18].copy_from_slice(&US.clock.0);
+        m[wire::HEADER_LEN + 18..wire::HEADER_LEN + 20].copy_from_slice(&US.port.to_be_bytes());
+        m
+    }
+
+    /// A Mac's PTP wire, simulated: a grandmaster on its own epoch, a
+    /// local clock 5 ppm slow, a 1 µs cable, and receive and send
+    /// latencies with ±40 µs of jitter that both drop by `step_ns` at
+    /// `step_at_s` — a machine that has just got busy (PTP-09 measured
+    /// prawnstar's path delay at 329 µs idle, 150 µs loaded).
+    ///
+    /// Returns the follower's lock states, sample by sample, with their
+    /// instants in seconds.
+    fn busy_mac(cfg: ServoConfig, step_at_s: f64, step_ns: f64) -> Vec<(f64, LockState)> {
+        let mut follower = Follower::new(FollowerConfig {
+            domain: wire::SMPTE_DEFAULT_DOMAIN,
+            identity: US,
+            delay_req_interval_s: 0.25,
+            match_mode: DelayRespMatch::Strict,
+            servo: cfg,
+            path_delay_filter_len: 64,
+            announce_timeout_s: 5.0,
+        });
+        let epoch: i128 = 94_485_000_000_000;
+        let local = |true_ns: f64| true_ns * (1.0 - 5e-6) + 1_170_000_000_000_000.0;
+        let mut noise = 0x2545_f491_u32;
+        let mut jitter = move || {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((noise >> 8) as f64 / 16_777_216.0 - 0.5) * 80_000.0
+        };
+        let latency = |t: f64, idle_ns: f64| {
+            if t >= step_at_s * 1e9 {
+                idle_ns - step_ns
+            } else {
+                idle_ns
+            }
+        };
+
+        let mut states = Vec::new();
+        let mut next_req = 0.0_f64;
+        // 8 Sync a second for 90 s, Announce every 250 ms.
+        for k in 0..720u16 {
+            let t = k as f64 * 125e6;
+            if k % 2 == 0 {
+                follower.on_message(
+                    Stamp {
+                        ts_ns: local(t),
+                        sched_ns: local(t),
+                        read_lag_ns: None,
+                    },
+                    &announce(k / 2),
+                );
+            }
+            let arrive = t + 1_000.0 + latency(t, 330_000.0) + jitter();
+            let at = Stamp {
+                ts_ns: local(arrive),
+                sched_ns: local(arrive),
+                read_lag_ns: Some(50_000.0),
+            };
+            if let Some(s) = follower.on_message(at, &sync(k, epoch + t as i128)) {
+                states.push((t / 1e9, s.state));
+            }
+            // A Delay_Req when one is due: stamped as it is sent, seen by
+            // the grandmaster after the send latency and the cable.
+            if t >= next_req {
+                if let Some(seq) = follower.delay_req_due(local(t)) {
+                    let sent = t + 1_000.0;
+                    follower.on_delay_req_sent(seq, local(sent));
+                    let t4 = sent + latency(sent, 330_000.0) + jitter() + 1_000.0;
+                    follower.on_message(at, &delay_resp(seq, epoch + t4 as i128));
+                }
+                next_req = t + 250e6;
+            }
+        }
+        states
+    }
+
+    /// Lock losses after the first lock.
+    fn losses(states: &[(f64, LockState)]) -> usize {
+        states
+            .windows(2)
+            .filter(|w| w[0].1.is_locked() && !w[1].1.is_locked())
+            .count()
+    }
+
+    /// **The PTP-09 finding, as a test.** A Mac that gets busy sends and
+    /// receives sooner in both directions at once. Paired legs see a
+    /// change common to both directions cancel in the same sample, and
+    /// the lock holds; the filtered path delay lags the forward leg by
+    /// seconds, and the textbook offset carries the whole change until
+    /// it catches up — out of the band, and the lock goes.
+    #[test]
+    fn a_mac_getting_busy_does_not_cost_the_lock() {
+        let paired = ServoConfig::for_quality(TimestampQuality::Software);
+        assert!(paired.paired_legs, "the software profile pairs its legs");
+        let states = busy_mac(paired, 40.0, 250_000.0);
+        let first_lock = states.iter().position(|(_, s)| s.is_locked());
+        assert!(first_lock.is_some(), "it must lock before the step");
+        assert_eq!(
+            losses(&states),
+            0,
+            "a latency change common to both directions cost the lock"
+        );
+        assert!(states.last().is_some_and(|(_, s)| s.is_locked()));
+
+        let mut textbook = paired;
+        textbook.paired_legs = false;
+        let states = busy_mac(textbook, 40.0, 250_000.0);
+        let lost: Vec<f64> = states
+            .windows(2)
+            .filter(|w| w[0].1.is_locked() && !w[1].1.is_locked())
+            .map(|w| w[1].0)
+            .collect();
+        assert!(
+            lost.iter().any(|t| (40.0..50.0).contains(t)),
+            "the textbook offset should lose the lock at the step: lost at {lost:?}"
+        );
+    }
+
+    /// Paired legs read the same clock as the textbook form when nothing
+    /// changes: the two agree on a quiet wire, so the pairing moves no
+    /// steady-state number.
+    #[test]
+    fn on_a_quiet_wire_both_forms_lock_and_hold() {
+        for paired_legs in [true, false] {
+            let mut cfg = ServoConfig::for_quality(TimestampQuality::Software);
+            cfg.paired_legs = paired_legs;
+            let states = busy_mac(cfg, f64::INFINITY, 0.0);
+            assert!(
+                states.iter().any(|(_, s)| s.is_locked()),
+                "paired_legs={paired_legs} never locked"
+            );
+            assert!(states.last().is_some_and(|(_, s)| s.is_locked()));
+        }
+    }
+
+    /// The facts a lock loss is explained by: a Sync that never came is
+    /// counted, and the gap measured.
+    #[test]
+    fn a_missing_sync_is_counted_with_its_gap() {
+        let mut follower = Follower::new(FollowerConfig {
+            domain: wire::SMPTE_DEFAULT_DOMAIN,
+            identity: US,
+            delay_req_interval_s: 0.25,
+            match_mode: DelayRespMatch::Strict,
+            servo: ServoConfig::for_quality(TimestampQuality::Software),
+            path_delay_filter_len: 64,
+            announce_timeout_s: 5.0,
+        });
+        let at = |ns: f64| Stamp {
+            ts_ns: ns,
+            sched_ns: ns,
+            read_lag_ns: Some(10_000.0),
+        };
+        follower.on_message(at(0.0), &announce(0));
+        let seq = follower.delay_req_due(0.0).expect("a master");
+        follower.on_delay_req_sent(seq, 1_000.0);
+        follower.on_message(at(2_000.0), &delay_resp(seq, 500_000));
+        let first = follower.on_message(at(125e6), &sync(1, 125_000_000));
+        assert_eq!(first.map(|s| s.seen.syncs_missed), Some(0));
+        // Sequences 2, 3 and 4 never arrive.
+        let after = follower
+            .on_message(at(625e6), &sync(5, 625_000_000))
+            .expect("a sample");
+        assert_eq!(after.seen.syncs_missed, 3);
+        assert_eq!(after.seen.since_last_ns, 500e6);
+        assert_eq!(after.seen.read_lag_ns, 10_000.0);
+        assert!(after.seen.origin_jump_ns.abs() < 1.0, "no grandmaster jump");
+    }
 }

@@ -604,6 +604,9 @@ fn recv_stamped(
         ts_ns,
         sched_ns,
         kernel_stamped,
+        // The stamp is the PHC or `CLOCK_REALTIME`, the read
+        // `CLOCK_MONOTONIC`: their difference is not a lag.
+        read_lag_ns: None,
     }))
 }
 

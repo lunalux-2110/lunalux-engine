@@ -753,6 +753,12 @@ impl App {
             state: ptp.state.to_string(),
             steps: ptp.steps,
             offset_now_ns: ptp.offset_now_ns,
+            loss_why: ptp
+                .lock_losses
+                .as_ref()
+                .and_then(|l| l.last.as_ref())
+                .filter(|last| last.ago <= events::CAUSE_WINDOW)
+                .map(|last| last.why.clone()),
         });
         let utilization = service.utilization();
         let cpu = utilization

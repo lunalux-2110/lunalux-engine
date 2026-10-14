@@ -153,6 +153,9 @@ pub struct PtpStatus {
     /// [`lunalux_ptp::service::EMPTY_WAKES_LIMIT_PER_S`] is a fault the
     /// page shows. `None` when no follower is running.
     pub empty_wakes_per_s: Option<u32>,
+    /// How often the clock lost its lock in the last hour, and why it last
+    /// did (PTP-09). `None` when no follower is running.
+    pub lock_losses: Option<lunalux_ptp::service::LockLosses>,
     /// Where the shared clock region is, for a tool or a person to check.
     pub region: Option<PathBuf>,
     /// Why it is not doing what the settings ask, when it is not. Always
@@ -181,6 +184,7 @@ impl PtpStatus {
             grandmaster: None,
             steps: 0,
             empty_wakes_per_s: None,
+            lock_losses: None,
             region: None,
             note,
         }
@@ -496,6 +500,7 @@ impl PtpSupervisor {
             grandmaster: running.service.master_details(),
             steps: snapshot.steps,
             empty_wakes_per_s: Some(running.service.empty_wakes().per_second),
+            lock_losses: Some(running.service.lock_losses()),
             region: Some(running.region.clone()),
             note: inner.note.clone(),
         }

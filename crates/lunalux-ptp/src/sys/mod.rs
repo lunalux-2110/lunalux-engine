@@ -53,6 +53,10 @@ pub struct Received {
     /// clock read after `recvmsg`. A measurement is only as good as this
     /// is rare, so the caller counts them.
     pub kernel_stamped: bool,
+    /// `sched_ns − ts_ns` where both are one clock and the packet was
+    /// kernel-stamped: how late this thread read it (PTP-09). `None`
+    /// where the two clocks differ.
+    pub read_lag_ns: Option<f64>,
 }
 
 /// What a platform's I/O layer must provide a follower.
