@@ -111,8 +111,8 @@ use lunalux_codec_host::{Chroma, CodecPlugin, Depth};
 use lunalux_net::{InterfaceSelector, ThreadReservation};
 use lunalux_sdp::model::{MediaType, Rational, StreamDescription};
 use lunalux_stream::{
-    host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Delivery, FrameBuf,
-    ProducerFrames, SenderConfig, SessionId, StreamError, TakeMode,
+    host_clock_identity, AudioConfig, CodedSender, CodedSenderConfig, Continuity, Delivery,
+    FrameBuf, ProducerFrames, SenderConfig, SessionId, StreamError, TakeMode,
 };
 use lunalux_timebase::{SystemTimeBase, TimeBase};
 use st2110_core::audio::{AudioFormat, SampleFormat};
@@ -374,6 +374,48 @@ pub struct LlSenderConfig {
     /// [`LL_ERR_CONFIG`]. Ignored on an audio-only sender. Sound is built
     /// per packet, just before it leaves, either way.
     pub take: u32,
+    /// Where an earlier sender of this stream left off, for this one to go
+    /// on from (OBS-22): what [`lunalux_sender_finish`] wrote when that one
+    /// stopped. **Null starts fresh**, which is every sender before this
+    /// field. Each flow this sender carries that `continue_from` describes
+    /// (`video`, `audio`) starts at its next sequence number and asks for
+    /// its source port, so a receiver still routed to the stream counts no
+    /// loss across a restart; a flow it does not describe starts fresh.
+    /// Whether the earlier sender was the same stream is the host's to
+    /// judge — the same destination is what makes it so.
+    pub continue_from: *const LlSenderContinuity,
+}
+
+/// Where a sender's flows left off (OBS-22) — written by
+/// [`lunalux_sender_finish`], read back through
+/// [`LlSenderConfig::continue_from`] by the sender that restarts the stream.
+///
+/// A host restarts a sender to change how it is built (a packet size, an
+/// audio margin, a take), and what goes out after is the same stream.
+/// Started fresh, each flow's sequence number began at its usual value again
+/// and its source port was new, and a receiver still routed to it counted
+/// the jump as loss (OBS-21). Going on from this, the sequence runs on as
+/// RTP says a source that pauses does, and the port is the one it had
+/// whenever that port is still free.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LlSenderContinuity {
+    /// Non-zero if the sender carried a picture, and the two fields below
+    /// describe it.
+    pub video: i32,
+    /// The extended sequence number the picture's next packet carries: the
+    /// low half is the RTP sequence number, the high half the 2110-20 (or
+    /// -22) payload header's extension.
+    pub video_next_sequence: u32,
+    /// The source port the picture left from.
+    pub video_source_port: u16,
+    /// The source port the sound left from.
+    pub audio_source_port: u16,
+    /// Non-zero if the sender carried sound, and `audio_next_sequence` and
+    /// `audio_source_port` describe it.
+    pub audio: i32,
+    /// The RTP sequence number the sound's next packet carries.
+    pub audio_next_sequence: u16,
 }
 
 /// What a sender is, read once at open.
@@ -1291,21 +1333,83 @@ pub unsafe extern "C" fn lunalux_sender_free(sender: *mut LlSender) {
     // SAFETY: the caller contract above — the pointer `lunalux_sender_open`
     // boxed, handed back exactly once.
     let owned = unsafe { Box::from_raw(sender) };
-    let _ = guard::catch(|| {
-        let mut engine = lock(&owned.engine);
-        match &owned.video {
-            Video::Raw { session, .. } => {
-                engine.stop_sender(*session);
-            }
-            Video::Coded { sender, audio, .. } => {
-                engine.stop_coded_sender(sender.id());
-                if let Some(audio) = audio {
-                    engine.stop_sender(audio.id());
-                }
+    let _ = guard::catch(|| stop(&owned));
+    clear_error();
+}
+
+/// Stop this sender, release it, and say where its flows left off
+/// (OBS-22) — [`lunalux_sender_free`] for a host that is about to start the
+/// same stream again.
+///
+/// Written to `*out` once the sender has stopped, so nothing it sends
+/// afterwards can make the record stale: hand it to the next sender's
+/// [`LlSenderConfig::continue_from`] and its first packets carry on from
+/// these. `out` null is exactly [`lunalux_sender_free`]; so is `sender`
+/// null, which leaves `*out` zeroed.
+///
+/// # Safety
+///
+/// As [`lunalux_sender_free`]; `out` must be null or point to writable
+/// storage for one [`LlSenderContinuity`].
+#[no_mangle]
+pub unsafe extern "C" fn lunalux_sender_finish(
+    sender: *mut LlSender,
+    out: *mut LlSenderContinuity,
+) {
+    if !out.is_null() {
+        // SAFETY: checked non-null; the caller guarantees writability.
+        unsafe { *out = LlSenderContinuity::default() };
+    }
+    if sender.is_null() {
+        return;
+    }
+    // SAFETY: the caller contract — the pointer `lunalux_sender_open`
+    // boxed, handed back exactly once.
+    let owned = unsafe { Box::from_raw(sender) };
+    let ended = guard::catch(|| {
+        stop(&owned);
+        ended_at(&owned)
+    });
+    if let (Ok(ended), false) = (ended, out.is_null()) {
+        // SAFETY: checked non-null above.
+        unsafe { *out = ended };
+    }
+    clear_error();
+}
+
+/// Stop every session behind a handle, joining their threads.
+fn stop(owned: &LlSender) {
+    let mut engine = lock(&owned.engine);
+    match &owned.video {
+        Video::Raw { session, .. } => {
+            engine.stop_sender(*session);
+        }
+        Video::Coded { sender, audio, .. } => {
+            engine.stop_coded_sender(sender.id());
+            if let Some(audio) = audio {
+                engine.stop_sender(audio.id());
             }
         }
-    });
-    clear_error();
+    }
+}
+
+/// Where a stopped handle's flows left off.
+fn ended_at(owned: &LlSender) -> LlSenderContinuity {
+    let (video, audio) = match &owned.video {
+        Video::Raw { sender, .. } => (sender.video_continuity(), sender.audio_continuity()),
+        Video::Coded { sender, audio, .. } => (
+            Some(sender.continuity()),
+            audio.as_ref().and_then(|audio| audio.audio_continuity()),
+        ),
+    };
+    LlSenderContinuity {
+        video: i32::from(video.is_some()),
+        video_next_sequence: video.map_or(0, |v| v.next_sequence),
+        video_source_port: video.map_or(0, |v| v.source_port),
+        audio_source_port: audio.map_or(0, |a| a.source_port),
+        audio: i32::from(audio.is_some()),
+        audio_next_sequence: audio.map_or(0, |a| a.next_sequence as u16),
+    }
 }
 
 /// What this compressed sender's encoder did **since the last call**, and
@@ -1701,6 +1805,26 @@ unsafe fn plan(config: &LlSenderConfig) -> Result<Planned, (i32, String)> {
         }
     }
 
+    // OBS-22: each flow goes on from where an earlier sender left it.
+    if !config.continue_from.is_null() {
+        // SAFETY: the caller contract — null or one readable record.
+        let from = unsafe { *config.continue_from };
+        if from.video != 0 {
+            planned.continues = Some(Continuity {
+                next_sequence: from.video_next_sequence,
+                source_port: from.video_source_port,
+            });
+        }
+        if from.audio != 0 {
+            if let Some(audio) = planned.audio.take() {
+                planned.audio = Some(audio.continuing(Some(Continuity {
+                    next_sequence: u32::from(from.audio_next_sequence),
+                    source_port: from.audio_source_port,
+                })));
+            }
+        }
+    }
+
     let audio_ring_ms = if config.audio_ring_ms == 0 {
         crate::audio::AUDIO_RING_MS
     } else {
@@ -1876,6 +2000,8 @@ fn compressed(
     video.packet_queue_capacity = raw.packet_queue_capacity;
     // LAT-03: the take, decided on the raw plan like everything above.
     video.take = raw.take;
+    // OBS-22: where an earlier sender's picture left off.
+    video.continues = raw.continues;
     // ADR 0026 decision 4: the codec carries 4:4:4, never 4:2:0. The host's
     // frames are 4:2:2 pgroups; ruling 1 keeps those two questions apart,
     // and the session converts between them.

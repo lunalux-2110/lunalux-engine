@@ -320,6 +320,13 @@ pub struct TxSocketConfig {
     /// `SO_SNDBUF` to request. Halved until the kernel accepts it; the
     /// accepted size is reported by [`TxSocket::send_buffer_bytes`].
     pub send_buffer_bytes: usize,
+    /// The source port to send from, or zero for whichever the kernel
+    /// gives (OBS-22). A restarted sender asks for the port it had, so a
+    /// receiver filtering on its source sees the same flow. **Asked for,
+    /// not insisted on**: a port another socket has taken since is no
+    /// reason to refuse a stream, so the socket then takes any port and
+    /// [`TxSocket::local_addr`] says which.
+    pub source_port: u16,
 }
 
 impl TxSocketConfig {
@@ -331,6 +338,7 @@ impl TxSocketConfig {
             ttl: DEFAULT_MULTICAST_TTL,
             multicast_loop: DEFAULT_MULTICAST_LOOP,
             send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
+            source_port: 0,
         }
     }
 
@@ -344,6 +352,7 @@ impl TxSocketConfig {
             ttl: DEFAULT_MULTICAST_TTL,
             multicast_loop: DEFAULT_MULTICAST_LOOP,
             send_buffer_bytes: DEFAULT_SEND_BUFFER_BYTES,
+            source_port: 0,
         }
     }
 
@@ -368,6 +377,12 @@ impl TxSocketConfig {
     /// Request a different `SO_SNDBUF`.
     pub fn with_send_buffer_bytes(mut self, bytes: usize) -> Self {
         self.send_buffer_bytes = bytes;
+        self
+    }
+
+    /// Ask for a source port (zero: any). See [`Self::source_port`].
+    pub fn with_source_port(mut self, port: u16) -> Self {
+        self.source_port = port;
         self
     }
 }
@@ -420,14 +435,26 @@ impl TxSocket {
             socket
                 .set_ttl_v4(config.ttl)
                 .map_err(NetError::socket("IP_TTL"))?;
-            // A unicast socket has no `IP_MULTICAST_IF` to steer it, so
-            // naming an interface means binding its address as the source.
-            if !interface.name.is_empty() {
-                let bind = SocketAddrV4::new(interface.addr, 0);
-                socket
-                    .bind(&SocketAddr::V4(bind).into())
-                    .map_err(NetError::socket("bind(interface address)"))?;
-            }
+        }
+        // A unicast socket has no `IP_MULTICAST_IF` to steer it, so naming
+        // an interface means binding its address as the source; a
+        // multicast one takes its source address from `IP_MULTICAST_IF` at
+        // `connect`, bound or not.
+        let source = if !is_multicast && !interface.name.is_empty() {
+            interface.addr
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        // OBS-22: the port asked for, if it is free. Bound before `connect`,
+        // which would otherwise bind an ephemeral one itself.
+        let kept = config.source_port != 0
+            && socket
+                .bind(&SocketAddr::V4(SocketAddrV4::new(source, config.source_port)).into())
+                .is_ok();
+        if !kept && !source.is_unspecified() {
+            socket
+                .bind(&SocketAddr::V4(SocketAddrV4::new(source, 0)).into())
+                .map_err(NetError::socket("bind(interface address)"))?;
         }
 
         // Connect, so the hot path is `send` rather than `sendto`: the

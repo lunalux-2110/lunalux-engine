@@ -126,6 +126,30 @@ pub const DEFAULT_AUDIO_PAYLOAD_TYPE: u8 = 97;
 /// what makes a hand-typed `--dest` do the obvious thing.
 pub const DEFAULT_AUDIO_PORT_OFFSET: u16 = 2;
 
+/// Where one flow of an earlier session left off, for a new session to go
+/// on from (OBS-22).
+///
+/// A host that restarts a sender to change how it is built — OBS's margin,
+/// take or packet size — sends the same stream again. Started fresh, each
+/// flow's sequence number would begin at its usual value again and its
+/// source port would be new, and every receiver still routed to it counts
+/// the jump as loss though nothing was lost. Given this, the new flow's
+/// first packet carries `next_sequence`, so the sequence runs on as if the
+/// sender had only paused, which is what RTP says a source that pauses
+/// does; and its socket asks for `source_port`
+/// ([`lunalux_net::TxSocketConfig::source_port`]), taking another if that
+/// one has gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Continuity {
+    /// The sequence number the next packet carries. A video flow's is the
+    /// 32-bit extended sequence number (its low half on the RTP header, its
+    /// high half in the 2110-20 payload header); an audio flow's is the
+    /// RTP sequence number, in the low 16 bits.
+    pub next_sequence: u32,
+    /// The source port the flow left from; zero asks for none.
+    pub source_port: u16,
+}
+
 /// The audio essence a sender emits beside (or instead of) its video one.
 ///
 /// Data only, like the rest of [`SenderConfig`]: the *samples* come from an
@@ -159,6 +183,9 @@ pub struct AudioConfig {
     /// offset — 48 kHz ticks here against video's 90 kHz — anchored at the
     /// *same instant*, which is what makes the two essences alignable.
     pub rtp_offset: u32,
+    /// Where an earlier session's audio flow left off, to go on from
+    /// (OBS-22), or `None` to start fresh. See [`Continuity`].
+    pub continues: Option<Continuity>,
 }
 
 impl AudioConfig {
@@ -173,6 +200,7 @@ impl AudioConfig {
             ssrc: default_ssrc(destination),
             rtcp_port: destination.port().checked_add(1),
             rtp_offset: 0,
+            continues: None,
         }
     }
 
@@ -210,6 +238,12 @@ impl AudioConfig {
     /// Send this essence's Sender Reports to this port, or `None` for none.
     pub fn with_rtcp_port(mut self, port: Option<u16>) -> Self {
         self.rtcp_port = port;
+        self
+    }
+
+    /// Go on from where an earlier session's audio flow left off (OBS-22).
+    pub fn continuing(mut self, continues: Option<Continuity>) -> Self {
+        self.continues = continues;
         self
     }
 
@@ -388,6 +422,10 @@ pub struct SenderConfig {
     /// When the sender takes a frame from its queue, and which one
     /// (LAT-03). [`TakeMode::Queued`] unless a live producer asks.
     pub take: TakeMode,
+    /// Where an earlier session's video flow left off, to go on from
+    /// (OBS-22), or `None` to start fresh. The audio essence carries its
+    /// own, in [`AudioConfig::continues`]. See [`Continuity`].
+    pub continues: Option<Continuity>,
 }
 
 /// When a sender takes a frame from its submit queue, and which one
@@ -486,6 +524,7 @@ impl SenderConfig {
             send_video: true,
             rtp_from_clock: false,
             take: TakeMode::Queued,
+            continues: None,
         })
     }
 

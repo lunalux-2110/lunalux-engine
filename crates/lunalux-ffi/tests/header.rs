@@ -393,6 +393,11 @@ fn the_surface_is_the_documented_one() {
         // brief's SESSION-NOTES.
         "lunalux_group_suggest",
         "lunalux_group_check",
+        // OBS-22: a sender stopped saying where its flows left off, so the
+        // output's restart carries each flow's sequence (and its source
+        // port) on and a receiver counts no false loss. Recorded in the
+        // brief's SESSION-NOTES.
+        "lunalux_sender_finish",
     ];
     let mut actual: Vec<String> = entry_points()
         .into_iter()

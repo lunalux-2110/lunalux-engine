@@ -294,11 +294,17 @@ impl SenderSession {
             .with_interface(config.interface.clone())
             .with_ttl(config.ttl)
             .with_multicast_loop(config.multicast_loop);
-        let open_to = |destination: std::net::SocketAddrV4| -> Result<TxSocket, StreamError> {
+        // OBS-22: a flow going on from an earlier session asks for the
+        // source port it left from; its RTCP takes any.
+        let open_to = |destination: std::net::SocketAddrV4,
+                       source_port: u16|
+         -> Result<TxSocket, StreamError> {
             let mut this = socket_config.clone();
             this.destination = destination;
+            this.source_port = source_port;
             Ok(TxSocket::open(&this)?)
         };
+        let port_of = |continues: Option<crate::Continuity>| continues.map_or(0, |c| c.source_port);
 
         // One socket per flow, in a fixed order: video media, video RTCP,
         // audio media, audio RTCP — each one present only if that essence
@@ -312,30 +318,34 @@ impl SenderSession {
         let mut flows = Flows::default();
         if config.send_video {
             flows.video = Some(FlowId(sockets.len() as u16));
-            sockets.push(open_to(config.destination)?);
+            sockets.push(open_to(config.destination, port_of(config.continues))?);
             if let Some(port) = config.rtcp_port {
                 flows.video_rtcp = Some(FlowId(sockets.len() as u16));
-                sockets.push(open_to(std::net::SocketAddrV4::new(
-                    *config.destination.ip(),
-                    port,
-                ))?);
+                sockets.push(open_to(
+                    std::net::SocketAddrV4::new(*config.destination.ip(), port),
+                    0,
+                )?);
             }
         }
         if let Some(audio) = &config.audio {
             flows.audio = Some(FlowId(sockets.len() as u16));
-            sockets.push(open_to(audio.destination)?);
+            sockets.push(open_to(audio.destination, port_of(audio.continues))?);
             if let Some(port) = audio.rtcp_port {
                 flows.audio_rtcp = Some(FlowId(sockets.len() as u16));
-                sockets.push(open_to(std::net::SocketAddrV4::new(
-                    *audio.destination.ip(),
-                    port,
-                ))?);
+                sockets.push(open_to(
+                    std::net::SocketAddrV4::new(*audio.destination.ip(), port),
+                    0,
+                )?);
             }
         }
         let local_addr = sockets
             .first()
             .map(TxSocket::local_addr)
             .ok_or(StreamError::NoEssences)?;
+        let audio_local_addr = flows
+            .audio
+            .and_then(|flow| sockets.get(usize::from(flow.0)))
+            .map(TxSocket::local_addr);
 
         let pool = BufferPool::new(config.packet_pool_buffers, config.packet_buffer_bytes)?;
         let mut tx_config = TxConfig::new(config.packet_queue_capacity);
@@ -367,6 +377,10 @@ impl SenderSession {
         let (frames_tx, frames_rx) = crate::queue::channel(config.frame_queue_capacity)?;
 
         let stats = Arc::new(SenderStats::default());
+        // OBS-22: where each flow's sequence starts — where an earlier
+        // session's left off, when this one goes on from it.
+        let first_ext_seq = config.continues.map_or(0, |c| c.next_sequence);
+        stats.set_next_sequence(first_ext_seq);
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
         let cname = rtcp::cname_for(config.ssrc, *local_addr.ip());
@@ -386,6 +400,9 @@ impl SenderSession {
             )?),
             _ => None,
         };
+        if let Some(audio) = &audio {
+            stats.set_audio_next_sequence(audio.sequence_number);
+        }
 
         // Decided before `config` moves into the core below.
         let media_clock_referenced =
@@ -402,7 +419,7 @@ impl SenderSession {
             flows,
             audio,
             config,
-            ext_seq: 0,
+            ext_seq: first_ext_seq,
             frame_index: 0,
             epoch: None,
             // A disciplined clock means the RTP timeline is the reference
@@ -456,6 +473,7 @@ impl SenderSession {
                 frames: frames_tx,
                 pool: frame_pool,
                 local_addr,
+                audio_local_addr,
                 send_path,
                 tx_reservation,
             },
@@ -544,6 +562,8 @@ pub(crate) struct SenderHandles {
     pub(crate) frames: crate::queue::FrameSender,
     pub(crate) pool: FramePool,
     pub(crate) local_addr: std::net::SocketAddrV4,
+    /// The audio flow's own socket, when there is one (OBS-22).
+    pub(crate) audio_local_addr: Option<std::net::SocketAddrV4>,
     pub(crate) send_path: lunalux_net::SendPath,
     pub(crate) tx_reservation: Option<ThreadReservation>,
 }
@@ -612,8 +632,12 @@ impl AudioEssence {
         // receiver that sees two streams start at 0 within a second of
         // each other has no way to tell an SSRC collision from a restart.
         // Derived from the SSRC, which is itself derived from the
-        // destination.
-        let sequence_number = (config.ssrc >> 16) as u16;
+        // destination — unless this flow goes on from an earlier
+        // session's (OBS-22).
+        let sequence_number = match config.continues {
+            Some(continues) => continues.next_sequence as u16,
+            None => (config.ssrc >> 16) as u16,
+        };
         Ok(Self {
             config,
             flow,
@@ -1251,6 +1275,7 @@ impl Core {
             buf.set_len(FIXED_HEADER_LEN + built.len);
 
             self.ext_seq = self.ext_seq.wrapping_add(1);
+            self.stats.set_next_sequence(self.ext_seq);
             let packet = TxPacket {
                 data: buf,
                 depart,
@@ -1556,6 +1581,7 @@ impl Core {
 
         audio.index += 1;
         audio.sequence_number = audio.sequence_number.wrapping_add(1);
+        self.stats.set_audio_next_sequence(audio.sequence_number);
         audio.rtp_packets = audio.rtp_packets.wrapping_add(1);
         audio.rtp_octets = audio.rtp_octets.wrapping_add(built as u32);
         let flow = audio.flow;

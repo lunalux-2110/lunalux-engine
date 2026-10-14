@@ -232,11 +232,14 @@ impl CodedSenderSession {
             .encoder(config.codec_config())
             .map_err(|source| StreamError::Codec { source })?;
 
+        // OBS-22: going on from an earlier session, it asks for the source
+        // port that one left from.
         let socket = TxSocket::open(
             &TxSocketConfig::unicast(config.destination)
                 .with_interface(config.interface.clone())
                 .with_ttl(config.ttl)
-                .with_multicast_loop(config.multicast_loop),
+                .with_multicast_loop(config.multicast_loop)
+                .with_source_port(config.continues.map_or(0, |c| c.source_port)),
         )?;
         let local_addr = socket.local_addr();
 
@@ -252,6 +255,8 @@ impl CodedSenderSession {
         let tx = spawn_tx(vec![socket], pool, tx_clock, &tx_config)?;
 
         let stats = Arc::new(CodedSenderStats::default());
+        let first_ext_seq = config.continues.map_or(0, |c| c.next_sequence);
+        stats.set_next_sequence(first_ext_seq);
         let stop = Arc::new(AtomicBool::new(false));
         let name = config.name.clone();
 
@@ -361,7 +366,7 @@ impl CodedSenderSession {
             units: Vec::with_capacity(4096),
             schedule,
             config,
-            ext_seq: 0,
+            ext_seq: first_ext_seq,
             frame_index: 0,
             epoch: None,
             lead_needed: LeadNeeded::default(),
@@ -1034,6 +1039,7 @@ impl Core {
                 buf.set_len(FIXED_HEADER_LEN + built.len);
 
                 self.ext_seq = self.ext_seq.wrapping_add(1);
+                self.stats.set_next_sequence(self.ext_seq);
                 let depart = self.schedule.depart(at, packet_index, total_packets);
                 packet_index += 1;
                 let coded_len = built.coded_len;

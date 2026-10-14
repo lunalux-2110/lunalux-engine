@@ -99,6 +99,7 @@ impl Plan {
             audio_only: 0,
             payload_budget: 0,
             take: 0,
+            continue_from: std::ptr::null(),
         }
     }
 }
@@ -513,6 +514,7 @@ fn the_sender_abi_refuses_the_c_mistakes() {
         audio_only: 0,
         payload_budget: 0,
         take: 0,
+        continue_from: std::ptr::null(),
     };
     let mut sender: *mut LlSender = ptr::null_mut();
     // SAFETY: a live engine and a readable config whose strings outlive the
@@ -1561,4 +1563,182 @@ fn a_budget_beyond_the_interface_mtu_is_refused_with_both_numbers() {
     assert!(sdp.is_null());
     let error = last_error();
     assert!(error.contains("100000") && error.contains("MTU"), "{error}");
+}
+
+/// What one flow's datagrams said, in arrival order: each one's RTP
+/// sequence number and the port it left from.
+type Heard = std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>;
+
+/// Listen on `port` until `stop`, noting every datagram's sequence number
+/// and source port.
+fn listen(
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Heard, std::thread::JoinHandle<()>) {
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("bind");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .expect("a read timeout");
+    let heard: Heard = Default::default();
+    let into = std::sync::Arc::clone(&heard);
+    let thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok((len, from)) = socket.recv_from(&mut buf) {
+                if len >= 12 {
+                    let sequence = u16::from_be_bytes([buf[2], buf[3]]);
+                    into.lock().unwrap().push((sequence, from.port()));
+                }
+            }
+        }
+    });
+    (heard, thread)
+}
+
+/// Run `sender` for `frames` frames at about the frame rate, then finish it
+/// and return where it left off (`out` true) or free it through finish's
+/// null path.
+fn run_and_finish(sender: *mut LlSender, frames: u64, out: bool) -> LlSenderContinuity {
+    for number in 0..frames {
+        send_one(sender, number);
+        std::thread::sleep(Duration::from_millis(17));
+    }
+    let mut ended = LlSenderContinuity::default();
+    // SAFETY: a live handle, finished exactly once; `ended` is writable.
+    unsafe { lunalux_sender_finish(sender, if out { &mut ended } else { ptr::null_mut() }) };
+    ended
+}
+
+/// OBS-22: a sender restarted with `continue_from` goes on from where the
+/// first left off — each flow's sequence number runs on by one, and each
+/// leaves from the port it had — so a receiver routed to the stream counts
+/// no loss across the restart (OBS-21 found the sequence starting again at
+/// the same value, and a new port, every time).
+#[test]
+fn a_restarted_sender_goes_on_from_where_the_last_left_off() {
+    let port = free_ports(4);
+    let plan = Plan::on(port).with_audio(port);
+    let mut config = plan.config();
+    // Small frames: a few dozen packets each, so the listener misses none.
+    config.width = 128;
+    config.height = 72;
+    let engine = lunalux_engine_new();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (video, video_thread) = listen(port, std::sync::Arc::clone(&stop));
+    let (audio, audio_thread) = listen(port + 2, std::sync::Arc::clone(&stop));
+
+    let mut first: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut first) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+    let ended = run_and_finish(first, 6, true);
+    std::thread::sleep(Duration::from_millis(50));
+    let (video_before, audio_before) = (video.lock().unwrap().len(), audio.lock().unwrap().len());
+    assert!(
+        video_before > 0 && audio_before > 0,
+        "the first sender sent"
+    );
+    let (last_video, video_port) = video.lock().unwrap()[video_before - 1];
+    let (last_audio, audio_port) = audio.lock().unwrap()[audio_before - 1];
+    assert_eq!(ended.video, 1);
+    assert_eq!(ended.audio, 1);
+    assert_eq!(ended.video_next_sequence as u16, last_video.wrapping_add(1));
+    assert_eq!(ended.audio_next_sequence, last_audio.wrapping_add(1));
+    assert_eq!(ended.video_source_port, video_port);
+    assert_eq!(ended.audio_source_port, audio_port);
+
+    config.continue_from = &ended;
+    let mut second: *mut LlSender = ptr::null_mut();
+    // SAFETY: as above; `ended` outlives the call.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut second) },
+        LL_OK,
+        "open again: {}",
+        last_error()
+    );
+    run_and_finish(second, 6, false);
+    std::thread::sleep(Duration::from_millis(50));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    video_thread.join().unwrap();
+    audio_thread.join().unwrap();
+
+    let video = video.lock().unwrap();
+    let audio = audio.lock().unwrap();
+    assert!(
+        video.len() > video_before && audio.len() > audio_before,
+        "the second sent"
+    );
+    assert_eq!(
+        video[video_before],
+        (last_video.wrapping_add(1), video_port),
+        "the picture runs on from the same port"
+    );
+    assert_eq!(
+        audio[audio_before],
+        (last_audio.wrapping_add(1), audio_port),
+        "the sound runs on from the same port"
+    );
+    // And no step anywhere in either flow: the whole run is one sequence.
+    for flow in [&*video, &*audio] {
+        for pair in flow.windows(2) {
+            assert_eq!(pair[1].0, pair[0].0.wrapping_add(1), "{pair:?}");
+        }
+    }
+    // SAFETY: freeing the engine this test opened, exactly once.
+    unsafe { lunalux_engine_free(engine) };
+}
+
+/// A port somebody else has taken since is no reason to refuse the stream:
+/// the sequence still runs on, from whichever port is free.
+#[test]
+fn a_taken_source_port_is_given_up_and_the_sequence_still_runs_on() {
+    let port = free_ports(4);
+    let plan = Plan::on(port);
+    let mut config = plan.config();
+    config.width = 128;
+    config.height = 72;
+    let squatter = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
+    let taken = squatter.local_addr().expect("an address").port();
+    let from = LlSenderContinuity {
+        video: 1,
+        video_next_sequence: 0x0001_FFFE,
+        video_source_port: taken,
+        ..LlSenderContinuity::default()
+    };
+    config.continue_from = &from;
+    let engine = lunalux_engine_new();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (video, video_thread) = listen(port, std::sync::Arc::clone(&stop));
+
+    let mut sender: *mut LlSender = ptr::null_mut();
+    // SAFETY: a live engine, one readable config, writable storage.
+    assert_eq!(
+        unsafe { lunalux_sender_open(engine, &config, &mut sender) },
+        LL_OK,
+        "open: {}",
+        last_error()
+    );
+    let ended = run_and_finish(sender, 3, true);
+    std::thread::sleep(Duration::from_millis(50));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    video_thread.join().unwrap();
+
+    let video = video.lock().unwrap();
+    assert!(!video.is_empty(), "it sent");
+    assert_eq!(video[0].0, 0xFFFE, "the sequence ran on");
+    assert_ne!(video[0].1, taken, "from another port");
+    assert_eq!(ended.video_source_port, video[0].1);
+    assert_eq!(ended.audio, 0, "no sound, so nothing said about one");
+    assert!(
+        ended.video_next_sequence > 0x0001_FFFE,
+        "the extended sequence carries past the wrap"
+    );
+    drop(squatter);
+    // SAFETY: freeing the engine this test opened, exactly once.
+    unsafe { lunalux_engine_free(engine) };
 }

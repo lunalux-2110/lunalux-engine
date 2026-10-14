@@ -166,9 +166,26 @@ pub struct CodedSenderStats {
     /// the snapshot as the uncompressed sender keeps them.
     pacer: crate::sender_stats::PacerMirror,
     handover: crate::handover::HandOver,
+    /// The extended sequence number the next packet carries (OBS-22) —
+    /// once the session has stopped, where the stream left off. Kept out
+    /// of the snapshot, which is a function of the stream alone.
+    next_sequence: std::sync::atomic::AtomicU32,
 }
 
 impl CodedSenderStats {
+    /// The next packet will carry `ext_seq` (OBS-22).
+    pub(crate) fn set_next_sequence(&self, ext_seq: u32) {
+        self.next_sequence
+            .store(ext_seq, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The extended sequence number the next packet carries — once the
+    /// session has stopped, where it left off (OBS-22).
+    pub fn next_sequence(&self) -> u32 {
+        self.next_sequence
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn frame_sent(&self) {
         add(&self.frames_sent, 1);
     }

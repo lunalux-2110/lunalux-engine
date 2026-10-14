@@ -673,6 +673,50 @@ typedef struct {
 } LlReceiverStats;
 
 /**
+ * Where a sender's flows left off (OBS-22) — written by
+ * [`lunalux_sender_finish`], read back through
+ * [`LlSenderConfig::continue_from`] by the sender that restarts the stream.
+ *
+ * A host restarts a sender to change how it is built (a packet size, an
+ * audio margin, a take), and what goes out after is the same stream.
+ * Started fresh, each flow's sequence number began at its usual value again
+ * and its source port was new, and a receiver still routed to it counted
+ * the jump as loss (OBS-21). Going on from this, the sequence runs on as
+ * RTP says a source that pauses does, and the port is the one it had
+ * whenever that port is still free.
+ */
+typedef struct {
+  /**
+   * Non-zero if the sender carried a picture, and the two fields below
+   * describe it.
+   */
+  int32_t video;
+  /**
+   * The extended sequence number the picture's next packet carries: the
+   * low half is the RTP sequence number, the high half the 2110-20 (or
+   * -22) payload header's extension.
+   */
+  uint32_t video_next_sequence;
+  /**
+   * The source port the picture left from.
+   */
+  uint16_t video_source_port;
+  /**
+   * The source port the sound left from.
+   */
+  uint16_t audio_source_port;
+  /**
+   * Non-zero if the sender carried sound, and `audio_next_sequence` and
+   * `audio_source_port` describe it.
+   */
+  int32_t audio;
+  /**
+   * The RTP sequence number the sound's next packet carries.
+   */
+  uint16_t audio_next_sequence;
+} LlSenderContinuity;
+
+/**
  * Everything a sender needs to be told, with nothing left to interpret.
  *
  * Only the pixel format is missing, and deliberately: this ABI sends
@@ -872,6 +916,18 @@ typedef struct {
    * per packet, just before it leaves, either way.
    */
   uint32_t take;
+  /**
+   * Where an earlier sender of this stream left off, for this one to go
+   * on from (OBS-22): what [`lunalux_sender_finish`] wrote when that one
+   * stopped. **Null starts fresh**, which is every sender before this
+   * field. Each flow this sender carries that `continue_from` describes
+   * (`video`, `audio`) starts at its next sequence number and asks for
+   * its source port, so a receiver still routed to the stream counts no
+   * loss across a restart; a flow it does not describe starts fresh.
+   * Whether the earlier sender was the same stream is the host's to
+   * judge — the same destination is what makes it so.
+   */
+  const LlSenderContinuity *continue_from;
 } LlSenderConfig;
 
 /**
@@ -2431,6 +2487,24 @@ int32_t lunalux_sender_stats(const LlSender *sender, LlSenderStats *out);
  * from it must have been submitted or released first.
  */
 void lunalux_sender_free(LlSender *sender);
+
+/**
+ * Stop this sender, release it, and say where its flows left off
+ * (OBS-22) — [`lunalux_sender_free`] for a host that is about to start the
+ * same stream again.
+ *
+ * Written to `*out` once the sender has stopped, so nothing it sends
+ * afterwards can make the record stale: hand it to the next sender's
+ * [`LlSenderConfig::continue_from`] and its first packets carry on from
+ * these. `out` null is exactly [`lunalux_sender_free`]; so is `sender`
+ * null, which leaves `*out` zeroed.
+ *
+ * # Safety
+ *
+ * As [`lunalux_sender_free`]; `out` must be null or point to writable
+ * storage for one [`LlSenderContinuity`].
+ */
+void lunalux_sender_finish(LlSender *sender, LlSenderContinuity *out);
 
 /**
  * What this compressed sender's encoder did **since the last call**, and

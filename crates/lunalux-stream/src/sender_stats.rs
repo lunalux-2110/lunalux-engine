@@ -19,7 +19,7 @@
 //!   ratified 2026-08-17). A frame dropped because the session *stopped*
 //!   gets its own counter and stays out of [`SenderStatsSnapshot::drops`].
 
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use lunalux_net::{TxPacerSnapshot, TxStatsSnapshot};
 
@@ -57,6 +57,12 @@ pub struct SenderStats {
     /// (MV-22) — a machine-and-producer figure, kept apart as the pacer's
     /// are.
     handover: HandOver,
+    /// The sequence number each flow's next packet carries (OBS-22): the
+    /// video flow's extended one, and the audio flow's. Where the stream
+    /// left off once the session has stopped. Kept out of
+    /// [`SenderStatsSnapshot`], which is a function of the stream alone.
+    next_sequence: AtomicU32,
+    audio_next_sequence: AtomicU32,
 }
 
 macro_rules! counter {
@@ -147,6 +153,29 @@ impl SenderStats {
 
     pub(crate) fn handover_record(&self, frame: FrameHandOver, burst_period_ns: u64) {
         self.handover.record(frame, burst_period_ns);
+    }
+
+    /// The video flow's next packet will carry `ext_seq` (OBS-22).
+    pub(crate) fn set_next_sequence(&self, ext_seq: u32) {
+        self.next_sequence.store(ext_seq, Ordering::Relaxed);
+    }
+
+    /// The audio flow's next packet will carry `sequence` (OBS-22).
+    pub(crate) fn set_audio_next_sequence(&self, sequence: u16) {
+        self.audio_next_sequence
+            .store(u32::from(sequence), Ordering::Relaxed);
+    }
+
+    /// The extended sequence number the video flow's next packet carries —
+    /// once the session has stopped, where it left off (OBS-22).
+    pub fn next_sequence(&self) -> u32 {
+        self.next_sequence.load(Ordering::Relaxed)
+    }
+
+    /// The RTP sequence number the audio flow's next packet carries, as
+    /// [`Self::next_sequence`] is the video's.
+    pub fn audio_next_sequence(&self) -> u16 {
+        self.audio_next_sequence.load(Ordering::Relaxed) as u16
     }
 
     /// An audio packet built `lead_ns` before it departs (OBS-19).

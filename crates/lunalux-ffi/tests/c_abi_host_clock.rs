@@ -125,6 +125,7 @@ impl Plan {
             audio_only: 0,
             payload_budget: 0,
             take: 0,
+            continue_from: std::ptr::null(),
         }
     }
 }
