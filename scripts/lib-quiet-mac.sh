@@ -8,7 +8,9 @@
 #   - no test binary: nothing running out of a `target/*/deps/` folder —
 #     one left over from another session's gate spoiled a LAT-03 run;
 #   - Spotlight settled: `mds`, `mds_stores`, `mdworker*` and
-#     `mediaanalysisd` together under QUIET_SPOTLIGHT_PCT of a core
+#     `mediaanalysisd`, `spotlightknowledged.*` and `corespotlightd` (a
+#     migrated Mac re-indexes with these, 2026-11-29) together under
+#     QUIET_SPOTLIGHT_PCT of a core
 #     (default 20). OBS-19 and LAT-03 lost half their runs to OBS stalling
 #     for seconds while they indexed; `mediaanalysisd` is not Spotlight but
 #     ran beside it at a core and stalled OBS the same way.
@@ -25,7 +27,7 @@
 quiet_mac_spotlight_pct() {
     ps -Ao pcpu=,comm= 2>/dev/null | awk '
         { cpu = $1; $1 = ""; n = split($0, parts, "/"); name = parts[n] }
-        name ~ /^ ?(mds|mds_stores|mdworker.*|mediaanalysisd)$/ { sum += cpu }
+        name ~ /^ ?(mds|mds_stores|mdworker.*|mediaanalysisd|spotlightknowledged.*|corespotlightd)$/ { sum += cpu }
         END { printf "%d\n", sum }'
 }
 
