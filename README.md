@@ -75,7 +75,9 @@ Without it, everything works uncompressed.
 
 The picture appears. A converter's outputs, an OBS output and another machine's patterns show up in the same list.
 
-<!-- screenshot: LunaLux Settings, NMOS page, Connections with two pattern rows and a Viewer window patched. See docs/images/README.md. -->
+![LunaLux Settings, NMOS page: senders on the left, receivers on the right, routes patched between them](docs/images/settings-nmos.png)
+
+*Settings → NMOS. Senders on the left, receivers on the right. Patch here, or let any controller do it.*
 
 ## Docs
 
