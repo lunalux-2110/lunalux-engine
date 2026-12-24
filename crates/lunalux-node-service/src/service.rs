@@ -60,7 +60,7 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(20);
 pub const DEFAULT_MAX_WAITERS: usize = 16;
 
 /// What joins this machine's name to an app's words in a label:
-/// `the-brain · Program`. `lunalux_config::STREAM_NAME_SEPARATOR`'s
+/// `studio-mac · Program`. `lunalux_config::STREAM_NAME_SEPARATOR`'s
 /// spelling, which this crate does not depend on.
 const HOST_SEPARATOR: &str = " · ";
 
@@ -1190,7 +1190,7 @@ impl Service {
     }
 
     /// What a controller calls an app's resource: this machine's name
-    /// first, then the app's own words — `the-brain · Viewer · Program`
+    /// first, then the app's own words — `studio-mac · Viewer · Program`
     /// (N-28).
     ///
     /// Here rather than in every app, so a wall, a Viewer window and an

@@ -13,3 +13,6 @@ fixtures/validation/**
 !fixtures/validation/**/report*.txt
 !fixtures/validation/**/report*.md
 !fixtures/validation/**/summary*
+
+# The bench fleet (scripts/fleet.env.example is the template).
+scripts/fleet.env

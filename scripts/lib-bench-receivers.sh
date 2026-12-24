@@ -8,7 +8,7 @@
 #
 # Why unpatch on the way out as well as reset on the way in (TOOL-01,
 # bench 2026-09-23): a receiver left patched to a sender that then dies
-# does not merely go quiet. BMD_Unit_A's SDI 1 *video* receiver wedges —
+# does not merely go quiet. converter A's SDI 1 *video* receiver wedges —
 # afterwards it answers 400 to every request, unpatch and new-patch alike,
 # and only a power-cycle clears it. That cost a converter reboot mid-bench.
 # Resetting at the start of the next test cannot rescue a box that refuses

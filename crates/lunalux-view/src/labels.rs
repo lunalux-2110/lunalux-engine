@@ -31,7 +31,7 @@
 //!
 //! | Tile | Big line | Small line |
 //! |---|---|---|
-//! | routed, LunaLux | `the-brain · Pattern 1` | `239.21.10.1:5004 · 10.0.0.155` |
+//! | routed, LunaLux | `studio-mac · Pattern 1` | `239.21.10.1:5004 · 10.0.0.12` |
 //! | routed, anything else | `BMD Unit A · SDI 1` | `239.1.1.1:5004 · 10.0.0.2` |
 //! | unrouted | the slot — `Tile 1` | — |
 //!
@@ -91,7 +91,7 @@ pub struct Umd {
     /// The tile's own name, from the layout: `Tile 1`, `Program`.
     pub slot: String,
     /// What is routed to it, when anything is: `BMD Unit A · SDI 1`,
-    /// `the-brain · Pattern 1` ([`source_name`]).
+    /// `studio-mac · Pattern 1` ([`source_name`]).
     pub source: Option<String>,
     /// Where that arrives from: `239.21.10.1:5004 · 10.0.0.2`
     /// ([`source_address`]).
@@ -159,7 +159,7 @@ impl Default for UmdLines {
 ///
 /// Every source reads the same way, `<device> · <source>`:
 ///
-/// - A LunaLux sender's `s=` already says it (`the-brain · Pattern 1`, see
+/// - A LunaLux sender's `s=` already says it (`studio-mac · Pattern 1`, see
 ///   `lunalux_config::Config::stream_name`) and is used as it is.
 /// - Any other routed stream is what NMOS discovery calls it, when whoever
 ///   routed it knew ([`SdpInput::name`](crate::source::SdpInput::name)):

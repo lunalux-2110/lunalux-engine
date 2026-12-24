@@ -1432,7 +1432,7 @@ impl App {
 
     /// [`App::apply_sender_change`], saying who asked (N-22): `by` is the
     /// phrase a row's start is logged with — "an IS-05 activation from
-    /// 10.0.0.99", or a controller's activation carried out by this node
+    /// 10.0.0.11", or a controller's activation carried out by this node
     /// on its own (a scheduled one coming due, or one from before a
     /// restart).
     pub fn apply_sender_change_from(&self, change: &SenderChange, by: &str) {

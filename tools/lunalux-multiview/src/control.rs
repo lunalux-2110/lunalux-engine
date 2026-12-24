@@ -120,7 +120,7 @@ pub struct Context {
     /// process id would be stale by the next login.
     pub watch_parent: Option<u32>,
     /// What this machine's node puts in front of every label the wall
-    /// registers — `prawnstar · ` — so the page shows a tile's NMOS name
+    /// registers — `studio-mac · ` — so the page shows a tile's NMOS name
     /// as a controller lists it (N-28). Empty with no machine name.
     pub machine_prefix: String,
 }

@@ -93,10 +93,10 @@ pub fn audio_key(id: &str) -> String {
 }
 
 /// What a controller's list calls a window: `Viewer · Program`, which the
-/// node service puts the machine's name in front of — `lab-brat · Viewer ·
+/// node service puts the machine's name in front of — `studio-mac · Viewer ·
 /// Program` (N-28). The middle word says it is somewhere to look at video
 /// (M6-08's shape); a window whose own name already says so — `Viewer 1`,
-/// every new window's — is not told twice: `lab-brat · Viewer 1`.
+/// every new window's — is not told twice: `studio-mac · Viewer 1`.
 fn label(name: &str) -> String {
     let says_viewer = name
         .get(..APP_WORD.len())

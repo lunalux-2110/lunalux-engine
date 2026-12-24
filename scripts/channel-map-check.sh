@@ -6,7 +6,7 @@
 # Sends a PTP-locked pattern whose audio is the per-channel
 # identification signal (`--tone-ident`): channel n announces itself as n
 # beeps, one channel at a time, WITH the number n blinked large on the
-# picture at the same time. Routes it onto BMD_Unit_A's SDI 1 and then
+# picture at the same time. Routes it onto converter A's SDI 1 and then
 # HOLDS until you press Ctrl-C.
 #
 # The route is made by the engine, not by this script (UI-04): the
@@ -48,6 +48,7 @@
 # power-cycles it (bench, 2026-09-23). Both ends of that discipline live
 # in scripts/lib-bench-receivers.sh.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 source scripts/lib-bench-receivers.sh
 
@@ -56,7 +57,7 @@ IFACE="${2:-en5}"
 # $LUNALUX_BOX overrides the converter's address, which is how this
 # script's reset/unpatch path gets driven against a stand-in during
 # development instead of only at the bench.
-BOX="${LUNALUX_BOX:-http://10.0.0.2:8090}"
+BOX="${LUNALUX_BOX:-http://${LUNALUX_CONVERTER_A}:${LUNALUX_CONVERTER_A_PORT}}"
 # This machine's engine, whose Connections makes the route.
 ENGINE="${LUNALUX_ENGINE:-http://127.0.0.1:7810}"
 CONN="$BOX/x-nmos/connection/v1.1/single/receivers"
@@ -147,7 +148,7 @@ fi
 
 # ------------------------------------------------------------- the table
 cat > "$OUT/channel-map.md" <<TABLE
-# BMD_Unit_A SDI 1 — measured audio channel map
+# converter A SDI 1 — measured audio channel map
 
 Run: $STAMP · group $GROUP · iface $IFACE
 Signal: \`pattern bars --with-tone --tone-embed --tone-ident --ptp\`

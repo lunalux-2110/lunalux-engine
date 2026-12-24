@@ -219,7 +219,7 @@ struct Cli {
     auto: bool,
 
     /// Whose destination this window is — shown on the no-signal card so a
-    /// black window can introduce itself ("lab-brat · Viewer 1").
+    /// black window can introduce itself ("studio-mac · Viewer 1").
     /// Set by LunaLux when a controller routes to one of this
     /// machine's receivers; a hand-started viewer has no need of it.
     #[arg(long)]

@@ -22,7 +22,7 @@
 //! - **It behaves like a Mac window** (R-51, bench days 3 and 3.5): View ▸
 //!   Reload (⌘R) works wherever the focus is, the page's file inputs open
 //!   a file or folder picker, and the title is the page's own, which says
-//!   whose page it is ("LunaLux Settings — the-brain").
+//!   whose page it is ("LunaLux Settings — studio-mac").
 //!
 //! macOS only: on every other OS this binary is a one-line stub (the Linux
 //! window is `scripts/assets/linux/lunalux-settings-window`).
@@ -666,7 +666,7 @@ mod macos {
             }
         }
 
-        /// The window's title is the page's: "LunaLux Settings — the-brain"
+        /// The window's title is the page's: "LunaLux Settings — studio-mac"
         /// on another machine's page, and on a wall's or Viewer's page the
         /// title the engine's bar gives it (R-51). A notice of ours keeps
         /// the title it was given.

@@ -108,7 +108,7 @@ impl Interface {
     }
 
     /// Everything worth knowing about this interface in one line, for a
-    /// picker to show beside its name: `10.0.0.100 · MTU 9000 · up`.
+    /// picker to show beside its name: `10.0.0.10 · MTU 9000 · up`.
     ///
     /// Ordered by what an operator looks for first — the address, because
     /// that is how they recognise their own network — and ending with the

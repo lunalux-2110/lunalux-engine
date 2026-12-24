@@ -1,5 +1,7 @@
 # A Linux dev box: where LunaLux keeps things
 
+*Machine names: see `docs/bench.md`.*
+
 LX-08. The owner, after the 2026-09-26 bench day: "The brain has lunalux
 files all over." This is the one layout for a Linux box that builds
 LunaLux from source (the-brain today). A script that leaves files on the

@@ -65,7 +65,7 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   slow, suspect contention (another build running, a bloated `target/`)
   before suspecting a regression in the suite itself.
 - **`scripts/linux-gate.sh [host]` is the same gate on real Linux**
-  (LX-01, default host `the-brain`). It rsyncs this worktree over the
+  (LX-01, default host `$LUNALUX_LINUX` from `scripts/fleet.env`; the bench's machines are named in `docs/bench.md`). It rsyncs this worktree over the
   management NIC, runs `scripts/test-gate.sh` there, streams the output
   back and exits with that gate's own status. Cold ~3 min, warm ~110 s.
   Each worktree gets its own remote directory and `target/`
@@ -83,7 +83,7 @@ engine library crates in `crates/`, CLI tools in `tools/`.
   this gate and nothing else.
 
 - **`scripts/linux-dev-update.sh` is how a Linux box gets a build**, and
-  it runs *on* that box (`ssh the-brain 'bash ~/lunalux/engine/scripts/linux-dev-update.sh'`).
+  it runs *on* that box (`ssh $LUNALUX_LINUX 'bash ~/lunalux/engine/scripts/linux-dev-update.sh'`).
   It is `dev-update.sh`'s counterpart for a machine with no release
   tarball to fetch: clone or pull, `cargo build --release`, install to
   `~/.local/bin`. No sudo, and `setup` reports what a machine is missing

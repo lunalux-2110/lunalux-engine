@@ -40,7 +40,7 @@ pub struct GroupCheck {
     /// The group asked about, with its port.
     pub group: SocketAddrV4,
     /// Every other sender using any port of this group, by the name the
-    /// network gives it: `the-brain · Pattern 1`, `BMD Unit A · SDI 1`.
+    /// network gives it: `studio-mac · Pattern 1`, `BMD Unit A · SDI 1`.
     pub in_use_by: Vec<String>,
     /// The reserved span it falls in, as the settings spell it, when it
     /// does.

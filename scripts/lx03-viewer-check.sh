@@ -1,5 +1,5 @@
 #!/bin/bash
-# LX-03 — a real 2110 stream from this Mac, on the-brain's monitor.
+# LX-03 — a real 2110 stream from this Mac, on the Linux box's monitor.
 #
 #   bash scripts/lx03-viewer-check.sh [group] [iface] [host]
 #
@@ -24,15 +24,16 @@
 #   - `damaged` and `lost` on the overlay should stay at 0;
 #   - the overlay's `display` fps is the MONITOR's refresh, not the
 #     stream's. On a 30 Hz display a 60 fps stream correctly shows every
-#     second frame. the-brain's 4K monitor does 60 — it read 29.9 only
+#     second frame. the Linux box's 4K monitor does 60 — it read 29.9 only
 #     while a DisplayPort cable that could not carry 4K at 60 was in the
 #     way (LX-05), so a 30 there now means check the cable.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
 GROUP="${1:-239.21.10.30}"
 IFACE="${2:-en5}"
-HOST="${3:-the-brain}"
+HOST="${3:-${LUNALUX_LINUX}}"
 PORT=5004
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-03-viewer/$STAMP"

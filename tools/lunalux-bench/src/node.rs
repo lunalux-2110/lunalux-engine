@@ -156,8 +156,8 @@ pub fn machine_label(config: &Config) -> String {
 }
 
 /// What the page's tab calls this machine (LX-07): `node.label` if the
-/// operator set one, and otherwise the computer's own name — `the-brain`,
-/// `prawnstar`. Since N-28 that is [`machine_label`] itself; the two part
+/// operator set one, and otherwise the computer's own name — `studio-mac`,
+/// `linux-box`. Since N-28 that is [`machine_label`] itself; the two part
 /// only on a machine that will not say its host name, whose node is called
 /// by its address.
 pub(crate) fn tab_name(config: &Config) -> String {
@@ -387,7 +387,7 @@ pub type ReceiverAction = Arc<dyn Fn(&ReceiverChange) + Send + Sync>;
 /// exactly the same reason: starting a pattern generator is the App's job,
 /// not this file's and not the crate's.
 /// What a host does about one of its senders changing, and who asked — a
-/// phrase for the log, "an IS-05 activation from 10.0.0.99" (N-22).
+/// phrase for the log, "an IS-05 activation from 10.0.0.11" (N-22).
 pub type SenderAction = Arc<dyn Fn(&SenderChange, &str) + Send + Sync>;
 
 /// Everything a host does about its own resources changing.

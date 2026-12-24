@@ -18,8 +18,8 @@
 #
 # `-j` defaults to half this machine's hardware threads, so the two loaders
 # together ask for one job per thread on any machine. TEST-06 found the
-# unbounded recipe gave load 40-50 on prawnstar (8 threads) and 85-125 on
-# the-brain (16), which made "it failed under load" impossible to compare.
+# unbounded recipe gave load 40-50 on Mac A (8 threads) and 85-125 on
+# the Linux box (16), which made "it failed under load" impossible to compare.
 # What this gives on each is in TEST-07's SESSION-NOTES. `test-gate.sh`
 # prints the 1-minute load at its start and end, which is the number to
 # quote.

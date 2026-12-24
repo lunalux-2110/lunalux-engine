@@ -97,7 +97,7 @@ impl ScanConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeenMaster {
     /// The grandmaster's clock identity, RFC 7273's spelling
-    /// (`7C-2E-0D-FF-FE-1B-A4-74`) — the same spelling a sender's
+    /// (`00-11-22-FF-FE-33-44-55`) — the same spelling a sender's
     /// `ts-refclk:ptp=` line carries, so the two can be compared by eye.
     pub identity: String,
     /// The domain this grandmaster was heard on. **The answer the
@@ -526,7 +526,7 @@ mod tests {
     use super::*;
 
     /// A real Announce off this bench's grandmaster, byte for byte —
-    /// domain 127, `7C-2E-0D-FF-FE-1B-A4-74`, class 248, ARB timescale.
+    /// domain 127, `00-11-22-FF-FE-33-44-55`, class 248, ARB timescale.
     /// The same message shape PTP-01's golden vectors carry.
     fn bench_announce(domain: u8, gm: [u8; 8], priority1: u8, class: u8) -> Vec<u8> {
         let mut msg = vec![0u8; 64];

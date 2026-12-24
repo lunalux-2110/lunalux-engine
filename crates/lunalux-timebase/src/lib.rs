@@ -72,7 +72,7 @@ pub struct GrandmasterId {
     pub version: String,
     /// The grandmaster's EUI-64 as RFC 7273 spells it: eight upper-case
     /// hex octets separated by dashes, e.g.
-    /// `7C-2E-0D-FF-FE-1B-A4-74`. Use [`GrandmasterId::format_eui64`]
+    /// `00-11-22-FF-FE-33-44-55`. Use [`GrandmasterId::format_eui64`]
     /// rather than spelling it by hand.
     pub identity: String,
     /// The PTP domain. SMPTE ST 2059-2 gear ships on 127.

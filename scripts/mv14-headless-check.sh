@@ -21,7 +21,7 @@
 #     wall-<port>.png    each wall's picture
 #
 # The owner's half, which no script can do: a converter shows the wall,
-# and Settings on prawnstar changes a tile's route and the picture follows.
+# and Settings on Mac A changes a tile's route and the picture follows.
 set -uo pipefail
 
 WITHIN=60

@@ -1015,7 +1015,7 @@ fn published(
     }
 }
 
-/// RFC 7273's `7C-2E-0D-FF-FE-1B-A4-74` back to the eight bytes the
+/// RFC 7273's `00-11-22-FF-FE-33-44-55` back to the eight bytes the
 /// region carries.
 fn parse_eui64(text: &str) -> Option<[u8; 8]> {
     let mut id = [0u8; 8];

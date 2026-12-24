@@ -1,15 +1,15 @@
 #!/bin/bash
 # LX-01: run the gate on real Linux, from this Mac, in one command.
 #
-#   bash scripts/linux-gate.sh [host]          # default host: the-brain
+#   bash scripts/linux-gate.sh [host]          # default host: the Linux box
 #
 # CI is retired (see the project's `ci-is-retired` note), which left
 # "Linux keeps us honest on portability" with nothing behind it. This is
-# what is behind it now: `the-brain`, a real Linux box on the bench, run
+# what is behind it now: `the Linux box`, a real Linux box on the bench, run
 # over SSH so a session never has to ask the owner to carry anything.
 #
 # What it does: rsync this worktree over (never the media NIC — `ssh
-# the-brain` resolves to the management side), run `scripts/test-gate.sh`
+# the Linux box` resolves to the management side), run `scripts/test-gate.sh`
 # there, then `cargo clippy --all-targets -D warnings` — the same bar a
 # macOS session is held to — stream both back live, and fail if either
 # fails. Clippy was added by TEST-01: before it, two Linux-only clippy
@@ -38,14 +38,15 @@
 #   most recently used are kept, and so is anything used within a day,
 #   because another session may be syncing into it outside the lock. The
 #   rest are taken out of reach under the gate lock and deleted after it
-#   is released. Before this, the-brain collected 25 of them, 330 GB, on a
+#   is released. Before this, the Linux box collected 25 of them, 330 GB, on a
 #   458 GB disk. The rule is scripts/lib-linux-layout.sh's, shared with
 #   linux-tidy.sh. Copies under the old ~/lunalux-gate are pruned by the
 #   same rule, so that folder drains on its own.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
-HOST="${1:-the-brain}"
+HOST="${1:-${LUNALUX_LINUX}}"
 NAME="$(basename "$PWD")"
 REMOTE="lunalux/gate/$NAME"
 

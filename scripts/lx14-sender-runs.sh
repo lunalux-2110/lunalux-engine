@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# LX-14 — the-brain sends on time. One 45 s run of a lunalux-pattern
-# sender on the-brain, counted at the far end by lunalux-probe on lab-brat.
+# LX-14 — the Linux box sends on time. One 45 s run of a lunalux-pattern
+# sender on the Linux box, counted at the far end by lunalux-probe on Mac B.
 #
-# Run on prawnstar. It drives the other two over ssh:
+# Run on Mac A. It drives the other two over ssh:
 #
 #   bash scripts/lx14-sender-runs.sh RUN [options]
 #   bash scripts/lx14-sender-runs.sh --analyze DIR     # every run in DIR
 #
 # Options:
-#   --bin DIR          the-brain's binary folder (default ~/.local/bin)
+#   --bin DIR          the Linux box's binary folder (default ~/.local/bin)
 #   --size WxH         (1920x1080)    --rate N  (60)    --budget N (1208)
 #   --moving           re-render every frame
 #   --secs N           the sender's --duration (45; nothing longer)
@@ -16,40 +16,41 @@
 #   --governor G       set every core's cpufreq governor to G for the run,
 #                      and put back what was there after (sudo -n)
 #   --perf SECS        perf record the sender for SECS from +5 s (sudo -n)
-#   Both need sudo on the-brain that does not prompt; without it the run
+#   Both need sudo on the Linux box that does not prompt; without it the run
 #   refuses to start rather than ask for a password.
 #   --perf-args "…"    extra `perf record` arguments (e.g. "-g --call-graph lbr")
 #   --perf-callers     record call graphs and add perf-children.txt (who
 #                      the time is spent under, not only where)
-#   --local-rx         a probe on the-brain too, listening to the stream
+#   --local-rx         a probe on the Linux box too, listening to the stream
 #                      (what the multicast loop costs the sender)
-#   --no-remote-rx     no probe on lab-brat
+#   --no-remote-rx     no probe on Mac B
 #   --pattern-args "…" appended to the pattern's command line
 #   --env "K=V …"      the pattern's environment
 #
 # What a run leaves, under this checkout's
 # fixtures/validation/lx14-<day>/<RUN>/:
-#   the-brain/  tx.jsonl tx.out (the pattern's --json closing line),
+#   the Linux box/  tx.jsonl tx.out (the pattern's --json closing line),
 #               threads.txt (per-thread CPU ticks, once a second),
 #               readback.txt (each thread's class and priority, as the
 #               kernel reports it, at +3 s and +30 s), stat.txt, freq.txt,
 #               engine.txt (the engine's threads: PTP-08's spin), node.txt,
 #               perf.txt when asked
-#   lab-brat/   rx.out rx.jsonl
+#   Mac B/   rx.out rx.jsonl
 #
 # Rules this keeps (the brief's): every sender has a --duration, groups
 # are 239.20.31.x, --no-nmos, nothing toward a converter, and the run
-# holds the-brain's gate lock so no gate or build lands beside it.
-# lab-brat never runs python3 (Apple's stub opens a dialog there).
+# holds the Linux box's gate lock so no gate or build lands beside it.
+# Mac B never runs python3 (Apple's stub opens a dialog there).
 set -u
 
 SELF="$0"
-BRAIN=the-brain
-LABBRAT=lab-brat
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
+BRAIN=${LUNALUX_LINUX}
+LABBRAT=${LUNALUX_MAC_B}
 SSH=(ssh -o ConnectTimeout=10 -o BatchMode=yes)
 
 # =====================================================================
-# The node half (runs on the-brain, as `--node DIR`, env from the driver)
+# The node half (runs on the Linux box, as `--node DIR`, env from the driver)
 # =====================================================================
 node_main() {
     local dir=$1
@@ -63,7 +64,7 @@ node_main() {
     echo "gate_lock_wait_s $(($(date +%s) - t0))" >node.txt
 
     # Root steps never prompt and never take a password from a pipe: they
-    # need sudo the-brain grants without asking (see the driver's check).
+    # need sudo the Linux box grants without asking (see the driver's check).
     as_root() { sudo -n "$@"; }
 
     # Global, not local: the EXIT trap runs after node_main has returned,
@@ -72,7 +73,7 @@ node_main() {
     gov_saved=""
     restore() {
         if [ -n "$gov_saved" ]; then
-            # Core by core, with cpupower: sudo-rs on the-brain allows it
+            # Core by core, with cpupower: sudo-rs on the Linux box allows it
             # without a password and allows `tee` into /sys only with one.
             local c g
             while read -r c g; do
@@ -198,7 +199,7 @@ if [ "${1:-}" = --analyze ]; then
 fi
 
 # =====================================================================
-# The driver (prawnstar)
+# The driver (Mac A)
 # =====================================================================
 RUN=${1:?usage: lx14-sender-runs.sh RUN [options]}
 shift
@@ -231,7 +232,7 @@ case "$DEST" in 239.20.31.*) ;; *) echo "lx14: LX-14's groups are 239.20.31.x" >
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 OUT="$ROOT/fixtures/validation/lx14-$(date +%Y%m%d)/$RUN"
 [ -e "$OUT" ] && { echo "lx14: $OUT exists; name the run differently" >&2; exit 2; }
-mkdir -p "$OUT/the-brain" "$OUT/lab-brat"
+mkdir -p "$OUT/${LUNALUX_LINUX}" "$OUT/${LUNALUX_MAC_B}"
 REMOTE="lunalux/scratch/lx14/$RUN"
 say() { echo "lx14 $RUN: $*" | tee -a "$OUT/driver.log"; }
 
@@ -257,7 +258,7 @@ if [ -n "$REMOTE_RX" ]; then
     # Inside this held ssh session: macOS's local-network rule (TR-07).
     "${SSH[@]}" "$LABBRAT" "cd ~/$LB && ~/Applications/LunaLux/bin/lunalux-probe live tx.sdp --iface en0 \
         --duration $((SECS + 12)) --interval 1 --json --no-audio --log ~/$LB/rx.jsonl >rx.out 2>rx.err" \
-        </dev/null >"$OUT/lab-brat.ssh.log" 2>&1 &
+        </dev/null >"$OUT/${LUNALUX_MAC_B}.ssh.log" 2>&1 &
     RXPID=$!
     sleep 3
 fi
@@ -266,13 +267,13 @@ fi
 "${SSH[@]}" "$BRAIN" "LX14_RUN='$RUN' LX14_BIN=\"$BIN\" LX14_SIZE='$SIZE' LX14_RATE='$RATE' LX14_BUDGET='$BUDGET' \
     LX14_SECS='$SECS' LX14_DEST='$DEST' LX14_GOVERNOR='$GOVERNOR' LX14_PERF='$PERF' \
     LX14_PERF_ARGS='$PERF_ARGS' LX14_PERF_CALLERS='$PERF_CALLERS' LX14_LOCAL_RX='$LOCAL_RX' LX14_PATTERN_ARGS='$PATTERN_ARGS' LX14_ENV='$PENV' \
-    bash ~/lunalux/scratch/lx14/lx14-sender-runs.sh --node ~/$REMOTE" </dev/null >"$OUT/the-brain.ssh.log" 2>&1
-say "the-brain done $(date "+%F %T")"
+    bash ~/lunalux/scratch/lx14/lx14-sender-runs.sh --node ~/$REMOTE" </dev/null >"$OUT/${LUNALUX_LINUX}.ssh.log" 2>&1
+say "${LUNALUX_LINUX} done $(date "+%F %T")"
 [ -n "$RXPID" ] && wait "$RXPID"
 
-scp -q -r "$BRAIN:$REMOTE/." "$OUT/the-brain/" && "${SSH[@]}" "$BRAIN" "rm -rf ~/$REMOTE" </dev/null
+scp -q -r "$BRAIN:$REMOTE/." "$OUT/${LUNALUX_LINUX}/" && "${SSH[@]}" "$BRAIN" "rm -rf ~/$REMOTE" </dev/null
 if [ -n "$REMOTE_RX" ]; then
-    scp -q -r "$LABBRAT:$LB/." "$OUT/lab-brat/" && "${SSH[@]}" "$LABBRAT" "rm -rf ~/$LB; rmdir ~/lx14-scratch 2>/dev/null" </dev/null
+    scp -q -r "$LABBRAT:$LB/." "$OUT/${LUNALUX_MAC_B}/" && "${SSH[@]}" "$LABBRAT" "rm -rf ~/$LB; rmdir ~/lx14-scratch 2>/dev/null" </dev/null
 fi
 
 # Nothing of this run may still be running anywhere.

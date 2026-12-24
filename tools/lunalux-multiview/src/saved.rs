@@ -379,7 +379,7 @@ impl WallSettings {
     /// What a controller's list calls this wall's tiles, before each
     /// tile's own name: the wall's name, `Multiview 1` (N-28). The node
     /// service puts the machine first, so tile 3 reads
-    /// `prawnstar · Multiview 1 · Tile 3`.
+    /// `studio-mac · Multiview 1 · Tile 3`.
     pub fn label_prefix(&self) -> String {
         self.name.clone()
     }

@@ -3,7 +3,7 @@
 #
 #   bash scripts/ptp06-hardware-check.sh [iface] [domain] [no-phc-iface]
 #
-# Run this **on the Linux box with the PHC** (the-brain), from a real
+# Run this **on the Linux box with the PHC** (the Linux box), from a real
 # terminal. It is about ninety seconds of measurement and then a verdict,
 # and every artifact lands in a timestamped folder under
 # fixtures/validation/ for a session on another machine to read

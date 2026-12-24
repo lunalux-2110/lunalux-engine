@@ -1,6 +1,6 @@
 #!/bin/bash
 # PTP-09: the part of scripts/ptp09-clock-watch.sh that runs on the
-# machine being measured — prawnstar from the worktree, lab-brat from
+# machine being measured — Mac A from the worktree, Mac B from
 # ~/lunalux/scratch/PTP-09. Not run by hand.
 #
 #   ptp09-on-machine.sh <ptpwatch> <interface> <machine> <label> <seconds> <out>

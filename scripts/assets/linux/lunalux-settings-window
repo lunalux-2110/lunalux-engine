@@ -18,7 +18,7 @@ way to quit it because there's no way to select it"). GTK 4 and WebKitGTK
 - The browser address keeps working (ADR 0033 §3-4): this is one more
   client of the page.
 
-R-51: the window's title is the page's ("LunaLux Settings — the-brain" on
+R-51: the window's title is the page's ("LunaLux Settings — linux-box" on
 another machine's page, which keeps a fixed bar with Back at its top), and
 the page knows it is in this window (its user agent says LunaLuxSettings),
 so its "not running" cover offers Start LunaLux.

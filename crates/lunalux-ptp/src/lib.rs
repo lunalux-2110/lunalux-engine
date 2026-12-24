@@ -67,7 +67,7 @@
 //!     warmup_samples: 120,
 //! };
 //! let mut io = lunalux_ptp::open_io(&cfg)?;
-//! let summary = run::run(io.as_mut(), &cfg, "prawnstar")?;
+//! let summary = run::run(io.as_mut(), &cfg, "studio-mac")?;
 //! println!("{}", summary.render_text());
 //! # Ok(())
 //! # }

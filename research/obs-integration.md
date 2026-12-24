@@ -1,5 +1,7 @@
 # OBS integration reconnaissance — the licence, the seam, and which half to build
 
+*Machine names: see `docs/bench.md`.*
+
 Task: **O-01** · Date: **2026-09-12** · Status: **findings, no plugin
 code**
 

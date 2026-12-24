@@ -903,7 +903,7 @@ pub struct OnNetwork {
 }
 
 impl OnNetwork {
-    /// What a person calls it: `the-brain · Pattern 1`, `BMD Unit A · SDI 1`.
+    /// What a person calls it: `studio-mac · Pattern 1`, `BMD Unit A · SDI 1`.
     pub fn name(&self) -> String {
         crate::connections::called(&self.node, &self.sender)
     }
@@ -916,7 +916,7 @@ impl OnNetwork {
     }
 }
 
-/// `the-brain · Pattern 1/Audio` → `the-brain · pattern 1`.
+/// `studio-mac · Pattern 1/Audio` → `studio-mac · pattern 1`.
 fn source_of(name: &str) -> String {
     name.split('/').next().unwrap_or(name).trim().to_lowercase()
 }
