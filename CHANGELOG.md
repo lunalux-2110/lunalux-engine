@@ -4,7 +4,11 @@ What changed in each LunaLux release.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/); before 1.0, a minor release may change settings, routes and names.
 
-## [Unreleased] — becomes 0.4.0
+## [Unreleased]
+
+Nothing yet.
+
+## [0.4.0] — 2026-12-24
 
 ### Changed — new names
 
@@ -107,6 +111,7 @@ The first release shipped as three pieces: the engine, the OBS plugin, and the P
 0.1.0 (2026-08-28) to 0.2.8 (2026-09-06) were builds for the project's own test machines.
 Their notes are on the [release page](https://github.com/lunalux-2110/lunalux-engine/releases).
 
-[Unreleased]: https://github.com/lunalux-2110/lunalux-engine/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/lunalux-2110/lunalux-engine/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/lunalux-2110/lunalux-engine/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/lunalux-2110/lunalux-engine/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/lunalux-2110/lunalux-engine/releases/tag/v0.3.0
