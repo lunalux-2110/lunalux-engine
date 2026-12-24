@@ -147,3 +147,9 @@ and `tx.jsonl`/`tx.err` where the arm had a sender.
 Converter note: SDI 2 and SDI 3 video senders were dark at the start of
 this session and were activated over IS-05 (with the owner's go-ahead) to
 restore the 08-31 geometry, then returned to inactive at the end.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-p-05-tx-rx-contention/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-p-05-tx-rx-contention/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-p-05-tx-rx-contention/`.*

@@ -1,6 +1,0 @@
-1788207903.521 receiver-started
-1788207910.585 new-sender-start
-1788207917.661 new-sender-stop
-1788207917.728 new-sender-stopped
-1788207917.793 new-sender-restarted
-1788207933.623 receiver-finished

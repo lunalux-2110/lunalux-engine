@@ -55,3 +55,9 @@ IS-04 marks optional and which the tool reports as "Not Implemented"
 rather than as failures. `test_22*` and `test_32` are N/A because this
 registry serves one API version. The 16 disabled tests are IS-10
 authorization, a stated non-goal.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-n05-is0402/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-n05-is0402/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-n05-is0402/`.*

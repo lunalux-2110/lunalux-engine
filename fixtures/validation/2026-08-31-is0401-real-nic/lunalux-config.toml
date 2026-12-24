@@ -1,7 +1,0 @@
-[network]
-interface = "en5"
-[bench]
-port = 7950
-results = "/private/tmp/claude-501/-Users-engineer-Desktop-Project-2110/33ad1101-6e69-46df-bc8f-1b5d874389d6/scratchpad/is0401/results"
-[node]
-port = 7951

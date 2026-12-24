@@ -3,7 +3,8 @@
 #
 #   scripts/ptp09-replay-compare.sh [recording.txt ...]
 #
-# With no arguments, every fixtures/validation/ptp09-*/wire.txt. "before"
+# With no arguments, every fixtures/validation/ptp09-*/wire.txt (the raw
+# recordings are in lunalux-evidence: copy or link them in). "before"
 # is main's behaviour (the offset from the filtered path delay; tracking
 # from acquisition's last frequency); "after" is this build's software
 # profile. The same packets at the same instants go through both, so the

@@ -1,3 +1,0 @@
-prawnstar en5: 9000
-lab-brat en0: 9000
-the-brain ens6: 9000

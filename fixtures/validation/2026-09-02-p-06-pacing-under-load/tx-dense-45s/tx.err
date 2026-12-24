@@ -1,2 +1,0 @@
-pattern: logging this run to fixtures/validation/2026-09-02-p-06-pacing-under-load/tx-dense-45s/tx-log.jsonl
-pattern: sending 1920x1080@60 to 239.10.10.9:5009 as 'lunalux-pattern'

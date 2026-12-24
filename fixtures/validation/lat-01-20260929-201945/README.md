@@ -46,3 +46,5 @@ overruns a frame period, which the pattern reports as slipped slots.
 | `wall.log` | the multiviewer |
 | `wall.png` | the wall, as shown, 6 s in |
 | `machine-read.txt` | `scripts/lat01-read-wall.py wall.png` |
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/lat-01-20260929-201945/`.*

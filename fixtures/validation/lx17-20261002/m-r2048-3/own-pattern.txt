@@ -1,8 +1,0 @@
-pattern: sending 1920x1080@60 to 239.21.30.38:5038 as 'the-brain · Gradient'
-[    5.01s] the-brain · Gradient: frames 301 sent / 0 dropped / 0 skipped | packets 1300594 queued, 1571116344 bytes | tx 1296133 sent, 0 late, 0 drops, 54.0/syscall | rtcp 6 sent, 0 dropped
-[   10.03s] the-brain · Gradient: frames 602 sent / 0 dropped / 0 skipped | packets 2600818 queued, 3141788144 bytes | tx 2596395 sent, 17651 late, 0 drops, 54.3/syscall | rtcp 11 sent, 0 dropped
-[   15.05s] the-brain · Gradient: frames 903 sent / 0 dropped / 0 skipped | packets 3901165 queued, 4712607320 bytes | tx 3896732 sent, 32266 late, 0 drops, 54.5/syscall | rtcp 16 sent, 0 dropped
-[   20.06s] the-brain · Gradient: frames 1204 sent / 0 dropped / 0 skipped | packets 5201458 queued, 6283361264 bytes | tx 5197109 sent, 46886 late, 0 drops, 54.7/syscall | rtcp 21 sent, 0 dropped
-[   25.08s] the-brain · Gradient: frames 1505 sent / 0 dropped / 0 skipped | packets 6501654 queued, 7853998032 bytes | tx 6497331 sent, 52577 late, 0 drops, 54.6/syscall | rtcp 26 sent, 0 dropped
-[   30.10s] the-brain · Gradient: frames 1806 sent / 0 dropped / 0 skipped | packets 7802190 queued, 9425045520 bytes | tx 7797764 sent, 67448 late, 0 drops, 54.6/syscall | rtcp 31 sent, 0 dropped
-[   35.11s] the-brain · Gradient: frames 2107 sent / 0 dropped / 0 skipped | packets 9102317 queued, 10995598936 bytes | tx 9098020 sent, 72597 late, 0 drops, 54.6/syscall | rtcp 36 sent, 0 dropped

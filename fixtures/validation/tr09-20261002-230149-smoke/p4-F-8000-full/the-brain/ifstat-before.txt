@@ -1,7 +1,0 @@
-rx_packets 5865888044
-rx_bytes 6997055962955
-tx_packets 107882448772
-tx_bytes 136618776116590
-rx_dropped 0
-rx_missed_errors 29491
-rx_errors 0

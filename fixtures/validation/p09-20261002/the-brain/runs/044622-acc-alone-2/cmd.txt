@@ -1,1 +1,0 @@
-/home/engineer/lunalux/gate/P-09/target/release/lunalux-pattern latency --size 1920x1080 --rate 60 --dest 239.20.31.90:5004 --iface ens6 --overlay top-left --no-nmos --duration 40 --interval 5 --log /home/engineer/scratch/p09/runs/044622-acc-alone-2/run.jsonl 

@@ -113,3 +113,9 @@ seven after.
 - `bridge0-unavailable/` — why the bridge0 half is outstanding
 - `summarize.py` — reduces any of the above to the tables here
 - each run folder: `stats.jsonl`, `threads.txt`, `sample.txt`, `env.txt`, `stream.sdp`
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-p-01-sender-cost/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-p-01-sender-cost/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-p-01-sender-cost/`.*

@@ -1,3 +1,0 @@
-pattern: sending 1280x720@60 to 127.0.0.1:5004 as 'lunalux-pattern'
-pattern: + 1000 Hz tone, L24 48000 Hz 2ch to 127.0.0.1:5006
-[   30.00s] lunalux-pattern: frames 1801 sent / 0 dropped / 0 skipped | packets 3500036 queued, 4195035278 bytes | tx 3417560 sent, 0 late, 79349 drops, 29.2/syscall | rtcp 62 sent, 0 dropped [unexplained drops]

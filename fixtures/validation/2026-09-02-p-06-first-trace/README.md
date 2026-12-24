@@ -43,3 +43,9 @@ from the pacer.
 `frames_damaged` and `packets_lost` are only cumulative tick counters
 here — there is no per-event record saying *when* a glitch happened or
 how big. That is exactly the gap S-01 closes.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-first-trace/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-first-trace/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-first-trace/`.*

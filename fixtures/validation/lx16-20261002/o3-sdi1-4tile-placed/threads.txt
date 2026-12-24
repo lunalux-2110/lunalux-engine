@@ -1,4 +1,0 @@
-  54.5 %  viewer-render            2834377
-  38.1 %  lunalux-rx               2834295
-  36.3 %  lunalux-session          2834378
-   1.9 %  lunalux-multivi          2834282

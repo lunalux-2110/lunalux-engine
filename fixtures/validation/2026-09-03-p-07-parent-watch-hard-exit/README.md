@@ -57,3 +57,9 @@ fails, the write fails with `EPIPE` the moment Bench dies holding the
 read end, and the panic unwound the watcher thread one line before it
 reached its exit. See `stderr-pipe-experiment/` for the controlled
 version of that, and the task brief's SESSION-NOTES for the argument.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-07-parent-watch-hard-exit/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-07-parent-watch-hard-exit/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-07-parent-watch-hard-exit/`.*

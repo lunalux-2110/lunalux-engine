@@ -23,3 +23,9 @@ the same Sync stream measures −3.21 ppm against the mach domain and
 −8.76 ppm against the wall clock.** The 06:55 capture, wall clock only,
 reads +294 ppm — macOS was slewing that clock at the time. Which clock
 you measure against is not a detail.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-m7-01-ptp-recon/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-m7-01-ptp-recon/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-m7-01-ptp-recon/`.*

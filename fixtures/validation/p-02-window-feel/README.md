@@ -100,3 +100,5 @@ thread, all before there is a picture to grab. This task did not move any
 of it and does not claim to. Whether the first second of a double-clicked
 `LunaLux Viewer.app` should show something sooner is a real question, and
 a different one.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/p-02-window-feel/`.*

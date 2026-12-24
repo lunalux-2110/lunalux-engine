@@ -50,3 +50,9 @@ same grandmaster.
 
 The `--csv` flag adds every steady-state sample, which is how
 `mac-openloop.csv` was made.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-01-follower/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-01-follower/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-01-follower/`.*

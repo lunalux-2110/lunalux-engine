@@ -33,3 +33,9 @@ underneath that unrelated panel in this particular viewer.
 
 Same command with `--overlay off`: plain SMPTE bars, no burnt-in block —
 the pixels the golden-vector self-interop tests still see.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-07-pattern-overlay/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-07-pattern-overlay/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-07-pattern-overlay/`.*

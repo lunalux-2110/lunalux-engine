@@ -73,3 +73,5 @@ package** — `08`.
 Everything else — browse, resolve, TXT watch, `DNSServiceUpdateRecord`
 pushing a `ver_*` change, and R-30's per-interface narrowing — behaves as
 it does on Bonjour.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/lx-04-linux-dnssd-20260922-092018/`.*

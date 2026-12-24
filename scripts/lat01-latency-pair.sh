@@ -31,7 +31,7 @@
 # the codec kept the picture; its corner reads the PSNR. MENU sets the
 # gain. The pattern is `gradient` unless told: a moving picture, matched
 # by RTP timestamp. --image sends a still of your own (MV-12's hard frame
-# is fixtures/validation/mv-12-20260929/make-detail.py).
+# is scripts/make-detail.py).
 #
 # Everything lands in fixtures/validation/lat-01-<timestamp>/: both SDPs,
 # both processes' logs, a snapshot of the wall, the snapshot's machine

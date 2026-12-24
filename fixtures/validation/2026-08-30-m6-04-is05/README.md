@@ -108,3 +108,9 @@ claim: BCP-004-01 receiver `constraint_sets` (7), BCP-002-01 grouping tags,
 BCP-002-02 asset tags, and receiver `caps` versions. `test_22` (ids across a
 reboot) is manual and is covered instead by the ten-restart unit test in
 `lunalux-bench::node`. The 25 disabled are registry and authorization tests.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-04-is05/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-04-is05/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-04-is05/`.*

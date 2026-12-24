@@ -1,1 +1,0 @@
-waited 210s for the machine to go quiet

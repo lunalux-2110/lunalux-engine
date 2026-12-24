@@ -1,3 +1,0 @@
-packets=10018 rtcp=11 sizes=[300] rate=1000.1 pkt/s over 10.02s
-seq gaps: {1: 10017}
-rtp timestamp steps: {48: 10017}

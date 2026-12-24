@@ -1,9 +1,0 @@
-lunalux-multiview: MV-32 quad (opened from the command line; nothing is saved)
-lunalux-multiview: tiles accept video/raw, video/pyrowave
-lunalux-multiview: settings at http://127.0.0.1:7840/
-lunalux-multiview: headless — no window; the wall is its outputs, and its page shows a snapshot
-viewer-dev: rendering headless on Apple M1 (IntegratedGpu, metal backend, driver unreported)
-lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as lab-brat.
-lunalux-multiview: the wall is now 4 tiles (Tile 1, Tile 2, Tile 3, Tile 4)
-lunalux-view: difference tile Tile 4: NO SIGNAL — A and B have no signal
-lunalux-multiview: the wall is now 4 tiles (Tile 1, Tile 2, Tile 3, Tile 4)

@@ -26,3 +26,5 @@ multi-frame transient entirely into its own counters. See M4-15's
 SESSION-NOTES for the full characterisation (where the ~48 ms M4-13 saw
 actually goes) and the bound that keeps this from hiding real, ongoing
 loss indefinitely.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/bench-20260825-171447/`.*

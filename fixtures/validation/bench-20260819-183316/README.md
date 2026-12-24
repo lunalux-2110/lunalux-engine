@@ -82,3 +82,5 @@ one damaged frame inside the first 5 s, then 40 s of exactly zero. Its
 evidence that the transient is a join artifact and not a steady-state
 defect — the two runs are 90 seconds apart and differ only in whether the
 sender was already streaming.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/bench-20260819-183316/`.*

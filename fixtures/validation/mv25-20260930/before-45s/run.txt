@@ -1,7 +1,0 @@
-machine: the-brain, 7.0.0-34-generic
-gpu: NVIDIA RTX A6000, 595.91.07
-outputs' rate: the default; the wall's rate: full
-PyroWave packets: standard
-wall: 2x2 1080p60 tiles; PyroWave 1920x1080; raw off; 45 s
-this box's own pattern rows: off
-command: /home/engineer/.local/bin/lunalux-multiview --layout 2x2 --no-nmos --iface ens6 --duration 45 --log /home/engineer/lunalux/scratch/lx11/20260930-182900/wall.jsonl --codec-dir /home/engineer/.local/share/lunalux/codecs --sdp /home/engineer/lunalux/scratch/lx11/20260930-182900/tile1.sdp --sdp /home/engineer/lunalux/scratch/lx11/20260930-182900/tile2.sdp --sdp /home/engineer/lunalux/scratch/lx11/20260930-182900/tile3.sdp --sdp /home/engineer/lunalux/scratch/lx11/20260930-182900/tile4.sdp --resend --no-resend-nmos --resend-dest 239.20.11.1:20000 --resend-size 1920x1080 --resend-iface ens6 --resend-sdp /home/engineer/lunalux/scratch/lx11/20260930-182900/resend.sdp

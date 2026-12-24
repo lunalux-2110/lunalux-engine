@@ -1,5 +1,0 @@
-tcpdump: verbose output suppressed, use -v[v]... for full protocol decode
-listening on en0, link-type EN10MB (Ethernet), snapshot length 524288 bytes
-121 packets captured
-24220968 packets received by filter
-0 packets dropped by kernel

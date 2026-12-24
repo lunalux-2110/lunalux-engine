@@ -54,3 +54,5 @@ numerals and the bar agree by eye in `wall.png` (step 27 against 26).
 The wall's compressed tile counted 4298 packets lost and 3 frames damaged
 in this run; the 45 s run beside it lost none. Not chased here — see the
 brief's SESSION-NOTES.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/lat-01-20260924-214602/`.*

@@ -1,5 +1,0 @@
-   lab-brat · MV-32 quad · Tile 1
-   lab-brat · MV-32 quad · Tile 2
-   lab-brat · MV-32 quad · Tile 3
-   lab-brat · MV-32 quad · Tile 4 · A
-   lab-brat · MV-32 quad · Tile 4 · B

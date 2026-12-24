@@ -1,4 +1,0 @@
-pattern: logging this run to /home/engineer/scratch/p09/runs/043625-x2-ptp/run.jsonl
-ptp: host clock locked to 7C-2E-0D-FF-FE-1B-A4-74 domain 127, offset within 1.3 us
-pattern: sending 1920x1080@60 to 239.20.31.90:5004 as 'the-brain · Latency'
-exit 0

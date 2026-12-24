@@ -25,3 +25,5 @@ of stream, then nothing. That is the cost of joining mid-stream — expected
 behaviour, but currently counted as *damage* rather than as a lifecycle
 artifact, unlike its two siblings (`frames_dropped_partial_start`,
 `frames_damaged_at_teardown`). See M4-15.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/bench-20260825-044502/`.*

@@ -1,8 +1,0 @@
-fixtures/validation/ptp-07-lock-hysteresis-20260923-170712/before-mac-60s.txt: 360 steady-state samples, |filtered offset| p95 43.8 us, max 47.5 us, 0 samples past 50 us, 0 past 75 us
-  live (this binary)           locked 100.0%   flips 0
-  old: 50 us, no hysteresis    locked 100.0%   flips 0
-  new: 75 us, unlock 150 us    locked 100.0%   flips 0
-fixtures/validation/ptp-07-lock-hysteresis-20260923-170712/after-mac-60s.txt: 360 steady-state samples, |filtered offset| p95 39.4 us, max 51.2 us, 1 samples past 50 us, 0 past 75 us
-  live (this binary)           locked 100.0%   flips 0
-  old: 50 us, no hysteresis    locked  94.4%   flips 2
-  new: 75 us, unlock 150 us    locked 100.0%   flips 0

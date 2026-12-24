@@ -1,3 +1,0 @@
-"$BIN/lunalux-probe" live "$DIR/rx.sdp" --iface $IFACE --duration 1800 --interval 1 --json --no-audio --log "$DIR/rx-rx.jsonl" >"$DIR/rx-rx.out" 2>"$DIR/rx-rx.err"
-"$BIN/lunalux-pattern" bars --size 1920x1080 --rate 60 --dest 239.20.29.23:5004 --iface $IFACE --no-nmos --name tr07-v1 --payload-budget 1208 --duration 1800 --interval 1 --json --log "$DIR/tx-v1.jsonl" --sdp-out "$DIR/tx-v1.sdp"  >"$DIR/tx-v1.out" 2>"$DIR/tx-v1.err"
-"$BIN/lunalux-pattern" bars --size 1920x1080 --rate 60 --dest 239.20.29.24:5004 --iface $IFACE --no-nmos --name tr07-v2 --payload-budget 1208 --duration 1800 --interval 1 --json --log "$DIR/tx-v2.jsonl" --sdp-out "$DIR/tx-v2.sdp"  >"$DIR/tx-v2.out" 2>"$DIR/tx-v2.err"

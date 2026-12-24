@@ -19,3 +19,5 @@ by Apply, then Stop. `loopback-tone-cycle.txt` is the run's own record:
 
 No receiver was routed (nothing loops back on loopback multicast). The
 converter steps are the owner's: see the brief's SESSION-NOTES.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/p10-20261012/`.*

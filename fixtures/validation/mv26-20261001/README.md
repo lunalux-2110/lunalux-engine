@@ -37,3 +37,5 @@ from CPU time. Only the first tile receives: on the Mac's one BPF tap two
 compressed tiles of the same source get one route, which the installed
 wall does too (a finding in the brief's notes, not this branch's). The
 `MV26CPU` lines are each thread's granted reservation and its CPU time.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv26-20261001/`.*

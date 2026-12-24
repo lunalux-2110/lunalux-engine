@@ -12,7 +12,7 @@ scaled to 1440 wide.
 
 ## The acceptance frames: a high-detail frame, gain ×4
 
-`detail.png` is made by `make-detail.py` here (zone plate, colour
+`detail.png` is made by `scripts/make-detail.py` (zone plate, colour
 checkers, noise, chirp). A static frame, so no pair can be mismatched.
 
 | run | PSNR Y (last second) | what the difference shows |
@@ -49,3 +49,5 @@ to 1080). A smooth render is easy for the codec.
   the pair is still right.
 - `lat-01-20260929-201858` — 1 bpp, ×4: 60.5 dB, by frame strip.
 - `lat-01-20260929-201945` — 4 bpp, ×4: 67.4 dB, by frame strip.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv-12-20260929/`.*

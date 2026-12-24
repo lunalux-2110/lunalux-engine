@@ -28,3 +28,5 @@ difference tile Difference: live, matched by RTP timestamp, PSNR Y 44.7 dB
 | `pattern.log` | the sender: both streams' stats, once a second |
 | `wall.log` | the multiviewer |
 | `wall.png` | the wall, as shown, 12 s in |
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv-32-difference-20261013-044024/`.*

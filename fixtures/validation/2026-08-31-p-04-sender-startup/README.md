@@ -157,3 +157,9 @@ while a sender transmits out of it. `scripts/p04-sender-startup.sh` takes
   (each arriving stream's sender), `new.jsonl` + `new-timing.txt` (the
   sender under test), `threads.txt` (per-process CPU, once a second)
 - `summarize.py` — reduces any run folder to the tables above
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-p-04-sender-startup/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-p-04-sender-startup/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-p-04-sender-startup/`.*

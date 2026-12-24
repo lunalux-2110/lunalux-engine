@@ -1,3 +1,0 @@
-13677   0.0  0.2       13:32 /Applications/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
-13828 113.6  0.2       04:57 /usr/local/bin/lunalux-pattern
-13860  30.2  0.6       03:45 /Applications/LunaLux Viewer.app/Contents/MacOS/lunalux-viewer-dev

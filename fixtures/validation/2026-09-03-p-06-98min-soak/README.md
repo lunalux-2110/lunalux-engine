@@ -59,3 +59,9 @@ consistent with a machine that is throttling but not orphan-contaminated.
 3. A fanned machine (the M1 Mini, a desktop) is where long-duration
    sending belongs; the M2 Air is a ~15-minute-clean sender or a
    short-take source. That is the honest role.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-06-98min-soak/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-06-98min-soak/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-p-06-98min-soak/`.*

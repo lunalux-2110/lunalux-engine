@@ -65,3 +65,9 @@ curl -X POST http://127.0.0.1:7950/api/demo/start \
 ```
 
 The suite is not kept on this machine between runs; it is a clone away.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-is0401-real-nic/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-is0401-real-nic/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-is0401-real-nic/`.*

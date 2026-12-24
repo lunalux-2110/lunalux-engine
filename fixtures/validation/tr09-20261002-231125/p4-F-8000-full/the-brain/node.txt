@@ -1,9 +1,0 @@
-host the-brain
-iface ens6
-bin /home/engineer/.local/bin
-build pattern 0.0.1
-4: ens6: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 qdisc mq state UP mode DEFAULT group default qlen 1000
-load  23:36:35 up 7 days,  4:35,  3 users,  load average: 0.01, 0.07, 0.13
-command pid 3483093 exit 0
-command pid 3483094 exit 0
-node done 1791000396

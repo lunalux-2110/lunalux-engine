@@ -1,9 +1,0 @@
-viewer-dev: codec loaded: PyroWave (Metal) (pyrowave) 0.3.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
-lunalux-multiview: lunalux-pattern — live 127.0.0.1:20400 1920x1080
-lunalux-multiview: lunalux-pattern (pyrowave) — live 127.0.0.1:20404 1920x1080 compressed (pyrowave)
-viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
-viewer-dev: wrote fixtures/validation/lat-01-20260924-214602/wall.png
-lunalux-multiview: [lunalux-pattern] 1226 frames ok, 0 damaged, 64 dropped (63 consumer, 0 no buffer); 5297527 packets placed, 0 lost in 0 events; rx 5299983 packets, 0 drops, 0 kernel-tap drops
-lunalux-multiview: [lunalux-pattern] shown 1158 / repeated 1 / skipped 4; upload 1.68 ms copy + 0.18 ms submit (worst 3.47 / 0.98) over 1158 frames
-lunalux-multiview: [lunalux-pattern (pyrowave)] 1217 frames ok, 3 damaged, 55 dropped (55 consumer, 0 no buffer); 405284 packets placed, 4298 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
-lunalux-multiview: [lunalux-pattern (pyrowave)] shown 1157 / repeated 2 / skipped 2; upload 1.54 ms copy + 0.12 ms submit (worst 2.63 / 2.10) over 1157 frames

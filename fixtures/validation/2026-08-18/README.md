@@ -180,3 +180,9 @@ SDI 1 sender left enabled (matches the brief's own default single-stream
 setup, and 2026-08-17's precedent); SDI 2/3 disabled via the same PATCH
 ritual, confirmed `master_enable: false` after. All three still have
 color bars configured at the generator.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18/`.*

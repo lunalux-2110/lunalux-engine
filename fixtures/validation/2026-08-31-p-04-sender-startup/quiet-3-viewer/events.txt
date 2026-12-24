@@ -1,2 +1,0 @@
-1788207781.440 receiver-started
-1788207811.656 receiver-finished

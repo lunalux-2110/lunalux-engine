@@ -37,3 +37,5 @@ counter shows never arrived. It is now four times smaller than when it was
 last looked at, and the SDI 1 / SDI 3 asymmetry M4-10 noted is **not**
 visible here — all three streams are within one packet of each other.
 Whatever it is, it is upstream of us and it is small.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/bench-20260825-173919/`.*

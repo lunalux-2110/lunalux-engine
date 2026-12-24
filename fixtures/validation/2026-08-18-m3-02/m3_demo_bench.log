@@ -1,4 +1,0 @@
-viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
-viewer-dev: wrote /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110-lunalux-engine/1096c7be-cb0d-4fe7-8065-c91acc197180/scratchpad/m3_demo_bench.png
-viewer-dev: 16802 frames ok, 9111 damaged, 564 dropped (563 consumer, 0 no buffer, 1 partial start); 73212078 packets placed, 82311513 lost in 9116 events; rx 73213200 packets, 9079 drops, 0 resyncs
-viewer-dev: sender 60.0000 fps, drift -0.8 ppm, media +0.0 ppm vs the SDP (locked state, 7191 baseline frames, 0 estimator resets); display 20745 shown / 13241 repeated / 4603 skipped / 0 resyncs; latency p50 26.6ms p99 38.9ms max 74.9ms over 25914 frames

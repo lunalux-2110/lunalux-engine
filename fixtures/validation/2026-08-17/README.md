@@ -118,3 +118,9 @@ Worth adding to that ladder.
 SDI 1 sender left enabled (matches the brief's own default single-stream
 setup); SDI 2/3 disabled. All three still have color bars configured at the
 generator if a future session wants them.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-17/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-17/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-17/`.*

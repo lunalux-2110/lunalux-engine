@@ -115,3 +115,5 @@ Against a Bench on a scratch config hosting the node service:
 | change a tile's *key* → a different resource (`62b8d4ac…`), untouched tiles keep theirs | PASS |
 | a tile filled by hand survives a controller's "not receiving" and says why | PASS |
 | `kill -9` → tiles gone in **40 s** (bound: 30 s lease + 15 s poll + 3 s sweep) | PASS |
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv-01-multiview/`.*

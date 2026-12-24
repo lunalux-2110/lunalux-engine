@@ -1,3 +1,0 @@
-probe live: joined "SDI 1" (session session-0)
-probe live: receive path: BPF tap (/dev/bpf*, Darwin link-layer capture)
-probe live: BPF receive path: /dev/bpf0 on en5 (Ethernet frames, 512 KiB kernel buffer, snaplen 1628)

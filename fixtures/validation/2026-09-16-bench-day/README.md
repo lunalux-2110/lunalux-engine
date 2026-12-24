@@ -171,3 +171,9 @@ it should.
    then the four-rows routing acceptance and the eyes-on-SDI check.
 3. The wall snapshot (`net-wall.png`) shows bars + scrolling grid from
    lab-brat — a glance confirms the pictures are the right ones.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-16-bench-day/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-16-bench-day/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-16-bench-day/`.*

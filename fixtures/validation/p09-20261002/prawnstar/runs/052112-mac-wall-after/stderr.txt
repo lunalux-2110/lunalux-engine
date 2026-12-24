@@ -1,2 +1,0 @@
-pattern: logging this run to /private/tmp/claude-501/-Users-engineer-Desktop-Project-2110/46e21e49-9572-4f6a-8946-71359fcbef8d/scratchpad/p09/runs/052112-mac-wall-after/run.jsonl
-pattern: sending 1920x1080@60 to 239.20.31.92:5004 as 'prawnstar · Latency'

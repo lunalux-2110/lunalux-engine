@@ -1,5 +1,0 @@
-snapshot: fixtures/validation/lat-01-20260929-201315/wall.png
-raw tile (left):         frame 11560461  (strip at row 505)
-compressed tile (right): frame 11560461  (strip at row 505)
-the two tiles show the same frame
-frames_behind=0

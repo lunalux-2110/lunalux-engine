@@ -48,3 +48,5 @@ busy-bench confirmation is the PTP page, eyes-on.
 
 `--lock-band-us 50 --unlock-band-us 50` makes this branch's binary run
 the old detector live.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/ptp-07-lock-hysteresis-20260923-170712/`.*
