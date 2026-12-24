@@ -23,6 +23,12 @@ import statistics
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib_fleet import fleet
+
+_F = fleet()
+MAC_A, MAC_B, LINUX = _F["LUNALUX_MAC_A"], _F["LUNALUX_MAC_B"], _F["LUNALUX_LINUX"]
+
 OUT = sys.argv[1].rstrip("/")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -207,12 +213,12 @@ def run_dirs(prefix):
 
 def host_dirs(rd):
     return [d for d in sorted(glob.glob(f"{rd}/*")) if os.path.isdir(d)
-            and os.path.basename(d) in ("prawnstar", "lab-brat", "the-brain")]
+            and os.path.basename(d) in (MAC_A, MAC_B, LINUX)]
 
 
 print(f"# TR-07 analysis — {os.path.basename(OUT)}\n")
 if os.path.exists(f"{OUT}/idle-probe.txt"):
-    print(f"First idle probe reading on prawnstar: {open(f'{OUT}/idle-probe.txt').read().strip()} ms\n")
+    print(f"First idle probe reading on {MAC_A}: {open(f'{OUT}/idle-probe.txt').read().strip()} ms\n")
 
 # ---------------------------------------------------------------- runs list
 print("## Every run\n")
@@ -222,7 +228,7 @@ for rd in run_dirs("p"):
     ms = m.get("measure_start", "").split(" ", 1)
     rows.append([os.path.basename(rd), ms[1] if len(ms) > 1 else "—",
                  m.get("end", "").split(" ")[-1] + " s" if "length_s" in m.get("end", "") else "—",
-                 m.get("prawnstar", "").replace("battery_c ", "").split(" ")[0] + " °C",
+                 m.get(MAC_A, "").replace("battery_c ", "").split(" ")[0] + " °C",
                  re.search(r"probe_start_ms ([\d.]+)", " ".join(f"{k} {v}" for k, v in m.items()))
                  .group(1) if "probe_start_ms" in " ".join(f"{k} {v}" for k, v in m.items()) else "—",
                  "warm" if "warm yes" in m.get("cooled_s", "") else "",
@@ -346,7 +352,7 @@ if p1:
     table(["run", "packets/s", "bytes/pkt", "sender CPU", "send call (emit)", "emit share of CPU",
            "kernel on sender", "pkts/syscall", "late", "missed bnd", "emit max µs", "send drops",
            "probe min ms"], s_rows)
-    print("CPU is % of one core, from top once a second; on the-brain 'kernel' is system + softirq "
+    print("CPU is % of one core, from top once a second; on the Linux box 'kernel' is system + softirq "
           "across 16 threads, in % of one core. 'send call (emit)' is the pacer's own time in its "
           "send calls (emit_ns_total / elapsed).\n")
     print("### The receiver\n")
@@ -362,7 +368,7 @@ if p1:
 # TR-09's phase 4 is phase 2's wall, 30 minutes long: the same tables.
 p2 = run_dirs("p2") + run_dirs("p4")
 if p2:
-    print("## The wall on prawnstar, fed by jumbo (TR-07 phase 2; TR-09 phase 4, runs F and G)\n")
+    print("## The wall on Mac A, fed by jumbo (TR-07 phase 2; TR-09 phase 4, runs F and G)\n")
     for rd in p2:
         m = meta(rd)
         name = os.path.basename(rd)
@@ -385,7 +391,7 @@ if p2:
         tk = ticks(f"{wall}/wall.jsonl", "receiver_tick")
         # en5's own count, interpolated at each wall tick's time, so a
         # bucket's "sent" and "seen" cover exactly the same span.
-        smp = [r for r in samples(f"{rd}/prawnstar") if r[2] is not None]
+        smp = [r for r in samples(f"{rd}/{MAC_A}") if r[2] is not None]
 
         def en5_at(t):
             if not smp or t < smp[0][0] - 2 or t > smp[-1][0] + 2:
@@ -455,7 +461,7 @@ if p2:
                 if g is not None:
                     util[int((u["at_unix_ms"] / 1000 - start) // 30)].append(g)
         temp = collections.defaultdict(list)
-        for row in samples(f"{rd}/prawnstar"):
+        for row in samples(f"{rd}/{MAC_A}"):
             if len(row) > 6 and row[6] is not None:
                 temp[int((row[0] - start) // 30)].append(row[6])
         rows = []
@@ -488,8 +494,8 @@ if p2:
                 break
         print(f"Loss begins (first second whose next 30 s lose over 1 %): "
               f"{'never' if onset is None else f'{onset} s'}")
-        rss = [l.split() for l in open(f"{rd}/prawnstar/wall-rss.txt")] if os.path.exists(
-            f"{rd}/prawnstar/wall-rss.txt") else []
+        rss = [l.split() for l in open(f"{rd}/{MAC_A}/wall-rss.txt")] if os.path.exists(
+            f"{rd}/{MAC_A}/wall-rss.txt") else []
         rss = [int(x[1]) for x in rss if len(x) == 2]
         if rss:
             print(f"Wall resident memory: max {max(rss) / 1024:,.0f} MiB")
@@ -509,7 +515,7 @@ if p2:
             if coded:
                 t, c, dec = coded[-1]
                 first = next((tt for tt, cc, _ in coded if cc.get("packets_lost", 0) or cc.get("units_lost", 0)), None)
-                print(f"Far end (the-brain, the wall's 4K output, {t:.0f} s): "
+                print(f"Far end ({LINUX}, the wall's 4K output, {t:.0f} s): "
                       f"{c['frames_delivered']:,} frames delivered ({c['frames_delivered'] / max(t, 1):.1f}/s), "
                       f"{c['frames_damaged']} damaged, packets lost {c['packets_lost']:,} of "
                       f"{c['packets_placed'] + c['packets_lost']:,}, units lost {c['units_lost']:,}, "
@@ -519,13 +525,13 @@ if p2:
                       f"{dec.get('mean_ns', 0) / 1e6:.1f} ms; first loss "
                       f"{'never' if first is None else f'at {first:.0f} s'}")
             else:
-                print("Far end (the-brain, the wall's 4K output): no record")
+                print("Far end (the Linux box, the wall's 4K output): no record")
             err = f"{rd}/far-end/rx-far.err"
             if os.path.exists(err):
                 tail = [l.strip() for l in open(err, errors="replace") if l.strip()][-3:]
                 if tail:
                     print("Far end, last words: " + " | ".join(t[:200] for t in tail))
-        for h in ("the-brain", "lab-brat"):
+        for h in (LINUX, MAC_B):
             for f in sorted(glob.glob(f"{rd}/{h}/tx-*.jsonl")):
                 s = sender_summary(f)
                 if s:
@@ -576,7 +582,7 @@ if p3:
     for rd in p3:
         m = meta(rd)
         name = os.path.basename(rd)
-        d = f"{rd}/prawnstar"
+        d = f"{rd}/{MAC_A}"
         tk = ticks(f"{d}/tx-tx.jsonl", "sender_tick")
         rows = per_minute(tk, "elapsed_ms")
         start = epoch(tk[0]["at"]) - tk[0]["elapsed_ms"] / 1000 if tk else 0
@@ -596,7 +602,7 @@ if p3:
             k = int((when - start) // 60)
             cpu[k].append(sum(v for n, v in s.items() if n.startswith("lunalux-pat")))
             kt[k].append(s.get("kernel_task", 0))
-        rx = ticks(f"{rd}/lab-brat/rx-rx.jsonl", "receiver_tick")
+        rx = ticks(f"{rd}/{MAC_B}/rx-rx.jsonl", "receiver_tick")
         rxm = collections.OrderedDict()
         for r in rx:
             rxm.setdefault(int((epoch(r["at"]) - start) // 60), r)
@@ -615,25 +621,25 @@ if p3:
                         fmt(statistics.mean(temp[k]) if temp.get(k) else None, ".1f"),
                         "—" if lost is None else f"{lost:,}", "—" if dmg is None else dmg])
         table(["min", "packets/s", "late", "missed bnd", "send call", "sender CPU", "kernel_task",
-               "turns/µs", "probe min ms", "battery °C", "lost at lab-brat", "damaged"], out)
+               "turns/µs", "probe min ms", "battery °C", "lost at Mac B", "damaged"], out)
         o, o1 = onset(rows), onset(rows, 0.001)
-        rsum = receiver_summary(f"{rd}/lab-brat/rx-rx.jsonl")
+        rsum = receiver_summary(f"{rd}/{MAC_B}/rx-rx.jsonl")
         total_late = tk[-1]["tx"]["packets_late"] if tk else 0
         total = tk[-1]["tx"]["packets"] if tk else 0
         print(f"Lateness begins: first late packet in minute {o if o is not None else 'never'}; "
               f"first minute over 0.1 % late: {o1 if o1 is not None else 'never'}. "
               f"Late over the run: {total_late:,} of {total:,} ({100 * total_late / max(total, 1):.3f} %).")
         if rsum:
-            print(f"lab-brat received: lost {rsum['lost']:,}, damaged {rsum['damaged']} of {rsum['frames']} "
+            print(f"{MAC_B} received: lost {rsum['lost']:,}, damaged {rsum['damaged']} of {rsum['frames']} "
                   f"frames, {fmt(rsum['lost_per_damaged'], '.1f')} packets lost per damaged frame "
                   f"({fmt(None if rsum['frac_of_frame'] is None else 100 * rsum['frac_of_frame'], '.2f')} % of it)")
         # TR-09: the viewer's own counters, from its closing lines.
-        vout = f"{rd}/prawnstar/viewer.err"
+        vout = f"{rd}/{MAC_A}/viewer.err"
         if os.path.exists(vout):
             vl = [l.strip() for l in open(vout, errors="replace")
                   if "frames ok" in l or "display" in l]
             for l in vl:
-                print(f"prawnstar's viewer: {l.replace('viewer-dev: ', '')[:300]}")
+                print(f"{MAC_A}'s viewer: {l.replace('viewer-dev: ', '')[:300]}")
         t0 = rows[0]["turns"] if rows else None
         tl = [r["turns"] for r in rows[-5:] if r["turns"]]
         if t0 and tl:
@@ -645,7 +651,7 @@ if p3:
         tk = ticks(soak, "sender_tick")
         rows = [r for r in per_minute(tk, "uptime_ms") if r["min"] < 30]
         print("### The P-06 soak, first 30 minutes (2026-09-03; the same moving 1080p60 sender, "
-              "at 1208, while prawnstar also received and displayed two 1080p60 streams)\n")
+              "at 1208, while Mac A also received and displayed two 1080p60 streams)\n")
         table(["min", "packets/s", "late", "missed bnd", "send call", "turns/µs"],
               [[r["min"], f"{r['pps'] / 1000:,.1f} k", f"{r['late']:,}", f"{r['missed']:,}",
                 f"{100 * r['emit']:.0f} %", fmt(r["turns"], ".1f")] for r in rows])

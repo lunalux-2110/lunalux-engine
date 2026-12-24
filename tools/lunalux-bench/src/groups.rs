@@ -62,7 +62,7 @@ pub fn parse(text: &str, default_port: u16) -> Result<SocketAddrV4, String> {
 pub struct Advertised {
     /// The sender's IS-04 id.
     pub id: String,
-    /// Its label: `prawnstar · Pattern 1`.
+    /// Its label: `studio-mac · Pattern 1`.
     pub label: String,
     /// `video` or `audio`: which section of its transport file.
     pub essence: &'static str,

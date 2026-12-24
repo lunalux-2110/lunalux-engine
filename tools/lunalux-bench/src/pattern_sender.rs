@@ -57,7 +57,7 @@
 //! side's rule applied here: `Pattern 1` on two LunaLux machines reads
 //! identically in a controller's flat list, and the node label is already
 //! the one place an operator says which machine this is. An unnamed
-//! machine is called by its host name: `the-brain · Pattern 1`.
+//! machine is called by its host name: `studio-mac · Pattern 1`.
 //!
 //! ADR 0024 ratified `<machine>.<row>`; N-28 spells it `<machine> · <row>`,
 //! the separator a stream's own name and every other LunaLux label use,
@@ -144,7 +144,7 @@ pub struct Row {
     /// What a controller elsewhere sees: `Rack 3 Mac · Bars`.
     pub label: String,
     /// What the stream calls itself — its SDP's `s=` — and so what a
-    /// multiviewer tile showing it says: `the-brain · Bars` (MV-09, ADR
+    /// multiviewer tile showing it says: `studio-mac · Bars` (MV-09, ADR
     /// 0033 §5). The machine is the node label when one was given and the
     /// host name when not — since N-28 the same words as `label`, which
     /// is the name a controller lists.
@@ -217,7 +217,7 @@ pub fn row_of_key<'a>(rows: &'a [Row], key: &str) -> Option<&'a Row> {
 }
 
 /// What a controller elsewhere calls this machine's row `name`: the
-/// machine first, `the-brain · Pattern 1` (N-28) — the spelling every
+/// machine first, `studio-mac · Pattern 1` (N-28) — the spelling every
 /// LunaLux label and stream name shares.
 pub fn label_for(machine: &str, name: &str) -> String {
     format!("{machine}{STREAM_NAME_SEPARATOR}{name}")

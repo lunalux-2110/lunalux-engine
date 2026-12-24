@@ -11,3 +11,6 @@ fixtures/validation/bench-*/
 # evidence. Same policy as bench-*/ above: commit a run that proves
 # something, with a README saying what, and let the rest stay local.
 fixtures/validation/logs/
+
+# The bench fleet (scripts/fleet.env.example is the template).
+scripts/fleet.env

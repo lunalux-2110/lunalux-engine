@@ -2149,15 +2149,15 @@ function holdSelection(choice, which, missing) {
 }
 
 // N-28: a name under its own machine's heading: the machine is said once,
-// in the heading, not again in every row — `the-brain · Pattern 1` under
-// `the-brain` reads `Pattern 1`.
+// in the heading, not again in every row — `studio-mac · Pattern 1` under
+// `studio-mac` reads `Pattern 1`.
 function underNode(nodeLabel, name) {
   const lead = `${nodeLabel} · `;
   return name && name.startsWith(lead) ? name.slice(lead.length) : name;
 }
 
 // N-28: a name away from its machine's heading: the machine first, once —
-// `BMD_Unit_A · SDI 1`. The engine's own words for a thing say it this way.
+// `Converter A · SDI 1`. The engine's own words for a thing say it this way.
 function hostFirst(nodeLabel, name) {
   if (!nodeLabel || name === nodeLabel || name.startsWith(`${nodeLabel} · `)) return name;
   return `${nodeLabel} · ${name}`;
@@ -3390,7 +3390,7 @@ async function refreshStatus() {
   const data = await getJSON('api/v1/status');
   // LX-07: the tab says which machine this is — three machines' pages
   // open side by side are otherwise three tabs called the same. R-51: and
-  // LunaLux Settings' window title is this, "LunaLux Settings — the-brain".
+  // LunaLux Settings' window title is this, "LunaLux Settings — studio-mac".
   if (data && data.machine) {
     SHOWN_MACHINE = data.machine;
     document.title = 'LunaLux Settings — ' + data.machine;

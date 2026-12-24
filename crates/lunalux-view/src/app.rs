@@ -3685,7 +3685,7 @@ fn difference_lines(
     if !layout.tiles().get(index)?.is_difference() {
         return None;
     }
-    // `A`, or `A (prawnstar · OBS)` when a stream is routed to it.
+    // `A`, or `A (studio-mac · OBS)` when a stream is routed to it.
     let input = |side: Side| {
         let stream = layout
             .side_place(index, side)

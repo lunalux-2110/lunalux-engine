@@ -2,11 +2,11 @@
 # R-50 — a join always takes. Join and leave one stream N times on a
 # receiver, and count the joins that received nothing.
 #
-# Run on prawnstar. prawnstar sends; the receivers are driven over ssh:
+# Run on Mac A. Mac A sends; the receivers are driven over ssh:
 #
 #   bash scripts/r50-joins.sh RUN HOST PATH [HOST PATH ...]
-#       HOST  lab-brat | the-brain
-#       PATH  bpf | socket          (the-brain has only the socket path)
+#       HOST  Mac B | the Linux box
+#       PATH  bpf | socket          (the Linux box has only the socket path)
 #   Several HOST PATH pairs run at the same time, against the same sender.
 #
 #   bash scripts/r50-joins.sh --summary DIR     # the table for a run
@@ -16,21 +16,22 @@
 #   R50_DEST   group:port (239.20.50.1:5004 — R-50's own group)
 #   R50_SIZE   (1280x720)   R50_RATE (50)
 #   R50_PROBE_MAC, R50_PROBE_LINUX   the receivers' probe binary (default:
-#              the installed one — ~/Applications/LunaLux/bin on lab-brat,
-#              ~/.local/bin on the-brain), for a build not yet installed
+#              the installed one — ~/Applications/LunaLux/bin on Mac B,
+#              ~/.local/bin on the Linux box), for a build not yet installed
 #
 # What a run leaves, under fixtures/validation/r50-<day>/<RUN>/:
-#   tx.sdp tx.out tx.err             the sender (prawnstar)
+#   tx.sdp tx.out tx.err             the sender (Mac A)
 #   <host>-<path>/join-NN.jsonl      each join's stats lines (every 250 ms)
 #   <host>-<path>/join-NN.err        what the probe said on stderr
 #   <host>-<path>/times.txt          each join's start and end, wall clock
-#   lab-brat-<path>/igmp.txt         every IGMP packet on lab-brat's link
+#   Mac B-<path>/igmp.txt         every IGMP packet on Mac B's link
 #
 # Rules kept: the sender has a --duration that covers the whole run,
 # --no-nmos, a group nothing else uses, nothing toward a converter.
-# lab-brat runs inside this held ssh session (its Local Network privacy
+# Mac B runs inside this held ssh session (its Local Network privacy
 # refuses a detached process) and never runs python3.
 set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 JOINS=${R50_JOINS:-50}
@@ -94,8 +95,8 @@ mkdir -p "$OUT"
 
 # Start from a known state: no stray pattern or probe on any of the three.
 pkill -f lunalux-pattern 2>/dev/null
-"${SSH[@]}" lab-brat 'pkill -f lunalux-probe; pkill -f lunalux-pattern; true'
-"${SSH[@]}" the-brain 'pkill -f lunalux-probe; pkill -f lunalux-pattern; true'
+"${SSH[@]}" ${LUNALUX_MAC_B} 'pkill -f lunalux-probe; pkill -f lunalux-pattern; true'
+"${SSH[@]}" ${LUNALUX_LINUX} 'pkill -f lunalux-probe; pkill -f lunalux-pattern; true'
 
 "$TX_BIN" bars --size "$SIZE" --rate "$RATE" --dest "$DEST" --iface "$TX_IFACE" \
     --no-nmos --name "r50-$RUN" --sdp-only --sdp-out "$OUT/tx.sdp" >/dev/null 2>&1 || {
@@ -114,7 +115,7 @@ kill -0 $TX_PID 2>/dev/null || {
     cat "$OUT/tx.err" >&2
     exit 1
 }
-echo "r50 $RUN: sending $SIZE@$RATE to $DEST from prawnstar for up to ${TX_SECS}s"
+echo "r50 $RUN: sending $SIZE@$RATE to $DEST from ${LUNALUX_MAC_A} for up to ${TX_SECS}s"
 
 # The receiver half, copied to the far machine and run there. Arguments:
 # probe binary, interface, path, joins, seconds, whether to capture IGMP.
@@ -148,8 +149,8 @@ while [ $# -ge 2 ]; do
     host=$1 path=$2
     shift 2
     case $host in
-    lab-brat) probe=${R50_PROBE_MAC:-'$HOME/Applications/LunaLux/bin/lunalux-probe'} iface=en0 igmp=1 ;;
-    the-brain) probe=${R50_PROBE_LINUX:-'$HOME/.local/bin/lunalux-probe'} iface=ens6 igmp=0 ;;
+    ${LUNALUX_MAC_B}) probe=${R50_PROBE_MAC:-'$HOME/Applications/LunaLux/bin/lunalux-probe'} iface=en0 igmp=1 ;;
+    ${LUNALUX_LINUX}) probe=${R50_PROBE_LINUX:-'$HOME/.local/bin/lunalux-probe'} iface=ens6 igmp=0 ;;
     *) echo "r50: unknown host $host" >&2; exit 2 ;;
     esac
     rx=$OUT/$host-$path

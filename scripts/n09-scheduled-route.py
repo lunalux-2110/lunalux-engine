@@ -6,7 +6,7 @@ an activation at a moment of its choosing. This is that controller. It
 routes one sender to one or more receivers on a node, all due at the same
 TAI moment, and then stays off the node until well after it.
 
-    python3 scripts/n09-scheduled-route.py --node http://10.0.0.5:7811 \\
+    python3 scripts/n09-scheduled-route.py --node http://10.0.0.10:7811 \\
         --sender "LunaLux pattern" --receiver Program --receiver "Camera 4"
 
 Labels match case-insensitively on a substring. Run with no --receiver to

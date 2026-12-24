@@ -9,8 +9,9 @@
 #
 # Reference: ../lunalux-meta/workflow/bench-pass-confirmations.md
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
-IFACE="${1:-en5}"; DOMAIN="${2:-127}"
+IFACE="${1:-${LUNALUX_MAC_A_IFACE}}"; DOMAIN="${2:-${LUNALUX_PTP_DOMAIN}}"
 OBS_CHECK="../lunalux-obs/scripts/obs05-embed-check.sh"
 
 hr(){ printf '%s\n' "--------------------------------------------------------------------"; }
@@ -33,7 +34,7 @@ cat <<T
   In Bench, open the PTP clock section.
   Set NIC = $IFACE, domain = $DOMAIN, click "Follow PTP".
   PASS: state goes green (locked) within ~20s, a live offset in us
-        appears, and the grandmaster reads 7C-2E-0D-FF-FE-1B-A4-74.
+        appears, and the grandmaster reads ${LUNALUX_PTP_GM_ID}.
 T
 pause
 
@@ -69,9 +70,9 @@ else
 fi
 pause
 
-step 5 "LX-03 — the Linux viewer (at the-brain)"
+step 5 "LX-03 — the Linux viewer (at ${LUNALUX_LINUX})"
 cat <<T
-  This one is at the-brain, on its own monitor. On that box:
+  This one is at ${LUNALUX_LINUX}, on its own monitor. On that box:
       scripts/lx03-viewer-check.sh
   PASS: you SEE the moving 1080p60 picture, full-screen, no tearing.
   (~30 fps on the overlay's display line = a 30 Hz link — check the

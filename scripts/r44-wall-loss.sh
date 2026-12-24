@@ -11,16 +11,16 @@
 #   bash scripts/r44-wall-loss.sh --resend-sdp FILE # its SDP, for a far receiver (TR-09)
 #
 # The wall is the one from the 2026-09-27 bench day: wall 1's saved routes
-# (two 720p60 patterns from lab-brat, two 1080p60 converter feeds) in one
+# (two 720p60 patterns from Mac B, two 1080p60 converter feeds) in one
 # lunalux-multiview on this Mac, with the PyroWave output on at 3840x2160.
-# The two patterns are started on lab-brat over SSH for the run and stop
+# The two patterns are started on Mac B over SSH for the run and stop
 # on their own; the converters send all the time (standing topology).
 #
-# R-47 runs the same measurement on another Mac as the wall (lab-brat),
+# R-47 runs the same measurement on another Mac as the wall (Mac B),
 # driven by scripts/r47-wall-envelope.sh: `--sdp-dir` gives the four tiles
 # as tile1..4.sdp instead of this Mac's saved wall, `--no-patterns` leaves
 # the senders to whoever drives the run, and `--out` puts the folder where
-# the driver will fetch it. A Mac without the Command Line Tools (lab-brat)
+# the driver will fetch it. A Mac without the Command Line Tools (Mac B)
 # has no working python3, so the clock probe falls back to perl and the
 # table is left to `--analyze` on the machine that fetched the folder.
 #
@@ -41,10 +41,11 @@
 # every packet, so the table's percentages are of everything that
 # arrived — placed, skipped and lost — at either rate.
 set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 
 DURATION=45
 RESEND=yes
-LAB=lab-brat
+LAB=${LUNALUX_MAC_B}
 IFACE=en5
 SDP_DIR=""
 PATTERNS=yes
@@ -289,7 +290,7 @@ fi
 } >"$OUT/machine.txt"
 cat "$OUT/machine.txt"
 
-# lab-brat's two patterns, a little longer than the wall so the wall never
+# Mac B's two patterns, a little longer than the wall so the wall never
 # sees them start or stop. `--no-nmos`: nothing to route, the SDPs are
 # already here.
 if [ -n "$PATTERNS" ]; then
@@ -297,7 +298,7 @@ if [ -n "$PATTERNS" ]; then
     for n in 1 2; do
         ssh -o BatchMode=yes -o ConnectTimeout=5 "$LAB" \
             "~/Applications/LunaLux/bin/lunalux-pattern bars --size 1280x720 --rate 60 \
-             --dest 239.21.30.$n:5031 --name 'lab-brat · Pattern $n' --no-nmos \
+             --dest 239.21.30.$n:5031 --name '${LUNALUX_MAC_B} · Pattern $n' --no-nmos \
              --duration $PATTERN_SECS --interval 10" >"$OUT/pattern$n.txt" 2>&1 &
     done
     sleep 5

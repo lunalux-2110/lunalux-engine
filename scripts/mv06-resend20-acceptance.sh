@@ -15,7 +15,7 @@
 # uncompressed output and a second process receiving it is about 12 Gbit/s
 # through `lo0`, and this machine loses packets well before that — which is
 # the interface's envelope and has nothing to do with the code under test
-# (S-03, P-05). Measured on prawnstar: two 720p tiles into a 1080p wall
+# (S-03, P-05). Measured on Mac A: two 720p tiles into a 1080p wall
 # with a receiver watching is clean (0 lost, 0 damaged, both ends); three
 # 1080p tiles is not. `--tiles 3 --tile-size 1920x1080` runs the saturating
 # shape on purpose, and the envelope arm below reports what it costs

@@ -3,7 +3,7 @@
 # this box sends three 1080p60 patterns and the PyroWave re-send — ~8.1 Gb/s
 # out, a shape that fits 10 GbE (MV-22: both re-sends and the rows do not).
 #
-# Run on the-brain:
+# Run on the Linux box:
 #
 #   bash scripts/lx14-ladder.sh [lx11 options]
 #

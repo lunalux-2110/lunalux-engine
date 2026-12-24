@@ -73,7 +73,7 @@
 //! # The wall's words: the same on the window and on the wire (MV-09)
 //!
 //! Every tile carries a **UMD** — the routed source in big type
-//! (`the-brain · Pattern 1`), the tile's own name small above it, and just
+//! (`studio-mac · Pattern 1`), the tile's own name small above it, and just
 //! the tile's name when nothing is routed — with `NO SIGNAL` across a
 //! tile with no picture. UMD text is most of what makes a wall useful to
 //! an operator, and `--resend-labels off` takes it off one output for a

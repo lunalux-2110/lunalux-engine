@@ -1,5 +1,5 @@
 #!/bin/bash
-# PTP-02 — does BMD_Unit_A embed our audio now that our clock is PTP?
+# PTP-02 — does converter A embed our audio now that our clock is PTP?
 #
 #   bash scripts/ptp02-embed-check.sh [group] [iface]
 #
@@ -29,6 +29,7 @@
 # checks for the service up front rather than letting the sender refuse
 # halfway through setting the bench up.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 source scripts/lib-bench-receivers.sh
 
@@ -37,7 +38,7 @@ IFACE="${2:-en5}"
 # $LUNALUX_BOX overrides the converter's address, which is how this
 # script's reset/unpatch path gets driven against a stand-in during
 # development instead of only at the bench.
-BOX="${LUNALUX_BOX:-http://10.0.0.2:8090}"
+BOX="${LUNALUX_BOX:-http://${LUNALUX_CONVERTER_A}:${LUNALUX_CONVERTER_A_PORT}}"
 CONN="$BOX/x-nmos/connection/v1.1/single/receivers"
 VID=15ca603c-a351-5d90-86c0-8d965fe6110b   # SDI 1
 AUD=80f27354-3665-54d1-a157-ec3c6337db28   # SDI 1/Audio

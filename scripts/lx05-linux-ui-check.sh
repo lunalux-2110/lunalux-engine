@@ -1,10 +1,10 @@
 #!/bin/bash
-# LX-05: the Linux viewer's operator UI, checked by eye on the-brain.
+# LX-05: the Linux viewer's operator UI, checked by eye on the Linux box.
 #
 #   bash scripts/lx05-linux-ui-check.sh [iface] [host] [remote-iface]
 #
-# Run it on this Mac while you can see the-brain's monitor. It sends two
-# streams from this Mac, puts LunaLux's windows on the-brain's screen, and
+# Run it on this Mac while you can see the Linux box's monitor. It sends two
+# streams from this Mac, puts LunaLux's windows on the Linux box's screen, and
 # at each step asks what you see. Your answers go into the run folder
 # beside the snapshots, so the confirmation leaves the bench as a file.
 #
@@ -22,14 +22,15 @@
 # included). It changes no settings on either machine.
 #
 # Needs: a release lunalux-pattern here (cargo build --release -p
-# lunalux-pattern), and the LX-05 build installed on the-brain with
+# lunalux-pattern), and the LX-05 build installed on the Linux box with
 #   bash scripts/linux-dev-update.sh
 # which is also what puts the launchers and icons in place.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
 IFACE="${1:-en5}"
-HOST="${2:-the-brain}"
+HOST="${2:-${LUNALUX_LINUX}}"
 RIFACE="${3:-ens6}"
 BARS="239.21.10.30:5004"
 GRID="239.21.10.31:5004"

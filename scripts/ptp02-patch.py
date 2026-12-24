@@ -1,4 +1,4 @@
-"""Patch our PTP-locked pattern onto BMD_Unit_A's SDI 1, video and audio.
+"""Patch our PTP-locked pattern onto converter A's SDI 1, video and audio.
 
 Separate receivers, per NMOS-FIX-02's bisection: the box refuses any
 two-media SDP on one receiver, so each essence is carved out and pushed
@@ -6,9 +6,17 @@ to its own.
 """
 import json, os, sys, time, urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib_fleet import fleet
+
 # $LUNALUX_BOX overrides the converter's address, so the bench scripts that
 # call this can be driven against a stand-in during development.
-BOX = os.environ.get("LUNALUX_BOX", "http://10.0.0.2:8090")
+def _default_box():
+    f = fleet()
+    return f"http://{f['LUNALUX_CONVERTER_A']}:{f.get('LUNALUX_CONVERTER_A_PORT', '8090')}"
+
+
+BOX = os.environ.get("LUNALUX_BOX") or _default_box()
 CONN = f"{BOX}/x-nmos/connection/v1.1/single/receivers"
 VID = "15ca603c-a351-5d90-86c0-8d965fe6110b"
 AUD = "80f27354-3665-54d1-a157-ec3c6337db28"

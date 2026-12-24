@@ -1,5 +1,7 @@
 # C-01 — the PyroWave recon harness
 
+*Machine names: see `docs/bench.md`.*
+
 Evidence for the C-01 recon, not product. Nothing in this folder is a
 workspace crate, nothing here is built by `cargo build --workspace`, and
 nothing here is meant to ship. It exists so the numbers in C-01's

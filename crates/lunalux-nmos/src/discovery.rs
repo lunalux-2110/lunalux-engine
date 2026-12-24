@@ -28,7 +28,7 @@
 //!   address this machine no longer has on another interface. Two Macs
 //!   whose Thunderbolt bridge had gone down still discovered each other
 //!   over Wi-Fi and could not be patched, failing with *"cannot reach the
-//!   video device at prawnstar.local:7811"* — a stale address the name
+//!   video device at studio-mac.local:7811"* — a stale address the name
 //!   resolved to, not the one the browse had just answered on
 //!   ([`DiscoveredNode::address`]).
 //! - **`api_ver` is a list.** The version to speak is the highest we and

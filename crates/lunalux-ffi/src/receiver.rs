@@ -1019,10 +1019,10 @@ pub unsafe extern "C" fn lunalux_receiver_essence(receiver: *const LlReceiver) -
 /// |---|-------|---------|---------|
 /// | 1 | name | `en5` | the kernel name, and the string to pass back as the interface |
 /// | 2 | usable | `1` | `1` if a media flow could be joined on it right now, else `0` |
-/// | 3 | addresses | `10.0.0.100` | IPv4 addresses, comma-separated; **empty** if it has none |
+/// | 3 | addresses | `10.0.0.10` | IPv4 addresses, comma-separated; **empty** if it has none |
 /// | 4 | MTU | `9000` | empty if the kernel would not say |
 /// | 5 | link | `up` | `up`, `no-link` (nothing plugged in) or `down` (switched off) |
-/// | 6 | note | `10.0.0.100 · MTU 9000 · up` | the whole of the above as a person reads it |
+/// | 6 | note | `10.0.0.10 · MTU 9000 · up` | the whole of the above as a person reads it |
 ///
 /// A picker that shows what Bench shows needs fields 1, 2 and 6, and the
 /// label is `name — note` with an unusable interface marked as such; the

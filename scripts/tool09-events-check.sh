@@ -1,5 +1,5 @@
 #!/bin/bash
-# TOOL-09's acceptance, rehearsed by machine on prawnstar: a source stopped
+# TOOL-09's acceptance, rehearsed by machine on Mac A: a source stopped
 # for a second is in Events with its time, its length and its cause.
 #
 #   scripts/tool09-events-check.sh [seconds-stopped]
@@ -17,6 +17,7 @@
 #   bench.txt     the scratch Bench's own words
 #   wall.txt      the wall's
 set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.."
 
 STOPPED=${1:-1}
@@ -42,7 +43,7 @@ cargo build --release -q -p lunalux-bench -p lunalux-multiview -p lunalux-patter
 
 # The machine's settings, with the scratch Bench's own ports, results,
 # name and send group, and PTP off.
-python3 - "$HOME/Library/Application Support/LunaLux/config.toml" "$OUT/config.toml" "$OUT" <<'PY' || exit 1
+python3 - "$HOME/Library/Application Support/LunaLux/config.toml" "$OUT/config.toml" "$OUT" "${LUNALUX_MAC_A}" <<'PY' || exit 1
 import re, sys
 text = open(sys.argv[1]).read()
 def put(section, key, value):
@@ -61,7 +62,7 @@ def put(section, key, value):
 put("bench", "port", "7930")
 put("bench", "results", f'"{sys.argv[3]}/results"')
 put("node", "port", "7931")
-put("node", "label", '"prawnstar TOOL-09 scratch"')
+put("node", "label", f'"{sys.argv[4]} TOOL-09 scratch"')
 put("ptp", "enabled", "false")
 put("send", "first_group", '"239.20.9.1"')
 put("send", "group_count", "2")

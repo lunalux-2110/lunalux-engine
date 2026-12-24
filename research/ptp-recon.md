@@ -1,5 +1,7 @@
 # PTP reconnaissance — what the house clock is, and how far off we are
 
+*Machine names: see `docs/bench.md`.*
+
 Task: **M7-01** · Date: **2026-09-03** · Status: **findings, no
 implementation**
 

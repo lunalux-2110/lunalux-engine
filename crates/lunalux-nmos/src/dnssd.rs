@@ -769,7 +769,7 @@ unsafe fn txt_bytes(ptr: *const u8, len: u16) -> Vec<u8> {
 /// Thunderbolt bridge both know the same node), and an unscoped lookup can
 /// return one this machine no longer has, or a link-local IPv6 next to it
 /// with no zone id to make it dialable. This project's own bug report
-/// (R-26): a controller shown `prawnstar.local:7811` reached for an
+/// (R-26): a controller shown `studio-mac.local:7811` reached for an
 /// address the OS resolver handed back that was not the one the mDNS
 /// browse — pinned to one interface since R-30 — had just answered on.
 ///

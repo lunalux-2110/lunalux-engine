@@ -10,9 +10,9 @@
 #   bash scripts/r47-wall-envelope.sh --wall r44 --rate half            # MV-20
 #   bash scripts/r47-wall-envelope.sh --wall r44 --remote-env LUNALUX_CODEC_TIMING=1   # C-13
 #
-# Run from the dev Mac. The wall runs on --host (lab-brat) inside this
-# ssh session: lab-brat's Local Network privacy denies multicast to a
-# process whose ssh session has gone (see the lab-brat notes), so the
+# Run from the dev Mac. The wall runs on --host (Mac B) inside this
+# ssh session: Mac B's Local Network privacy denies multicast to a
+# process whose ssh session has gone (see the Mac B notes), so the
 # session is held for the whole run. The patterns are sent from this Mac,
 # since the Mac that used to send them is now the wall.
 #
@@ -42,11 +42,12 @@
 # into the remote shell's command line; anything else is refused by name.
 # The variables a run used are written to remote-env.txt in its folder.
 set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 
 WALL=r44
 DURATION=45
 RESEND=yes
-HOST=lab-brat
+HOST=${LUNALUX_MAC_B}
 HOST_IFACE=en0
 IFACE=en5
 WALL_BIN=""
@@ -148,7 +149,7 @@ fi
 netstat -I "$IFACE" -b >"$OUT/sender-netstat-before.txt"
 for n in "${PATTERNS[@]}"; do
     "$BIN/lunalux-pattern" bars --size 1280x720 --rate 60 --dest "239.21.30.$n:5031" \
-        --iface "$IFACE" --name "prawnstar · Pattern $n" --no-nmos \
+        --iface "$IFACE" --name "${LUNALUX_MAC_A} · Pattern $n" --no-nmos \
         --duration $((DURATION + 30)) --interval 10 >"$OUT/pattern$n.txt" 2>&1 &
 done
 sleep 5

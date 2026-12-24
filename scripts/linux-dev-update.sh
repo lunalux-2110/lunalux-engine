@@ -430,7 +430,7 @@ say "    lunalux-bench  (0.3's name for lunalux, until the release after 0.4)"
 # lets the RX loop and receive sessions take SCHED_FIFO; the engine also keeps
 # PTP-06's hardware-timestamp capabilities. LX-14: and lunalux-pattern, so
 # a pattern row's pacer holds its 1 ms marks (the engine's own capability
-# does not pass to the patterns it starts; without it the-brain sent 1.8 %
+# does not pass to the patterns it starts; without it the Linux box sent 1.8 %
 # of a 1080p60 pattern's packets late).
 # One file per command: setcap takes a capability set per file, so a list
 # of files after one set is refused.
@@ -463,7 +463,7 @@ if [ "$CAPS" = 1 ]; then
         say "==> capabilities: setcap is not installed (sudo apt install libcap2-bin); receiving and sending at ordinary priority"
     else
         # LX-14: each command is tried with `sudo -n` first, which a box
-        # whose sudoers lets it run without a password (the-brain's
+        # whose sudoers lets it run without a password (the Linux box's
         # /etc/sudoers.d/lunalux-bench) grants over ssh too. Only what that
         # refuses is asked for — with a password at a terminal, and as a
         # printed line to run where there is none.

@@ -3,7 +3,7 @@
 //!
 //! Goal doc: `../lunalux-meta/goals/release-requirements.md` (R1). Before
 //! this crate every one of those answers was a default compiled into a
-//! tool — `10.0.0.2`, `8090`, `en5`, `239.10.10.x`, `fixtures/validation`
+//! tool — a converter's address, `8090`, `en5`, `239.10.10.x`, `fixtures/validation`
 //! — which is fine for one bench and fatal for a second machine. Here they
 //! are one typed document, written to the platform's normal location,
 //! editable as a file *or* from LunaLux Settings page.
@@ -185,12 +185,12 @@ pub const DEFAULT_SENDER_ROWS: [&str; 2] = ["Pattern 1", "Pattern 2"];
 pub const MAX_SENDER_ROWS: usize = 16;
 
 /// What joins a machine to a stream's name in [`Config::stream_name`]:
-/// `the-brain · Pattern 1`. A wall reads it back to know the host is
+/// `studio-mac · Pattern 1`. A wall reads it back to know the host is
 /// already in a name, so it is one constant rather than two spellings.
 pub const STREAM_NAME_SEPARATOR: &str = " · ";
 
-/// This machine's host name, without its domain — `prawnstar`, not
-/// `prawnstar.localdomain` — or `None` when the system will not say.
+/// This machine's host name, without its domain — `studio-mac`, not
+/// `studio-mac.localdomain` — or `None` when the system will not say.
 ///
 /// `gethostname(3)` rather than a subprocess: a sender naming itself should
 /// not fork, and std has no portable host name.
@@ -1041,7 +1041,7 @@ impl Config {
     /// The name a controller shows for this machine's node.
     ///
     /// The operator's label when they have typed one, and otherwise the
-    /// machine's own host name — `the-brain` (N-28). Every machine on a
+    /// machine's own host name — `studio-mac` (N-28). Every machine on a
     /// LunaLux network runs LunaLux, so the product's name identifies
     /// nothing, and in a controller's narrow column it pushed out the part
     /// that does (the owner, bench day 3: "lunalux is an application not a
@@ -1057,7 +1057,7 @@ impl Config {
     }
 
     /// What this machine is called in the name a stream carries (ADR 0033
-    /// §5, MV-09): `the-brain` in `the-brain · Pattern 1`.
+    /// §5, MV-09): `studio-mac` in `studio-mac · Pattern 1`.
     ///
     /// The node label, when an operator has given one — that is already
     /// where they say which machine this is — and otherwise the machine's

@@ -2,7 +2,7 @@
 """PTP-09: drop the 30 s trend from every once-a-second /api/v1/ptp line
 but the last, in a run folder's engine.jsonl and brain.jsonl — the
 trend repeats 29/30 of itself each second. Runs on the machine that
-fetched the folder (never on lab-brat, which has no python3).
+fetched the folder (never on Mac B, which has no python3).
 
     scripts/ptp09-trim.py <run folder> ..."""
 import json

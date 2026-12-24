@@ -107,7 +107,7 @@ fn node_host(config: &Config, interfaces: &[Interface]) -> String {
 }
 
 /// Two interfaces whose primary address sits on the same network prefix —
-/// the bridge at `10.0.0.104` and the media NIC at `10.0.0.100`, both
+/// the bridge at `10.0.0.104` and the media NIC at `10.0.0.10`, both
 /// `/24`, is the shape this project's own bench hit. Not a fault of
 /// either setting: the OS resolves the ambiguity by guessing which
 /// interface a packet leaves by, and that guess is what this names.

@@ -177,7 +177,7 @@ fn is_bench(name: &str) -> bool {
 ///
 /// Since R-43 the engine and this window are two processes, and the
 /// window is opened the way an app is, so its parent is launchd. Unnamed,
-/// it read as an orphan on every Mac (the owner, 2026-09-29: "prawnstar
+/// it read as an orphan on every Mac (the owner, 2026-09-29: "studio-mac
 /// has 2 processes running, not sure if that's normal"). Compared on 15
 /// characters, the shorter of the two kernels' `ucomm` caps (Linux).
 fn is_settings_window(name: &str) -> bool {
@@ -883,7 +883,7 @@ mod tests {
         assert!(processes.iter().all(|p| p.name != "loginwindow"));
     }
 
-    /// The shrimpbrat shape (R-35), plus the three things around it that
+    /// The old-mac shape (R-35), plus the three things around it that
     /// must be told apart from it:
     ///
     /// * 43599 — a viewer orphaned onto launchd, told to follow a Bench
@@ -1017,13 +1017,13 @@ mod tests {
 
     /// `kill(pid, 0)` against two pids nothing can be wrong about: this
     /// process, and one that cannot exist.
-    /// N-19: prawnstar's own two rows on 2026-09-29, `ucomm` as Darwin
+    /// N-19: studio-mac's own two rows on 2026-09-29, `ucomm` as Darwin
     /// cuts it, and the Linux window's name as Linux cuts it. LunaLux is
     /// the engine and its Settings window, both opened as apps, and
     /// neither is an orphan.
     const LUNALUX_ITSELF: &str = "\
-78403     1 10:56:23   0.0 lunalux-bench-ap /Users/engineer/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
-78445     1 10:56:22   0.0 lunalux-settings /Users/engineer/Applications/LunaLux/LunaLux Settings.app/Contents/MacOS/lunalux-settings-app --url http://127.0.0.1:7810
+78403     1 10:56:23   0.0 lunalux-bench-ap /Users/operator/Applications/LunaLux/LunaLux Bench.app/Contents/MacOS/lunalux-bench-app
+78445     1 10:56:22   0.0 lunalux-settings /Users/operator/Applications/LunaLux/LunaLux Settings.app/Contents/MacOS/lunalux-settings-app --url http://127.0.0.1:7810
 78500     1 00:01:00   0.0 lunalux-setting /usr/bin/lunalux-settings-window
 ";
 

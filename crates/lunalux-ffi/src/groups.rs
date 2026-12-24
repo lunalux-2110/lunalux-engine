@@ -88,7 +88,7 @@ pub unsafe extern "C" fn lunalux_group_suggest(
 /// yet, [`LL_ERR_CONFIG`] when `group`
 /// is not a group and port, and [`LL_ERR_OPEN`] when it could not be
 /// asked (LunaLux is not running here). Each writes one short sentence for
-/// a person into `sentence` — `239.21.12.1 is in use by the-brain ·
+/// a person into `sentence` — `239.21.12.1 is in use by studio-mac ·
 /// Pattern 1.`
 ///
 /// # Safety

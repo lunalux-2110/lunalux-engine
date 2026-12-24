@@ -3,9 +3,9 @@
 
     python3 scripts/lx14-analyze.py DIR [DIR ...]
 
-DIR is a run folder (it has the-brain/) or a day folder holding runs.
+DIR is a run folder (it has a folder named for the Linux host) or a day folder holding runs.
 Rows are runs; the columns are the brief's table plus what each thread of
-the sender and the engine cost. CPU is % of one core (the-brain has 16
+the sender and the engine cost. CPU is % of one core (the Linux box has 16
 threads; CLK_TCK is 100).
 """
 import json
@@ -13,6 +13,12 @@ import os
 import re
 import sys
 from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib_fleet import fleet
+
+_F = fleet()
+MAC_A, MAC_B, LINUX = _F["LUNALUX_MAC_A"], _F["LUNALUX_MAC_B"], _F["LUNALUX_LINUX"]
 
 HZ = 100
 
@@ -134,7 +140,7 @@ def fmt(x, spec, unit=""):
 
 
 def run_row(d):
-    tb, lb = os.path.join(d, "the-brain"), os.path.join(d, "lab-brat")
+    tb, lb = os.path.join(d, LINUX), os.path.join(d, MAC_B)
     node = node_kv(os.path.join(tb, "node.txt"))
     tk = ticks(os.path.join(tb, "tx.jsonl"))
     row = {"run": os.path.basename(d.rstrip("/"))}
@@ -208,7 +214,7 @@ def table(rows):
         ("tx / sender / producer", lambda r: " / ".join(fmt(r[k], ".0f") for k in ("cpu_tx", "cpu_sender", "cpu_main"))),
         ("box busy / sys+si", lambda r: f"{fmt(r['busy'], '.0f')} / {fmt(r['sys_si'], '.0f')} %"),
         ("engine (PTP)", lambda r: f"{fmt(r['engine'], '.0f')} ({fmt(r['ptp'], '.0f')}) %"),
-        ("lab-brat", lambda r: r["rx"]),
+        ("Mac B", lambda r: r["rx"]),
         ("local rx", lambda r: r["lrx"]),
     ]
     for r in rows:
@@ -218,7 +224,7 @@ def table(rows):
     print()
     # A compact markdown table for notes.
     keep = ["run", "threads' class (kernel)", "gov / MHz", "send µs/pkt", "pkts/call", "marks missed",
-            "late (after 2 s)", "sender CPU", "send call", "tx / sender / producer", "engine (PTP)", "lab-brat"]
+            "late (after 2 s)", "sender CPU", "send call", "tx / sender / producer", "engine (PTP)", "Mac B"]
     sel = [c for c in cols if c[0] in keep]
     print("| " + " | ".join(c[0] for c in sel) + " |")
     print("|" + "---|" * len(sel))
@@ -229,16 +235,16 @@ def table(rows):
 def main(args):
     runs = []
     for a in args:
-        if os.path.isdir(os.path.join(a, "the-brain")):
+        if os.path.isdir(os.path.join(a, LINUX)):
             runs.append(a)
         else:
             runs += sorted(os.path.join(a, x) for x in os.listdir(a)
-                           if os.path.isdir(os.path.join(a, x, "the-brain")))
+                           if os.path.isdir(os.path.join(a, x, LINUX)))
     rows = [run_row(d) for d in runs]
     rows.sort(key=lambda r: r["start"])
     table(rows)
     for d in runs:
-        p = os.path.join(d, "the-brain", "perf-threads.txt")
+        p = os.path.join(d, LINUX, "perf-threads.txt")
         if os.path.exists(p):
             print(f"\n== perf by thread: {os.path.basename(d)}")
             print("".join(l for l in open(p) if l.strip() and not l.startswith("#"))[:1500])

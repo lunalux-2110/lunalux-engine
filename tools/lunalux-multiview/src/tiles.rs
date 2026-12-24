@@ -240,7 +240,7 @@ pub struct Wall {
 /// What a controller calls tile `label` of the wall called `wall`:
 /// `Multiview 1 · Tile 3`, the wall's name and the tile's own as the
 /// operator set them (N-28). The machine's name goes in front, put there
-/// by the node service — `prawnstar · Multiview 1 · Tile 3` — so a
+/// by the node service — `studio-mac · Multiview 1 · Tile 3` — so a
 /// controller's narrow column cuts the end of the name, never the machine.
 /// The wall's name says what kind of destination it is, as M6-08's
 /// literal `multiview.` once did.

@@ -1,12 +1,12 @@
 #!/bin/bash
-# LX-06: the Ubuntu .deb installed, used, upgraded and removed on the-brain,
+# LX-06: the Ubuntu .deb installed, used, upgraded and removed on the Linux box,
 # with the owner's eyes on the screen. LX-12 added step 4 (the bench-day
 # crash) and a known starting state.
 #
 #   bash scripts/lx06-deb-check.sh [host] [media-iface]
 #
-# Run it on this Mac, in a real terminal, while you can see the-brain's
-# monitor. apt needs your password on the-brain; it asks through this
+# Run it on this Mac, in a real terminal, while you can see the Linux box's
+# monitor. apt needs your password on the Linux box; it asks through this
 # terminal (ssh -t), up to four times: install, upgrade, remove, purge.
 #
 # The steps:
@@ -54,9 +54,10 @@
 # Every answer and reading lands in fixtures/validation/lx-06-deb/<stamp>/.
 # No step waits more than 45 s on the machine; the waiting is on you.
 set -uo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
-HOST="${1:-the-brain}"
+HOST="${1:-${LUNALUX_LINUX}}"
 RIFACE="${2:-ens6}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="fixtures/validation/lx-06-deb/$STAMP"

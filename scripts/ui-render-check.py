@@ -154,7 +154,7 @@ DEFAULT_PAGE = os.path.join(HERE, "..", "tools", "lunalux-bench", "src", "ui", "
 # Mac sending a programme, and a converter with four inputs in the four
 # states a row can be in.
 SHORT_NAME = "Pattern Sender"
-LONG_NAME = "LunaLux (10.0.0.100).Pattern 1 — the owner's actual bench name, and then some"
+LONG_NAME = "LunaLux (10.0.0.10).Pattern 1 — a long real-world name, and then some"
 
 
 def fixture(pattern_name=SHORT_NAME):
@@ -175,17 +175,17 @@ def fixture(pattern_name=SHORT_NAME):
         "supported": True, "running": True, "message": None,
         "self_note": None, "network_note": None,
         "nodes": [
-            {"key": "self", "label": "LunaLux (10.0.0.100)", "endpoint": "prawnstar.local:7811",
+            {"key": "self", "label": "LunaLux (10.0.0.10)", "endpoint": "studio-mac.local:7811",
              "is_self": True, "reachable": True, "can_be_routed": True, "note": None,
              "devices": [{"name": "LunaLux", "sources": [
                  source("pattern", pattern_name, "239.20.20.1:5004")], "destinations": []}]},
-            {"key": "mac-b", "label": "Mac B", "endpoint": "lab-brat.local:7811",
+            {"key": "mac-b", "label": "Mac B", "endpoint": "edit-mac.local:7811",
              "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
              "devices": [{"name": "LunaLux", "sources": [
                  source("programme", "Programme", "239.20.20.9:5004")], "destinations": []}]},
-            {"key": "unit-a", "label": "BMD_Unit_A", "endpoint": "10.0.0.2:8090",
+            {"key": "unit-a", "label": "Converter_A", "endpoint": "10.0.0.2:8090",
              "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
-             "devices": [{"name": "BMD_Unit_A", "sources": [], "destinations": [
+             "devices": [{"name": "Converter_A", "sources": [], "destinations": [
                  destination("sdi1", "SDI 1"),
                  # Receiving, and the controller cannot say from whom: the
                  # sender does not publish where it sends. The bench row.
@@ -204,31 +204,31 @@ def fixture(pattern_name=SHORT_NAME):
 
 
 def fixture_host_first():
-    """N-28: every LunaLux label leads with its machine — prawnstar's
-    pattern is `prawnstar · Pattern 1`, lab-brat's window `lab-brat · Viewer ·
-    Program` — and a converter's input is `SDI 1` on `BMD_Unit_A`, routed
-    from prawnstar's pattern."""
+    """N-28: every LunaLux label leads with its machine — studio-mac's
+    pattern is `studio-mac · Pattern 1`, edit-mac's window `edit-mac · Viewer ·
+    Program` — and a converter's input is `SDI 1` on `Converter_A`, routed
+    from studio-mac's pattern."""
     base = fixture()
     base["nodes"] = [
-        {"key": "self", "label": "prawnstar", "endpoint": "10.0.0.100:7811",
+        {"key": "self", "label": "studio-mac", "endpoint": "10.0.0.10:7811",
          "is_self": True, "reachable": True, "can_be_routed": True, "note": None,
-         "devices": [{"name": "prawnstar", "sources": [
-             {"id": "pattern", "name": "prawnstar · Pattern 1", "essence": "video",
+         "devices": [{"name": "studio-mac", "sources": [
+             {"id": "pattern", "name": "studio-mac · Pattern 1", "essence": "video",
               "format": "1920x1080 @ 60", "destination": "239.21.10.1:5004",
               "also_called": None, "note": None, "kind": "pattern"}],
              "destinations": []}]},
-        {"key": "lab", "label": "lab-brat", "endpoint": "10.0.0.99:7811",
+        {"key": "lab", "label": "edit-mac", "endpoint": "10.0.0.11:7811",
          "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
-         "devices": [{"name": "lab-brat", "sources": [], "destinations": [
-             {"id": "w1", "name": "lab-brat · Viewer · Program", "essence": "video",
+         "devices": [{"name": "edit-mac", "sources": [], "destinations": [
+             {"id": "w1", "name": "edit-mac · Viewer · Program", "essence": "video",
               "receiving": False, "source": None, "source_node": None,
               "source_id": None, "listening_to": None, "also_called": None,
               "note": None}]}]},
-        {"key": "unit-a", "label": "BMD_Unit_A", "endpoint": "10.0.0.2:8090",
+        {"key": "unit-a", "label": "Converter_A", "endpoint": "10.0.0.2:8090",
          "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
          "devices": [{"name": "SDI 1", "sources": [], "destinations": [
              {"id": "sdi1", "name": "SDI 1", "essence": "video", "receiving": True,
-              "source": "prawnstar · Pattern 1", "source_node": "self",
+              "source": "studio-mac · Pattern 1", "source_node": "self",
               "source_id": "pattern", "listening_to": "239.21.10.1:5004",
               "also_called": None, "note": None}]}]},
     ]
@@ -287,11 +287,11 @@ def fixture_unrouting():
 
 
 def this_machine_status(sending=None, receiving=None):
-    """`/api/v1/status` on prawnstar with no converter set: one pattern
+    """`/api/v1/status` on studio-mac with no converter set: one pattern
     sending, one Viewer window receiving."""
     return {
-        "version": "v0.4.0-12-gabc", "machine": "prawnstar", "headless": False,
-        "endpoint": ":8090", "interface": {"name": "en5", "address": "10.0.0.100"},
+        "version": "v0.4.0-12-gabc", "machine": "studio-mac", "headless": False,
+        "endpoint": ":8090", "interface": {"name": "en5", "address": "10.0.0.10"},
         "device_reachable": False, "device_configured": False, "ready_to_test": False,
         "headline": "", "advice": None, "detail": None, "arrival_paused": False,
         "channels": [], "registry": None, "nodes": {"missing": []},
@@ -318,15 +318,15 @@ def fixture_tall():
                  "format": "1920x1080p60", "destination": f"239.20.{mac}.{n}:5004",
                  "also_called": None, "note": None, "media_type": "video/raw",
                  "kind": "pattern", "sending": n % 2 == 0,
-                 "received_by": [f"SDI {d + 1} on BMD Unit {'AB'[b]}"
+                 "received_by": [f"SDI {d + 1} on Converter {'AB'[b]}"
                                  for b in range(2) for d in range(16) if d % 3 == 0]
                  if (mac, n) == (0, 0) else []}
                 for n in range(6)]}]})
     for box in range(2):
         nodes.append({
-            "key": f"unit{box}", "label": f"BMD Unit {'AB'[box]}", "endpoint": f"10.0.0.{2 + box}:8090",
+            "key": f"unit{box}", "label": f"Converter {'AB'[box]}", "endpoint": f"10.0.0.{2 + box}:8090",
             "is_self": False, "reachable": True, "can_be_routed": True, "note": None,
-            "devices": [{"name": f"BMD Unit {'AB'[box]}", "sources": [], "destinations": [
+            "devices": [{"name": f"Converter {'AB'[box]}", "sources": [], "destinations": [
                 {"id": f"u{box}d{n}", "name": f"SDI {n + 1}", "essence": "video",
                  "receiving": n % 3 == 0, "source": "Pattern 1 on Mac 1" if n % 3 == 0 else None,
                  "source_node": "mac0" if n % 3 == 0 else None,
@@ -368,7 +368,7 @@ def fixture_raster_mismatch():
     return state
 
 
-TWO_SENDERS_REASON = "Two senders on 239.20.20.3:5004: 10.0.0.12 and 10.0.0.99."
+TWO_SENDERS_REASON = "Two senders on 239.20.20.3:5004: 10.0.0.12 and 10.0.0.11."
 
 
 def fixture_two_senders():
@@ -418,7 +418,7 @@ def fixture_senders(states, refusing=(), no_input=()):
             "signal_in": (name not in no_input) if sending else None,
             "refuses": name in refusing})
     device = state["nodes"][2]["devices"][0]
-    device.update({"id": "bmd-a", "name": "BMD Unit A", "sources": sources})
+    device.update({"id": "bmd-a", "name": "Converter A", "sources": sources})
     return state
 
 
@@ -438,7 +438,7 @@ def fixture_large(nothing_arriving=False):
             "source": None, "source_node": None, "source_id": None, "listening_to": None,
             "also_called": None, "note": None, "media_types": ["video/raw"], "max_udp": 8960}
     if nothing_arriving:
-        tile.update({"receiving": True, "source": f"{SHORT_NAME} on LunaLux (10.0.0.100)",
+        tile.update({"receiving": True, "source": f"{SHORT_NAME} on LunaLux (10.0.0.10)",
                      "source_node": "self", "source_id": "pattern",
                      "listening_to": "239.20.20.1:5004", "signal": False,
                      "signal_by": "receiver", "signal_reason": JUMBO_SENTENCE})
@@ -452,7 +452,7 @@ def fixture_kinds():
     and an OBS output; a third-party node whose device *is* called
     "LunaLux" owns its on/off, so its switch is clickable."""
     state = fixture()
-    state["nodes"][1]["devices"][0]["name"] = "the-brain"
+    state["nodes"][1]["devices"][0]["name"] = "linux-box"
     state["nodes"][1]["devices"][0]["sources"] = [
         {"id": "wall20", "name": "multiview.PGM raw", "essence": "video",
          "format": "1920x1080p60", "destination": "239.20.2.2:20002", "also_called": None,
@@ -472,7 +472,7 @@ def fixture_kinds():
 POWER_CYCLED = [("SDI 1", "video", False, []), ("SDI 1/Audio", "audio", False, []),
                 ("SDI 2", "video", False, [])]
 # N-23: no longer a line of its own — the device heading switch's hover.
-ALL_OFF_LINE = "All of BMD Unit A's senders are off. A power cycle does that."
+ALL_OFF_LINE = "All of Converter A's senders are off. A power cycle does that."
 # One off among others: SDI 1 is received, SDI 3 is on and received by
 # nothing.
 ONE_OFF = [("SDI 1", "video", True, ["SDI 3 on Mac B"]), ("SDI 2", "video", False, []),
@@ -484,13 +484,13 @@ ALL_ON = [("SDI 1", "video", True, []), ("SDI 1/Audio", "audio", True, []),
 
 
 def machines_doc():
-    """N-12: `/api/v1/machines` on prawnstar — itself, lab-brat answering
-    with a hot CPU, a wall and a broken route, and the-brain refusing the
-    token; two senders on one group. N-18: prawnstar's OBS and wall on its
-    own build, plus an OBS too old to say; lab-brat's OBS plugin and wall
-    built with an older library. LX-16: prawnstar's receive work pinned to
-    four CPUs, lab-brat's on every CPU (the fixture's, not the Macs').
-    LX-17: prawnstar's receive ring at the X540's 512, short of what the
+    """N-12: `/api/v1/machines` on studio-mac — itself, edit-mac answering
+    with a hot CPU, a wall and a broken route, and linux-box refusing the
+    token; two senders on one group. N-18: studio-mac's OBS and wall on its
+    own build, plus an OBS too old to say; edit-mac's OBS plugin and wall
+    built with an older library. LX-16: studio-mac's receive work pinned to
+    four CPUs, edit-mac's on every CPU (the fixture's, not the Macs').
+    LX-17: studio-mac's receive ring at the X540's 512, short of what the
     installer sets."""
     engine = lambda name, cpu, **more: {
         "machine": name, "label": name, "version": "v0.4.0-12-gabc",
@@ -499,7 +499,7 @@ def machines_doc():
         "utilization": {**utilization(cpu=cpu), "host": name}, **more}
     return {
         "self_key": "n-prawn", "looking": True, "site_token": "studio-b-7f3a",
-        "self": engine("prawnstar", 0.2, address="10.0.0.100", receive_cpus={
+        "self": engine("studio-mac", 0.2, address="10.0.0.10", receive_cpus={
             "interrupts": "0-1,8-9", "readers": "2-7,10-15", "cpus": 16, "from": "auto",
             "warning": None, "ring": 512, "ring_max": 8192,
             "ring_warning": "The network card's receive ring is 512."}, senders=[
@@ -516,11 +516,11 @@ def machines_doc():
         "machines": [
             # N-28: an engine from before host-first names still calls its
             # node "LunaLux (…)"; its own word for itself is the host name.
-            {"key": "n-lab", "label": "LunaLux (10.0.0.99)", "href": "http://10.0.0.99:7810/",
-             "address": "10.0.0.99",
+            {"key": "n-lab", "label": "LunaLux (10.0.0.11)", "href": "http://10.0.0.11:7810/",
+             "address": "10.0.0.11",
              "is_self": False, "found_by": ["dns-sd"], "problem": None,
-             "engine": engine("lab-brat", 0.95, media_interface_mtu=1500,
-                 label="LunaLux (10.0.0.99)",
+             "engine": engine("edit-mac", 0.95, media_interface_mtu=1500,
+                 label="LunaLux (10.0.0.11)",
                  receive_cpus={"interrupts": "0-7", "readers": "0-7", "cpus": 8,
                                "from": "not_pinned",
                                "warning": "Network receive work runs on every CPU here."},
@@ -532,20 +532,20 @@ def machines_doc():
                      {"app": "lunalux-multiview", "instance": "7", "nodes": 4,
                       "version": "v0.4.0-3-gstale", "library": "v0.4.0-3-gstale"}],
                  receivers=[{"id": "t1", "name": "Tile 1", "essence": "video",
-                             "receiving": True, "source": "Pattern 1 on prawnstar",
-                             "broken": "Pattern 1 on prawnstar is video/raw."}])},
-            {"key": "n-brain", "label": "the-brain", "href": "http://10.0.0.50:7810/",
+                             "receiving": True, "source": "Pattern 1 on studio-mac",
+                             "broken": "Pattern 1 on studio-mac is video/raw."}])},
+            {"key": "n-brain", "label": "linux-box", "href": "http://10.0.0.13:7810/",
              "is_self": False, "found_by": ["registry"], "engine": None,
              "problem": "This machine has a different site token.\nSet the same one on every machine."},
         ],
         "groups": [
             {"group": "239.21.10.1:5004", "node": "BMD Converter", "sender": "SDI 1",
              "essence": "video", "sending": True, "lunalux": False, "shared": True},
-            {"group": "239.21.10.1:5004", "node": "prawnstar", "sender": "Pattern 1",
+            {"group": "239.21.10.1:5004", "node": "studio-mac", "sender": "Pattern 1",
              "essence": "video", "sending": True, "lunalux": True, "shared": True},
-            {"group": "239.21.99.1:5004", "node": "lab-brat", "sender": "Wall out",
+            {"group": "239.21.99.1:5004", "node": "edit-mac", "sender": "Wall out",
              "essence": "video", "sending": False, "lunalux": True, "shared": False},
-            {"group": "239.21.99.2:5004", "node": "prawnstar", "sender": "Pattern 2",
+            {"group": "239.21.99.2:5004", "node": "studio-mac", "sender": "Pattern 2",
              "essence": "video", "sending": True, "lunalux": True, "large_packets": True,
              "shared": False},
         ],
@@ -1132,8 +1132,8 @@ DRIVER = r"""
         location.hash = '#machines';
         showSection();
         document.querySelector('main').appendChild(tall);
-        $('remote-banner-text').textContent = 'the-brain';
-        $('remote-banner-where').textContent = '· 10.0.0.155';
+        $('remote-banner-text').textContent = 'linux-box';
+        $('remote-banner-where').textContent = '· 10.0.0.12';
         $('remote-banner').classList.remove('hidden');
         document.body.classList.add('remote');
         window.scrollTo(0, document.documentElement.scrollHeight);
@@ -1606,7 +1606,7 @@ GB = 1_000_000_000
 
 
 def ps_lunalux_itself():
-    """`/api/v1/ps` on prawnstar, 2026-09-29: the engine and its Settings
+    """`/api/v1/ps` on studio-mac, 2026-09-29: the engine and its Settings
     window, both launchd's children, which the owner could not tell from
     orphans (N-19)."""
     row = lambda pid, name, part: {
@@ -1629,12 +1629,12 @@ def ps_with_a_stray():
 
 
 def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
-    """One `/api/v1/utilization` document: prawnstar, with en5 as the
+    """One `/api/v1/utilization` document: studio-mac, with en5 as the
     media interface at 10 Gb/s and Wi-Fi (no link speed) as the node's."""
     link = 10 * GB
     frac = lambda bps: bps / link
     return {
-        "host": "prawnstar", "at_unix_ms": 0, "interval_ms": 1000,
+        "host": "studio-mac", "at_unix_ms": 0, "interval_ms": 1000,
         "hot_above": 0.9,
         "cpu": {"fraction": cpu, "cores": 8, "lunalux_fraction": 0.12},
         "memory": {"used_bytes": 12 * 1073741824, "total_bytes": 16 * 1073741824, "fraction": 0.75},
@@ -1651,7 +1651,7 @@ def utilization(rx=3 * GB, tx=3 * GB, cpu=0.37, gpu=0.18):
             "interface": "en5", "rx_bps": 2_617_000_000, "tx_bps": 3 * GB,
             "other_rx_bps": max(0, rx - 2_617_000_000), "other_tx_bps": max(0, tx - 3 * GB),
             "sessions": [
-                {"label": "prawnstar.Bars", "kind": "sender", "direction": "out",
+                {"label": "studio-mac.Bars", "kind": "sender", "direction": "out",
                  "bps": 3 * GB, "estimated": False},
                 {"label": "Slot 1", "kind": "receiver", "direction": "in",
                  "bps": 2_617_000_000, "estimated": True},
@@ -1674,9 +1674,9 @@ def utilization_reported():
         "frames_per_s": fps, "packets_lost": lost, "frames_damaged": 0,
         "last_frame_age_ms": age, "signal": signal}
     doc["lunalux"]["sessions"] = [
-        {"label": "prawnstar.Bars", "kind": "sender", "direction": "out",
+        {"label": "studio-mac.Bars", "kind": "sender", "direction": "out",
          "bps": 3 * GB, "estimated": False},
-        {"label": "prawnstar.viewer.Program", "kind": "receiver", "direction": "in",
+        {"label": "studio-mac.viewer.Program", "kind": "receiver", "direction": "in",
          "bps": 2_616_000_000, "estimated": False, "report": report(True, 59.94, 3, 16)},
         {"label": "OBS Camera 4", "kind": "receiver", "direction": "in",
          "bps": 0, "estimated": False, "report": report(False, 0, 0, 4_200)},
@@ -1734,11 +1734,11 @@ def demo(default_shape="embed", live=False, request=None, not_sending=None,
         state = {"phase": "live", "finished": False, "message": "",
                  "advice": None, "pattern": "100% colour bars, 1920x1080@60",
                  "channel": "", "destination": "239.21.10.1:5004", "sdp": "v=0\n",
-                 "clock": "PTP · grandmaster 7C-2E-0D-FF-FE-1B-A4-74 · domain 127",
+                 "clock": "PTP · grandmaster 00-11-22-FF-FE-33-44-55 · domain 127",
                  "watch": False, "stats": None, "log": [], "started_at": 1,
                  "request": request, "not_sending": not_sending,
                  "priority_warning": priority_warning, "receivers": receivers or []}
-    return {"senders": [{"index": 0, "name": "Pattern 1", "label": "prawnstar · Pattern 1",
+    return {"senders": [{"index": 0, "name": "Pattern 1", "label": "studio-mac · Pattern 1",
                          "destination": "239.21.10.1:5004",
                          "state": state, "settings": settings}],
             "groups": [{"address": "239.21.10.3:5004"}],
@@ -1750,7 +1750,7 @@ def ptp(state="locked", mechanism="software", steps=1, enabled=True, running=Tru
     """UI-08: `/api/v1/ptp` as the node service writes it (wire.rs's
     ptp_status_json). Off, it is PtpStatus::off: no follower, so no
     mechanism yet. On, a locked follower on domain 127 — software on a Mac,
-    hardware on the-brain's card with what reconciling it costs."""
+    hardware on linux-box's card with what reconciling it costs."""
     if not running:
         return {"enabled": enabled, "running": False, "interface": "en8", "domain": 127,
                 "mechanism": "unknown", "timestamp_note": None, "reconcile_ns": None,
@@ -1771,7 +1771,7 @@ def ptp(state="locked", mechanism="software", steps=1, enabled=True, running=Tru
             "freq_ppb": -4_210.0, "freq_ppm": -4.21,
             "path_delay_ns": 2_800.0, "path_delay_us": 2.8,
             "trend": [{"ago_s": 30 - n, "offset_us": (n % 5) - 2.0} for n in range(30)],
-            "grandmaster": {"identity": "7C-2E-0D-FF-FE-1B-A4-74", "source_port": "1",
+            "grandmaster": {"identity": "00-11-22-FF-FE-33-44-55", "source_port": "1",
                             "domain": 127, "version": "2.0", "priority1": 128,
                             "priority2": 128, "clock_class": 6, "clock_accuracy": 33,
                             "offset_scaled_log_variance": 20061, "steps_removed": 1,
@@ -1914,7 +1914,7 @@ def timing_wall_beside_obs():
     return "\n".join(json.dumps(l) for l in lines) + "\n"
 
 
-TIMING_OBS_AND_WALL = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
+TIMING_OBS_AND_WALL = {"root": "/Users/operator/Library/Application Support/LunaLux/results", "logs": [
     timing_log("logs/obs/obs-2026-10-01T21-00-00Z.jsonl", timing_obs_run_log(),
                kind="jsonl", tool="obs"),
     timing_log("logs/multiview/multiview-2026-10-01T21-00-03Z.jsonl", timing_wall_beside_obs(),
@@ -1922,7 +1922,7 @@ TIMING_OBS_AND_WALL = {"root": "/Users/engineer/Library/Application Support/Luna
 ]}
 
 
-TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/results", "logs": [
+TIMING_LAT02 = {"root": "/Users/operator/Library/Application Support/LunaLux/results", "logs": [
     timing_log("lat-02-20261001-174941-raw-pyrowave/obs.log", LAT02_BEFORE,
                title="LAT-02 — PyroWave in, raw out through OBS (20261001-174941)"),
     timing_log("lat-02-20261001-175403-raw-pyrowave/obs.log", LAT02_AFTER,
@@ -1933,25 +1933,25 @@ TIMING_LAT02 = {"root": "/Users/engineer/Library/Application Support/LunaLux/res
 
 
 def events_two_machines():
-    """TOOL-09: prawnstar stopped and restarted its pattern for a second;
-    lab-brat's wall, receiving it, went black for that second; shrimpbrat
+    """TOOL-09: studio-mac stopped and restarted its pattern for a second;
+    edit-mac's wall, receiving it, went black for that second; old-mac
     runs a LunaLux older than Events."""
     t = 1_760_000_000_000
     def e(seq, ms, what, stream, detail, cause=None):
         return {"seq": seq, "at_unix_ms": t + ms, "what": what, "stream": stream,
                 "cause": cause, "detail": detail}
     machines = {"machines": [
-        {"key": "lab", "label": "lab-brat (10.0.0.99)"},
-        {"key": "old", "label": "shrimpbrat (10.0.0.50)"},
+        {"key": "lab", "label": "edit-mac (10.0.0.11)"},
+        {"key": "old", "label": "old-mac (10.0.0.13)"},
     ]}
     events = {
-        "here": {"machine": "prawnstar (10.0.0.100)", "events": [
-            e(1, 0, "Sender stopped", "prawnstar · Pattern 1", "Stopped sending to 239.21.10.1:5004."),
-            e(2, 1_000, "Sender started", "prawnstar · Pattern 1", "Sending to 239.21.10.1:5004."),
+        "here": {"machine": "studio-mac (10.0.0.10)", "events": [
+            e(1, 0, "Sender stopped", "studio-mac · Pattern 1", "Stopped sending to 239.21.10.1:5004."),
+            e(2, 1_000, "Sender started", "studio-mac · Pattern 1", "Sending to 239.21.10.1:5004."),
         ]},
-        "lab": {"machine": "lab-brat (10.0.0.99)", "events": [
-            e(7, -60_000, "Route made", "lab-brat · Wall 1 · SDI 1", "Now receiving prawnstar · Pattern 1."),
-            e(8, 1_300, "Dropout", "lab-brat · Wall 1 · SDI 1", "Black for 1.0 s (about 60 frames).",
+        "lab": {"machine": "edit-mac (10.0.0.11)", "events": [
+            e(7, -60_000, "Route made", "edit-mac · Wall 1 · SDI 1", "Now receiving studio-mac · Pattern 1."),
+            e(8, 1_300, "Dropout", "edit-mac · Wall 1 · SDI 1", "Black for 1.0 s (about 60 frames).",
               "No frames arrived: its sender paused, or the network did not carry them."),
         ]},
     }
@@ -1998,7 +1998,7 @@ SCENARIOS = [
     # P-10: the row's line comes from the node, and a stopped row is one
     # word and keeps what it is set to.
     {"name": "sender-status-from-the-node", "panel": "sender",
-     "demo": demo(live=True, receivers=["SDI 1 on BMD_Unit_A"]), "steps": []},
+     "demo": demo(live=True, receivers=["SDI 1 on Converter_A"]), "steps": []},
     {"name": "sender-stopped-keeps-its-settings", "panel": "sender",
      "demo": demo(stopped=True, settings={
          "pattern": "grid", "pitch": 64, "scroll": 3, "width": 1280, "height": 720,
@@ -2033,10 +2033,10 @@ SCENARIOS = [
     {"name": "sender-destination-typed", "panel": "sender", "demo": demo_on_base(),
      "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.44.7.19:20000"}},
                {"card": 0, "refresh": True}, {"card": 0, "start": True}]},
-    # N-29 (ADR 0037): the-brain's Pattern 1 group typed on a new row is
-    # refused, naming the-brain, beside the box; Use it anyway sends it.
+    # N-29 (ADR 0037): linux-box's Pattern 1 group typed on a new row is
+    # refused, naming linux-box, beside the box; Use it anyway sends it.
     {"name": "sender-group-in-use", "panel": "sender",
-     "demo": {**demo(), "taken": {"group": "239.21.12.1:5021", "by": "the-brain · Pattern 1"}},
+     "demo": {**demo(), "taken": {"group": "239.21.12.1:5021", "by": "linux-box · Pattern 1"}},
      "steps": [{"card": 0, "type": {"field": "demo-group", "value": "239.21.12.1:5021"}},
                {"card": 0, "start": True}, {"card": 0, "anyway": True}]},
     {"name": "sender-destination-follows-row", "panel": "sender",
@@ -2516,7 +2516,7 @@ def check(results, tokens):
             fail(s, f"the page scrolled only {r['scrolled']}px; the check proves nothing")
         if abs(r["top"]) > 0.5:
             fail(s, f"scrolled to the bottom, the bar is at {r['top']}px, not the top")
-        if r["text"] != "Back the-brain · 10.0.0.155":
+        if r["text"] != "Back linux-box · 10.0.0.12":
             fail(s, f"the bar reads {r['text']!r}")
         if r["backTag"] != "BUTTON" or not r["onTop"]:
             fail(s, f"Back is not a button on top: {r}")
@@ -2536,27 +2536,27 @@ def check(results, tokens):
             fail(s, f"this machine's row is {me}")
         # N-28: "it needs a host name and an IP … lunalux is an application
         # not a machine".
-        for row, host, ip in ((me, "prawnstar", "10.0.0.100"), (lab, "lab-brat", "10.0.0.99")):
+        for row, host, ip in ((me, "studio-mac", "10.0.0.10"), (lab, "edit-mac", "10.0.0.11")):
             if row and (host not in row["cells"][0] or ip not in row["cells"][0]
                         or "LunaLux" in row["cells"][0]):
                 fail(s, f"a machine's row is not its host name and address: {row['cells'][0]!r}")
         if lab:
             if lab["open"] != "/machines/n-lab/":
-                fail(s, f"lab-brat opens {lab['open']}")
+                fail(s, f"edit-mac opens {lab['open']}")
             if lab["apps"] != ["/machines/n-lab/apps/7820/"]:
-                fail(s, f"lab-brat's wall links to {lab['apps']}")
+                fail(s, f"edit-mac's wall links to {lab['apps']}")
             if not any(h["text"].startswith("CPU 95%") and h["color"] == tokens["bad"]
                        for h in lab["hot"]):
-                fail(s, f"lab-brat's CPU at 95% is not red: {lab['hot']}")
+                fail(s, f"edit-mac's CPU at 95% is not red: {lab['hot']}")
             if not lab["broken"] or lab["broken"][0]["color"] != tokens["bad"] \
                     or "video/raw" not in lab["broken"][0]["title"]:
-                fail(s, f"lab-brat's broken tile is {lab['broken']}")
+                fail(s, f"edit-mac's broken tile is {lab['broken']}")
             if "Locked" not in lab["cells"][3]:
-                fail(s, f"lab-brat's PTP reads {lab['cells'][3]!r}")
+                fail(s, f"edit-mac's PTP reads {lab['cells'][3]!r}")
         if not brain or not brain["problem"] or "different site token" not in brain["problem"]["text"]:
-            fail(s, f"the-brain's refusal is not said: {brain}")
+            fail(s, f"linux-box's refusal is not said: {brain}")
         elif brain["open"]:
-            fail(s, "the-brain is not answering, and still offers Open")
+            fail(s, "linux-box is not answering, and still offers Open")
         shared = [g for g in r["groups"] if g["shared"]]
         if len(shared) != 2 or any(g["color"] != tokens["bad"] for g in shared):
             fail(s, f"the shared group is not two red rows: {r['groups']}")
@@ -2568,13 +2568,13 @@ def check(results, tokens):
         # wall's name was a link "split across 2 lines".
         if lab:
             if lab["openTag"] != "BUTTON":
-                fail(s, f"lab-brat's Open is a {lab['openTag']}, not a button")
+                fail(s, f"edit-mac's Open is a {lab['openTag']}, not a button")
             for b in lab["appButtons"]:
                 if b["tag"] != "BUTTON" or b["whiteSpace"] != "nowrap" or b["lines"] != 1 \
                         or b["height"] > b["lineHeight"] * 1.5:
-                    fail(s, f"lab-brat's app {b['text']!r} is not a one-line button: {b}")
+                    fail(s, f"edit-mac's app {b['text']!r} is not a one-line button: {b}")
             if not lab["appButtons"]:
-                fail(s, "lab-brat's wall has no button")
+                fail(s, "edit-mac's wall has no button")
         # N-25: New token makes one lowercase adjective-animal word you can
         # say: ten presses, ten words of at least eight letters, a-z only.
         made = r.get("newTokens") or []
@@ -2588,9 +2588,9 @@ def check(results, tokens):
         # N-20 (ADR 0035 decision 6): each machine's MTU; a large-packet
         # sender is marked in Groups in use.
         if me and "9000" not in me["cells"][2]:
-            fail(s, f"prawnstar's MTU cell reads {me['cells'][2]!r}")
+            fail(s, f"studio-mac's MTU cell reads {me['cells'][2]!r}")
         if lab and "1500" not in lab["cells"][2]:
-            fail(s, f"lab-brat's MTU cell reads {lab['cells'][2]!r}")
+            fail(s, f"edit-mac's MTU cell reads {lab['cells'][2]!r}")
         large = [g for g in r["groups"] if "large packets" in g["text"]]
         if len(large) != 1 or "Pattern 2" not in large[0]["text"]:
             fail(s, f"the large-packet sender is not marked once: {r['groups']}")
@@ -2598,15 +2598,15 @@ def check(results, tokens):
         # it is on every CPU.
         if me and ("receive CPUs 0-1,8-9" not in me["cells"][4]
                    or any("receive" in h["text"] for h in me["hot"])):
-            fail(s, f"prawnstar's Load cell reads {me['cells'][4]!r}, hot {me['hot']}")
+            fail(s, f"studio-mac's Load cell reads {me['cells'][4]!r}, hot {me['hot']}")
         if lab and not any(h["text"] == "receive work on every CPU" and h["color"] == tokens["bad"]
                            for h in lab["hot"]):
-            fail(s, f"lab-brat's unpinned receive work is not red: {lab['hot']}")
+            fail(s, f"edit-mac's unpinned receive work is not red: {lab['hot']}")
         # LX-17: the ring beside the CPUs, red when short.
         if me and ("receive CPUs 0-1,8-9 · rings 512" not in me["cells"][4]
                    or not any(h["text"] == "rings 512" and h["color"] == tokens["bad"]
                               for h in me["hot"])):
-            fail(s, f"prawnstar's short ring is not red beside its CPUs: "
+            fail(s, f"studio-mac's short ring is not red beside its CPUs: "
                     f"{me['cells'][4]!r}, hot {me['hot']}")
         # N-18: which build each attached app is — red when stale.
         tag = lambda row, text: next((t for t in (row or {}).get("tags", [])
@@ -2614,7 +2614,7 @@ def check(results, tokens):
         if me:
             plugin = tag(me, "v0.3.1-12-gplugin")
             if not plugin or plugin["color"] == tokens["bad"]:
-                fail(s, f"prawnstar's current OBS plugin build is {plugin}, not plain")
+                fail(s, f"studio-mac's current OBS plugin build is {plugin}, not plain")
             unknown = tag(me, "build unknown")
             if not unknown or unknown["color"] != tokens["bad"]:
                 fail(s, f"an OBS too old to say its build is {unknown}, not red")
@@ -2624,10 +2624,10 @@ def check(results, tokens):
             plugin = tag(lab, "v0.3.1-9-gold")
             if not plugin or plugin["color"] != tokens["bad"] \
                     or "v0.4.0-3-gstale" not in plugin["title"]:
-                fail(s, f"lab-brat's stale OBS plugin is {plugin}, not red with its library")
+                fail(s, f"edit-mac's stale OBS plugin is {plugin}, not red with its library")
             wall = tag(lab, "v0.4.0-3-gstale")
             if not wall or wall["color"] != tokens["bad"]:
-                fail(s, f"lab-brat's stale wall is {wall}, not red")
+                fail(s, f"edit-mac's stale wall is {wall}, not red")
 
     # UI-08: the PTP page reads at a glance.
     ptp_rows = ["Offset from master", "Worst in 5s", "Frequency correction", "Path delay",
@@ -2796,7 +2796,7 @@ def check(results, tokens):
     s = "sender-status-from-the-node"
     if s in ran:
         text = results[s]["cards"][0]["message"]["text"]
-        if text != "Sending to SDI 1 on BMD_Unit_A":
+        if text != "Sending to SDI 1 on Converter_A":
             fail(s, f"a row patched over NMOS says {text!r}")
     s = "sender-stopped-keeps-its-settings"
     if s in ran:
@@ -2879,7 +2879,7 @@ def check(results, tokens):
     if s in ran:
         before = results[s]["pictures"].get("refusedBefore") or {}
         refused = before.get("refused") or {}
-        if not refused.get("shown") or "the-brain · Pattern 1" not in refused.get("text", ""):
+        if not refused.get("shown") or "linux-box · Pattern 1" not in refused.get("text", ""):
             fail(s, f"the refusal does not name who has the group: {refused}")
         if not before.get("anyway"):
             fail(s, "no Use it anyway beside the refusal")
@@ -3177,8 +3177,8 @@ def check(results, tokens):
         rows = r["all"]["rows"]
         if rows:
             dropout = rows[0]["cells"]
-            if dropout[1] != "lab-brat (10.0.0.99)" or dropout[3] != "lab-brat · Wall 1 · SDI 1":
-                fail(s, f"the dropout is not lab-brat's wall: {dropout!r}")
+            if dropout[1] != "edit-mac (10.0.0.11)" or dropout[3] != "edit-mac · Wall 1 · SDI 1":
+                fail(s, f"the dropout is not edit-mac's wall: {dropout!r}")
             if "Black for 1.0 s (about 60 frames)." not in dropout[2]:
                 fail(s, f"the dropout does not say how long: {dropout[2]!r}")
             if not dropout[4].startswith("No frames arrived"):
@@ -3191,13 +3191,13 @@ def check(results, tokens):
             fail(s, f"Problems shows {r['problems']['rows']!r}")
         if len(r["routes"]["rows"]) != 3:
             fail(s, f"Routes and senders shows {len(r['routes']['rows'])} lines, not 3")
-        if {row["cells"][1] for row in r["lab"]["rows"]} != {"lab-brat (10.0.0.99)"}:
+        if {row["cells"][1] for row in r["lab"]["rows"]} != {"edit-mac (10.0.0.11)"}:
             fail(s, "the machine filter lets other machines through")
         if len(r["wall"]["rows"]) != 2:
             fail(s, f"the stream filter 'wall 1' shows {len(r['wall']['rows'])} lines, not 2")
         if r["none"]["rows"] or r["none"]["empty"] != "Nothing matches.":
             fail(s, f"a filter matching nothing reads {r['none']['empty']!r}")
-        if not any(m.startswith("shrimpbrat") and "older LunaLux" in m for m in r["machines"]):
+        if not any(m.startswith("old-mac") and "older LunaLux" in m for m in r["machines"]):
             fail(s, f"an engine with no events is not named as such: {r['machines']!r}")
         if "how long" not in r["hover"]:
             fail(s, f"the heading's hover does not say what a dropout is: {r['hover']!r}")
@@ -3288,7 +3288,7 @@ def check(results, tokens):
         viewer = next((t for t in r["sessions"] if "Program" in t), "")
         if "≈" in viewer or "2.62 Gb/s" not in viewer:
             fail(s, f"the reporting viewer is not a measured rate: {viewer!r}")
-        program = state.get("prawnstar.viewer.Program", {})
+        program = state.get("studio-mac.viewer.Program", {})
         if program.get("text") != "60 fps · 3 lost":
             fail(s, f"the viewer's state reads {program.get('text')!r}, not '60 fps · 3 lost'")
         if program.get("color") == tokens["bad"]:
@@ -3430,7 +3430,7 @@ def check(results, tokens):
                     "device": "bmd-a"}:
             fail(s, f"Turn all on sent {sent}")
         r = results[s]["result"]
-        if not r or not r["ok"] or r["text"] != "Turned on 3 senders on BMD Unit A.":
+        if not r or not r["ok"] or r["text"] != "Turned on 3 senders on Converter A.":
             fail(s, f"the result is {r}")
         expect_device_switch(s, on=True, mixed=False, clickable=False, title_has="All on.")
         for name in ("SDI 1", "SDI 1/Audio", "SDI 2"):
@@ -3461,7 +3461,7 @@ def check(results, tokens):
     s = "one-sender-off"
     if s in ran:
         expect_device_switch(s, on=False, mixed=True, clickable=False,
-                              title_has="2 of 3 senders on BMD Unit A are on.")
+                              title_has="2 of 3 senders on Converter A are on.")
         expect_switch(s, "SDI 1", on=True, clickable=False, colour="good",
                       title_has="Received by SDI 3 on Mac B")
         received = source_row(s, "SDI 1")
@@ -3626,18 +3626,18 @@ def check(results, tokens):
     s = "host-first"
     if s in ran:
         r = results[s]
-        if "prawnstar · Pattern 1" in r["sourceRows"] or "Pattern 1" not in r["sourceRows"]:
-            fail(s, f"under prawnstar its pattern is not just Pattern 1: {list(r['sourceRows'])}")
+        if "studio-mac · Pattern 1" in r["sourceRows"] or "Pattern 1" not in r["sourceRows"]:
+            fail(s, f"under studio-mac its pattern is not just Pattern 1: {list(r['sourceRows'])}")
         if "Viewer · Program" not in r["rows"]:
-            fail(s, f"under lab-brat its window is not Viewer · Program: {list(r['rows'])}")
-        if not (r.get("chip") or "").startswith("Patching from: prawnstar · Pattern 1"):
+            fail(s, f"under edit-mac its window is not Viewer · Program: {list(r['rows'])}")
+        if not (r.get("chip") or "").startswith("Patching from: studio-mac · Pattern 1"):
             fail(s, f"the chip does not name the source host first: {r.get('chip')!r}")
         patch = offers(s, "Viewer · Program", "Patch")
         if patch and not patch["title"].startswith(
-                "Patch prawnstar · Pattern 1 to lab-brat · Viewer · Program"):
+                "Patch studio-mac · Pattern 1 to edit-mac · Viewer · Program"):
             fail(s, f"the Patch hover is not host first: {patch['title']!r}")
         sdi = results[s]["rows"].get("SDI 1")
-        if sdi and "prawnstar · Pattern 1" not in sdi["text"] and "chosen source" not in sdi["text"]:
+        if sdi and "studio-mac · Pattern 1" not in sdi["text"] and "chosen source" not in sdi["text"]:
             fail(s, f"SDI 1 does not say what it carries host first: {sdi['text']!r}")
 
     s = "source-kinds"

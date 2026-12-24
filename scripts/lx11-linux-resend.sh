@@ -1,7 +1,7 @@
 #!/bin/bash
 # LX-11: the wall re-sends on Linux — measured.
 #
-# Run on the Linux machine itself (a terminal on the-brain, or over ssh):
+# Run on the Linux machine itself (a terminal on the Linux box, or over ssh):
 #
 #   bash scripts/lx11-linux-resend.sh                        # 2x2, PyroWave + raw at 1080p60, 45 s
 #   bash scripts/lx11-linux-resend.sh --resend-size 3840x2160 --no-raw   # the 4K PyroWave wall
@@ -45,7 +45,7 @@ RAW=yes
 IFACE=ens6
 BIN="$HOME/.local/bin"
 CODEC_DIR="$HOME/.local/share/lunalux/codecs"
-CONVERTER=10.0.0.2
+CONVERTER=""   # --converter ADDR, else LUNALUX_CONVERTER_A, else scripts/fleet.env
 ANALYZE=""
 TILE4=""
 TILE_SDPS=""
@@ -72,6 +72,12 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if [ -z "$CONVERTER" ]; then
+    # This runs on the Linux box, which may have no fleet.env: --converter
+    # or the environment is enough.
+    [ -n "${LUNALUX_CONVERTER_A:-}" ] || source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
+    CONVERTER=$LUNALUX_CONVERTER_A
+fi
 
 analyze() {
     local out="$1"

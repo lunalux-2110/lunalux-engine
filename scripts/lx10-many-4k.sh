@@ -1,7 +1,7 @@
 #!/bin/bash
 # LX-10: many 4K compressed streams into one wall on a Linux box — measured.
 #
-# Run on the Linux machine itself (a terminal on the-brain, or over ssh):
+# Run on the Linux machine itself (a terminal on the Linux box, or over ssh):
 #
 #   bash scripts/lx10-many-4k.sh --tiles 4 --sdp a.sdp --sdp b.sdp        # 4 tiles, a b a b
 #   bash scripts/lx10-many-4k.sh --tiles 12 --sdp a.sdp --sdp b.sdp --bin DIR --codec-dir DIR

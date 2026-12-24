@@ -6,7 +6,7 @@
 #
 #   bash scripts/build-deb.sh            # on Linux: build here
 #   bash scripts/build-deb.sh [host]     # on a Mac: build on host (default
-#                                        # the-brain), copy the .deb back
+#                                        # the Linux box), copy the .deb back
 #
 # What is in it (scripts/deb/README.md has the why of each):
 #   /usr/bin/                 lunalux (the engine), lunalux-viewer-dev,
@@ -84,7 +84,10 @@ export SOURCE_DATE_EPOCH
 # The same sync as linux-gate.sh, into the same remote directory, so the
 # release build reuses that worktree's warm target/.
 if [ "$(uname -s)" = Darwin ]; then
-    HOST="${1:-the-brain}"
+    if [ -z "${1:-}" ]; then
+        source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
+    fi
+    HOST="${1:-${LUNALUX_LINUX}}"
     NAME="$(basename "$PWD")"
     # The marker keeps linux-gate.sh's prune off a copy in use (LX-08).
     REMOTE="lunalux/gate/$NAME"

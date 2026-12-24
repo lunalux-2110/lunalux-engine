@@ -659,7 +659,7 @@ struct SendOpts {
     #[arg(long)]
     multicast_loop: bool,
     /// Sender name, used in the generated SDP's `s=` line. Defaults to this
-    /// machine and the pattern — `the-brain · Bars` — so that two machines'
+    /// machine and the pattern — `studio-mac · Bars` — so that two machines'
     /// patterns on one wall are told apart at a glance (MV-09). The machine
     /// is the node label from the settings file, or the host name.
     #[arg(long)]

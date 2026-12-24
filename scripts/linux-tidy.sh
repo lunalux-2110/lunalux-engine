@@ -4,7 +4,7 @@
 #   bash scripts/linux-tidy.sh            # report; changes nothing
 #   bash scripts/linux-tidy.sh --apply    # ...and ask, item by item, to fix each
 #
-# Runs on the box itself (from the Mac: `ssh -t the-brain 'bash
+# Runs on the box itself (from the Mac: `ssh -t the Linux box 'bash
 # ~/lunalux/engine/scripts/linux-tidy.sh --apply'` — the -t is so it can
 # ask). The layout is docs/linux-dev-box.md; the paths and the gate-copy
 # rule are scripts/lib-linux-layout.sh, which linux-gate.sh prunes by too.

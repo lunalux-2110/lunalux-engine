@@ -3,7 +3,7 @@
 #
 #   scripts/ptp09-clock-watch.sh <machine> <label> [interface]
 #
-#   machine   prawnstar (this Mac) or lab-brat (over ssh)
+#   machine   Mac A (this Mac) or Mac B (over ssh)
 #   label     what else the machine is doing: idle, wall, cpu, cpu-step;
 #             `cpu` loads every core (`yes`) for the run: a busy machine;
 #             `cpu-step` loads them from 15 s to 30 s;
@@ -11,7 +11,7 @@
 #             (machine to machine), on 239.21.39.1-4:5031: two 1080p60 and
 #             two 720p60, ~7.6 Gb/s, bench day's wall 1; `wall-full` is four
 #             1080p60, ~10.4 Gb/s — more than a 10G port carries
-#   interface the PTP NIC; default: en5 on prawnstar, en0 on lab-brat
+#   interface the PTP NIC; default: en5 on Mac A, en0 on Mac B
 #
 # Side by side, for the same 45 s:
 #
@@ -25,23 +25,24 @@
 #                 every sample with the facts that explain it (the Sync's gap,
 #                 how late it was read, the grandmaster's own time jump, the
 #                 newest raw path delay)
-#   brain.txt     the-brain's hardware-stamped follower on the same
+#   brain.txt     the Linux box's hardware-stamped follower on the same
 #                 grandmaster, once a second (its /api/v1/ptp, read-only): the
 #                 reference — a grandmaster that moves, moves there too
 #
 # The machine's gate lock is held for the run (scripts/ptp09-on-machine.sh).
-# Nothing is installed: on lab-brat the binary runs from
+# Nothing is installed: on Mac B the binary runs from
 # ~/lunalux/scratch/PTP-09. Evidence:
 # fixtures/validation/ptp09-<machine>-<label>-<time>/.
 set -u
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-fleet.sh" || exit 1
 cd "$(dirname "$0")/.."
 
-MACHINE=${1:?machine: prawnstar or lab-brat}
+MACHINE=${1:?machine: ${LUNALUX_MAC_A} or ${LUNALUX_MAC_B}}
 LABEL=${2:?label: idle, wall, cpu, ...}
 SECS=45
 case "$MACHINE" in
-    prawnstar) IFACE=${3:-en5} ;;
-    lab-brat) IFACE=${3:-en0} ;;
+    ${LUNALUX_MAC_A}) IFACE=${3:-$LUNALUX_MAC_A_IFACE} ;;
+    ${LUNALUX_MAC_B}) IFACE=${3:-$LUNALUX_MAC_B_IFACE} ;;
     *) echo "unknown machine $MACHINE" >&2; exit 2 ;;
 esac
 STAMP=$(date +%Y%m%d-%H%M%S)
@@ -58,12 +59,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-# the-brain, once a second, for the run. A GET; nothing there changes.
+# the Linux box, once a second, for the run. A GET; nothing there changes.
 watch_brain() {
     local end=$(( $(date +%s) + SECS + 2 ))
     while [ "$(date +%s)" -le "$end" ]; do
         printf '%s ' "$(date +%s)"
-        ssh -o ConnectTimeout=3 the-brain "curl -s -m 1 127.0.0.1:7810/api/v1/ptp" \
+        ssh -o ConnectTimeout=3 ${LUNALUX_LINUX} "curl -s -m 1 127.0.0.1:7810/api/v1/ptp" \
             2>/dev/null || printf '{}'
         echo
         sleep 1
@@ -74,14 +75,14 @@ watch_brain() {
 # the run (R-50: a receiver starts after its sender is sending), and the
 # SDPs the wall here reads. The installed binaries; nothing is installed.
 case "$MACHINE" in
-    prawnstar) OTHER=lab-brat OTHER_IFACE=en0 ;;
-    lab-brat) OTHER=prawnstar OTHER_IFACE=en5 ;;
+    ${LUNALUX_MAC_A}) OTHER=${LUNALUX_MAC_B} OTHER_IFACE=en0 ;;
+    ${LUNALUX_MAC_B}) OTHER=${LUNALUX_MAC_A} OTHER_IFACE=en5 ;;
 esac
 PATTERN_PID=""
 stop_patterns() {
     [ -n "$PATTERN_PID" ] && kill "$PATTERN_PID" 2>/dev/null
-    if [ "$OTHER" = lab-brat ]; then
-        ssh lab-brat "pkill -f '[P]TP-09 pattern'" 2>/dev/null
+    if [ "$OTHER" = ${LUNALUX_MAC_B} ]; then
+        ssh ${LUNALUX_MAC_B} "pkill -f '[P]TP-09 pattern'" 2>/dev/null
     else
         pkill -f '[P]TP-09 pattern' 2>/dev/null
     fi
@@ -95,7 +96,7 @@ esac
 if [ ${#SIZES[@]} -gt 0 ]; then
     PAT='~/Applications/LunaLux/bin/lunalux-pattern'
     run_other() {
-        if [ "$OTHER" = lab-brat ]; then ssh lab-brat "$1"; else bash -c "$1"; fi
+        if [ "$OTHER" = ${LUNALUX_MAC_B} ]; then ssh ${LUNALUX_MAC_B} "$1"; else bash -c "$1"; fi
     }
     SEND=""
     for n in 1 2 3 4; do
@@ -114,25 +115,25 @@ fi
 
 echo "==> $MACHINE, $LABEL, $SECS s on $IFACE -> $OUT"
 case "$MACHINE" in
-    prawnstar)
+    ${LUNALUX_MAC_A})
         watch_brain > "$OUT/brain.jsonl" &
         BRAIN_PID=$!
         bash scripts/ptp09-on-machine.sh "$PWD/target/release/lunalux-ptpwatch" \
             "$IFACE" "$MACHINE" "$LABEL" "$SECS" "$PWD/$OUT"
         ;;
-    lab-brat)
-        ssh lab-brat "mkdir -p ~/$SCRATCH" || exit 1
+    ${LUNALUX_MAC_B})
+        ssh ${LUNALUX_MAC_B} "mkdir -p ~/$SCRATCH" || exit 1
         scp -q target/release/lunalux-ptpwatch scripts/lib-gate-lock.sh \
-            scripts/ptp09-on-machine.sh "lab-brat:$SCRATCH/" || exit 1
+            scripts/ptp09-on-machine.sh "${LUNALUX_MAC_B}:$SCRATCH/" || exit 1
         if [ ${#SIZES[@]} -gt 0 ]; then
-            ssh lab-brat "mkdir -p ~/$SCRATCH/out" && scp -q "$OUT"/tile?.sdp "lab-brat:$SCRATCH/out/" || exit 1
+            ssh ${LUNALUX_MAC_B} "mkdir -p ~/$SCRATCH/out" && scp -q "$OUT"/tile?.sdp "${LUNALUX_MAC_B}:$SCRATCH/out/" || exit 1
         fi
         watch_brain > "$OUT/brain.jsonl" &
         BRAIN_PID=$!
-        ssh lab-brat "bash ~/$SCRATCH/ptp09-on-machine.sh ~/$SCRATCH/lunalux-ptpwatch \
+        ssh ${LUNALUX_MAC_B} "bash ~/$SCRATCH/ptp09-on-machine.sh ~/$SCRATCH/lunalux-ptpwatch \
             $IFACE $MACHINE $LABEL $SECS ~/$SCRATCH/out" || exit 1
-        scp -q "lab-brat:$SCRATCH/out/*" "$OUT/" || exit 1
-        ssh lab-brat "rm -rf ~/$SCRATCH/out"
+        scp -q "${LUNALUX_MAC_B}:$SCRATCH/out/*" "$OUT/" || exit 1
+        ssh ${LUNALUX_MAC_B} "rm -rf ~/$SCRATCH/out"
         ;;
 esac
 wait "$BRAIN_PID" 2>/dev/null
