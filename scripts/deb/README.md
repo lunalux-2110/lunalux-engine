@@ -22,7 +22,7 @@ The operator never types `setcap`, `usermod` or `apt install avahi`.
 | Vulkan for the viewer | wgpu loads `libvulkan.so.1` and a driver. | `Depends: libvulkan1, mesa-vulkan-drivers \| vulkan-icd` |
 | Windowing libraries | winit loads Wayland/X11/xkbcommon/EGL at run time. | `Depends`. `build-deb.sh` fails if the binaries name one that is not covered. |
 | LunaLux at login | The Mac's login item. | `lunalux.service`, a systemd **user** service, enabled for every account. Its 0.3 name, `lunalux-bench.service`, is an alias for one release; an upgrade from 0.3 stops the engine running under the old unit and removes its login link (R-41). |
-| LunaLux at boot, with no desktop | A headless box (MV-14): no login to start the user service. | `lunalux-headless@.service`, a systemd **system** service. Off until `sudo lunalux-headless on`; see `docs/headless.md`. |
+| LunaLux at boot, with no desktop | A headless box (MV-14): no login to start the user service. | `lunalux-headless@.service`, a systemd **system** service. Off until `sudo lunalux-headless on`; see `docs/linux.md`. |
 
 ## Files
 
