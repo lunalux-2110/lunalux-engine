@@ -1,7 +1,0 @@
-ptpwatch: listening on en5 for 5s — every domain at once, sending nothing
-heard 20 PTP message(s), 20 Announce, on domain(s) 127
-
-DOMAIN  GRANDMASTER              PRI1 PRI2 CLASS ACCUR STEP TIMESCALE SEEN   EVERY FROM
-127     7C-2E-0D-FF-FE-1B-A4-74   127  128   248   254    0 ARB         20   250ms 10.0.0.2
-
-Set the domain you want in LunaLux Bench's Settings, then switch PTP on.

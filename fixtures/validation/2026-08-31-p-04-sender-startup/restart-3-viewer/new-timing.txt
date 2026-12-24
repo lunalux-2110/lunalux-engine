@@ -1,3 +1,0 @@
-pattern: sending 1920x1080@60 to 239.21.10.99:5099 as 'lunalux-pattern'
-pattern: sending 1920x1080@60 to 239.21.10.99:5099 as 'lunalux-pattern'
-{"settings_ms":0.123,"pattern_ms":0.004,"config_ms":0.010,"engine_ms":0.003,"add_sender_ms":8.542,"sdp_ms":0.558,"frame_cache_ms":3.748,"first_frame_ms":2.339,"shutdown_ms":36.157,"to_first_frame_ms":15.327,"teardown_ms":36.157}

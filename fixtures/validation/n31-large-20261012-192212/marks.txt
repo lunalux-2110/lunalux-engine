@@ -1,5 +1,0 @@
-23:23:44.407 wall output on, standard packets
-23:23:50.125 route
-23:24:00.861 large packets ticked
-23:24:13.489 large packets unticked
-23:24:23.936 end

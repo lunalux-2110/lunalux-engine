@@ -1,6 +1,0 @@
-the-brain -> prawnstar: 3 packets transmitted, 3 received, 0% packet loss, time 2052ms rtt min/avg/max/mdev = 0.273/0.340/0.454/0.080 ms 
-the-brain -> lab-brat: 3 packets transmitted, 3 received, 0% packet loss, time 2031ms rtt min/avg/max/mdev = 0.248/0.281/0.332/0.036 ms 
-prawnstar -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.549/0.580/0.601/0.023 ms 
-prawnstar -> lab-brat: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.640/0.671/0.730/0.042 ms 
-lab-brat -> the-brain: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.327/0.395/0.466/0.057 ms 
-lab-brat -> prawnstar: 3 packets transmitted, 3 packets received, 0.0% packet loss round-trip min/avg/max/stddev = 0.418/0.590/0.783/0.150 ms 

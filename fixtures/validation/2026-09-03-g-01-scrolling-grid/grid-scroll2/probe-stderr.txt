@@ -1,7 +1,0 @@
-probe live: joined "127.0.0.1:42318" (session session-0)
-probe live: receive path: recvmsg_x (Darwin batch)
-probe live: BPF requested but unavailable (the socket set does not name an interface (InterfaceSelector::Default), and a BPF tap must be bound to one); receiving on the UDP socket path instead
-probe live: session thread: 100 µs reserved per 500 µs period (constraint 200 µs)
-probe live: wrote fixtures/validation/2026-09-03-g-01-scrolling-grid/grid-scroll2/png/frame_00000000.png
-probe live: wrote fixtures/validation/2026-09-03-g-01-scrolling-grid/grid-scroll2/png/frame_00000450.png
-probe live: wrote fixtures/validation/2026-09-03-g-01-scrolling-grid/grid-scroll2/png/frame_00001350.png

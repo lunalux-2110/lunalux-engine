@@ -26,3 +26,5 @@ every wall thread's CPU ticks 5 s apart in that run.
 
 `prawnstar-synthetic-raw.txt`: the Mac, `--synthetic 3 --resend20`, 45 s,
 idle machine: 0 of 11.6 M packets late.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv22-20260929/`.*

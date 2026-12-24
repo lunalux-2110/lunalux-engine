@@ -87,3 +87,5 @@ drift is a ratio of counted timestamps, not a load measurement.
 
 The p01 harness now records load average beside every run so this class
 of contamination is visible in the evidence rather than in retrospect.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/tr04-first-contact-20260830/`.*

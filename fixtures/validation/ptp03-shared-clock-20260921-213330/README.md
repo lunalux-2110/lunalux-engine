@@ -30,3 +30,5 @@ earlier runs the same hour read 30.8 µs and 53.4 µs, and one read
 126.5 µs while the servo was still settling. All of that sits inside
 PTP-01's ±50 µs give or take a run, and none of it is a new measurement
 of the follower. What this folder measures is the **sharing** of it.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/ptp03-shared-clock-20260921-213330/`.*

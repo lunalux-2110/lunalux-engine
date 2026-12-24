@@ -78,3 +78,9 @@ above, then holds until Ctrl-C so a person can listen to SDI 1 — and
 restores both receivers on the way out. Audible 1 kHz tone is the
 acceptance; silence is a real measured finding about +-50 us, not a bug
 to hide.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-02-media-clock/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-02-media-clock/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-20-ptp-02-media-clock/`.*

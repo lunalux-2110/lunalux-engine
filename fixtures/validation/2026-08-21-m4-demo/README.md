@@ -58,3 +58,9 @@ receiver has no reason to send membership reports; absence of IGMP proves
 nothing on a point-to-point link. The picture was on the monitor at the
 time. Recorded so nobody re-derives the same false negative from the same
 capture.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-demo/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-demo/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-21-m4-demo/`.*

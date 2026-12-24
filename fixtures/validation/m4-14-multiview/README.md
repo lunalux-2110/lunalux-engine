@@ -85,3 +85,5 @@ copy alone in C, against 0.63 ms headless — because three streams are
 contending and the machine is also taking in 780,000 packets a second.
 That figure is reported per stream on the overlay and in the exit report,
 so it never has to be guessed at again.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/m4-14-multiview/`.*

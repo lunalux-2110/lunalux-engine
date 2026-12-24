@@ -160,3 +160,9 @@ behind the other.
   ±50 ppm a 22 ms buffer takes minutes to cross, and the correction when
   it does is a counted gap. A 28 s run cannot show this either way.
 - **Stereo, 1 ms, 48 kHz.** Same envelope as M5-01a.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-m5-01b-av-sync/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-m5-01b-av-sync/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-m5-01b-av-sync/`.*

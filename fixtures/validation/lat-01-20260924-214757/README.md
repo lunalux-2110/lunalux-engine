@@ -56,3 +56,5 @@ re-shown or skipped on ~12% of refreshes (318/319 of ~2690) against the
 raw tile's 2/4: steady at 1 frame, with a one-refresh wobble to 2.
 Encode 6.6 ms mean, 17.2 ms worst — one frame over a 16.7 ms period, and
 absorbed by the sender's lookahead (no slot skipped).
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/lat-01-20260924-214757/`.*

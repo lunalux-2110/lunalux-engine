@@ -1,8 +1,0 @@
-lunalux-multiview: tiles accept video/raw, video/pyrowave
-viewer-dev: rendering on Apple M2 (IntegratedGpu, metal backend, driver unreported)
-lunalux-multiview: NMOS: registered with this machine's node. · It is advertised as LunaLux (127.0.0.1).
-lunalux-multiview: tile Tile 1 ← multiview.Tile 1
-viewer-dev: codec loaded: PyroWave (Metal) (pyrowave) 0.4.0 — video/pyrowave [/Users/engineer/Desktop/Project 2110/lunalux-codec-pyrowave/build/lunalux-codec-pyrowave.dylib]
-viewer-dev: wrote fixtures/validation/mv-07-20260927-013431/wall.png
-lunalux-multiview: [lunalux multiview — multiview.PGM] 1034 frames ok, 172 damaged, 2 dropped (2 consumer, 0 no buffer); 185661 packets placed, 1957 lost in 0 events; rx 0 packets, 0 drops, 0 kernel-tap drops
-lunalux-multiview: [lunalux multiview — multiview.PGM] shown 999 / repeated 32 / skipped 31; upload 0.64 ms copy + 0.12 ms submit (worst 1.19 / 0.77) over 999 frames

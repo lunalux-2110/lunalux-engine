@@ -61,3 +61,9 @@ A 1280x720@60 arm of the same shape (`three-slots.png` in the session
 scratch, not archived): 1202 frames complete, 0 damaged, 0 lost in each of
 three slots. Both runs are 20 s, inside the project's 45 s cap for
 occupying the machine.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-v-05-fanout/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-v-05-fanout/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-01-v-05-fanout/`.*

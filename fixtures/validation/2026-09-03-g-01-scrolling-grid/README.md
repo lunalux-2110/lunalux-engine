@@ -112,3 +112,9 @@ geometry, rate, destination, clock), and the pattern never reaches it.
 (`pattern_sender::registration`) is built from the same `SenderConfig` and
 likewise never sees a `PatternRequest`, so a controller is offered the
 identical sender whichever pattern the panel is set to.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-g-01-scrolling-grid/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-g-01-scrolling-grid/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-03-g-01-scrolling-grid/`.*

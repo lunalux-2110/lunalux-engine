@@ -94,6 +94,7 @@ for bin in "$PATTERN" "$VIEWER"; do
     [ -x "$bin" ] || { echo "p06: build first (cargo build --release)" >&2; exit 1; }
 done
 
+# (the raw SDPs are in lunalux-evidence: engine/fixtures/validation/2026-09-01-p-05-tx-rx-contention/sdp)
 SDP_DIR="${SDP_DIR:-fixtures/validation/2026-09-01-p-05-tx-rx-contention/sdp}"
 # Two streams, because two is the geometry the first trace was taken in
 # ("one per converter"); this bench has one converter with three SDI

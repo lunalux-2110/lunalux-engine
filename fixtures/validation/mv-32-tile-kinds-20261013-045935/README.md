@@ -14,3 +14,5 @@ its settings page sends. `run.sh` is the script.
 PATCH's own answer shows the tiles as they were a moment before; the
 page's next poll shows the change. `page-tile-4-difference.png` is the
 settings page with tile 4 a difference tile.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv-32-tile-kinds-20261013-045935/`.*

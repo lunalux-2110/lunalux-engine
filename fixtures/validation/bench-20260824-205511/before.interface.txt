@@ -1,3 +1,0 @@
-Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
-en5        1500  <Link#21>   64:4b:f0:14:1f:50 8583133253     0 10822444569151 100254202     0 118321612970     0
-en5        1500  10/24         10.0.0.100      8583133253     - 10822444569151 100254202     - 118321612970     -

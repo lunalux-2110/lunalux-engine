@@ -420,3 +420,9 @@ in the order they are worth testing:
 next long run answers question 1 on its own, from its log, with no
 profiler and no password — which is the outcome this brief was really
 after.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-pacing-under-load/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-pacing-under-load/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-02-p-06-pacing-under-load/`.*

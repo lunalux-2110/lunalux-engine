@@ -67,3 +67,5 @@ really for — is exercised by unit tests (`the_domain_is_read_from_the
 _header_not_from_the_address`, `the_list_puts_the_nearest_best
 _grandmaster_first`) and not by this hardware. A facility with two
 domains would be the real proof, and nobody here has one.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/ptp-05-gm-scanner-20260922-012442/`.*

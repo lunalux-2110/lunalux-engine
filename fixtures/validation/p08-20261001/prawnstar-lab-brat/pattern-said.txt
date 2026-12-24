@@ -1,2 +1,0 @@
-pattern: sending to 239.21.10.3:5004 — in use here: 239.21.10.1 (LunaLux (10.0.0.100).Pattern 1), 239.21.10.2 (LunaLux (10.0.0.100).Pattern 2)
-pattern: sending 1280x720@60 to 239.21.10.3:5004 as 'prawnstar · Gradient'

@@ -62,3 +62,9 @@ implemented (BCP-002-01 grouping tags and BCP-002-02 asset tags, neither
 claimed) and 1 manual (`test_22`, resource ids across a reboot — verified
 by hand instead: the node and its sender kept their UUIDs across a real
 process restart, and by a ten-restart unit test).
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-02-is0401/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-02-is0401/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-30-m6-02-is0401/`.*

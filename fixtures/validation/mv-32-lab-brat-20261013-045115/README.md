@@ -14,3 +14,5 @@ check`, headless) was one difference tile. `run.sh` is the script.
 | 04:52:20 | A unpatched: NO SIGNAL — A; the page shows A empty, B routed | `unroute-a.json`, `wall2-api-a-unrouted.json` |
 | 04:52:27 | A patched again: live, PSNR Y 37.6 dB | `route-raw-to-a-again.json` |
 | 04:52:40 | the snapshot: mid-grey at ×4, structure where 1 bpp spent its bits | `wall2.png` |
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv-32-lab-brat-20261013-045115/`.*

@@ -81,3 +81,5 @@ Note also that `cargo test` and `cargo clippy` ran on this machine during
 part of this measurement, so it is a mildly loaded run rather than an idle
 one. That makes the result stronger, not weaker, but it is why the loss is
 not identical to the quieter 60 s run (0.039%).
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/bench-20260819-054848/`.*

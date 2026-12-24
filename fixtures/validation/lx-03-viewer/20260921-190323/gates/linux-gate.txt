@@ -1,2 +1,0 @@
-     Summary [ 271.800s] 1879 tests run: 1879 passed (1 slow), 30 skipped
-exit: 0

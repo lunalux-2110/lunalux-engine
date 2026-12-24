@@ -95,3 +95,9 @@ and the overlay's own number should agree with what you just saw.
 - Frame rates are whole numbers (`lunalux-pattern` sends no fractional
   rates yet), so 59.94 is untested — and it is the one family where the
   frame→sample conversion would not be exact.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-g-03-sync-test/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-g-03-sync-test/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-13-g-03-sync-test/`.*

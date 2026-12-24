@@ -103,3 +103,9 @@ therefore slows its own generators in a way a network-fed receiver never
 is. Read stream counts and frame rates from them as a lower bound on
 frame *supply*, never as receive or compose capacity. This now also
 stands in `crates/lunalux-view/src/synthetic.rs`'s module docs.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-14-s-03-lo0-damage/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-14-s-03-lo0-damage/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-14-s-03-lo0-damage/`.*

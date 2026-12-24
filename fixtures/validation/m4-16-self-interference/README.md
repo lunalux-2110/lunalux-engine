@@ -89,3 +89,5 @@ only so the number is not silently lost:
 immediately before it), held for exactly 45 s, closed the same way. That
 is flagged here rather than attempted again in this session — see
 SESSION-NOTES in the task brief.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/m4-16-self-interference/`.*

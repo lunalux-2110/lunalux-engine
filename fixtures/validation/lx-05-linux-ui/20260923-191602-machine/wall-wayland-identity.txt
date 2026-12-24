@@ -1,2 +1,0 @@
-set_app_id("org.lunalux.multiview")
-set_title("LunaLux Multiviewer — 2x2")

@@ -95,3 +95,9 @@ each. The claim "they cannot drift apart" is structural (see
   precisely it can attribute arrival times. It is counting and parsing
   datagrams, not measuring pacing — the sender's own `late` and
   `missed boundaries` counters are the pacing instrument, and they are 0.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-12-m5-01a-audio-loopback/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-12-m5-01a-audio-loopback/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-12-m5-01a-audio-loopback/`.*

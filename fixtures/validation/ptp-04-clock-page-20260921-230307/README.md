@@ -46,3 +46,5 @@ Reading the page's source could not have found any of them.
 4. **Three tiles read "not yet"** beside a chart plotting a hundred
    microseconds of real offset, because the service hid the offset, the
    bound and the frequency until the first lock.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/ptp-04-clock-page-20260921-230307/`.*

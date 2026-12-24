@@ -51,3 +51,9 @@ the next measurement (a jumbo re-run of the soak).
   --size 1920x1080 --dest 239.66.6.6:5004 --iface lo0 --multicast-loop \
   --duration 45 --payload-budget 1208 --log     # then again with 8000
 ```
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-06-tr-06-jumbo-loopback/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-06-tr-06-jumbo-loopback/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-09-06-tr-06-jumbo-loopback/`.*

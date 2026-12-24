@@ -82,3 +82,9 @@ Bench occupied for two short runs (~20 s of active traffic each, well under
 the 45 s cap), plus the curl probing above that found the working PATCH
 shape — no sustained soak, nothing beyond what verifying this brief's
 acceptance needed.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-20-m4-05/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-20-m4-05/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-20-m4-05/`.*

@@ -74,3 +74,9 @@ The loss finding wants its own brief — it is a steady-state cost, and the
 owner's plans (`goals/app-family.md`) are for *several* senders running
 during a show while streams arrive. Three arriving streams and one sender
 already triples receive loss on this hardware.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-timing-through-the-switch/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-timing-through-the-switch/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-31-timing-through-the-switch/`.*

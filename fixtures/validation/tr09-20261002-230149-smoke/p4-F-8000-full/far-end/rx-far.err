@@ -1,7 +1,0 @@
-error: unexpected argument '-7' found
-
-  tip: to pass '-7' as a value, use '-- -7'
-
-Usage: lunalux-probe live [OPTIONS] [SDP]
-
-For more information, try '--help'.

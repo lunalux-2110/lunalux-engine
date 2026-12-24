@@ -1,4 +1,0 @@
-probe live: joined "lunalux-pattern" (session session-0)
-probe live: receive path: BPF tap (/dev/bpf*, Darwin link-layer capture)
-probe live: BPF receive path: /dev/bpf0 on lo0 (Null frames, 512 KiB kernel buffer, snaplen 1628, batched reads, 1 ms poll cadence)
-probe live: session thread: 100 µs reserved per 500 µs period (constraint 200 µs)

@@ -1,3 +1,0 @@
-Sampling process 49864 for 20 seconds with 1 millisecond of run time between samples
-Sampling completed, processing symbols...
-Sample analysis of process 49864 written to file fixtures/validation/2026-08-30-p-01-sender-cost/ab-batch-p2/sample.txt

@@ -94,3 +94,9 @@ packet of the frame that *actually turned up*, so a missing frame head
 slides the stamp by up to a frame period and that noise goes into the
 fit. Sign and magnitude are trustworthy; a sub-ppm reading from this link
 is not. Re-measure once the link is fixed.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18-m3-02/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18-m3-02/`.*
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/2026-08-18-m3-02/`.*

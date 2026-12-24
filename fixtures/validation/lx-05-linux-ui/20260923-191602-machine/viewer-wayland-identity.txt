@@ -1,2 +1,0 @@
-set_app_id("org.lunalux.viewer")
-set_title("LunaLux dev viewer — synthetic 64x36@30 — loopback 127.0.0.1:41161")

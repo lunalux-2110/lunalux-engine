@@ -1,7 +1,0 @@
-prawnstar: on_air sending=['Pattern 1'] receiving=[]
-  STOPPED prawnstar pattern row 1: {"ok":true}
-  FOUND process (left alone, runs on prawnstar disturbed): 35133 /Users/engineer/Applications/LunaLux/bin/lunalux-pattern bars --level 100 --ptp --ptp-wait 2 --no-nmos --size 1920x1080 --rate 60 --dest 239.21.10.1:5004 --sdp-out /Users/engineer/Library/Application Support/LunaLux/results/bench-20261002-212553/pattern.sdp --iface en5 --json --name prawnstar · Pattern 1 --watch-parent 90935 --log
-DISTURB prawnstar
-lab-brat: on_air sending=[] receiving=[]
-the-brain: on_air sending=[] receiving=[]
-bench check done

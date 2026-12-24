@@ -20,3 +20,5 @@ carries `slots_deferred` from this branch on), `run.txt`, `gpu.csv`,
 The branch's binaries were release builds of this worktree in
 `~/lunalux/scratch/mv25/bin` with `cap_sys_nice` (`sudo -n setcap`), run
 with `--bin`; the installed build was not touched.
+
+*Raw logs: `lunalux-evidence`, `engine/fixtures/validation/mv25-20260930/`.*

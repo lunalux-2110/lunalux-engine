@@ -1,2 +1,0 @@
-[ perf record: Woken up 14 times to write data ]
-[ perf record: Captured and wrote 5.382 MB /home/engineer/lunalux/scratch/mv29/run/perf.data (138988 samples) ]
